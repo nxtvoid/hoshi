@@ -1,7 +1,7 @@
 //! Excel and OpenDocument workbooks: the names of the sheets a reader sees, and the values of
 //! one sheet's cells.
 
-use super::{Kind, MAX_CELLS, TableFailure, Value};
+use super::{Kind, MAX_CELLS, MAX_COLUMNS, TableFailure, Value};
 use calamine::{
     Cell, Data, DataRef, Range, Reader, SheetType, SheetVisible, Sheets, open_workbook,
 };
@@ -59,7 +59,7 @@ pub fn sheet(book: &mut Book, name: &str) -> Result<Range<Data>, TableFailure> {
 }
 
 fn too_large(rows: u64, columns: u64) -> bool {
-    rows.saturating_mul(columns) > MAX_CELLS
+    columns > MAX_COLUMNS as u64 || rows.saturating_mul(columns) > MAX_CELLS
 }
 
 /// The cells `next` reads one by one, held only while they fit.
@@ -130,9 +130,10 @@ fn text(data: &Data) -> String {
                 return date.as_duration().map_or_else(
                     || float_text(date.as_f64()),
                     |duration| {
-                        let seconds = duration.num_seconds();
+                        let sign = if duration.num_seconds() < 0 { "-" } else { "" };
+                        let seconds = duration.num_seconds().unsigned_abs();
                         format!(
-                            "{}:{:02}:{:02}",
+                            "{sign}{}:{:02}:{:02}",
                             seconds / 3600,
                             seconds % 3600 / 60,
                             seconds % 60
@@ -182,7 +183,7 @@ fn float_text(number: f64) -> String {
 mod tests {
     use super::{float_text, kind, text, too_large};
     use crate::table::Kind;
-    use calamine::Data;
+    use calamine::{Data, ExcelDateTime, ExcelDateTimeType};
 
     #[test]
     fn numbers_read_as_a_spreadsheet_shows_them() {
@@ -211,5 +212,21 @@ mod tests {
     fn a_sheet_reaching_the_last_cell_is_too_large() {
         assert!(too_large(1_048_576, 16_384));
         assert!(!too_large(100_000, 50));
+        assert!(too_large(1, 16_385));
+        assert!(!too_large(1, 16_384));
+    }
+
+    #[test]
+    fn a_duration_reads_as_hours_minutes_and_seconds_with_one_sign() {
+        let duration = |days| {
+            Data::DateTime(ExcelDateTime::new(
+                days,
+                ExcelDateTimeType::TimeDelta,
+                false,
+            ))
+        };
+        assert_eq!(text(&duration(0.0625)), "1:30:00");
+        assert_eq!(text(&duration(-0.0625)), "-1:30:00");
+        assert_eq!(text(&duration(-0.0001)), "-0:00:08");
     }
 }

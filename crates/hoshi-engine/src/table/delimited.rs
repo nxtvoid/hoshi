@@ -131,14 +131,15 @@ pub fn csv_separator(text: &str) -> u8 {
         field_start = byte == b',' || byte == b';';
         index += 1;
     }
-    if semicolons[0] <= commas[0] {
-        return b',';
-    }
     if !second {
-        return b';';
+        return if semicolons[0] > commas[0] {
+            b';'
+        } else {
+            b','
+        };
     }
-    let consistent_commas = commas[0] > 0 && commas[1] == commas[0];
-    if semicolons[1] == semicolons[0] && !consistent_commas {
+    let consistent = |counts: [usize; 2]| counts[0] > 0 && counts[1] == counts[0];
+    if consistent(semicolons) && !consistent(commas) {
         b';'
     } else {
         b','
@@ -452,6 +453,8 @@ mod tests {
         assert_eq!(csv_separator("\"x;y\",z\n1,2\n"), b',');
         assert_eq!(csv_separator("a,b;c\nd,e;f\n"), b',');
         assert_eq!(csv_separator(""), b',');
+        assert_eq!(csv_separator("name,address;amount\nExample;12\n"), b';');
+        assert_eq!(csv_separator("a,b,c\nd,e\n"), b',');
     }
 
     #[test]
