@@ -296,9 +296,11 @@ fn search(document: &PdfDocument<'_>, index: usize, query: &str) -> Vec<Match> {
     let Ok(page) = document.pages().get(index as PdfPageIndex) else {
         return Vec::new();
     };
-    let aspect = page.width().value / page.height().value.max(1.);
     let shown = PdfRenderConfig::new().set_target_width(AREA_SCALE as Pixels);
-    let size = (AREA_SCALE, (AREA_SCALE / aspect.max(0.001)).round());
+    let size = (
+        AREA_SCALE,
+        (page.height().value * AREA_SCALE / page.width().value).round(),
+    );
     let Ok(text) = page.text() else {
         return Vec::new();
     };

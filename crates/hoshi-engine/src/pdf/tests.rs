@@ -153,6 +153,23 @@ fn an_archive_without_the_library_installs_nothing() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
 
+#[test]
+fn an_archive_cut_short_leaves_no_part_of_the_library() {
+    let build = build_for("linux", "x86_64").unwrap();
+    let dir = folder("cut");
+    let mut seed = 1u32;
+    let library: Vec<u8> = (0..256 * 1024)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let whole = archive(&[("lib/libpdfium.so", &library)]);
+
+    assert!(install(&whole[..whole.len() / 2], &build, &dir).is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
 /// Fetches the real library: `cargo test -p hoshi-engine pdf -- --ignored`.
 #[test]
 #[ignore]

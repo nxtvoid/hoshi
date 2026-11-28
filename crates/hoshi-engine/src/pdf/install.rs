@@ -130,11 +130,14 @@ pub(super) fn install(archive: &[u8], build: &Build, folder: &Path) -> io::Resul
         fs::create_dir_all(folder)?;
         let name = file_name(build.entry);
         let staging = folder.join(format!(".{name}-{}", std::process::id()));
-        let mut file = fs::File::create(&staging)?;
-        io::copy(&mut entry, &mut file)?;
-        file.flush()?;
-        drop(file);
-        return fs::rename(&staging, folder.join(name)).inspect_err(|_| {
+        let placed = (|| {
+            let mut file = fs::File::create(&staging)?;
+            io::copy(&mut entry, &mut file)?;
+            file.flush()?;
+            drop(file);
+            fs::rename(&staging, folder.join(name))
+        })();
+        return placed.inspect_err(|_| {
             let _ = fs::remove_file(&staging);
         });
     }
