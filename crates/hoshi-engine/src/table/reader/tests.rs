@@ -193,7 +193,7 @@ fn a_date_or_duration_too_far_to_tell_reads_as_its_number() {
 
 #[test]
 fn a_date_counted_from_1904_reads_as_the_same_day() {
-    let date = ExcelDateTime::new(44_564., ExcelDateTimeType::DateTime, false);
+    let date = ExcelDateTime::new(44_564., ExcelDateTimeType::DateTime, true);
     let mut range = Range::new((0, 0), (0, 0));
     range.set_value((0, 0), Data::DateTime(date));
 
