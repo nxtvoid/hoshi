@@ -3,8 +3,9 @@
 //! file holds, or never finish; then only that process ends, held to [`MEMORY`] and
 //! [`PATIENCE`].
 
-use super::{MAX_CELLS, TableFailure, workbook};
-use calamine::{CellErrorType, Data, ExcelDateTime, ExcelDateTimeType, Range};
+use super::workbook::{self, Sheet};
+use super::{MAX_CELLS, MAX_SHEETS, TableFailure};
+use calamine::{CellErrorType, Data, ExcelDateTime, ExcelDateTimeType};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -49,7 +50,7 @@ const MAX_DAYS: f64 = 10_000_000.;
 
 /// A sheet as read: the names of the workbook's visible worksheets, and the cells of the sheet
 /// asked for or else the first.
-pub type Opened = (Vec<String>, Range<Data>);
+pub type Opened = (Vec<String>, Sheet);
 
 /// What the test program allocates, held to [`MEMORY`] when it reads a workbook.
 #[cfg(test)]
@@ -204,12 +205,12 @@ fn past_mark(input: &mut impl Read) -> std::io::Result<()> {
 
 fn read_here(path: &Path, sheet: Option<&str>) -> Result<Opened, TableFailure> {
     let mut book = workbook::open(path)?;
-    let sheets = workbook::sheets(&book);
-    let range = match sheet.or(sheets.first().map(String::as_str)) {
+    let sheets = workbook::sheets(&book)?;
+    let cells = match sheet.or(sheets.first().map(String::as_str)) {
         Some(name) => workbook::sheet(&mut book, name)?,
-        None => Range::default(),
+        None => Sheet::default(),
     };
-    Ok((sheets, range))
+    Ok((sheets, cells))
 }
 
 const ERRORS: [CellErrorType; 8] = [
@@ -233,7 +234,7 @@ fn write_text(out: &mut impl Write, text: &str) -> std::io::Result<()> {
 }
 
 fn encode(out: &mut impl Write, read: &Result<Opened, TableFailure>) -> std::io::Result<()> {
-    let (sheets, range) = match read {
+    let (sheets, cells) = match read {
         Err(TableFailure::TooLarge) => return out.write_all(&[1]),
         Err(TableFailure::Read(reason)) => {
             out.write_all(&[2])?;
@@ -241,7 +242,7 @@ fn encode(out: &mut impl Write, read: &Result<Opened, TableFailure>) -> std::io:
         }
         Ok(read) => read,
     };
-    if text_held(sheets, range) > MAX_TEXT {
+    if text_held(sheets, cells) > MAX_TEXT {
         return out.write_all(&[1]);
     }
     out.write_all(&[0])?;
@@ -249,22 +250,18 @@ fn encode(out: &mut impl Write, read: &Result<Opened, TableFailure>) -> std::io:
     for sheet in sheets {
         write_text(out, sheet)?;
     }
-    let (Some(start), Some(end)) = (range.start(), range.end()) else {
-        return out.write_all(&[0]);
-    };
-    out.write_all(&[1])?;
-    for number in [start.0, start.1, end.0, end.1] {
-        write_u32(out, number)?;
-    }
-    for data in range.rows().flatten() {
+    write_u32(out, cells.cells().len() as u32)?;
+    for ((row, column), data) in cells.cells() {
+        write_u32(out, *row)?;
+        write_u32(out, *column)?;
         encode_data(out, data)?;
     }
     Ok(())
 }
 
-fn text_held(sheets: &[String], range: &Range<Data>) -> usize {
+fn text_held(sheets: &[String], cells: &Sheet) -> usize {
     let names = sheets.iter().map(String::len);
-    let cells = range.used_cells().map(|(_, _, data)| match data {
+    let cells = cells.cells().iter().map(|(_, data)| match data {
         Data::String(text) | Data::DateTimeIso(text) | Data::DurationIso(text) => text.len(),
         _ => 0,
     });
@@ -375,31 +372,33 @@ fn decode(input: &mut impl Read) -> Result<Opened, TableFailure> {
 }
 
 fn decode_read(input: &mut impl Read, allowed: &mut usize) -> std::io::Result<Opened> {
-    let sheets = (0..read_u32(input)?)
+    let count = read_u32(input)? as usize;
+    if count > MAX_SHEETS {
+        return Err(malformed());
+    }
+    let sheets = (0..count)
         .map(|_| read_text(input, allowed))
         .collect::<Result<Vec<_>, _>>()?;
-    if byte(input)? == 0 {
-        return Ok((sheets, Range::default()));
-    }
-    let [top, left, bottom, right] = [(); 4].map(|_| read_u32(input));
-    let (start, end) = ((top?, left?), (bottom?, right?));
-    if end.0 < start.0 || end.1 < start.1 {
+    let count = read_u32(input)?;
+    if u64::from(count) > MAX_CELLS {
         return Err(malformed());
     }
-    let cells = (u64::from(end.0 - start.0) + 1) * (u64::from(end.1 - start.1) + 1);
-    if cells > MAX_CELLS {
-        return Err(malformed());
-    }
-    let mut range = Range::new(start, end);
-    for row in start.0..=end.0 {
-        for column in start.1..=end.1 {
-            let data = decode_data(input, allowed)?;
-            if data != Data::Empty {
-                range.set_value((row, column), data);
-            }
+    let mut cells = Vec::new();
+    let mut last = None;
+    for _ in 0..count {
+        let position = (read_u32(input)?, read_u32(input)?);
+        if last.is_some_and(|last| position <= last) {
+            return Err(malformed());
         }
+        last = Some(position);
+        cells.push((position, decode_data(input, allowed)?));
     }
-    Ok((sheets, range))
+    let sheet = Sheet::new(cells);
+    let (rows, columns) = sheet.size();
+    if workbook::too_large(rows as u64, columns as u64) {
+        return Err(malformed());
+    }
+    Ok((sheets, sheet))
 }
 
 fn decode_data(input: &mut impl Read, left: &mut usize) -> std::io::Result<Data> {

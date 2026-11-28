@@ -8,7 +8,6 @@ mod workbook;
 
 pub use reader::serve;
 
-use calamine::{Data, Range};
 use delimited::Delimited;
 use std::io::Read;
 use std::path::Path;
@@ -21,6 +20,8 @@ pub const MAX_WORKBOOK_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CELLS: u64 = 20_000_000;
 /// The most columns a text table has, as many as a spreadsheet's.
 const MAX_COLUMNS: usize = 16_384;
+/// The most sheets a workbook shows.
+const MAX_SHEETS: usize = 1024;
 /// Rows looked at to size columns.
 const SAMPLE_ROWS: usize = 500;
 /// Characters a column grows to at most.
@@ -88,7 +89,7 @@ pub struct TableFile {
 
 enum Cells {
     Text(Delimited),
-    Sheet(Range<Data>),
+    Sheet(workbook::Sheet),
 }
 
 /// The cells of a table or sheet.
@@ -103,10 +104,10 @@ pub struct Grid {
 pub fn open(path: &Path) -> Result<TableFile, TableFailure> {
     let extension = extension(&path.to_string_lossy()).unwrap_or_default();
     if WORKBOOKS.contains(&extension.as_str()) {
-        let (sheets, range) = open_workbook(path, None)?;
+        let (sheets, sheet) = open_workbook(path, None)?;
         return Ok(TableFile {
             format: Format::Workbook { sheets },
-            grid: Grid::new(Cells::Sheet(range)),
+            grid: Grid::new(Cells::Sheet(sheet)),
         });
     }
     let (text, truncated) = read_text(path, MAX_TEXT_BYTES)?;
@@ -130,8 +131,8 @@ pub fn open(path: &Path) -> Result<TableFile, TableFailure> {
 
 /// Reads one sheet of the workbook at `path`.
 pub fn open_sheet(path: &Path, name: &str) -> Result<Grid, TableFailure> {
-    let (_, range) = open_workbook(path, Some(name))?;
-    Ok(Grid::new(Cells::Sheet(range)))
+    let (_, sheet) = open_workbook(path, Some(name))?;
+    Ok(Grid::new(Cells::Sheet(sheet)))
 }
 
 fn open_workbook(path: &Path, sheet: Option<&str>) -> Result<reader::Opened, TableFailure> {
@@ -229,7 +230,7 @@ impl Grid {
     fn new(cells: Cells) -> Self {
         let (rows, columns) = match &cells {
             Cells::Text(table) => (table.rows(), table.columns()),
-            Cells::Sheet(range) => workbook::size(range),
+            Cells::Sheet(sheet) => sheet.size(),
         };
         let mut grid = Self {
             cells,
@@ -267,18 +268,26 @@ impl Grid {
     /// The cells of row `index`; a row of a text table may have fewer than
     /// [`Self::columns`].
     pub fn row(&self, index: usize) -> Vec<Value> {
+        self.row_in(index, 0..self.columns)
+    }
+
+    /// The cells of row `index` in `columns`, the first of them first; a row of a text table
+    /// may have fewer.
+    pub fn row_in(&self, index: usize, columns: std::ops::Range<usize>) -> Vec<Value> {
         match &self.cells {
             Cells::Text(table) => table
                 .row(index)
                 .into_iter()
+                .skip(columns.start)
+                .take(columns.len())
                 .map(|text| Value {
                     kind: text_kind(&text),
                     text,
                 })
                 .collect(),
-            Cells::Sheet(range) => (0..self.columns)
-                .map(|column| workbook::value(range, index, column))
-                .collect(),
+            Cells::Sheet(sheet) => {
+                sheet.values(index, columns.start..columns.end.min(self.columns))
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 use super::{Opened, decode, encode, read, serve_request};
 use crate::table::TableFailure;
+use crate::table::workbook::Sheet;
 use calamine::{CellErrorType, Data, ExcelDateTime, ExcelDateTimeType, Range};
 use std::io::Write;
 use std::path::PathBuf;
@@ -154,13 +155,16 @@ fn what_the_reader_sends_back_reads_as_it_was() {
     }
     let sheets = vec!["January".to_owned(), "Summary".to_owned()];
 
-    let (read_sheets, read_range) = round_trip(Ok((sheets.clone(), range.clone()))).unwrap();
+    let sheet = Sheet::from(&range);
+
+    let (read_sheets, read_sheet) = round_trip(Ok((sheets.clone(), sheet.clone()))).unwrap();
 
     assert_eq!(read_sheets, sheets);
-    assert_eq!(read_range, range);
+    assert_eq!(read_sheet, sheet);
+    assert_eq!(read_sheet.get(1, 3), Some(&Data::String("Lisbon".into())));
     assert_eq!(
-        round_trip(Ok((Vec::new(), Range::default()))).unwrap().1,
-        Range::default()
+        round_trip(Ok((Vec::new(), Sheet::default()))).unwrap().1,
+        Sheet::default()
     );
     assert_eq!(
         round_trip(Err(TableFailure::TooLarge)),
@@ -184,11 +188,11 @@ fn a_date_or_duration_too_far_to_tell_reads_as_its_number() {
         range.set_value((0, column as u32), Data::DateTime(date));
     }
 
-    let (_, read) = round_trip(Ok((Vec::new(), range))).unwrap();
+    let (_, read) = round_trip(Ok((Vec::new(), Sheet::from(&range)))).unwrap();
 
-    assert_eq!(read.get_value((0, 0)), Some(&Data::Float(-1e300)));
-    assert_eq!(read.get_value((0, 1)), Some(&Data::Float(1e300)));
-    assert!(matches!(read.get_value((0, 2)), Some(Data::Float(value)) if value.is_nan()));
+    assert_eq!(read.get(0, 0), Some(&Data::Float(-1e300)));
+    assert_eq!(read.get(0, 1), Some(&Data::Float(1e300)));
+    assert!(matches!(read.get(0, 2), Some(Data::Float(value)) if value.is_nan()));
 }
 
 #[test]
@@ -197,9 +201,9 @@ fn a_date_counted_from_1904_reads_as_the_same_day() {
     let mut range = Range::new((0, 0), (0, 0));
     range.set_value((0, 0), Data::DateTime(date));
 
-    let (_, read) = round_trip(Ok((Vec::new(), range))).unwrap();
+    let (_, read) = round_trip(Ok((Vec::new(), Sheet::from(&range)))).unwrap();
 
-    let Some(Data::DateTime(read)) = read.get_value((0, 0)) else {
+    let Some(Data::DateTime(read)) = read.get(0, 0) else {
         panic!("{read:?}");
     };
     assert_eq!(read.as_datetime(), date.as_datetime());
@@ -272,9 +276,9 @@ fn spaces_an_ods_cell_expands_to_are_held_to_the_limits() {
     let under_memory = dir.join("under_memory.ods");
     spaced(&under_memory, "600000", 2);
 
-    let (sheets, range) = read(&few, None).unwrap();
+    let (sheets, sheet) = read(&few, None).unwrap();
     assert_eq!(sheets, ["Spaces"]);
-    assert_eq!(range.get_value((0, 1)), Some(&Data::String("a   b".into())));
+    assert_eq!(sheet.get(0, 1), Some(&Data::String("a   b".into())));
     assert_eq!(read(&escaped, None).err(), Some(TableFailure::TooLarge));
     assert_eq!(read(&repeated, None).err(), Some(TableFailure::TooLarge));
     assert_eq!(
@@ -288,15 +292,52 @@ fn a_sheet_with_more_text_than_the_limit_is_too_large_either_side() {
     let mut range = Range::new((0, 0), (0, 1));
     range.set_value((0, 0), Data::String("a".repeat(super::MAX_TEXT / 2 + 1)));
     range.set_value((0, 1), Data::String("b".repeat(super::MAX_TEXT / 2 + 1)));
-    let held = Ok((Vec::new(), range));
+    let held = Ok((Vec::new(), Sheet::from(&range)));
 
     assert_eq!(round_trip(held.clone()), Err(TableFailure::TooLarge));
 
-    let mut frame = vec![0, 0, 0, 0, 0, 1];
-    frame.extend([0u8; 16]);
+    let mut frame = vec![0, 0, 0, 0, 0, 1, 0, 0, 0];
+    frame.extend([0u8; 8]);
     frame.push(3);
     frame.extend(((super::MAX_TEXT + 1) as u32).to_le_bytes());
     assert_eq!(decode(&mut frame.as_slice()), Err(TableFailure::TooLarge));
+}
+
+#[test]
+fn a_workbook_with_more_sheets_than_the_limit_is_too_large() {
+    let path = folder("sheets").join("sheets.ods");
+    let tables: String = (0..=super::MAX_SHEETS)
+        .map(|at| format!(r#"<table:table table:name="S{at}"></table:table>"#))
+        .collect();
+    ods(
+        &path,
+        &format!("{tables}</office:spreadsheet></office:body></office:document-content>"),
+    );
+
+    assert_eq!(read(&path, None).err(), Some(TableFailure::TooLarge));
+}
+
+#[test]
+fn a_frame_out_of_order_or_past_the_limits_is_refused() {
+    let frame = |sheets: u32, cells: &[(u32, u32)]| {
+        let mut frame = vec![0];
+        frame.extend(sheets.to_le_bytes());
+        frame.extend((0..sheets).flat_map(|_| 0u32.to_le_bytes()));
+        frame.extend((cells.len() as u32).to_le_bytes());
+        for (row, column) in cells {
+            frame.extend(row.to_le_bytes());
+            frame.extend(column.to_le_bytes());
+            frame.extend([1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        frame
+    };
+    let decoded = |frame: Vec<u8>| decode(&mut frame.as_slice());
+
+    assert!(decoded(frame(1, &[(0, 0), (0, 3)])).is_ok());
+    assert!(decoded(frame(0, &[(0, 3), (0, 0)])).is_err());
+    assert!(decoded(frame(0, &[(0, 0), (0, 0)])).is_err());
+    assert!(decoded(frame(0, &[(0, 16_384)])).is_err());
+    assert!(decoded(frame(super::MAX_SHEETS as u32 + 1, &[])).is_err());
 }
 
 #[test]
