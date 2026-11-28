@@ -262,6 +262,7 @@ fn render(document: &PdfDocument<'_>, page: usize, width: u32) -> Result<Bitmap,
         .ok_or(PdfFailure::Read)?;
     let config = PdfRenderConfig::new()
         .set_target_width(width as Pixels)
+        .set_reverse_byte_order(false)
         .render_form_data(true);
     let bitmap = page
         .render_with_config(&config)

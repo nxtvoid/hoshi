@@ -44,7 +44,10 @@ fn pdf_with(path: &Path, pages: usize, origin: u32, rotate: u32) {
     ];
     for page in 0..pages {
         let (left, low) = (72 + origin, 720 + origin);
-        let mut text = format!("BT /F1 18 Tf {left} {low} Td (Page {}) Tj ET", page + 1);
+        let mut text = format!(
+            "1 0 0 rg 400 50 100 50 re f 0 g BT /F1 18 Tf {left} {low} Td (Page {}) Tj ET",
+            page + 1
+        );
         if page + 1 == pages {
             text.push_str(&format!(
                 " BT /F1 12 Tf {left} {} Td (Total sales: 1.234.567) Tj ET",
@@ -188,6 +191,11 @@ fn a_pdf_opens_draws_its_pages_and_finds_its_text() {
     assert_eq!((page.width, page.height), (306, 396));
     assert_eq!(page.bgra.len(), 306 * 396 * 4);
     assert!(page.bgra.chunks(4).any(|pixel| pixel[0] < 128));
+    assert!(
+        page.bgra
+            .chunks(4)
+            .any(|pixel| pixel[2] > 200 && pixel[0] < 60 && pixel[1] < 60)
+    );
     let found = search(&document, "total SALES");
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].page, 2);

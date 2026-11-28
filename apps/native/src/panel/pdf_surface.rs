@@ -574,7 +574,7 @@ impl PdfSurface {
 
     /// Lets go of drawings of pages far from view, and of those out of view, farthest first,
     /// past the memory they may keep.
-    fn forget_far(&mut self, cx: &mut Context<Self>) {
+    fn forget_far(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.visible();
         let wanted = visible.start.saturating_sub(AHEAD)..visible.end + AHEAD;
         let kept = visible.start.saturating_sub(2 * AHEAD)..visible.end + 2 * AHEAD;
@@ -603,7 +603,7 @@ impl PdfSurface {
             .collect();
         for page in far {
             if let Some(drawn) = self.drawn.remove(&page) {
-                cx.drop_image(drawn.image, None);
+                cx.drop_image(drawn.image, Some(window));
             }
         }
     }
@@ -768,10 +768,10 @@ impl PdfSurface {
 }
 
 impl Render for PdfSurface {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.hoshi().clone();
         self.draw_next(cx);
-        self.forget_far(cx);
+        self.forget_far(window, cx);
         let (viewport, scale_factor) = (self.viewport, self.scale_factor);
         let this = cx.weak_entity();
         let measure = canvas(
