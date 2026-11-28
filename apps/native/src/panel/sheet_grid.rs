@@ -24,6 +24,8 @@ const MIN_COLUMN: f32 = 48.;
 const MAX_COLUMN: f32 = 360.;
 /// Rows kept split into cells; the rest are split again when they come back into view.
 const KEPT_ROWS: usize = 400;
+/// Columns split past each side of those in view, so a short sideways scroll splits nothing.
+const SPARE_COLUMNS: usize = 32;
 /// Characters of a cell drawn; the rest is copied but not shown.
 pub const MAX_SHOWN_CHARS: usize = 2000;
 /// The most cells copied at once.
@@ -178,6 +180,12 @@ impl Logicals {
     }
 }
 
+/// The cells of a row split for drawing: those of `columns`, the first of them first.
+struct Built {
+    columns: Range<usize>,
+    cells: Vec<Shown>,
+}
+
 /// A cell as drawn.
 struct Shown {
     text: SharedString,
@@ -268,7 +276,7 @@ pub struct SheetGrid {
     viewport: Size<Pixels>,
     selection: Selection,
     drag: Option<Drag>,
-    rows: HashMap<usize, Rc<Vec<Shown>>>,
+    rows: HashMap<usize, Rc<Built>>,
     focus: FocusHandle,
     menu: Option<(Point<Pixels>, usize)>,
     menus: usize,
@@ -313,24 +321,32 @@ impl SheetGrid {
         self.rows.len()
     }
 
-    fn row(&mut self, index: usize) -> Rc<Vec<Shown>> {
-        if let Some(row) = self.rows.get(&index) {
+    /// Row `index` split into cells, at least those of `columns`.
+    fn row(&mut self, index: usize, columns: Range<usize>) -> Rc<Built> {
+        if let Some(row) = self.rows.get(&index)
+            && row.columns.start <= columns.start
+            && columns.end <= row.columns.end
+        {
             return row.clone();
         }
         if self.rows.len() >= KEPT_ROWS {
             self.rows.clear();
         }
+        let built = columns.start.saturating_sub(SPARE_COLUMNS)
+            ..(columns.end + SPARE_COLUMNS).min(self.grid.columns());
         let logicals = Logicals::shown();
-        let row: Rc<Vec<Shown>> = Rc::new(
-            self.grid
-                .row(index)
+        let row = Rc::new(Built {
+            cells: self
+                .grid
+                .row_in(index, built.clone())
                 .into_iter()
                 .map(|value| Shown {
                     align: align(value.kind),
                     text: one_line(&logicals.text(value)).into(),
                 })
                 .collect(),
-        );
+            columns: built,
+        });
         self.rows.insert(index, row.clone());
         row
     }
@@ -474,6 +490,7 @@ impl SheetGrid {
         };
         self.drag = Some(drag);
         self.select(selection, cx);
+        cx.notify();
     }
 
     fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -597,13 +614,14 @@ impl SheetGrid {
         self.copying = Some(cx.spawn(async move |_, cx| {
             let text = cx
                 .background_spawn(async move {
+                    let first = selection.columns().start;
                     tab_separated(selection.rows().map(|row| {
-                        let mut cells = grid.row(row);
+                        let mut cells = grid.row_in(row, selection.columns());
                         selection
                             .columns()
                             .map(|column| {
                                 cells
-                                    .get_mut(column)
+                                    .get_mut(column - first)
                                     .map(|value| logicals.text(std::mem::take(value)))
                                     .unwrap_or_default()
                             })
@@ -677,12 +695,13 @@ impl Render for SheetGrid {
 
         let mut cells = Vec::new();
         for row in shown_rows.clone() {
-            let shown = self.row(row);
+            let shown = self.row(row, shown_columns.clone());
             let top = row_top(row, scrolled_y);
             for column in shown_columns.clone() {
                 let cell = Cell { row, column };
                 let (text, alignment) = shown
-                    .get(column)
+                    .cells
+                    .get(column - shown.columns.start)
                     .map_or((SharedString::default(), Align::Left), |shown| {
                         (shown.text.clone(), shown.align)
                     });
