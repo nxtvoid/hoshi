@@ -101,9 +101,19 @@ pub fn panel_message(text: String, colors: &Colors) -> Div {
         .child(text)
 }
 
+/// What `path` splits into folders at: backslashes too on Windows, or in a Windows path a link
+/// names on another system.
+fn separators(path: &str) -> &'static [char] {
+    if cfg!(windows) || crate::markdown::is_windows_path(path) {
+        &['/', '\\']
+    } else {
+        &['/']
+    }
+}
+
 /// The last part of a path, as a tab names the file.
 fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\'])
+    path.rsplit(separators(path))
         .find(|part| !part.is_empty())
         .unwrap_or(path)
 }

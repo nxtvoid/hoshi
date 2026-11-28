@@ -3,6 +3,7 @@
 //! text. Only the cells in view are built.
 
 use crate::edit_menu::{EditAction, EditMenu, RunEdit, enabled_edit_items};
+use crate::locale::LocaleChanged;
 use crate::m;
 use crate::toast::{self, Toast};
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarAxis};
@@ -285,6 +286,11 @@ impl SheetGrid {
             lefts.push(left);
         }
         let digits = grid.rows().max(1).to_string().len();
+        cx.observe_global::<LocaleChanged>(|this, cx| {
+            this.rows.clear();
+            cx.notify();
+        })
+        .detach();
         Self {
             gutter: (digits as f32 * CHAR_WIDTH + 16.).max(36.),
             grid,

@@ -92,7 +92,7 @@ impl FileSurface {
         this
     }
 
-    /// Reads the file again when it changed since it was read.
+    /// Reads the file again when it changed since it was read, or couldn't be.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.reading.is_some() {
             return;
@@ -102,7 +102,7 @@ impl FileSurface {
             let now = cx.background_spawn(async move { modified(&path) }).await;
             this.update(cx, |this, cx| {
                 this.reading = None;
-                if now != this.modified {
+                if now != this.modified || matches!(this.body, Body::Failed(_)) {
                     let sheet = this.picked_sheet();
                     this.read(sheet, cx);
                 }
@@ -463,7 +463,7 @@ impl FileSurface {
 /// The bar atop a file: its folder and name, `controls`, then copying its path and opening it
 /// in the system's app.
 pub(super) fn path_bar(path: &str, colors: &Colors, controls: Vec<AnyElement>) -> Div {
-    let (folder, name) = match path.rfind(['/', '\\']) {
+    let (folder, name) = match path.rfind(super::separators(path)) {
         Some(slash) => path.split_at(slash + 1),
         None => ("", path),
     };

@@ -54,6 +54,8 @@ pub struct PdfSurface {
     viewport: Option<Size<Pixels>>,
     scale_factor: f32,
     list: ListState,
+    /// How far the pages are scrolled sideways, when they are wider than the view.
+    across: ScrollHandle,
     drawn: HashMap<usize, Drawn>,
     /// Drawings replaced on screen, freed once a frame no longer shows them.
     retired: Vec<Arc<RenderImage>>,
@@ -70,6 +72,20 @@ pub struct PdfSurface {
     opening: Option<Task<()>>,
     searching: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where a view `view` wide, over pages `content` wide, scrolls to from `scrolled` so
+/// `left..right` is in it, [`MATCH_MARGIN`] from its edges when there is room.
+fn revealed(scrolled: f32, left: f32, right: f32, view: f32, content: f32) -> f32 {
+    let margin = MATCH_MARGIN.min(((view - (right - left)) / 2.).max(0.));
+    let mut x = scrolled;
+    if right + margin > x + view {
+        x = right + margin - view;
+    }
+    if left - margin < x {
+        x = left - margin;
+    }
+    x.clamp(0., (content - view).max(0.))
 }
 
 /// Pixels a point takes at `zoom` for pages at most `widest` points wide, in a viewport
@@ -195,6 +211,7 @@ impl PdfSurface {
             body: Body::Loading { download: false },
             zoom: Zoom::Fit,
             viewport: None,
+            across: ScrollHandle::new(),
             scale_factor: window.scale_factor(),
             list,
             drawn: HashMap::new(),
@@ -253,7 +270,7 @@ impl PdfSurface {
         cx.notify();
     }
 
-    /// Opens the file again when it changed since it was opened.
+    /// Opens the file again when it changed since it was opened, or couldn't be.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.opening.is_some() {
             return;
@@ -263,7 +280,7 @@ impl PdfSurface {
             let now = cx.background_spawn(async move { modified(&path) }).await;
             this.update(cx, |this, cx| {
                 this.opening = None;
-                if now != this.modified {
+                if now != this.modified || matches!(this.body, Body::Failed(_)) {
                     this.forget_drawn(cx);
                     this.clear_matches(cx);
                     this.open(cx);
@@ -455,16 +472,41 @@ impl PdfSurface {
             cx.notify();
             return;
         };
-        let height = self
+        let (width, height) = self
             .document()
             .and_then(|document| document.pages().get(found.page))
-            .map_or(0., |page| page.height * scale);
+            .map_or((0., 0.), |page| (page.width * scale, page.height * scale));
         let top = found.areas.first().map_or(0., |area| area.top * height);
         self.list.scroll_to(ListOffset {
             item_ix: found.page,
             offset_in_item: px((GAP + top - MATCH_MARGIN).max(0.)),
         });
+        if let (Some(area), Some(viewport), Some(content)) =
+            (found.areas.first(), self.viewport, self.content_width())
+        {
+            let view = f32::from(viewport.width);
+            let page_left = (content - width) / 2.;
+            let left = page_left + area.left * width;
+            let offset = self.across.offset();
+            let scrolled = -f32::from(offset.x);
+            let x = revealed(scrolled, left, left + area.width * width, view, content);
+            if x != scrolled {
+                self.across.set_offset(point(px(-x), offset.y));
+            }
+        }
         cx.notify();
+    }
+
+    /// How wide the pages' area is: the view, or the widest page past it with its gaps.
+    fn content_width(&self) -> Option<f32> {
+        let (document, scale, viewport) =
+            (self.document()?, self.pixels_per_point()?, self.viewport?);
+        let widest = document
+            .pages()
+            .iter()
+            .map(|page| page.width * scale)
+            .fold(0., f32::max);
+        Some(f32::from(viewport.width).max(widest + 2. * GAP))
     }
 
     /// Draws the next page in view, or about to be, that isn't drawn at its size yet.
@@ -783,17 +825,8 @@ impl Render for PdfSurface {
                     })
                     .into_any_element()
             }
-            Body::Ready(document) => {
-                let widest = self.pixels_per_point().map_or(0., |scale| {
-                    document
-                        .pages()
-                        .iter()
-                        .map(|page| page.width * scale)
-                        .fold(0., f32::max)
-                });
-                let content = self
-                    .viewport
-                    .map_or(px(0.), |viewport| viewport.width.max(px(widest + 2. * GAP)));
+            Body::Ready(_) => {
+                let content = px(self.content_width().unwrap_or(0.));
                 div()
                     .id("pdf-pages")
                     .relative()
@@ -801,6 +834,7 @@ impl Render for PdfSurface {
                     .min_h_0()
                     .bg(colors.muted)
                     .overflow_x_scroll()
+                    .track_scroll(&self.across)
                     .child(measure)
                     .child(div().h_full().w(content).child(
                         list(self.list.clone(), cx.processor(Self::render_page)).size_full(),
@@ -824,9 +858,21 @@ impl Render for PdfSurface {
 #[cfg(test)]
 mod tests {
     use super::{
-        GAP, POINT, Zoom, draw_order, next_match, page_at_top, pages_in_view, pixels_per_point,
-        stepped,
+        GAP, MATCH_MARGIN, POINT, Zoom, draw_order, next_match, page_at_top, pages_in_view,
+        pixels_per_point, revealed, stepped,
     };
+
+    #[test]
+    fn a_match_off_to_the_side_is_scrolled_into_view_clear_of_the_edge() {
+        assert_eq!(revealed(0., 100., 150., 500., 1500.), 0.);
+        assert_eq!(
+            revealed(0., 900., 950., 500., 1500.),
+            950. + MATCH_MARGIN - 500.
+        );
+        assert_eq!(revealed(800., 100., 150., 500., 1500.), 100. - MATCH_MARGIN);
+        assert_eq!(revealed(0., 1480., 1500., 500., 1500.), 1000.);
+        assert_eq!(revealed(300., 0., 900., 500., 1500.), 0.);
+    }
 
     #[test]
     fn fitting_takes_the_widest_page_to_the_view_s_width() {
