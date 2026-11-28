@@ -76,22 +76,36 @@ pub fn decode(mut bytes: Vec<u8>) -> String {
         }
         bytes.drain(..bom);
     }
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => WINDOWS_1252
-            .decode_without_bom_handling(error.as_bytes())
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return text,
+        Err(error) => error.into_bytes(),
+    };
+    let (mut multibyte, mut invalid) = (0usize, 0usize);
+    for chunk in bytes.utf8_chunks() {
+        multibyte += chunk
+            .valid()
+            .chars()
+            .filter(|char| !char.is_ascii())
+            .count();
+        invalid += usize::from(!chunk.invalid().is_empty());
+    }
+    if multibyte >= invalid * 10 {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        WINDOWS_1252
+            .decode_without_bom_handling(&bytes)
             .0
-            .into_owned(),
+            .into_owned()
     }
 }
 
-/// The separator of a `.csv`: a semicolon when the first two records use it consistently and
-/// commas don't, as files saved where the comma is the decimal mark do.
+/// The separator of a `.csv`: a semicolon when the first two records with a comma or a
+/// semicolon use it consistently and commas don't, as files saved where the comma is the
+/// decimal mark do. A title or a blank line before them doesn't count.
 pub fn csv_separator(text: &str) -> u8 {
     let mut commas = [0usize; 2];
     let mut semicolons = [0usize; 2];
     let mut record = 0;
-    let mut second = false;
     let mut quoted = false;
     let mut field_start = true;
     let bytes = text.as_bytes();
@@ -112,13 +126,15 @@ pub fn csv_separator(text: &str) -> u8 {
         match byte {
             b'"' if field_start => quoted = true,
             b'\n' | b'\r' => {
-                if record == 1 {
-                    break;
-                }
                 if byte == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
                     index += 1;
                 }
-                record = 1;
+                if commas[record] + semicolons[record] > 0 {
+                    if record == 1 {
+                        break;
+                    }
+                    record = 1;
+                }
                 field_start = true;
                 index += 1;
                 continue;
@@ -127,11 +143,10 @@ pub fn csv_separator(text: &str) -> u8 {
             b';' => semicolons[record] += 1,
             _ => {}
         }
-        second |= record == 1;
         field_start = byte == b',' || byte == b';';
         index += 1;
     }
-    if !second {
+    if commas[1] + semicolons[1] == 0 {
         return if semicolons[0] > commas[0] {
             b';'
         } else {
@@ -455,12 +470,24 @@ mod tests {
         assert_eq!(csv_separator(""), b',');
         assert_eq!(csv_separator("name,address;amount\nExample;12\n"), b';');
         assert_eq!(csv_separator("a,b,c\nd,e\n"), b',');
+        assert_eq!(
+            csv_separator("Account statement\nDate;Description;Amount\n04/01/2026;Coffee;-3,50\n"),
+            b';'
+        );
+        assert_eq!(csv_separator("\na;b\n1;2\n"), b';');
+        assert_eq!(csv_separator("a;b;c\n\n"), b';');
     }
 
     #[test]
     fn text_is_read_as_utf8_utf16_or_windows_1252() {
         assert_eq!(decode("región".into()), "región");
         assert_eq!(decode(b"regi\xf3n".to_vec()), "región");
+        let mostly = "año, región, café\n".repeat(4) + "\u{a0}";
+        let mut stray = mostly.into_bytes();
+        stray.insert(4, 0xA0);
+        let read = decode(stray);
+        assert!(read.starts_with("año\u{fffd}"), "{read}");
+        assert!(read.ends_with("café\n\u{a0}"), "{read}");
         assert_eq!(decode(b"\xff\xfeo\0k\0".to_vec()), "ok");
         assert_eq!(decode(b"\xef\xbb\xbfid".to_vec()), "id");
     }
