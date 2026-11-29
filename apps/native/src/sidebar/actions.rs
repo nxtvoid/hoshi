@@ -270,13 +270,37 @@ impl Sidebar {
                 self.dispatch(Command::ThreadPin { thread_id, pinned }, cx)
             }
             ThreadAction::Wake => self.wake_thread(thread_id, window, cx),
-            ThreadAction::Archive(archived) => self.dispatch(
-                Command::ThreadArchive {
-                    thread_id,
-                    archived,
-                },
-                cx,
-            ),
+            ThreadAction::Archive(archived) => {
+                let engine = self.workspace.read(cx).engine.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let result = cx
+                        .background_spawn(async move {
+                            engine.dispatch(Command::ThreadArchive {
+                                thread_id,
+                                archived,
+                            })
+                        })
+                        .await;
+                    match result {
+                        Err(CommandError::TasksRunning { .. }) => {
+                            cx.update(|window, cx| {
+                                DialogLayer::confirm(
+                                    ConfirmRequest::new(m::archive_thread(), m::dialog_ok())
+                                        .description(m::archive_error_tasks_running())
+                                        .tone(ConfirmTone::Warning),
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .map(|answer| answer.detach())
+                            .ok();
+                        }
+                        Err(error) => eprintln!("hoshi: sidebar command failed: {error:?}"),
+                        Ok(()) => {}
+                    }
+                })
+                .detach();
+            }
             ThreadAction::RegenerateTitle => {
                 let engine = self.workspace.read(cx).engine.clone();
                 cx.background_spawn(async move { engine.regenerate_title(&thread_id) })

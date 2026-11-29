@@ -5,7 +5,7 @@ use crate::m;
 use crate::request_rows::{self, CallApproval, approvals_by_call};
 use crate::state::ThreadState;
 use crate::task_runs::{TaskOutcome, fold_task_runs};
-use crate::tool_calls::{is_agent, is_delegation, is_html_render, is_request};
+use crate::tool_calls::{is_agent, is_delegation, is_html_render, is_request, is_send_to_user};
 use crate::turn_changes::{answers_with_changes, with_card};
 use crate::turn_status;
 use crate::work::{self, WorkContext};
@@ -14,8 +14,8 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::text::TextView;
 use gpui_kit::*;
 use hoshi_core::{
-    HandoffDelivery, HandoffSource, ItemContent, StreamKind, ThreadBackgroundTasks, ThreadItem,
-    TurnRetry,
+    Command, HandoffDelivery, HandoffSource, ItemContent, StreamKind, ThreadBackgroundTasks,
+    ThreadItem, TurnRetry,
 };
 use hoshi_ui::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -42,12 +42,13 @@ pub enum Row {
     /// How long the running turn has worked, since the item at the index, where its work
     /// will fold.
     Status(Option<usize>),
-    /// The commands the agent left running in the background.
+    /// The commands the running turn left going in the background.
     Background,
     /// Subagents and delegated tasks started one after another, as one card.
     Agents(Vec<usize>),
-    /// The delegated tasks still running once the agent rests.
-    TaskWaits,
+    /// What still works for the thread once its agent rests: the tasks it delegated and the
+    /// commands it left running.
+    Pending,
     /// The agent's reply to a task's answer, while the work on its tasks goes on.
     Note(usize, TaskOutcome),
     /// Such a reply while it is still being written, by its index in the thread's streams.
@@ -73,7 +74,7 @@ impl Row {
             Self::Status(index) => Self::Status(index.map(|index| index + by)),
             Self::Background => Self::Background,
             Self::Agents(indices) => Self::Agents(indices.iter().map(|index| index + by).collect()),
-            Self::TaskWaits => Self::TaskWaits,
+            Self::Pending => Self::Pending,
             Self::Note(index, outcome) => Self::Note(index + by, *outcome),
             Self::StreamingNote(index, outcome) => Self::StreamingNote(*index, *outcome),
             Self::ForkedFrom(_) | Self::ForkedInto(_) => self.clone(),
@@ -99,6 +100,8 @@ pub struct TranscriptView {
     retry: Option<TurnRetry>,
     /// When the user stopped the running turn, which has yet to end.
     stopping: Option<std::time::Instant>,
+    /// When the user stopped what still works for the resting thread.
+    work_stop: Option<std::time::Instant>,
     /// How the tasks the thread delegated stand, to redraw their cards as that changes.
     tasks: Vec<(String, AgentState)>,
     /// Redraws every second while a clock shows.
@@ -115,6 +118,9 @@ pub struct TranscriptView {
 }
 
 const CLOCK_EVERY: Duration = Duration::from_secs(30);
+
+/// How long a stop of a resting thread's work shows as on its way before it can be asked again.
+const WORK_STOP_RETRY: Duration = Duration::from_secs(10);
 
 /// The space below each row.
 const ROW_GAP: Rems = rems(1.);
@@ -177,6 +183,7 @@ impl TranscriptView {
             background: None,
             retry: None,
             stopping: None,
+            work_stop: None,
             tasks: Vec::new(),
             _ticker: None,
             _clock: cx.spawn(async move |this, cx| {
@@ -255,6 +262,40 @@ impl TranscriptView {
             self.stopping = stopping;
             cx.notify();
         }
+    }
+
+    /// Stops what still works for the resting thread, its tasks and its commands, as Stop on
+    /// a running turn would.
+    pub fn stop_pending_work(&mut self, cx: &mut Context<Self>) {
+        let thread = self.thread.read(cx);
+        let Some(engine) = thread.engine.clone().filter(|_| !self.work_stopping()) else {
+            return;
+        };
+        let thread_id = thread.thread_id.clone();
+        self.work_stop = Some(std::time::Instant::now());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let stopped = cx
+                .background_spawn(
+                    async move { engine.dispatch(Command::TurnInterrupt { thread_id }) },
+                )
+                .await;
+            if stopped.is_err() {
+                this.update(cx, |this, cx| {
+                    this.work_stop = None;
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// A stop of what works for the resting thread is on its way, until it ends that work or
+    /// may be asked again.
+    fn work_stopping(&self) -> bool {
+        self.work_stop
+            .is_some_and(|asked| asked.elapsed() < WORK_STOP_RETRY)
     }
 
     /// Redraws the cards of the tasks the thread delegated as they change, and shows those
@@ -385,6 +426,9 @@ impl TranscriptView {
                 thread.read_whole(id, cx);
             }
         });
+        if !next.contains(&Row::Pending) {
+            self.work_stop = None;
+        }
         self.first_item = first;
         self.rows = Rc::new(next);
         self.approvals = approvals;
@@ -423,7 +467,7 @@ fn row_of(rows: &[Row], index: usize, items: &[ThreadItem]) -> Option<(usize, Op
             | Row::StreamingNote(..)
             | Row::Status(_)
             | Row::Background
-            | Row::TaskWaits
+            | Row::Pending
             | Row::ForkedFrom(_)
             | Row::ForkedInto(_) => false,
         }
@@ -509,7 +553,7 @@ fn agents_together(rows: Vec<Row>, items: &[ThreadItem]) -> Vec<Row> {
 fn live_work_row(rows: &[Row]) -> Option<usize> {
     let at = rows
         .iter()
-        .rposition(|row| !matches!(row, Row::Background | Row::TaskWaits))?;
+        .rposition(|row| !matches!(row, Row::Background | Row::Pending))?;
     matches!(rows[at], Row::Work(_)).then_some(at)
 }
 
@@ -576,11 +620,11 @@ fn build_rows(
         let (at, since) = status_anchor(&rows, items);
         rows.insert(at, Row::Status(since));
     }
-    if background {
+    if background && working {
         rows.push(Row::Background);
     }
-    if task_waits && !working {
-        rows.push(Row::TaskWaits);
+    if (background || task_waits) && !working {
+        rows.push(Row::Pending);
     }
     reply_blocks(rows, thread)
 }
@@ -679,10 +723,13 @@ fn sent_for_the_user(item: &ThreadItem) -> bool {
 
 fn shown(item: &ThreadItem) -> bool {
     match &item.content {
-        ItemContent::ToolCall { name, .. } => !is_request(name),
+        ItemContent::ToolCall { name, is_error, .. } => {
+            !is_request(name) && !(is_send_to_user(name) && !is_error)
+        }
         ItemContent::Approval { tool_call_id, .. } => tool_call_id.is_none(),
         ItemContent::UserMessage { .. } => !sent_for_the_user(item),
         ItemContent::AssistantMessage { .. }
+        | ItemContent::MessageToUser { .. }
         | ItemContent::TaskList { .. }
         | ItemContent::Compaction { .. }
         | ItemContent::Reasoning { .. }
@@ -728,6 +775,7 @@ impl Render for TranscriptView {
         let background = self.background.clone();
         let retry = self.retry.clone();
         let stopping = self.stopping;
+        let work_stopping = self.work_stopping();
         let live_work = self.working.then(|| live_work_row(&self.rows)).flatten();
         let working = self.working;
         let live_tasks = working
@@ -802,8 +850,11 @@ impl Render for TranscriptView {
                                     ),
                                     None => div().into_any_element(),
                                 },
-                                Some(Row::TaskWaits) => crate::delegations::task_waits(
-                                    &ctx.thread.thread_id,
+                                Some(Row::Pending) => crate::pending_work::pending_row(
+                                    ctx.thread,
+                                    background.as_ref(),
+                                    work_stopping,
+                                    view.clone(),
                                     ctx.colors,
                                     cx,
                                 ),
@@ -913,7 +964,7 @@ fn render_row(row: &Row, last: bool, ctx: &WorkContext, cx: &App) -> AnyElement 
         },
         Row::Status(_)
         | Row::Background
-        | Row::TaskWaits
+        | Row::Pending
         | Row::ForkedFrom(_)
         | Row::ForkedInto(_) => div().into_any_element(),
     }
@@ -1166,6 +1217,13 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
             ctx,
             cx,
         ),
+        ItemContent::MessageToUser { text } => div()
+            .debug_selector({
+                let selector = format!("message-to-user-{}", item.id);
+                move || selector.clone()
+            })
+            .child(render_text(&item.id, text, false, colors))
+            .into_any_element(),
         ItemContent::ToolCall { name, .. } if crate::tool_calls::is_subagent(name) => {
             crate::subagents::subagent_row(
                 item,

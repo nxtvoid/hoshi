@@ -52,14 +52,14 @@ pub(crate) fn delegate_task(
 }
 
 /// The provider a task runs on, and its models when its adapter is on.
-struct Target {
-    provider: String,
+pub(crate) struct Target {
+    pub(crate) provider: String,
     catalog: Option<ProviderModels>,
 }
 
 impl Target {
     /// Can run the provider's CLI.
-    fn read((provider, adapter): (String, Option<Arc<dyn ProviderAdapter>>)) -> Self {
+    pub(crate) fn read((provider, adapter): (String, Option<Arc<dyn ProviderAdapter>>)) -> Self {
         Self {
             provider,
             catalog: adapter.map(|adapter| adapter.models()),
@@ -69,16 +69,16 @@ impl Target {
 
 /// What a task's thread runs on.
 #[derive(Debug, PartialEq, Eq)]
-struct ChildModel {
-    model: Option<String>,
-    effort: Option<Effort>,
-    fast_mode: bool,
-    ultracode: bool,
+pub(crate) struct ChildModel {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<Effort>,
+    pub(crate) fast_mode: bool,
+    pub(crate) ultracode: bool,
 }
 
 /// What a task on `target` runs on: what the call names, checked against the provider's
 /// models, or what it inherits from `parent`, which only a task on the parent's provider does.
-fn child_model(
+pub(crate) fn child_model(
     parent: &hoshi_core::Thread,
     target: &Target,
     arguments: &Value,
@@ -166,7 +166,7 @@ const FILES: &str = "- The user sees your replies, not what your tools read. To 
 
 /// For threads the user started, which own their pull request.
 const PULL_REQUESTS: &str = "- Asked to babysit a pull request, or your work waits on its checks or reviews: watch_pull_request, then end your turn.\n\
-- Asked to move to an existing worktree: EnterWorktree with its path, never cd.";
+- Asked to move to an existing worktree: EnterWorktree with its path, never cd. To a new one: move_to_worktree.";
 
 const BROWSER: &str = "- Web previews when asked for browser work, or to see or reproduce something in a live app: preview_open, preview_snapshot, preview_act. Never to verify your own edit unasked. No other browser.";
 
@@ -324,7 +324,7 @@ impl State {
 
     /// The provider a `delegate_task` call names, or the caller's, and its adapter: `None`
     /// only for the caller's own provider while it is off.
-    fn delegation_target(
+    pub(crate) fn delegation_target(
         &self,
         caller: &str,
         arguments: &Value,
@@ -362,6 +362,10 @@ impl State {
                     thread.parent_thread_id.is_none() && thread.project_id.is_some()
                 })
             }
+            crate::worktree_handoff::TOOL => self
+                .model
+                .thread(caller)
+                .is_some_and(|thread| thread.project_id.is_some()),
             tool if tool.starts_with("preview_") => self.browser.agent_access,
             _ => true,
         }
@@ -382,6 +386,11 @@ impl State {
             "thread_read" => self.read_thread(arguments),
             "thread_send" => self.send_to_thread(caller, arguments),
             "thread_snooze" => self.snooze_thread(caller, arguments),
+            "thread_queue" => self.queue_tool(caller, arguments),
+            "thread_questions" => self.questions_tool(caller, arguments),
+            "thread_configure" => self.configure_tool(caller, arguments),
+            "thread_update" => self.update_tool(caller, arguments),
+            crate::send_to_user::TOOL => self.send_to_user(caller, arguments),
             "watch_pull_request" => self.watch_pull_request(caller),
             "unwatch_pull_request" => self.unwatch_pull_request(caller),
             crate::background::TOOL => {
@@ -443,6 +452,13 @@ impl State {
             .chars()
             .take(TITLE_MAX_CHARS)
             .collect();
+        let limit = self.mode_limit(&parent);
+        let plan = arguments["plan"].as_bool();
+        if limit.plan && plan == Some(false) {
+            return Err(
+                "this thread is in plan mode, so its tasks plan too: leave `plan` out".into(),
+            );
+        }
         let isolated = arguments["isolation"] == "worktree";
         if isolated && parent.project_id.is_none() {
             return Err("a chat has no repository: leave `isolation` out".into());
@@ -480,8 +496,8 @@ impl State {
             effort,
             fast_mode,
             ultracode,
-            access_mode: parent.access_mode,
-            plan_mode: arguments["plan"].as_bool().unwrap_or(false),
+            access_mode: limit.access,
+            plan_mode: limit.plan || plan.unwrap_or(false),
         };
         Ok(Delegating {
             child,
@@ -602,6 +618,8 @@ impl State {
             .is_some_and(|lingering| lingering.holds_answer);
         if held {
             status["status"] = json!("running");
+        } else if child.task_cancelled && child.active_turn_id.is_none() {
+            status["status"] = json!("cancelled");
         }
         if child.active_turn_id.is_some() || held {
             status["next"] = json!(NEXT);
@@ -700,18 +718,7 @@ impl State {
     /// the tasks of its own in flight, and its answer never goes back. `true` when anything
     /// was running.
     pub(crate) fn cancel_task(&mut self, child: &str) -> bool {
-        let own: Vec<String> = self
-            .model
-            .threads()
-            .filter(|task| {
-                task.parent_thread_id.as_deref() == Some(child) && self.in_flight(&task.id)
-            })
-            .map(|task| task.id.clone())
-            .collect();
-        let mut stopped = false;
-        for task in own {
-            stopped |= self.cancel_task(&task);
-        }
+        let stopped = self.cancel_tasks_of(child);
         self.delegations.remove(child);
         let now = now();
         let events = hoshi_core::cancel_task(&self.model, child);
@@ -725,6 +732,48 @@ impl State {
             turn.running.interrupt();
         }
         running.is_some() || kept || stopped
+    }
+
+    /// Whether a task `parent` delegated is still to answer it.
+    pub(crate) fn has_tasks_in_flight(&self, parent: &str) -> bool {
+        self.model.threads().any(|task| {
+            task.parent_thread_id.as_deref() == Some(parent) && self.in_flight(&task.id)
+        })
+    }
+
+    /// Cancels the tasks `parent` delegated that are still to answer it, with theirs; none
+    /// of them answers it. `true` when anything was running.
+    pub(crate) fn cancel_tasks_of(&mut self, parent: &str) -> bool {
+        let tasks: Vec<String> = self
+            .model
+            .threads()
+            .filter(|task| {
+                task.parent_thread_id.as_deref() == Some(parent) && self.in_flight(&task.id)
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        let mut stopped = false;
+        for task in tasks {
+            stopped |= self.cancel_task(&task);
+        }
+        stopped
+    }
+
+    /// The user's Stop on `parent` cancels the tasks it delegated that are still to answer
+    /// it, however deep; its agent hears of them with its next turn, not before.
+    pub(crate) fn stop_tasks_of(&mut self, parent: &str) {
+        let tasks: Vec<(String, String)> = self
+            .model
+            .threads()
+            .filter(|task| {
+                task.parent_thread_id.as_deref() == Some(parent) && self.in_flight(&task.id)
+            })
+            .map(|task| (task.id.clone(), task.title.clone()))
+            .collect();
+        for (task, _) in &tasks {
+            self.cancel_task(task);
+        }
+        self.note_stopped_tasks(parent, &tasks);
     }
 
     fn answer_of(&self, thread_id: &str) -> String {

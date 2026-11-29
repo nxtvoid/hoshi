@@ -152,6 +152,9 @@ pub enum CommandError {
     SnoozeTimePassed { thread_id: String },
     #[error("thread {thread_id} is archived")]
     ThreadArchived { thread_id: String },
+    /// Tasks the thread delegated still run, so it can't be archived.
+    #[error("thread {thread_id} has delegated tasks still running")]
+    TasksRunning { thread_id: String },
     /// An approval or another request that isn't a question waits for the user, in the thread
     /// or in a task it delegated.
     #[error("thread {thread_id} waits for the user")]

@@ -23,6 +23,7 @@ pub(crate) const CONTINUE_PROMPT: &str = "Continue where you left off. Your last
 pub(crate) const LIMIT_RESET_PROMPT: &str = "Continue where you left off.";
 pub(crate) const CUT_WORK_NOTE: &str = "Note: hoshi restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:";
 pub(crate) const LIMIT_CUT_NOTE: &str = "Note: the usage limit cut these subagents short before they finished. Each keeps what it did, so resume the ones you still need where they stopped instead of starting them again:";
+pub(crate) const STOPPED_TASKS_NOTE: &str = "Note: the user's Stop also stopped these delegated tasks before they answered. They won't answer; don't start them again unless the user asks:";
 const MAX_NOTE_ENTRIES: usize = 10;
 const MAX_LABEL_CHARS: usize = 160;
 /// A thread whose turns keep being cut short by restarts goes on by itself this many times in
@@ -83,6 +84,7 @@ enum CutCause {
     #[default]
     Restart,
     UsageLimit,
+    Stop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +92,7 @@ enum CutCause {
 enum WorkKind {
     Subagent,
     Shell,
+    Task,
 }
 
 impl WorkKind {
@@ -97,6 +100,7 @@ impl WorkKind {
         match self {
             Self::Subagent => "subagent",
             Self::Shell => "shell",
+            Self::Task => "task",
         }
     }
 }
@@ -223,6 +227,7 @@ fn cut_work_note(work: &[CutWork], resumption: impl Fn(&str) -> Option<String>) 
     [
         (CutCause::Restart, CUT_WORK_NOTE),
         (CutCause::UsageLimit, LIMIT_CUT_NOTE),
+        (CutCause::Stop, STOPPED_TASKS_NOTE),
     ]
     .into_iter()
     .filter_map(|(cause, header)| {
@@ -905,6 +910,35 @@ impl State {
         self.save_recovery(thread_id);
         self.show_queue(thread_id);
         true
+    }
+
+    /// The user's Stop on the thread also cancelled `tasks`, by id and title: its agent hears
+    /// of them with its next turn.
+    pub(crate) fn note_stopped_tasks(&mut self, thread_id: &str, tasks: &[(String, String)]) {
+        if tasks.is_empty() {
+            return;
+        }
+        let note = self
+            .recovery
+            .notes
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| CutNote {
+                work: Vec::new(),
+                sent_in: None,
+            });
+        note.sent_in = None;
+        for (id, title) in tasks {
+            let work = CutWork {
+                kind: WorkKind::Task,
+                label: label_with_id(Some(title), "delegated task", id),
+                id: id.clone(),
+                awaited: false,
+                resume_id: None,
+                cause: CutCause::Stop,
+            };
+            merge(&mut note.work, work);
+        }
+        self.save_recovery(thread_id);
     }
 
     /// The user goes on with the thread: what waited in its queue follows.

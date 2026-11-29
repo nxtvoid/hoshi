@@ -1,9 +1,11 @@
 //! Tools an agent reaches other threads with: find them, read them, message them, wait for
 //! their turn to end and snooze them.
 
-use crate::{State, delegation, lock};
+use crate::{State, lock};
 use chrono::{SecondsFormat, Utc};
-use hoshi_core::{Command, CommandError, ItemContent, Thread, ThreadItem, ThreadStatus, item_text};
+use hoshi_core::{
+    AccessMode, Command, CommandError, ItemContent, Thread, ThreadItem, ThreadStatus, item_text,
+};
 use serde_json::{Value, json};
 use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -20,6 +22,47 @@ const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 const CHECK_EVERY: Duration = Duration::from_millis(500);
 const SENT_NEXT: &str = "Its answer stays in that thread; read it later with thread_read.";
 const WAIT_NEXT: &str = "Still running. End your turn unless you need its answer now.";
+
+/// The modes a thread's agent works in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Modes {
+    pub access: AccessMode,
+    pub plan: bool,
+}
+
+impl Modes {
+    fn of(thread: &Thread) -> Self {
+        Self {
+            access: thread.access_mode,
+            plan: thread.plan_mode,
+        }
+    }
+
+    /// What both let an agent do.
+    fn narrowest(self, other: Self) -> Self {
+        Self {
+            access: self.access.min(other.access),
+            plan: self.plan || other.plan,
+        }
+    }
+
+    /// What either lets an agent do.
+    fn broadest(self, other: Self) -> Self {
+        Self {
+            access: self.access.max(other.access),
+            plan: self.plan && other.plan,
+        }
+    }
+}
+
+fn access_name(access: AccessMode) -> &'static str {
+    match access {
+        AccessMode::Ask => "ask first",
+        AccessMode::AcceptEdits => "accept edits",
+        AccessMode::Auto => "auto",
+        AccessMode::FullAccess => "full access",
+    }
+}
 
 fn number(arguments: &Value, key: &str, default: u64, max: u64) -> usize {
     arguments[key].as_u64().unwrap_or(default).clamp(1, max) as usize
@@ -65,7 +108,7 @@ fn status(thread: &Thread) -> &'static str {
     }
 }
 
-fn summary(state: &State, thread: &Thread) -> Value {
+pub(crate) fn summary(state: &State, thread: &Thread) -> Value {
     let project = thread
         .project_id
         .as_deref()
@@ -93,7 +136,7 @@ fn summary(state: &State, thread: &Thread) -> Value {
     summary
 }
 
-fn cut(text: &str, max_chars: usize) -> (String, bool) {
+pub(crate) fn cut(text: &str, max_chars: usize) -> (String, bool) {
     match text.char_indices().nth(max_chars) {
         Some((index, _)) => (text[..index].to_owned(), true),
         None => (text.to_owned(), false),
@@ -104,13 +147,57 @@ fn cut(text: &str, max_chars: usize) -> (String, bool) {
 fn readable(item: &ThreadItem) -> Option<(&'static str, &str)> {
     match &item.content {
         ItemContent::UserMessage { text, .. } => Some(("user", text)),
-        ItemContent::AssistantMessage { text } => Some(("assistant", text)),
+        ItemContent::AssistantMessage { text } | ItemContent::MessageToUser { text } => {
+            Some(("assistant", text))
+        }
         ItemContent::ProposedPlan { plan, .. } => Some(("plan", plan)),
         _ => None,
     }
 }
 
 impl State {
+    /// The broadest modes the agent of `thread` may have other threads work in: the thread's,
+    /// narrowed to those its running turn started in.
+    pub(crate) fn mode_limit(&self, thread: &Thread) -> Modes {
+        let own = Modes::of(thread);
+        self.turns
+            .get(&thread.id)
+            .map_or(own, |turn| own.narrowest(turn.modes))
+    }
+
+    /// Refuses changes and work the agent of `caller` would hand `target` when `target` may do
+    /// more than it: its running turn, which the work may join, or the thread, for the turn it
+    /// may start. Its own thread is always within reach.
+    pub(crate) fn refuse_above_limit(&self, caller: &str, target: &Thread) -> Result<(), String> {
+        if target.id == caller {
+            return Ok(());
+        }
+        let caller = self
+            .model
+            .thread(caller)
+            .ok_or("this thread no longer exists")?;
+        let limit = self.mode_limit(caller);
+        let own = Modes::of(target);
+        let reached = self
+            .turns
+            .get(&target.id)
+            .map_or(own, |turn| own.broadest(turn.modes));
+        let id = &target.id;
+        if reached.access > limit.access {
+            return Err(format!(
+                "thread {id} runs in {} mode, broader than this thread's {} mode, so you can't change it or send it work. Ask the user to do it there themselves.",
+                access_name(reached.access),
+                access_name(limit.access)
+            ));
+        }
+        if limit.plan && !reached.plan {
+            return Err(format!(
+                "thread {id} isn't in plan mode and this thread is, so you can't change it or send it work. Ask the user to do it there themselves."
+            ));
+        }
+        Ok(())
+    }
+
     /// `thread_list`: threads newest first, in the caller's project unless `allProjects`.
     pub(crate) fn list_threads(&self, caller: &str, arguments: &Value) -> Result<Value, String> {
         let project = self
@@ -122,22 +209,13 @@ impl State {
             .as_str()
             .map(|query| query.trim().to_lowercase())
             .filter(|query| !query.is_empty());
-        let mut threads: Vec<&Thread> = self
-            .model
-            .threads()
-            .filter(|thread| all || thread.project_id == project)
-            .filter(|thread| {
-                query.as_ref().is_none_or(|query| {
-                    thread.title.to_lowercase().contains(query)
-                        || thread
-                            .branch
-                            .as_ref()
-                            .is_some_and(|branch| branch.to_lowercase().contains(query))
-                })
-            })
-            .collect();
-        threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let in_scope = |thread: &Thread| all || thread.project_id == project;
         let limit = number(arguments, "limit", LIST_LIMIT, MAX_LIST_LIMIT);
+        if let Some(query) = query {
+            return self.search_threads(&in_scope, &query, limit);
+        }
+        let mut threads: Vec<&Thread> = self.model.threads().filter(|t| in_scope(t)).collect();
+        threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let listed: Vec<Value> = threads
             .iter()
             .take(limit)
@@ -274,8 +352,8 @@ impl State {
         Ok(json!({ "threadId": thread_id, "snoozedUntil": until }))
     }
 
-    /// `thread_send`: a message to another thread, which starts its turn or joins the one
-    /// running.
+    /// `thread_send`: a message to another thread, which starts its turn, joins the one
+    /// running, waits for its own or restarts it, as its `mode` says.
     pub(crate) fn send_to_thread(
         &mut self,
         caller: &str,
@@ -285,26 +363,20 @@ impl State {
         if thread.id == caller {
             return Err("this is your own thread: answer in your turn instead".into());
         }
+        self.refuse_above_limit(caller, thread)?;
         let message = arguments["message"]
             .as_str()
             .map(str::trim)
             .filter(|message| !message.is_empty())
             .ok_or("`message` is empty")?
             .to_owned();
-        let (thread_id, steered) = (thread.id.clone(), thread.active_turn_id.is_some());
-        let message_id = delegation::new_id();
-        let send = Command::MessageSend {
-            thread_id: thread_id.clone(),
-            message_id: message_id.clone(),
-            text: message,
-            attachments: Vec::new(),
-        };
-        self.send_routed(&message_id, None, send)
-            .map_err(|error| error.to_string())?;
+        let thread_id = thread.id.clone();
+        let mode = arguments["mode"].as_str().unwrap_or("auto");
+        let (message_id, delivery) = self.deliver(&thread_id, message, mode)?;
         Ok(json!({
             "threadId": thread_id,
             "messageId": message_id,
-            "delivery": if steered { "steered" } else { "started" },
+            "delivery": delivery,
             "next": SENT_NEXT,
         }))
     }

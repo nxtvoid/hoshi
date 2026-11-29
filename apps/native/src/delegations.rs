@@ -1,14 +1,12 @@
 //! Tasks the agent delegated to child threads: a card each in the transcript with how the
-//! child is doing and what it said last, the tray of a task that waits for the user's changes
-//! to its plan, and the tasks still running once the agent rests. Each opens its child.
+//! child is doing and what it said last, and the tray of a task that waits for the user's
+//! changes to its plan. Each opens its child.
 
-use crate::details::agents::{AgentState, busy_threads, task_state};
+use crate::details::agents::{AgentState, busy_threads, in_flight, task_state};
 use crate::m;
 use crate::state::Workspace;
 use crate::subagents::{avatar, model_label, open_arrow, status};
 use crate::task_runs::TaskOutcome;
-use crate::turn_status::elapsed;
-use chrono::{DateTime, Utc};
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 use hoshi_core::{ItemContent, Thread, ThreadItem, ThreadStatus};
@@ -16,7 +14,6 @@ use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What a delegation call says: the task's title, its child thread once started, and why it
 /// failed to start.
@@ -120,7 +117,7 @@ impl<'a> TaskBoard<'a> {
         planning_with_user(thread, &self.workspace.pending_tasks)
     }
 
-    fn preview(&self, id: &str) -> Option<String> {
+    pub fn preview(&self, id: &str) -> Option<String> {
         self.workspace
             .model
             .task_previews()
@@ -129,22 +126,46 @@ impl<'a> TaskBoard<'a> {
             .map(|preview| plain_preview(&preview.text))
     }
 
-    /// The tasks `thread_id` delegated that are in flight and run, oldest first.
-    pub fn running(&self, thread_id: &str) -> Vec<&'a Thread> {
-        let mut running: Vec<&Thread> = self
+    /// The tasks `thread_id` delegated that still work for it, oldest first.
+    pub fn pending(&self, thread_id: &str) -> Vec<&'a Thread> {
+        let mut pending: Vec<&Thread> = self
             .workspace
             .model
             .threads()
             .filter(|thread| thread.parent_thread_id.as_deref() == Some(thread_id))
-            .filter(|thread| !thread.task_cancelled)
-            .filter(|thread| {
-                self.workspace.pending_tasks.contains(&thread.id) || self.busy.contains(&thread.id)
-            })
-            .filter(|thread| self.state(thread) == AgentState::Running)
+            .filter(|thread| !thread.task_cancelled && self.state(thread).is_active())
             .collect();
-        running.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        running
+        pending.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        pending
     }
+}
+
+/// The threads that rest while tasks they delegated are still to answer them.
+pub fn waiting_on_tasks(workspace: &Workspace) -> HashSet<String> {
+    let threads: Vec<&Thread> = workspace.model.threads().collect();
+    if threads
+        .iter()
+        .all(|thread| thread.parent_thread_id.is_none())
+    {
+        return HashSet::new();
+    }
+    let busy = busy_threads(
+        &threads,
+        &workspace.pending_tasks,
+        workspace.background_tasks.keys(),
+    );
+    threads
+        .iter()
+        .filter(|task| in_flight(task, &workspace.pending_tasks, &busy))
+        .filter_map(|task| task.parent_thread_id.as_deref())
+        .filter(|parent| {
+            workspace
+                .model
+                .thread(parent)
+                .is_some_and(|parent| parent.status == ThreadStatus::Idle)
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// How the delegated task of `item` stands, for a group's header: unknown before it starts.
@@ -455,11 +476,10 @@ fn planning_tray(child: &Thread, colors: &Colors) -> AnyElement {
     div()
         .relative()
         .mx_3p5()
-        .mt(px(-8.))
         .flex()
         .items_center()
         .gap_1()
-        .pt_3()
+        .pt_1()
         .pr_1p5()
         .pb_1()
         .pl_3()
@@ -565,73 +585,6 @@ pub fn task_note(
                 .text_color(colors.muted_foreground)
                 .child(text),
         )
-        .into_any_element()
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as i64)
-}
-
-/// At the end of the transcript while its agent rests: the tasks it delegated that still run,
-/// whose answers it waits for.
-pub fn task_waits(thread_id: &str, colors: &Colors, cx: &App) -> AnyElement {
-    let Some(workspace) = crate::markdown::workspace(cx) else {
-        return div().into_any_element();
-    };
-    let workspace = workspace.read(cx);
-    let board = TaskBoard::new(workspace);
-    let now = now_millis();
-    let lines = board.running(thread_id).into_iter().map(|child| {
-        let started = DateTime::parse_from_rfc3339(&child.created_at)
-            .map(|time| time.with_timezone(&Utc).timestamp_millis())
-            .unwrap_or(now);
-        let title: SharedString = if child.title.is_empty() {
-            m::delegation_task().into()
-        } else {
-            child.title.clone().into()
-        };
-        let id = child.id.clone();
-        div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .text_sm()
-            .text_color(colors.muted_foreground)
-            .child(Icon::new(IconName::GitFork).size_4().flex_none())
-            .child(div().flex_none().child(m::background_waiting()))
-            .child(div().flex_none().child("·"))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors.foreground.opacity(0.8))
-                    .child(title),
-            )
-            .child(div().flex_none().child("·"))
-            .child(div().flex_none().child(elapsed(now - started)))
-            .child(
-                Button::new(SharedString::from(format!("open-task-{}", child.id)))
-                    .label(m::delegation_open())
-                    .size(ButtonSize::Xs)
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(open_thread(child.id.clone())),
-            )
-            .child(
-                Button::new(SharedString::from(format!("stop-task-wait-{}", child.id)))
-                    .label(m::background_task_stop())
-                    .size(ButtonSize::Xs)
-                    .variant(ButtonVariant::Ghost)
-                    .on_click(move |_, _, cx| cancel_task(id.clone(), cx)),
-            )
-    });
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .children(lines)
         .into_any_element()
 }
 

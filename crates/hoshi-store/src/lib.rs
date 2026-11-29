@@ -347,14 +347,33 @@ const LATEST_MESSAGES: &str = "
     WHERE ordinal IN (
         SELECT ordinal FROM thread_items INDEXED BY thread_items_thread_kind
         WHERE thread_id = ?1 AND json_extract(content_json, '$.kind')
-              IN ('userMessage', 'assistantMessage', 'proposedPlan')
+              IN ('userMessage', 'assistantMessage', 'messageToUser', 'proposedPlan')
         ORDER BY ordinal DESC LIMIT ?2)
     ORDER BY ordinal";
 
 const MESSAGE_COUNT: &str = "
     SELECT count(*) FROM thread_items
     WHERE thread_id = ?1 AND json_extract(content_json, '$.kind')
-          IN ('userMessage', 'assistantMessage', 'proposedPlan')";
+          IN ('userMessage', 'assistantMessage', 'messageToUser', 'proposedPlan')";
+
+/// The latest message of each thread in `?1` (a JSON array) whose text holds `?2`, lowercased,
+/// among the newest `?3` messages of all threads, newest first; at most `?4`.
+const SEARCH_MESSAGES: &str = "
+    SELECT thread_id, id, kind, text FROM (
+        SELECT thread_id, id, ordinal,
+               json_extract(content_json, '$.kind') AS kind,
+               json_extract(content_json, '$.text') AS text,
+               row_number() OVER (PARTITION BY thread_id ORDER BY ordinal DESC) AS rank
+        FROM (SELECT * FROM thread_items ORDER BY ordinal DESC LIMIT ?3)
+        WHERE thread_id IN (SELECT value FROM json_each(?1))
+          AND json_extract(content_json, '$.kind')
+              IN ('userMessage', 'assistantMessage', 'messageToUser')
+          AND json_extract(content_json, '$.taskResult') IS NULL
+          AND json_extract(content_json, '$.pullRequestUpdate') IS NULL
+          AND instr(lower(json_extract(content_json, '$.text')), ?2) > 0)
+    WHERE rank = 1
+    ORDER BY ordinal DESC
+    LIMIT ?4";
 
 /// `?1` is a thread; `?1:...` are its subagents' transcripts. `;` follows `:` in ASCII.
 const DELETE_THREAD_ITEMS: &str = "
@@ -370,6 +389,16 @@ const REWIND_ITEMS: &str = "
     DELETE FROM thread_items
     WHERE (thread_id = ?1 OR (thread_id >= ?1 || ':' AND thread_id < ?1 || ';'))
       AND ordinal >= (SELECT ordinal FROM thread_items WHERE thread_id = ?1 AND id = ?2)";
+
+/// A message [`Store::search_messages`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageMatch {
+    pub thread_id: String,
+    pub item_id: String,
+    /// The user wrote it; otherwise the agent did.
+    pub from_user: bool,
+    pub text: String,
+}
 
 /// The last detail read of a thread's pull request, to show at once on the next start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -949,6 +978,34 @@ impl Store {
         let count = self.first::<i64>(MESSAGE_COUNT, [thread_id])?.unwrap_or(0) as usize;
         let earlier = count.saturating_sub(items.len());
         Ok((items, earlier))
+    }
+
+    /// The latest message of each of `thread_ids` whose text holds `query`, ASCII case
+    /// aside, newest first and at most `limit`. Only the newest `scan` messages of all
+    /// threads are read, so a search stays quick however long the transcripts grow.
+    pub fn search_messages(
+        &self,
+        thread_ids: &[String],
+        query: &str,
+        scan: usize,
+        limit: usize,
+    ) -> Result<Vec<MessageMatch>, StoreError> {
+        let ids = serde_json::to_string(thread_ids)?;
+        Ok(self
+            .conn
+            .prepare_cached(SEARCH_MESSAGES)?
+            .query_map(
+                params![ids, query.to_lowercase(), scan as i64, limit as i64],
+                |row| {
+                    Ok(MessageMatch {
+                        thread_id: row.get(0)?,
+                        item_id: row.get(1)?,
+                        from_user: row.get::<_, String>(2)? == "userMessage",
+                        text: row.get(3)?,
+                    })
+                },
+            )?
+            .collect::<Result<_, _>>()?)
     }
 
     fn first<T: rusqlite::types::FromSql>(

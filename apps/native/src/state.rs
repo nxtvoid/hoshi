@@ -1098,14 +1098,17 @@ impl Workspace {
             .is_some_and(|background| background.waiting)
     }
 
-    /// The threads as the sidebar sorts them: one whose agent awaits its background commands
-    /// still works.
+    /// The threads as the sidebar sorts them: one whose agent awaits its background commands,
+    /// or the tasks it delegated, still works.
     pub fn listed_threads(&self) -> Vec<hoshi_core::Thread> {
+        let waiting = crate::delegations::waiting_on_tasks(self);
         self.model
             .threads()
             .map(|thread| {
                 let mut thread = thread.clone();
-                if thread.status == ThreadStatus::Idle && self.awaits_background(&thread.id) {
+                if thread.status == ThreadStatus::Idle
+                    && (self.awaits_background(&thread.id) || waiting.contains(&thread.id))
+                {
                     thread.status = ThreadStatus::Working;
                 }
                 thread

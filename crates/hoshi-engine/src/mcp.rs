@@ -18,12 +18,15 @@ pub(crate) type ToolHandler = dyn Fn(&str, &str, &Value) -> Result<Value, String
 /// [`conditional`] tools are asked about.
 pub(crate) type ToolFilter = dyn Fn(&str, &str) -> bool + Send + Sync;
 
-/// Tools only some threads' agents see: the pull request ones, and the browser's, which
-/// the user can turn off.
+/// Tools only some threads' agents see: the pull request ones, the move to a worktree, which
+/// a chat can't make, and the browser's, which the user can turn off.
 fn conditional(tool: &str) -> bool {
     matches!(
         tool,
-        "create_pull_request" | "watch_pull_request" | "unwatch_pull_request"
+        "create_pull_request"
+            | "watch_pull_request"
+            | "unwatch_pull_request"
+            | crate::worktree_handoff::TOOL
     ) || tool.starts_with("preview_")
 }
 
@@ -213,6 +216,31 @@ fn tools() -> Value {
         "properties": { "taskId": { "type": "string", "description": "The taskId delegate_task returned." } },
         "required": ["taskId"],
     });
+    let launch_threads = json!({
+        "type": "object",
+        "properties": {
+            "threads": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": crate::thread_launch::MAX_THREADS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string", "description": "Its first message: everything its agent needs, as it doesn't see this conversation." },
+                        "title": { "type": "string" },
+                        "provider": { "type": "string", "enum": ["claudeCode", "codex", "copilot"], "description": "This thread's when omitted." },
+                        "model": { "type": "string", "description": "By slug or name; this thread's when omitted." },
+                        "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+                        "plan": { "type": "boolean", "description": "Start in plan mode." },
+                        "worktree": { "type": "boolean", "description": "Its own worktree on a new branch instead of the project root." },
+                        "base": { "type": "string", "description": "With worktree, the branch it starts from, such as origin/main; the root's current branch by default." },
+                    },
+                    "required": ["prompt"],
+                },
+            },
+        },
+        "required": ["threads"],
+    });
     json!([
         {
             "name": "delegate_task",
@@ -270,12 +298,24 @@ fn tools() -> Value {
             "_meta": { "anthropic/alwaysLoad": true },
         },
         {
+            "name": crate::send_to_user::TOOL,
+            "description": "Show the user a Markdown message in this thread, exactly as written, before your turn ends: what they must read in full mid-turn, such as a draft, a code block, or what a question you are about to ask refers to. Don't repeat it in your reply.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": format!("Markdown, shown verbatim; up to {} characters.", crate::send_to_user::MAX_CHARS) },
+                },
+                "required": ["message"],
+            },
+            "_meta": { "anthropic/alwaysLoad": true },
+        },
+        {
             "name": "thread_list",
             "description": "List the user's hoshi threads, newest first, as when the user mentions another thread: in this thread's project, or every project with allProjects. Each has its threadId, title, status, project and branch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Only threads whose title or branch contains this." },
+                    "query": { "type": "string", "description": "Search active threads, tasks aside: by title, branch, pull request or project, then message text, with a snippet." },
                     "allProjects": { "type": "boolean", "description": "Every project, not only this thread's." },
                     "limit": { "type": "integer", "description": "At most this many, 1 to 100; 20 by default." },
                 },
@@ -298,12 +338,17 @@ fn tools() -> Value {
         },
         {
             "name": "thread_send",
-            "description": "Send a message to another hoshi thread, as if the user wrote it there: it starts the thread's turn, or joins the turn that runs. Its answer stays in that thread; read it with thread_read.",
+            "description": "Send a message to another hoshi thread, as if the user wrote it there. Not to a thread with broader access than yours, or out of plan mode while you plan. Its answer stays in that thread; read it with thread_read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "threadId": { "type": "string" },
                     "message": { "type": "string", "description": "Everything that thread's agent needs: it doesn't see this conversation." },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "queue", "steer", "restart"],
+                        "description": "auto (default): start an idle thread or join its running turn; queue: a turn of its own after it; steer: only join; restart: stop the running turn, start with this.",
+                    },
                 },
                 "required": ["threadId", "message"],
             },
@@ -333,6 +378,66 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "thread_queue",
+            "description": "A hoshi thread's queued messages, waiting for its running turn to end. Omit threadId for this thread. list: in send order; read: one whole; edit: its text; cancel; move: before beforeMessageId, or last; steer: into the running turn now.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["list", "read", "edit", "cancel", "move", "steer"] },
+                    "messageId": { "type": "string" },
+                    "text": { "type": "string" },
+                    "beforeMessageId": { "type": "string" },
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": "thread_questions",
+            "description": "Questions a hoshi thread's agent waits on the user for, never approvals. Omit threadId for this thread. list; read: one with its options; answer: one string per question in order: an option's label, labels joined by \", \", or your own text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["list", "read", "answer"] },
+                    "requestId": { "type": "string" },
+                    "answers": { "type": "array", "items": { "type": "string" } },
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": "thread_configure",
+            "description": "Read what a hoshi thread runs on, or set its provider, model or effort from its next turn. Omit threadId for this thread. Its permissions never change.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "provider": { "type": "string", "enum": ["claudeCode", "codex", "copilot"] },
+                    "model": { "type": "string", "description": "By slug or name." },
+                    "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
+                },
+            },
+        },
+        {
+            "name": "thread_update",
+            "description": "Rename (title), regenerate_title, pin, unpin, archive, unarchive or mark_unread a hoshi thread, or interrupt its running turn (a delegated task: task_cancel). Omit threadId for this thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "threadId": { "type": "string" },
+                    "action": { "type": "string", "enum": ["rename", "regenerate_title", "pin", "unpin", "archive", "unarchive", "mark_unread", "interrupt"] },
+                    "title": { "type": "string" },
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": crate::thread_launch::TOOL,
+            "description": "Start new threads of the user's own in this project, as the user would: each shows in their sidebar and runs on its own, and nothing comes back here. For work whose answer you need, use delegate_task. Returns each threadId, for thread_read or thread_wait.",
+            "inputSchema": launch_threads,
+        },
+        {
             "name": "create_pull_request",
             "description": "Open the pull request of this thread's branch on Bitbucket, signed in as the user through hoshi: never look for, ask for or use a Bitbucket token, nor call Bitbucket's API yourself. Commit first; it pushes the branch when origin lacks its commits, and the pull request then shows in the thread. Returns its number, url and state. If one is already open from the branch, the error gives its URL.",
             "inputSchema": {
@@ -355,6 +460,19 @@ fn tools() -> Value {
             "name": "unwatch_pull_request",
             "description": "Stop watching this thread's pull request. Call it before you hand the work back to the user.",
             "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": crate::worktree_handoff::TOOL,
+            "description": "Move this thread from the project root to a new worktree on a new branch, and run the project's worktree setup there. Call it last in your turn: the next turn runs in the worktree, starting with `prompt` when given; otherwise the thread waits for the user. Uncommitted changes stay in the root. Fails if this thread already has a worktree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string", "description": "The new branch's name; hoshi/<id> by default." },
+                    "base": { "type": "string", "description": "What it starts from, such as origin/main; the root's current branch by default." },
+                    "setup": { "type": "boolean", "description": "false skips the worktree setup." },
+                    "prompt": { "type": "string", "description": "What to go on with there, next turn." },
+                },
+            },
         },
         {
             "name": "await_background_tasks",
@@ -550,7 +668,7 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(names, ["request_secret"]);
+        assert_eq!(names, ["request_secret", "send_to_user"]);
         let listed: Vec<Value> = tools
             .iter()
             .map(|tool| {
@@ -610,7 +728,7 @@ mod tests {
         assert!(!on_github.iter().any(|name| name == "create_pull_request"));
         assert_eq!(on_github.len() + 1, names(&everything).len());
         let nothing_conditional = names(&|_, _| false);
-        assert_eq!(nothing_conditional.len() + 13, names(&everything).len());
+        assert_eq!(nothing_conditional.len() + 14, names(&everything).len());
         assert!(
             !nothing_conditional
                 .iter()
@@ -625,14 +743,21 @@ mod tests {
                 "task_status",
                 "task_cancel",
                 "request_secret",
+                "send_to_user",
                 "thread_list",
                 "thread_read",
                 "thread_send",
                 "thread_wait",
                 "thread_snooze",
+                "thread_queue",
+                "thread_questions",
+                "thread_configure",
+                "thread_update",
+                "thread_launch",
                 "create_pull_request",
                 "watch_pull_request",
                 "unwatch_pull_request",
+                "move_to_worktree",
                 "await_background_tasks",
                 "preview_open",
                 "preview_navigate",

@@ -1,6 +1,6 @@
 {
-  "instructionsBytes": 2215,
+  "instructionsBytes": 2247,
   "subagentInstructionsBytes": 494,
-  "mcpToolListJsonBytes": 13376,
-  "alwaysLoadedToolsBytes": 790
+  "mcpToolListJsonBytes": 18203,
+  "alwaysLoadedToolsBytes": 1274
 }

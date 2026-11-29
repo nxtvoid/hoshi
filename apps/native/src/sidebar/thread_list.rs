@@ -77,6 +77,7 @@ impl Sidebar {
                 .values()
                 .filter(|background| background.waiting)
                 .map(|background| background.thread_id.clone())
+                .chain(crate::delegations::waiting_on_tasks(workspace))
                 .collect(),
             root_branches: workspace.project_branches.clone(),
             drafts: workspace.drafts.keys().cloned().collect(),

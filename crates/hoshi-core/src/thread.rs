@@ -142,8 +142,8 @@ impl Effort {
     }
 }
 
-/// What the agent may do without asking.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What the agent may do without asking, from the narrowest to the broadest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AccessMode {
     /// Asks before anything the agent's settings don't allow, file edits included.
@@ -501,6 +501,10 @@ pub enum ItemContent {
         model_switch: Option<Box<ModelSwitch>>,
     },
     AssistantMessage {
+        text: String,
+    },
+    /// Markdown the agent showed the user mid-turn with `send_to_user`, exactly as written.
+    MessageToUser {
         text: String,
     },
     Reasoning {
