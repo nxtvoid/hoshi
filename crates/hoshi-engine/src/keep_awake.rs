@@ -13,6 +13,8 @@ const RETRY_BASE: Duration = Duration::from_secs(5);
 const RETRY_CAP: Duration = Duration::from_secs(10 * 60);
 /// How often a held inhibitor is checked for having stopped on its own.
 const POLL: Duration = Duration::from_secs(5);
+/// Whether this platform has an inhibitor to hold.
+pub const SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
 
 /// What stops the operating system from sleeping while it is held.
 trait Inhibitor: Send {

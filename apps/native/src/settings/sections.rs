@@ -132,6 +132,9 @@ pub fn search(query: &str) -> Vec<(String, Section)> {
         .filter(|(label, _)| label.to_lowercase().contains(&needle));
     let settings = search_items()
         .into_iter()
+        .filter(|(title, _)| {
+            hoshi_engine::KEEP_AWAKE_SUPPORTED || *title != m::keep_awake_setting()
+        })
         .filter(|(title, _)| title.to_lowercase().contains(&needle));
     sections.chain(settings).collect()
 }

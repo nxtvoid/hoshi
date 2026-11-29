@@ -261,6 +261,7 @@ impl State {
         let Some(lingering) = self.lingering.remove(thread_id) else {
             return;
         };
+        self.keep_awake.set_busy(true);
         if lingering.owes_answer {
             self.reopen_task(thread_id);
         }
@@ -274,7 +275,6 @@ impl State {
             .cwd(thread_id)
             .map(|cwd| self.turn_workspace(thread_id, &turn_id, &cwd))
             .unwrap_or_default();
-        self.keep_awake.set_busy(true);
         self.turns.insert(
             thread_id.to_owned(),
             Turn {

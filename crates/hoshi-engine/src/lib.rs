@@ -90,6 +90,7 @@ use hoshi_providers::{
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
+pub use keep_awake::SUPPORTED as KEEP_AWAKE_SUPPORTED;
 pub use merged_worktrees::{KeptReason, MergedCleanup};
 use pull_request_cache::{PullRequestCache, Version};
 use pull_request_watch::Wake;

@@ -12,7 +12,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hoshi_core::{Effort, NewThreadModel, NewThreadWorkspace};
-use hoshi_engine::{KeptReason, MergedCleanup};
+use hoshi_engine::{KEEP_AWAKE_SUPPORTED, KeptReason, MergedCleanup};
 use hoshi_ui::prelude::*;
 
 const INACTIVE_DAYS: [u32; 5] = [1, 3, 7, 14, 30];
@@ -369,7 +369,7 @@ impl SettingsView {
                             })),
                     ),
             )
-            .child(
+            .children(KEEP_AWAKE_SUPPORTED.then(|| {
                 SettingsRow::new(m::keep_awake_setting())
                     .description(m::keep_awake_setting_description())
                     .control(
@@ -378,8 +378,8 @@ impl SettingsView {
                             .on_change(self.toggler(cx, |settings, on| {
                                 settings.general.keep_awake_while_agents_work = on
                             })),
-                    ),
-            )
+                    )
+            }))
             .into_any_element()
     }
 
