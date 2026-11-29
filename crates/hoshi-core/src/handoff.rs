@@ -259,7 +259,7 @@ fn historical_text(
             dropped: false,
             ..
         } => Some((User, "user_message", text.clone(), "completed")),
-        ItemContent::AssistantMessage { text } => {
+        ItemContent::AssistantMessage { text } | ItemContent::MessageToUser { text } => {
             Some((Assistant, "assistant_message", text.clone(), "completed"))
         }
         ItemContent::ToolCall {
@@ -746,7 +746,7 @@ fn delta_line(item: &ThreadItem) -> Option<String> {
             dropped: false,
             ..
         } => Some(format!("- User: {}", compact_text(text))),
-        ItemContent::AssistantMessage { text } => {
+        ItemContent::AssistantMessage { text } | ItemContent::MessageToUser { text } => {
             Some(format!("- Assistant: {}", compact_text(text)))
         }
         ItemContent::ToolCall {

@@ -1788,6 +1788,71 @@ fn the_latest_messages_skip_tool_calls_and_count_the_earlier_ones() {
 }
 
 #[test]
+fn a_message_search_finds_the_latest_match_of_each_thread_among_the_newest_messages() {
+    let mut store = Store::open_in_memory().unwrap();
+    let said = |thread_id: &str, id: &str, text: &str| {
+        item(
+            thread_id,
+            id,
+            ItemContent::AssistantMessage { text: text.into() },
+        )
+    };
+    let shown = item(
+        "b",
+        "b2",
+        ItemContent::MessageToUser {
+            text: "The Invoice draft".into(),
+        },
+    );
+    store
+        .append(
+            &[
+                said("a", "a1", "an old invoice"),
+                said("a", "a2", "the invoice again"),
+                said("b", "b1", "invoice totals"),
+                shown,
+                said("c", "c1", "an invoice elsewhere"),
+                said("a", "a3", "nothing here"),
+            ],
+            NOW,
+        )
+        .unwrap();
+    let threads = ["a".to_owned(), "b".to_owned()];
+    let found = |scan: usize, limit: usize| -> Vec<String> {
+        store
+            .search_messages(&threads, "INVOICE", scan, limit)
+            .unwrap()
+            .into_iter()
+            .map(|found| found.item_id)
+            .collect()
+    };
+
+    assert_eq!(found(100, 10), ["b2", "a2"]);
+    assert_eq!(found(100, 1), ["b2"]);
+    assert_eq!(found(3, 10), ["b2"]);
+    assert_eq!(store.latest_messages("b", 10).unwrap().0.len(), 2);
+}
+
+#[test]
+fn a_message_search_ignores_the_case_of_letters_beyond_ascii() {
+    let mut store = Store::open_in_memory().unwrap();
+    let said = item(
+        "a",
+        "a1",
+        ItemContent::AssistantMessage {
+            text: "Über das Ärgernis".into(),
+        },
+    );
+    store.append(&[said], NOW).unwrap();
+
+    let found = store
+        .search_messages(&["a".to_owned()], "über das ärgernis", 100, 10)
+        .unwrap();
+
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
 fn a_database_from_before_the_indexes_keeps_its_items_and_events() {
     let mut conn = Connection::open_in_memory().unwrap();
     let before = MIGRATIONS

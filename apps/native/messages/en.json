@@ -7,6 +7,7 @@
   "remove_project_confirm": "Remove {title} from hoshi? Its threads are deleted. The folder on disk is not touched.",
   "delete_thread": "Delete thread",
   "archive_thread": "Archive",
+  "archive_error_tasks_running": "This thread's delegated tasks are still running. Wait for them to finish or cancel them before archiving it.",
   "regenerate_title": "Regenerate title",
   "settings_thread_titles": "Thread titles",
   "thread_titles_generate": "Generate titles",
@@ -1040,6 +1041,12 @@
   "hoshi_tool_done_thread_wait": "Waited for a hoshi thread",
   "hoshi_tool_live_thread_snooze": "Snoozing a hoshi thread",
   "hoshi_tool_done_thread_snooze": "Snoozed a hoshi thread",
+  "hoshi_tool_live_thread_launch": "Starting hoshi threads",
+  "hoshi_tool_done_thread_launch": "Started hoshi threads",
+  "hoshi_tool_live_send_to_user": "Showing you a message",
+  "hoshi_tool_done_send_to_user": "Showed you a message",
+  "hoshi_tool_live_move_to_worktree": "Moving to a worktree",
+  "hoshi_tool_done_move_to_worktree": "Moved to a worktree",
   "hoshi_tool_live_open_pull_request": "Opening a pull request",
   "hoshi_tool_done_open_pull_request": "Opened a pull request",
   "hoshi_tool_live_watch_pull_request": "Watching a pull request",
@@ -1165,6 +1172,36 @@
       "match": {
         "countPlural=one": "snoozed {count} thread",
         "countPlural=*": "snoozed {count} threads"
+      }
+    }
+  ],
+  "hoshi_summary_thread_launch": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "started threads {count} time",
+        "countPlural=*": "started threads {count} times"
+      }
+    }
+  ],
+  "hoshi_summary_send_to_user": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "showed {count} message",
+        "countPlural=*": "showed {count} messages"
+      }
+    }
+  ],
+  "hoshi_summary_move_to_worktree": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "moved to {count} worktree",
+        "countPlural=*": "moved to {count} worktrees"
       }
     }
   ],
@@ -1778,6 +1815,45 @@
   "background_waiting": "Waiting",
   "background_running": "Running",
   "background_task_stop": "Stop",
+  "pending_tasks": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} task",
+        "countPlural=*": "{count} tasks"
+      }
+    }
+  ],
+  "pending_subagents": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} subagent",
+        "countPlural=*": "{count} subagents"
+      }
+    }
+  ],
+  "pending_commands": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} command",
+        "countPlural=*": "{count} commands"
+      }
+    }
+  ],
+  "pending_waiting_on": "Waiting on {groups}",
+  "pending_running": "Running {groups}",
+  "pending_waiting_on_task": "Waiting on a task",
+  "pending_waiting_on_subagent": "Waiting on a subagent",
+  "pending_waiting_on_command": "Waiting on a command",
+  "pending_running_command": "Running a command",
+  "pending_activity": "{label}: {activity}",
+  "pending_details": "Details",
+  "pending_details_heading": "Background work",
   "subagent": "Subagent",
   "subagent_prompt": "What it was asked",
   "subagent_no_activity": "No activity yet",

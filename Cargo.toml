@@ -32,7 +32,7 @@ tiny_http = "0.12"
 tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
 getrandom = "0.4"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
 roxmltree = "0.20"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 calamine = { version = "0.38", features = ["dates"] }

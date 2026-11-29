@@ -35,6 +35,7 @@ mod m {
 }
 mod palette;
 mod panel;
+mod pending_work;
 #[cfg(test)]
 mod perf_tests;
 mod providers;

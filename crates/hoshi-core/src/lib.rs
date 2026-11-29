@@ -44,11 +44,12 @@ pub use orchestration::{
     Command, CommandError, Event, EventEnvelope, HeldMessage, MessageSender, ProjectBranch,
     QueueEntry, ReadModel, Snapshot, StreamDelta, StreamKind, TaskPreview, ThreadHeldMessage,
     ThreadQueue, answer_task, answers_message, cancel_task, close_stale_turn, consume_handoffs,
-    decide, drop_queued_messages, fork_without_native, may_continue_alone, record_branch,
-    record_conversation_cursor, record_delegation, record_output, record_pull_request_watch,
-    record_title, record_turn_changes, record_worktree, record_worktree_left, reopen_task,
-    restore_session, retry_settled, send_pull_request_update, send_task_result, start_queued_turn,
-    start_resumed_turn, start_woken_turn, subagent_thread_id, task_preview, turn_failed,
+    decide, drop_queued_messages, edit_queued_message, fork_without_native, may_continue_alone,
+    record_branch, record_conversation_cursor, record_delegation, record_output,
+    record_pull_request_watch, record_title, record_turn_changes, record_worktree,
+    record_worktree_left, reopen_task, restore_session, retry_settled, send_pull_request_update,
+    send_task_result, start_queued_turn, start_resumed_turn, start_woken_turn, subagent_thread_id,
+    task_preview, turn_failed,
 };
 pub use project::{
     EffectiveSetting, FolderListing, Project, ProjectSettings, RemoteRepository, SettingSource,
@@ -80,8 +81,9 @@ pub use settings::{
 pub use snooze::{
     CustomSnooze, MAX_SNOOZE_MINUTES, MAX_SNOOZE_PRESETS, SnoozeAmount, SnoozeChoice, SnoozeDay,
     SnoozeLabel, SnoozeLeft, SnoozePreset, SnoozeUnit, active_since, custom_snooze_until,
-    default_snooze_presets, is_snoozed, pick_snooze_choice, raised_hand_while_snoozed, shows_woke,
-    snooze_choice, snooze_choices, snooze_left, snooze_pending, snooze_until_reset, woke_at,
+    default_snooze_presets, is_snoozed, mark_unread, pick_snooze_choice, raised_hand_while_snoozed,
+    shows_woke, snooze_choice, snooze_choices, snooze_left, snooze_pending, snooze_until_reset,
+    woke_at,
 };
 pub use source_control::{
     GitAction, GitActionPhase, GitActionProgress, GitActionPullRequest, GitActionRequest,

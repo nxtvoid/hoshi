@@ -217,6 +217,7 @@ impl State {
             root,
             branch,
             existing: existing.is_some(),
+            base: None,
         })
     }
 

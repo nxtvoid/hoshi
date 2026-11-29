@@ -70,7 +70,7 @@ fn planning_with_user(thread: &Thread, pending: &HashSet<String>) -> bool {
 
 /// Whether a task is still to answer the thread that delegated it: its answer hasn't gone
 /// back yet, or it has and what the task left going will have it answer again.
-fn in_flight(thread: &Thread, pending: &HashSet<String>, busy: &HashSet<String>) -> bool {
+pub fn in_flight(thread: &Thread, pending: &HashSet<String>, busy: &HashSet<String>) -> bool {
     thread.parent_thread_id.is_some()
         && !thread.task_cancelled
         && (pending.contains(&thread.id) || busy.contains(&thread.id))

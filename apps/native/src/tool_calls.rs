@@ -27,6 +27,9 @@ pub enum HoshiTool {
     ThreadSend,
     ThreadWait,
     ThreadSnooze,
+    ThreadLaunch,
+    SendToUser,
+    MoveToWorktree,
     OpenPullRequest,
     WatchPullRequest,
     UnwatchPullRequest,
@@ -54,6 +57,9 @@ fn hoshi_group(tool: &str) -> Option<HoshiTool> {
         "thread_send" => HoshiTool::ThreadSend,
         "thread_wait" => HoshiTool::ThreadWait,
         "thread_snooze" => HoshiTool::ThreadSnooze,
+        "thread_launch" => HoshiTool::ThreadLaunch,
+        "send_to_user" => HoshiTool::SendToUser,
+        "move_to_worktree" => HoshiTool::MoveToWorktree,
         "create_pull_request" => HoshiTool::OpenPullRequest,
         "watch_pull_request" => HoshiTool::WatchPullRequest,
         "unwatch_pull_request" => HoshiTool::UnwatchPullRequest,
@@ -113,6 +119,18 @@ pub fn hoshi_label(name: &str, running: bool) -> Option<String> {
         "thread_snooze" => (
             m::hoshi_tool_live_thread_snooze(),
             m::hoshi_tool_done_thread_snooze(),
+        ),
+        "thread_launch" => (
+            m::hoshi_tool_live_thread_launch(),
+            m::hoshi_tool_done_thread_launch(),
+        ),
+        "send_to_user" => (
+            m::hoshi_tool_live_send_to_user(),
+            m::hoshi_tool_done_send_to_user(),
+        ),
+        "move_to_worktree" => (
+            m::hoshi_tool_live_move_to_worktree(),
+            m::hoshi_tool_done_move_to_worktree(),
         ),
         "create_pull_request" => (
             m::hoshi_tool_live_open_pull_request(),
@@ -221,6 +239,11 @@ pub fn is_workflow(name: &str) -> bool {
 /// A task delegated to a child thread, which runs on its own.
 pub fn is_delegation(name: &str) -> bool {
     name == "mcp__hoshi__delegate_task"
+}
+
+/// A message the agent showed the user, which shows as itself instead of as a call.
+pub fn is_send_to_user(name: &str) -> bool {
+    name == "mcp__hoshi__send_to_user"
 }
 
 /// A page the agent showed the user, on a row of its own.
@@ -479,6 +502,9 @@ fn hoshi_summary(tool: HoshiTool, count: usize) -> String {
         HoshiTool::ThreadSend => m::hoshi_summary_thread_send(count),
         HoshiTool::ThreadWait => m::hoshi_summary_thread_wait(count),
         HoshiTool::ThreadSnooze => m::hoshi_summary_thread_snooze(count),
+        HoshiTool::ThreadLaunch => m::hoshi_summary_thread_launch(count),
+        HoshiTool::SendToUser => m::hoshi_summary_send_to_user(count),
+        HoshiTool::MoveToWorktree => m::hoshi_summary_move_to_worktree(count),
         HoshiTool::OpenPullRequest => m::hoshi_summary_open_pull_request(count),
         HoshiTool::WatchPullRequest => m::hoshi_summary_watch_pull_request(count),
         HoshiTool::UnwatchPullRequest => m::hoshi_summary_unwatch_pull_request(count),

@@ -261,6 +261,48 @@ fn a_page_the_agent_showed_is_a_card_kept_out_of_the_fold(cx: &mut TestAppContex
     assert!(shows(&mut cx, "html-page-h1"));
 }
 
+/// The call that showed a message, and the message.
+fn shown_to_user() -> Vec<ThreadItem> {
+    vec![
+        call(
+            "s1",
+            "mcp__hoshi__send_to_user",
+            r#"{"message":"Draft"}"#,
+            Some(r#"{"next":"Shown to the user."}"#),
+        ),
+        item(
+            "m1",
+            ItemContent::MessageToUser {
+                text: "## Draft".into(),
+            },
+        ),
+    ]
+}
+
+#[gpui_kit::test]
+fn a_message_the_agent_showed_mid_turn_reads_as_itself_not_as_its_call(cx: &mut TestAppContext) {
+    let mut items = vec![user("u1", "Draft the notes", None)];
+    items.extend(shown_to_user());
+    let (mut cx, _) = open(cx, items, true);
+    assert!(shows(&mut cx, "message-to-user-m1"));
+    assert!(!shows(&mut cx, "disclosure-s1"));
+    assert!(!shows(&mut cx, "disclosure-work:s1"));
+}
+
+#[gpui_kit::test]
+fn a_message_the_agent_showed_stays_out_of_the_fold(cx: &mut TestAppContext) {
+    let mut items = vec![
+        user("u1", "Draft the notes", None),
+        call("c1", "Read", r#"{"file_path":"notes.md"}"#, Some("notes")),
+    ];
+    items.extend(shown_to_user());
+    items.push(answer("a1"));
+    let (mut cx, _) = open(cx, items, false);
+    assert!(shows(&mut cx, "fold-row-fold:u1"));
+    assert!(shows(&mut cx, "message-to-user-m1"));
+    assert!(shows(&mut cx, "answer-a1"));
+}
+
 #[gpui_kit::test]
 fn a_reply_to_a_task_answer_reads_as_a_note_while_it_is_still_written(cx: &mut TestAppContext) {
     let items = vec![

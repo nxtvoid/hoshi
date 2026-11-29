@@ -1104,3 +1104,93 @@ fn an_archived_thread_is_not_unseen(cx: &mut TestAppContext) {
     });
     assert!(!unseen(&mut h, "a"));
 }
+
+fn apply(h: &mut Harness, event: Event) {
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.model.apply(&event);
+        crate::details::track_pending_tasks(&mut workspace.pending_tasks, &event);
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+}
+
+fn shows(h: &mut Harness, selector: String) -> bool {
+    let selector: &'static str = Box::leak(selector.into_boxed_str());
+    h.cx.debug_bounds(selector).is_some()
+}
+
+#[gpui_kit::test]
+fn a_resting_thread_whose_task_works_waits_quietly_among_the_working(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "sidebar-waiting-on-task");
+    apply(
+        &mut h,
+        Event::ThreadDelegated {
+            thread_id: "b".into(),
+            parent_thread_id: "a".into(),
+            shares_worktree: false,
+        },
+    );
+    apply(
+        &mut h,
+        Event::TurnStarted {
+            thread_id: "b".into(),
+            turn_id: "turn-b".into(),
+            at: chrono::Utc::now().to_rfc3339(),
+            model: None,
+        },
+    );
+
+    assert_eq!(listed(&mut h), ["a"]);
+    assert_eq!(section_of(&mut h, "a"), Some(SectionId::Active));
+    assert!(shows(&mut h, "thread-status-waiting-a".into()));
+    assert!(!shows(&mut h, "thread-status-working-a".into()));
+    h.sidebar.update(&mut h.cx, |sidebar, cx| {
+        sidebar.set_view(crate::sections::View::Inbox, cx)
+    });
+    redraw(&mut h.cx);
+    assert_eq!(section_of(&mut h, "a"), Some(SectionId::Active));
+    assert!(shows(&mut h, "thread-status-waiting-a".into()));
+
+    apply(
+        &mut h,
+        Event::TaskCancelled {
+            thread_id: "b".into(),
+        },
+    );
+    apply(
+        &mut h,
+        Event::TurnCompleted {
+            thread_id: "b".into(),
+            turn_id: "turn-b".into(),
+            outcome: TurnOutcome::Interrupted,
+            at: chrono::Utc::now().to_rfc3339(),
+        },
+    );
+    assert!(!shows(&mut h, "thread-status-waiting-a".into()));
+    assert!(!shows(&mut h, "thread-status-working-a".into()));
+}
+
+#[gpui_kit::test]
+fn a_resting_thread_whose_task_plans_with_the_user_waits_too(cx: &mut TestAppContext) {
+    let mut h = harness_after(
+        cx,
+        "sidebar-waiting-on-plan",
+        &[
+            Event::ThreadDelegated {
+                thread_id: "b".into(),
+                parent_thread_id: "a".into(),
+                shares_worktree: false,
+            },
+            Event::ThreadAccessSet {
+                thread_id: "b".into(),
+                access_mode: AccessMode::default(),
+                plan_mode: true,
+            },
+        ],
+    );
+    wait_for(&mut h, "the task in flight", |h| {
+        shows(h, "thread-status-waiting-a".into())
+    });
+    assert_eq!(listed(&mut h), ["a"]);
+    assert_eq!(section_of(&mut h, "a"), Some(SectionId::Active));
+}

@@ -320,6 +320,16 @@ impl State {
     }
 
     fn carry_out(&mut self, command: Command) -> Result<(), CommandError> {
+        if let Command::ThreadArchive {
+            thread_id,
+            archived: true,
+        } = &command
+            && self.has_tasks_in_flight(thread_id)
+        {
+            return Err(CommandError::TasksRunning {
+                thread_id: thread_id.clone(),
+            });
+        }
         let interrupt = match &command {
             Command::TurnInterrupt { thread_id } => Some(thread_id.clone()),
             _ => None,
@@ -388,7 +398,9 @@ impl State {
         if let Some(thread_id) = interrupt {
             match self.turns.get(&thread_id) {
                 Some(turn) => turn.running.interrupt(),
-                None => self.interrupt_parked(&thread_id),
+                None => {
+                    self.interrupt_parked(&thread_id);
+                }
             }
         }
         if let Some((thread_id, request_id, response)) = answer

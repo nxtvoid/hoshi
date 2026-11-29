@@ -1,4 +1,5 @@
 use super::*;
+use crate::thread_tools::Modes;
 use hoshi_core::{
     AccessMode, ApprovalDecision, BackgroundTask, Effort, GitAction, GitActionRequest,
     RequestResponse, RequestStatus, ThreadStatus, ToolDetail,
@@ -2539,7 +2540,7 @@ fn removed_queued_messages_never_go_and_show_unread() {
 }
 
 #[test]
-fn hoshi_s_news_starts_a_stopped_thread_whose_user_messages_stay_held() {
+fn a_stopped_thread_hears_nothing_more_from_its_tasks_and_keeps_its_queue_held() {
     let harness = Harness::in_memory("stopped-news", Vec::new());
     let adapter = adapter(None);
     harness.engine.set_adapter(Some(adapter.clone()));
@@ -2554,26 +2555,20 @@ fn hoshi_s_news_starts_a_stopped_thread_whose_user_messages_stay_held() {
     assert_eq!(answer.2, hoshi_core::MessageSender::Hoshi);
 
     stop(&harness);
-    assert!(queue_of(&harness).iter().all(|(_, held, _)| *held));
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Interrupted);
+    harness.thread("t");
 
-    child_turn_ends(&harness, &adapter, 2);
-    let news = turn_started(&harness);
-    assert!(prompts(&adapter)[3].contains(&second));
-    assert_eq!(queue_of(&harness).len(), 2);
-    finish(&adapter, 3, TurnOutcome::Completed);
-
-    assert_eq!(turn_started(&harness), answer.0);
-    assert_ne!(news, answer.0);
-    assert!(prompts(&adapter)[4].contains(&first));
+    assert!(harness.thread(&second).task_cancelled);
+    assert!(!harness.thread(&first).task_cancelled);
+    assert_eq!(harness.thread("t").active_turn_id, None);
+    assert_eq!(adapter.requests.lock().unwrap().len(), 3);
     assert_eq!(
         queue_of(&harness),
-        [("m2".to_owned(), true, hoshi_core::MessageSender::User)]
+        [
+            ("m2".to_owned(), true, hoshi_core::MessageSender::User),
+            (answer.0, true, hoshi_core::MessageSender::Hoshi),
+        ]
     );
-    finish(&adapter, 4, TurnOutcome::Completed);
-    harness.wait_for_turn_end();
-    harness.thread("t");
-    assert_eq!(adapter.requests.lock().unwrap().len(), 5);
-    assert!(queue_of(&harness)[0].1);
 }
 
 #[test]
@@ -2881,6 +2876,10 @@ fn a_task_that_wakes_for_a_command_it_left_running_answers_again() {
             holds_answer: false,
             ended: false,
             heard_at: SystemTime::now(),
+            modes: Modes {
+                access: AccessMode::AcceptEdits,
+                plan: false,
+            },
         },
     );
 
@@ -2953,6 +2952,10 @@ fn a_message_to_a_task_that_takes_in_its_agent_waking_answers_again() {
             holds_answer: false,
             ended: false,
             heard_at: SystemTime::now(),
+            modes: Modes {
+                access: AccessMode::AcceptEdits,
+                plan: false,
+            },
         },
     );
 
@@ -3023,6 +3026,10 @@ fn task_awaits_a_command(name: &str) -> (Harness, Arc<FakeAdapter>, String) {
             holds_answer: false,
             ended: false,
             heard_at: SystemTime::now(),
+            modes: Modes {
+                access: AccessMode::AcceptEdits,
+                plan: false,
+            },
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -3131,6 +3138,10 @@ fn task_left_a_command_running(
             holds_answer: false,
             ended: false,
             heard_at: SystemTime::now(),
+            modes: Modes {
+                access: AccessMode::AcceptEdits,
+                plan: false,
+            },
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -3287,6 +3298,266 @@ fn cancelling_a_task_cancels_the_tasks_of_its_own() {
 }
 
 #[test]
+fn stopping_a_thread_cancels_the_tasks_it_delegated_however_deep() {
+    let (harness, adapter, child, grandchild) = task_with_a_task_of_its_own("delegate-nested-stop");
+    harness.send("t", "m2", "keep going");
+
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+
+    assert!(harness.thread(&child).task_cancelled);
+    assert!(harness.thread(&grandchild).task_cancelled);
+    assert!(lock(&harness.engine.state).delegations.is_empty());
+    for _ in 0..3 {
+        assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Interrupted);
+    }
+    assert!(harness.engine.snapshot().pending_tasks.is_empty());
+    assert_eq!(harness.thread("t").active_turn_id, None);
+    assert_eq!(adapter.requests.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn stopping_a_resting_thread_cancels_its_tasks_however_deep_and_hears_nothing_from_them() {
+    let (harness, adapter, child, grandchild) =
+        task_with_a_task_of_its_own("delegate-resting-stop");
+    assert_eq!(harness.thread("t").active_turn_id, None);
+
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+
+    assert!(harness.thread(&child).task_cancelled);
+    assert!(harness.thread(&grandchild).task_cancelled);
+    assert!(lock(&harness.engine.state).delegations.is_empty());
+    for _ in 0..2 {
+        assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Interrupted);
+    }
+    assert!(harness.engine.snapshot().pending_tasks.is_empty());
+    assert_eq!(harness.thread("t").active_turn_id, None);
+    assert_eq!(adapter.requests.lock().unwrap().len(), 3);
+    let status = lock(&harness.engine.state)
+        .call_tool("t", "task_status", &serde_json::json!({ "taskId": child }))
+        .unwrap();
+    assert_eq!(status["status"], "cancelled");
+    assert_eq!(
+        harness.engine.dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        }),
+        Err(CommandError::ThreadNotWorking {
+            thread_id: "t".into()
+        })
+    );
+}
+
+#[test]
+fn the_turn_after_a_stop_hears_once_of_the_tasks_it_stopped() {
+    let (harness, adapter, child, grandchild) = task_with_a_task_of_its_own("delegate-stop-note");
+    let turn_started = |event: Event| matches!(event, Event::TurnStarted { .. }).then_some(());
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+    for _ in 0..2 {
+        harness.wait_for_turn_end();
+    }
+
+    harness.send("t", "m2", "what now");
+    harness.wait_for(turn_started);
+    let told = adapter.requests.lock().unwrap()[3].prompt.clone();
+    assert_eq!(
+        told,
+        format!(
+            "{}\n- task: delegate the wait (id {child})\n\nUser message:\nwhat now",
+            recovery::STOPPED_TASKS_NOTE
+        )
+    );
+    assert!(!told.contains(&grandchild));
+    finish(&adapter, 3, TurnOutcome::Completed);
+    harness.wait_for_turn_end();
+
+    harness.send("t", "m3", "and then");
+    harness.wait_for(turn_started);
+    assert_eq!(adapter.requests.lock().unwrap()[4].prompt, "and then");
+}
+
+#[test]
+fn a_thread_with_tasks_still_running_is_not_archived() {
+    let harness = Harness::in_memory("delegate-archive", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    let task = delegate(&harness, serde_json::json!({ "task": "count the files" }));
+    let child = task["taskId"].as_str().unwrap().to_owned();
+    finish(&adapter, 0, TurnOutcome::Completed);
+    harness.wait_for_turn_end();
+    let archive = || {
+        harness.engine.dispatch(Command::ThreadArchive {
+            thread_id: "t".into(),
+            archived: true,
+        })
+    };
+
+    assert!(matches!(archive(), Err(CommandError::TasksRunning { .. })));
+    assert!(!harness.thread("t").archived);
+
+    assert!(lock(&harness.engine.state).cancel_task(&child));
+    archive().unwrap();
+    assert!(harness.thread("t").archived);
+}
+
+fn set_modes(harness: &Harness, thread_id: &str, access_mode: AccessMode, plan_mode: bool) {
+    harness
+        .engine
+        .dispatch(Command::ThreadAccessSet {
+            thread_id: thread_id.into(),
+            access_mode,
+            plan_mode,
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_agent_sends_no_work_to_a_thread_that_may_do_more_than_it() {
+    let harness = Harness::in_memory("send-limit", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.create_thread("o", ThreadWorkspace::Local).unwrap();
+    let send = |text: &str| {
+        lock(&harness.engine.state).call_tool(
+            "t",
+            "thread_send",
+            &serde_json::json!({ "threadId": "o", "message": text }),
+        )
+    };
+
+    set_modes(&harness, "o", AccessMode::FullAccess, false);
+    let refused = send("delete the build folder").unwrap_err();
+    assert!(
+        refused.contains("full access") && refused.contains("accept edits"),
+        "{refused}"
+    );
+    assert!(refused.contains("Ask the user"), "{refused}");
+    assert!(adapter.requests.lock().unwrap().is_empty());
+
+    harness.send("o", "m1", "watch the logs");
+    set_modes(&harness, "o", AccessMode::AcceptEdits, false);
+    assert!(send("also this").unwrap_err().contains("full access"));
+    finish(&adapter, 0, TurnOutcome::Completed);
+    harness.wait_for_turn_end();
+    assert_eq!(send("now this").unwrap()["delivery"], "started");
+    finish(&adapter, 1, TurnOutcome::Completed);
+    harness.wait_for_turn_end();
+
+    harness.send("t", "m2", "hand it over");
+    set_modes(&harness, "t", AccessMode::FullAccess, false);
+    set_modes(&harness, "o", AccessMode::FullAccess, false);
+    assert!(send("run it").unwrap_err().contains("full access"));
+    finish(&adapter, 2, TurnOutcome::Completed);
+    harness.wait_for_turn_end();
+
+    set_modes(&harness, "t", AccessMode::FullAccess, true);
+    set_modes(&harness, "o", AccessMode::AcceptEdits, false);
+    let planning = send("change it").unwrap_err();
+    assert!(planning.contains("plan mode"), "{planning}");
+    assert_eq!(adapter.requests.lock().unwrap().len(), 3);
+}
+
+fn plan_a_task(harness: &Harness, caller: &str) -> crate::delegation::Delegating {
+    let mut state = lock(&harness.engine.state);
+    let arguments = serde_json::json!({ "task": "count the files" });
+    let target =
+        crate::delegation::Target::read(state.delegation_target(caller, &arguments).unwrap());
+    state.plan_delegation(caller, &arguments, &target).unwrap()
+}
+
+#[test]
+fn a_task_does_not_start_under_a_caller_cancelled_while_it_was_planned() {
+    let harness = Harness::in_memory("delegate-cancelled-caller", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    let task = delegate(&harness, serde_json::json!({ "task": "delegate the wait" }));
+    let child = task["taskId"].as_str().unwrap().to_owned();
+    let mut planned = plan_a_task(&harness, &child);
+
+    let mut state = lock(&harness.engine.state);
+    state.cancel_task(&child);
+    let refused = state
+        .finish_delegation(&child, &mut planned, None)
+        .unwrap_err();
+    drop(state);
+
+    assert!(refused.contains("was not started"), "{refused}");
+    assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+    assert_eq!(lock(&harness.engine.state).delegations.len(), 0);
+}
+
+#[test]
+fn a_task_does_not_start_in_broader_modes_than_its_caller_has_by_then() {
+    let harness = Harness::in_memory("delegate-narrowed-caller", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    set_modes(&harness, "t", AccessMode::FullAccess, false);
+    let mut planned = plan_a_task(&harness, "t");
+    let mut narrowed = plan_a_task(&harness, "t");
+    set_modes(&harness, "t", AccessMode::Ask, false);
+
+    let refused = lock(&harness.engine.state)
+        .finish_delegation("t", &mut planned, None)
+        .unwrap_err();
+    assert!(refused.contains("narrowed"), "{refused}");
+    set_modes(&harness, "t", AccessMode::AcceptEdits, true);
+    let refused = lock(&harness.engine.state)
+        .finish_delegation("t", &mut narrowed, None)
+        .unwrap_err();
+    assert!(refused.contains("narrowed"), "{refused}");
+
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+    assert!(lock(&harness.engine.state).delegations.is_empty());
+}
+
+#[test]
+fn a_task_never_works_in_broader_modes_than_its_parent() {
+    let harness = Harness::in_memory("delegate-limit", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    set_modes(&harness, "t", AccessMode::FullAccess, false);
+
+    let task = delegate(&harness, serde_json::json!({ "task": "count the files" }));
+    let child = harness.thread(task["taskId"].as_str().unwrap());
+    assert_eq!(child.access_mode, AccessMode::AcceptEdits);
+    assert!(!child.plan_mode);
+    finish(&adapter, 0, TurnOutcome::Completed);
+    harness.wait_for_turn_end();
+
+    set_modes(&harness, "t", AccessMode::FullAccess, true);
+    harness.send("t", "m2", "plan the rest");
+    let refused = lock(&harness.engine.state)
+        .call_tool(
+            "t",
+            "delegate_task",
+            &serde_json::json!({ "task": "edit it", "plan": false }),
+        )
+        .unwrap_err();
+    assert!(refused.contains("plan mode"), "{refused}");
+    let task = delegate(&harness, serde_json::json!({ "task": "read it" }));
+    let planning = harness.thread(task["taskId"].as_str().unwrap());
+    assert_eq!(planning.access_mode, AccessMode::FullAccess);
+    assert!(planning.plan_mode);
+}
+
+#[test]
 fn a_task_a_restart_cut_short_is_awaited_again_only_once_it_runs() {
     let harness = Harness::in_memory("delegate-restored", Vec::new());
     let adapter = adapter(None);
@@ -3325,6 +3596,10 @@ fn cancelling_a_task_that_answered_stops_the_commands_it_left_running() {
             holds_answer: false,
             ended: false,
             heard_at: SystemTime::now(),
+            modes: Modes {
+                access: AccessMode::AcceptEdits,
+                plan: false,
+            },
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -3544,6 +3819,20 @@ fn a_task_still_planning_tells_its_status_and_answers_as_is_when_the_user_says()
     assert_eq!(requests.len(), 3);
     assert!(requests[2].prompt.contains("1. Sort the sections"));
     assert!(harness.engine.snapshot().pending_tasks.is_empty());
+}
+
+#[test]
+fn a_running_task_s_answer_is_not_sent_as_it_stands() {
+    let harness = Harness::in_memory("delegate-answer-running", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    let task = delegate(&harness, serde_json::json!({ "task": "count the files" }));
+    let child = task["taskId"].as_str().unwrap().to_owned();
+
+    harness.engine.send_task_answer(&child);
+
+    assert!(harness.engine.snapshot().pending_tasks.contains(&child));
 }
 
 #[test]
@@ -6665,6 +6954,51 @@ fn a_command_left_running_can_be_stopped_between_turns() {
 }
 
 #[test]
+fn stopping_a_resting_thread_stops_every_command_it_left_running() {
+    let (harness, process) = leave_dev_server_running("kept-process-thread-stop");
+    let watcher = BackgroundTask {
+        task_id: "b2".into(),
+        tool_call_id: Some("toolu_2".into()),
+        description: "Watch the tests".into(),
+        started_at: 2,
+    };
+    process.report(ProviderOutput::BackgroundTasks {
+        tasks: vec![dev_server(), watcher],
+        waiting: false,
+    });
+
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+
+    assert_eq!(*process.stopped.lock().unwrap(), ["b1", "b2"]);
+    assert!(!*process.closed.lock().unwrap());
+    assert_eq!(harness.thread("t").active_turn_id, None);
+}
+
+#[test]
+fn a_resting_thread_whose_commands_ended_has_nothing_to_stop() {
+    let (harness, process) = leave_dev_server_running("kept-process-nothing-to-stop");
+    process.report(ProviderOutput::BackgroundTasks {
+        tasks: Vec::new(),
+        waiting: false,
+    });
+
+    assert_eq!(
+        harness.engine.dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        }),
+        Err(CommandError::ThreadNotWorking {
+            thread_id: "t".into()
+        })
+    );
+    assert!(process.stopped.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_next_message_the_kept_process_cannot_take_waits_for_its_commands_to_end() {
     let (harness, process) = leave_dev_server_running("kept-process-refuses");
     *process.takes_turns.lock().unwrap() = false;
@@ -7038,3 +7372,5 @@ fn a_kept_file_holding_another_provider_s_models_is_ignored() {
 
     assert!(engine.known_provider_models().is_empty());
 }
+
+mod agent_threads;

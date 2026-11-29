@@ -2,6 +2,7 @@
 //! such as a dev server, and `await_background_tasks`, by which the agent says which of its
 //! commands its turn waits for instead.
 
+use crate::thread_tools::Modes;
 use crate::{Notification, State, Turn, delegation, now};
 use hoshi_core::{
     BackgroundTask, Event, ProviderOutput, ThreadBackgroundTasks, TurnOutcome, start_woken_turn,
@@ -38,6 +39,8 @@ pub(crate) struct Lingering {
     /// When it last reported anything, by the wall clock: a monotonic one stops while the
     /// computer sleeps on Linux and macOS, and the process would outlive its sign-in.
     pub heard_at: SystemTime,
+    /// The modes its last turn started in.
+    pub modes: Modes,
 }
 
 impl Lingering {
@@ -185,6 +188,23 @@ impl State {
         }
     }
 
+    /// Has the thread's agent end every command it runs in the background, as stopped by the
+    /// user. The only one, with when it started, when it ran alone.
+    pub(crate) fn stop_background_commands(&self, thread_id: &str) -> Option<(String, u64)> {
+        let commands: Vec<(String, u64)> = self
+            .background_commands(thread_id)
+            .iter()
+            .map(|task| (task.task_id.clone(), task.started_at))
+            .collect();
+        for (task_id, _) in &commands {
+            self.stop_background_command(thread_id, task_id);
+        }
+        match <[_; 1]>::try_from(commands) {
+            Ok([only]) => Some(only),
+            Err(_) => None,
+        }
+    }
+
     /// What agent process `process` reports: for the turn it runs, or for its thread between
     /// turns. A process the thread no longer has is not heard.
     pub(crate) fn receive_from(&mut self, thread_id: &str, process: u64, output: ProviderOutput) {
@@ -288,6 +308,7 @@ impl State {
                 compacting: false,
                 handoff: None,
                 owes_answer: false,
+                modes: lingering.modes,
             },
         );
     }
@@ -300,6 +321,7 @@ impl State {
             process,
             running,
             background,
+            modes,
             ..
         } = turn;
         if !running.lingers() {
@@ -327,6 +349,7 @@ impl State {
                 holds_answer: false,
                 ended: false,
                 heard_at: SystemTime::now(),
+                modes,
             },
         );
     }

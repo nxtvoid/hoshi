@@ -580,6 +580,24 @@ pub(crate) fn visited(model: &ReadModel, thread: &Thread, now: &str) -> Option<E
     })
 }
 
+/// Shows the thread's latest turn unseen again, as before the user last opened it. Nothing
+/// when no turn ended or it is unseen already.
+pub fn mark_unread(model: &ReadModel, thread_id: &str) -> Vec<Event> {
+    let Some(thread) = model
+        .thread(thread_id)
+        .filter(|thread| !thread.has_unseen_turn())
+    else {
+        return Vec::new();
+    };
+    let Some(ended) = thread.last_turn_ended_at.as_deref().and_then(instant) else {
+        return Vec::new();
+    };
+    vec![Event::ThreadVisited {
+        thread_id: thread_id.to_owned(),
+        at: stamp(ended - TimeDelta::milliseconds(1)),
+    }]
+}
+
 /// A visit at the time the thread woke, which hides its Woke indicator.
 pub(crate) fn woke_dismissed(model: &ReadModel, thread: &Thread, now: &str) -> Option<Event> {
     let woke = woke_at(model, thread, instant(now)?)?;

@@ -11,15 +11,17 @@ impl Sidebar {
         let selected = rows.open.as_deref() == Some(thread.id.as_str());
         let status = match thread.status {
             ThreadStatus::Working if rows.waiting.contains(&thread.id) => {
-                Some((m::status_waiting(), colors.muted_foreground))
+                Some(("waiting", m::status_waiting(), colors.muted_foreground))
             }
-            ThreadStatus::Working => Some((m::status_working(), colors.status_working)),
-            ThreadStatus::WaitingForInput => {
-                Some((m::status_waiting_for_input(), colors.status_waiting))
-            }
-            ThreadStatus::Error => Some((m::status_error(), colors.status_error)),
+            ThreadStatus::Working => Some(("working", m::status_working(), colors.status_working)),
+            ThreadStatus::WaitingForInput => Some((
+                "input",
+                m::status_waiting_for_input(),
+                colors.status_waiting,
+            )),
+            ThreadStatus::Error => Some(("error", m::status_error(), colors.status_error)),
             ThreadStatus::Idle if rows.unseen.contains(&thread.id) => {
-                Some((m::status_completed(), colors.status_done))
+                Some(("completed", m::status_completed(), colors.status_done))
             }
             ThreadStatus::Idle => None,
         };
@@ -62,7 +64,11 @@ impl Sidebar {
                 .child(Icon::new(IconName::AlarmClock).size_3())
                 .child(left)
                 .into_any_element(),
-            (None, Some((label, color))) => div()
+            (None, Some((kind, label, color))) => div()
+                .debug_selector({
+                    let selector = format!("thread-status-{kind}-{}", thread.id);
+                    move || selector
+                })
                 .flex_none()
                 .flex()
                 .items_center()

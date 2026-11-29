@@ -190,6 +190,40 @@ fn keeps_the_latest_message_of_delegated_tasks_only() {
     assert!(model.task_previews().is_empty());
 }
 
+#[test]
+fn editing_a_queued_message_keeps_the_thread_s_later_activity() {
+    let mut model = model_with_thread();
+    let sent = run(&mut model, send("m1", "first")).unwrap();
+    let message = sent
+        .iter()
+        .find_map(|event| match event {
+            Event::ItemAdded { item }
+                if matches!(item.content, ItemContent::UserMessage { .. }) =>
+            {
+                Some(item.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let later = "2026-11-07T12:05:00.000Z";
+    model.apply(&Event::ItemAdded {
+        item: ThreadItem {
+            id: "a1".into(),
+            thread_id: "t".into(),
+            created_at: later.into(),
+            content: ItemContent::AssistantMessage {
+                text: "working".into(),
+            },
+        },
+    });
+
+    for event in edit_queued_message(&message, "first, better") {
+        model.apply(&event);
+    }
+
+    assert_eq!(model.thread("t").unwrap().updated_at, later);
+}
+
 fn model_with_thread() -> ReadModel {
     let mut model = ReadModel::default();
     run(&mut model, create_project("p", "/repo")).unwrap();

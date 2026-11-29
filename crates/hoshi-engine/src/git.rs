@@ -18,12 +18,18 @@ pub fn is_repository(dir: &str) -> bool {
 
 /// Creates `branch` from the repository's current HEAD, checked out at `path`.
 pub fn add_worktree(repository: &str, path: &Path, branch: &str) -> Result<(), String> {
+    add_worktree_from(repository, path, branch, "HEAD")
+}
+
+/// Creates `branch` from `start`, a branch or commit, checked out at `path`.
+pub fn add_worktree_from(
+    repository: &str,
+    path: &Path,
+    branch: &str,
+    start: &str,
+) -> Result<(), String> {
     let path = path.to_string_lossy();
-    slow(
-        repository,
-        &["worktree", "add", "-b", branch, &path, "HEAD"],
-    )
-    .map(|_| ())
+    slow(repository, &["worktree", "add", "-b", branch, &path, start]).map(|_| ())
 }
 
 /// Checks out an existing `branch` in a new worktree at `path`: the local branch when there

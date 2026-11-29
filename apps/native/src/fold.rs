@@ -134,9 +134,10 @@ pub fn fold_turns(
 }
 
 /// Whether a row stays in view when its turn folds: a delegated task, which runs on its own,
-/// a page the agent showed, or a subagent without its answer.
+/// a page or a message the agent showed, or a subagent without its answer.
 pub fn stays_in_view(row: &Row, items: &[ThreadItem]) -> bool {
     match indexed_item(row, items).map(|(_, item)| &item.content) {
+        Some(ItemContent::MessageToUser { .. }) => true,
         Some(ItemContent::ToolCall {
             name,
             output,

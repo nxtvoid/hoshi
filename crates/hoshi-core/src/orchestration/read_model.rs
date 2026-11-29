@@ -337,7 +337,9 @@ impl ReadModel {
             }
             Event::ItemAdded { item } => {
                 if let Some(thread) = self.threads.get_mut(&item.thread_id) {
-                    thread.updated_at.clone_from(&item.created_at);
+                    if item.created_at > thread.updated_at {
+                        thread.updated_at.clone_from(&item.created_at);
+                    }
                     if let (Some(_), ItemContent::AssistantMessage { text }) =
                         (&thread.parent_thread_id, &item.content)
                     {

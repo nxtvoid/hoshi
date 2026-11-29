@@ -33,6 +33,7 @@ mod recovery;
 mod refreshing;
 mod secret_requests;
 mod secrets;
+mod send_to_user;
 mod servers;
 mod setup_files;
 mod source_control;
@@ -40,11 +41,15 @@ mod state;
 mod stream_batch;
 pub mod table;
 mod terminal;
+mod thread_control;
+mod thread_launch;
+mod thread_search;
 mod thread_tools;
 mod throttle;
 mod titles;
 mod watch;
 mod worktree;
+mod worktree_handoff;
 mod worktree_setup;
 
 use attachments::Attachments;
@@ -300,12 +305,17 @@ struct State {
     codex_sign_in: Option<Arc<AtomicBool>>,
     /// Where each thread's agent last moved its session, until git confirmed it.
     session_moves: HashMap<String, String>,
+    /// What each thread its agent moved to a worktree goes on with there, once its turn ends.
+    continuations: HashMap<String, String>,
     /// Messages sent while a thread's turn was ending, too late to join it, oldest first.
     /// Each starts a turn of its own once the running one ends.
     queued: HashMap<String, VecDeque<QueuedMessage>>,
     /// What messages on their way run on, by message id, whatever is picked for the user's next
     /// one; `None` for where their thread is.
     routes: HashMap<String, Option<Box<ModelChoice>>>,
+    /// Messages sent to a working thread that wait for a turn of their own instead of joining
+    /// the running one.
+    own_turns: HashSet<String>,
     /// The server agents call to delegate tasks; `None` when it couldn't start.
     mcp: Option<McpServer>,
     /// Tasks delegated to child threads, by child thread id, until their answer goes back.
@@ -396,6 +406,8 @@ struct WorktreePlan {
     branch: String,
     /// Checks out a branch that exists, fetched first, instead of creating one.
     existing: bool,
+    /// What a new branch starts from; the root's current branch when `None`.
+    base: Option<String>,
 }
 
 impl WorktreePlan {
@@ -408,6 +420,12 @@ impl WorktreePlan {
         }
         if self.existing {
             git::add_branch_worktree(root, &self.path, branch).map_err(failed)?;
+        } else if let Some(start) = &self.base {
+            git::add_worktree_from(root, &self.path, branch, start).map_err(failed)?;
+            let base = start.strip_prefix("origin/").unwrap_or(start);
+            if let Err(error) = git::set_branch_config(root, branch, git::BASE_CONFIG, base) {
+                eprintln!("hoshi: didn't keep the base of {branch}: {error}");
+            }
         } else {
             let base = git::current_branch(root);
             git::add_worktree(root, &self.path, branch).map_err(failed)?;
@@ -570,6 +588,8 @@ struct Turn {
     /// It runs in a process kept for a delegated task that owed its answer: the run the
     /// agent woke for, which it takes in, reopens the task as a woken turn would.
     owes_answer: bool,
+    /// The modes it started in, which it keeps when the user changes the thread's.
+    modes: thread_tools::Modes,
 }
 
 /// What a background check for a worktree the turn created needs from the state.
@@ -655,8 +675,10 @@ impl Engine {
             codex_account: None,
             codex_sign_in: None,
             session_moves: HashMap::new(),
+            continuations: HashMap::new(),
             queued: HashMap::new(),
             routes: HashMap::new(),
+            own_turns: HashSet::new(),
             mcp: None,
             delegations: HashMap::new(),
             after_compaction: HashMap::new(),
@@ -762,6 +784,12 @@ impl Engine {
                 }
                 "thread_wait" => return thread_tools::wait_for_thread(&weak, caller, arguments),
                 "delegate_task" => return delegation::delegate_task(&weak, caller, arguments),
+                thread_launch::TOOL => {
+                    return thread_launch::launch_threads(&weak, caller, arguments);
+                }
+                worktree_handoff::TOOL => {
+                    return worktree_handoff::move_to_worktree(&weak, caller, arguments);
+                }
                 pull_request_tool::TOOL => {
                     return pull_request_tool::create_pull_request(&weak, caller, arguments);
                 }
@@ -1441,6 +1469,10 @@ fn start_turn(
         request.resume_session_at = Some(cursor);
         request.fork_session = true;
     }
+    let modes = thread_tools::Modes {
+        access: request.access_mode,
+        plan: request.plan_mode,
+    };
     let delivers_inline = request.handoff.is_some() && !adapter.injects_context();
     let compacting = request.prompt.trim() == COMPACT_COMMAND && request.attachments.is_empty();
     let resumed = request
@@ -1470,6 +1502,7 @@ fn start_turn(
                 compacting,
                 handoff,
                 owes_answer: lingering.owes_answer,
+                modes,
             };
             state.turns.insert(thread_id.to_owned(), turn);
             if delivers_inline {
@@ -1509,6 +1542,7 @@ fn start_turn(
                 compacting,
                 handoff,
                 owes_answer: false,
+                modes,
             };
             state.turns.insert(thread_id.to_owned(), turn);
             if delivers_inline {

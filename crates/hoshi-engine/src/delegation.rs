@@ -27,6 +27,8 @@ const TITLE_MAX_CHARS: usize = 60;
 /// A `delegate_task` call checked under the lock, waiting for its worktree if it has one.
 pub(crate) struct Delegating {
     child: String,
+    /// The caller's turn that delegated it.
+    turn: String,
     title: String,
     task: String,
     create: Option<Command>,
@@ -52,14 +54,14 @@ pub(crate) fn delegate_task(
 }
 
 /// The provider a task runs on, and its models when its adapter is on.
-struct Target {
-    provider: String,
+pub(crate) struct Target {
+    pub(crate) provider: String,
     catalog: Option<ProviderModels>,
 }
 
 impl Target {
     /// Can run the provider's CLI.
-    fn read((provider, adapter): (String, Option<Arc<dyn ProviderAdapter>>)) -> Self {
+    pub(crate) fn read((provider, adapter): (String, Option<Arc<dyn ProviderAdapter>>)) -> Self {
         Self {
             provider,
             catalog: adapter.map(|adapter| adapter.models()),
@@ -69,16 +71,16 @@ impl Target {
 
 /// What a task's thread runs on.
 #[derive(Debug, PartialEq, Eq)]
-struct ChildModel {
-    model: Option<String>,
-    effort: Option<Effort>,
-    fast_mode: bool,
-    ultracode: bool,
+pub(crate) struct ChildModel {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<Effort>,
+    pub(crate) fast_mode: bool,
+    pub(crate) ultracode: bool,
 }
 
 /// What a task on `target` runs on: what the call names, checked against the provider's
 /// models, or what it inherits from `parent`, which only a task on the parent's provider does.
-fn child_model(
+pub(crate) fn child_model(
     parent: &hoshi_core::Thread,
     target: &Target,
     arguments: &Value,
@@ -166,7 +168,7 @@ const FILES: &str = "- The user sees your replies, not what your tools read. To 
 
 /// For threads the user started, which own their pull request.
 const PULL_REQUESTS: &str = "- Asked to babysit a pull request, or your work waits on its checks or reviews: watch_pull_request, then end your turn.\n\
-- Asked to move to an existing worktree: EnterWorktree with its path, never cd.";
+- Asked to move to an existing worktree: EnterWorktree with its path, never cd. To a new one: move_to_worktree.";
 
 const BROWSER: &str = "- Web previews when asked for browser work, or to see or reproduce something in a live app: preview_open, preview_snapshot, preview_act. Never to verify your own edit unasked. No other browser.";
 
@@ -324,7 +326,7 @@ impl State {
 
     /// The provider a `delegate_task` call names, or the caller's, and its adapter: `None`
     /// only for the caller's own provider while it is off.
-    fn delegation_target(
+    pub(crate) fn delegation_target(
         &self,
         caller: &str,
         arguments: &Value,
@@ -362,6 +364,10 @@ impl State {
                     thread.parent_thread_id.is_none() && thread.project_id.is_some()
                 })
             }
+            crate::worktree_handoff::TOOL => self
+                .model
+                .thread(caller)
+                .is_some_and(|thread| thread.project_id.is_some()),
             tool if tool.starts_with("preview_") => self.browser.agent_access,
             _ => true,
         }
@@ -382,6 +388,11 @@ impl State {
             "thread_read" => self.read_thread(arguments),
             "thread_send" => self.send_to_thread(caller, arguments),
             "thread_snooze" => self.snooze_thread(caller, arguments),
+            "thread_queue" => self.queue_tool(caller, arguments),
+            "thread_questions" => self.questions_tool(caller, arguments),
+            "thread_configure" => self.configure_tool(caller, arguments),
+            "thread_update" => self.update_tool(caller, arguments),
+            crate::send_to_user::TOOL => self.send_to_user(caller, arguments),
             "watch_pull_request" => self.watch_pull_request(caller),
             "unwatch_pull_request" => self.unwatch_pull_request(caller),
             crate::background::TOOL => {
@@ -406,7 +417,7 @@ impl State {
 
     /// Checks a `delegate_task` call and settles what its task is; a task in a worktree of
     /// its own also gets where that goes, reserved.
-    fn plan_delegation(
+    pub(crate) fn plan_delegation(
         &mut self,
         caller: &str,
         arguments: &Value,
@@ -417,9 +428,9 @@ impl State {
             .thread(caller)
             .cloned()
             .ok_or("this thread no longer exists")?;
-        if parent.active_turn_id.is_none() {
+        let Some(turn) = parent.active_turn_id.clone() else {
             return Err("delegate_task works only while this thread's turn runs".into());
-        }
+        };
         if self.depth(caller) >= MAX_DEPTH {
             return Err("this task is too deep to delegate further: do the work yourself".into());
         }
@@ -443,6 +454,13 @@ impl State {
             .chars()
             .take(TITLE_MAX_CHARS)
             .collect();
+        let limit = self.mode_limit(&parent);
+        let plan = arguments["plan"].as_bool();
+        if limit.plan && plan == Some(false) {
+            return Err(
+                "this thread is in plan mode, so its tasks plan too: leave `plan` out".into(),
+            );
+        }
         let isolated = arguments["isolation"] == "worktree";
         if isolated && parent.project_id.is_none() {
             return Err("a chat has no repository: leave `isolation` out".into());
@@ -480,11 +498,12 @@ impl State {
             effort,
             fast_mode,
             ultracode,
-            access_mode: parent.access_mode,
-            plan_mode: arguments["plan"].as_bool().unwrap_or(false),
+            access_mode: limit.access,
+            plan_mode: limit.plan || plan.unwrap_or(false),
         };
         Ok(Delegating {
             child,
+            turn,
             title,
             task: task.to_owned(),
             create: Some(create),
@@ -493,9 +512,34 @@ impl State {
         })
     }
 
+    /// Why a task planned for `caller` can no longer start: its turn was stopped or the thread
+    /// cancelled, or it now may do less than the task was planned to.
+    fn refuse_to_start(&self, caller: &str, turn: &str, create: &Command) -> Option<String> {
+        let stopped = "this thread's turn was stopped, so the task was not started";
+        let Some(thread) = self.model.thread(caller) else {
+            return Some(stopped.to_owned());
+        };
+        if thread.task_cancelled || !self.turn_goes_on(caller, turn) {
+            return Some(stopped.to_owned());
+        }
+        let Command::ThreadCreate {
+            access_mode,
+            plan_mode,
+            ..
+        } = create
+        else {
+            return None;
+        };
+        let limit = self.mode_limit(thread);
+        (*access_mode > limit.access || (limit.plan && !plan_mode)).then(|| {
+            "this thread's access or plan mode was narrowed meanwhile, so the task was not started"
+                .to_owned()
+        })
+    }
+
     /// Creates the task's thread, in the worktree `created` made if it has its own, and
     /// sends it its task.
-    fn finish_delegation(
+    pub(crate) fn finish_delegation(
         &mut self,
         caller: &str,
         delegating: &mut Delegating,
@@ -503,6 +547,7 @@ impl State {
     ) -> Result<Value, String> {
         let Delegating {
             child,
+            turn,
             title,
             task,
             shared,
@@ -513,6 +558,16 @@ impl State {
             return Err("this task was already delegated".into());
         };
         let worktree = delegating.worktree.take();
+        let refusal = self.refuse_to_start(caller, turn, &create);
+        if let Some(refusal) = refusal {
+            if let Some((plan, op)) = worktree {
+                if matches!(created, Some(Ok(_))) {
+                    thread::spawn(move || plan.discard());
+                }
+                self.end_op(op, None).map_err(|error| error.to_string())?;
+            }
+            return Err(refusal);
+        }
         let op = match (worktree, created) {
             (Some((plan, op)), Some(Ok(made))) => {
                 if let Command::ThreadCreate { workspace, .. } = &mut create {
@@ -602,6 +657,8 @@ impl State {
             .is_some_and(|lingering| lingering.holds_answer);
         if held {
             status["status"] = json!("running");
+        } else if child.task_cancelled && child.active_turn_id.is_none() {
+            status["status"] = json!("cancelled");
         }
         if child.active_turn_id.is_some() || held {
             status["next"] = json!(NEXT);
@@ -700,18 +757,7 @@ impl State {
     /// the tasks of its own in flight, and its answer never goes back. `true` when anything
     /// was running.
     pub(crate) fn cancel_task(&mut self, child: &str) -> bool {
-        let own: Vec<String> = self
-            .model
-            .threads()
-            .filter(|task| {
-                task.parent_thread_id.as_deref() == Some(child) && self.in_flight(&task.id)
-            })
-            .map(|task| task.id.clone())
-            .collect();
-        let mut stopped = false;
-        for task in own {
-            stopped |= self.cancel_task(&task);
-        }
+        let stopped = self.cancel_tasks_of(child);
         self.delegations.remove(child);
         let now = now();
         let events = hoshi_core::cancel_task(&self.model, child);
@@ -720,11 +766,56 @@ impl State {
         }
         let kept = self.lingering.contains_key(child);
         self.close_lingering(child);
-        let running = self.turns.get(child);
-        if let Some(turn) = running {
-            turn.running.interrupt();
+        let running = match self.turns.get(child) {
+            Some(turn) => {
+                turn.running.interrupt();
+                true
+            }
+            None => self.interrupt_parked(child),
+        };
+        running || kept || stopped
+    }
+
+    /// Whether a task `parent` delegated is still to answer it.
+    pub(crate) fn has_tasks_in_flight(&self, parent: &str) -> bool {
+        self.model.threads().any(|task| {
+            task.parent_thread_id.as_deref() == Some(parent) && self.in_flight(&task.id)
+        })
+    }
+
+    /// Cancels the tasks `parent` delegated that are still to answer it, with theirs; none
+    /// of them answers it. `true` when anything was running.
+    pub(crate) fn cancel_tasks_of(&mut self, parent: &str) -> bool {
+        let tasks: Vec<String> = self
+            .model
+            .threads()
+            .filter(|task| {
+                task.parent_thread_id.as_deref() == Some(parent) && self.in_flight(&task.id)
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        let mut stopped = false;
+        for task in tasks {
+            stopped |= self.cancel_task(&task);
         }
-        running.is_some() || kept || stopped
+        stopped
+    }
+
+    /// The user's Stop on `parent` cancels the tasks it delegated that are still to answer
+    /// it, however deep; its agent hears of them with its next turn, not before.
+    pub(crate) fn stop_tasks_of(&mut self, parent: &str) {
+        let tasks: Vec<(String, String)> = self
+            .model
+            .threads()
+            .filter(|task| {
+                task.parent_thread_id.as_deref() == Some(parent) && self.in_flight(&task.id)
+            })
+            .map(|task| (task.id.clone(), task.title.clone()))
+            .collect();
+        for (task, _) in &tasks {
+            self.cancel_task(task);
+        }
+        self.note_stopped_tasks(parent, &tasks);
     }
 
     fn answer_of(&self, thread_id: &str) -> String {

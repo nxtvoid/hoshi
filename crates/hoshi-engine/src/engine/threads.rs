@@ -64,7 +64,14 @@ impl Engine {
     /// Hands a delegated task's answer back to its thread now, as it stands, with its plan
     /// when it still plans.
     pub fn send_task_answer(&self, thread_id: &str) {
-        lock(&self.state).hand_back(thread_id, &TurnOutcome::Completed);
+        let mut state = lock(&self.state);
+        let resting = state
+            .model
+            .thread(thread_id)
+            .is_some_and(|thread| thread.active_turn_id.is_none());
+        if resting {
+            state.hand_back(thread_id, &TurnOutcome::Completed);
+        }
     }
 
     /// The user cancels a delegated task: it stops if it runs, its answer never goes back,
@@ -199,17 +206,32 @@ impl Engine {
             } => Some((thread_id.clone(), message_id.clone())),
             _ => None,
         };
-        if let Command::TurnInterrupt { thread_id } = &command
-            && state.hold_for_stop(thread_id)
-            && state
+        let stopping = match &command {
+            Command::TurnInterrupt { thread_id } => Some(thread_id.clone()),
+            _ => None,
+        };
+        if let Some(thread_id) = &stopping {
+            let held = state.hold_for_stop(thread_id);
+            let resting = state
                 .model
                 .thread(thread_id)
-                .is_some_and(|thread| thread.active_turn_id.is_none())
-        {
-            return Ok(());
+                .is_some_and(|thread| thread.active_turn_id.is_none());
+            let commands = resting && !state.background_commands(thread_id).is_empty();
+            if resting && (held || commands || state.has_tasks_in_flight(thread_id)) {
+                state.stop_tasks_of(thread_id);
+                let sole = state.stop_background_commands(thread_id);
+                drop(state);
+                if let Some((task_id, since)) = sole {
+                    self.end_servers_of(thread_id.clone(), task_id, since);
+                }
+                return Ok(());
+            }
         }
         if !state.queue_to_switch(&command) {
             state.run_command(command)?;
+        }
+        if let Some(thread_id) = &stopping {
+            state.stop_tasks_of(thread_id);
         }
         if let Some((thread_id, message_id)) = sent_to {
             state.release_queue_after(&thread_id, Some(&message_id));

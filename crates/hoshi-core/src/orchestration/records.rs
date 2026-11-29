@@ -135,6 +135,20 @@ pub fn drop_queued_messages(
     }]
 }
 
+/// A queued message of the transcript with its text edited before its turn starts.
+pub fn edit_queued_message(item: &ThreadItem, text: &str) -> Vec<Event> {
+    let mut edited = item.clone();
+    match &mut edited.content {
+        ItemContent::UserMessage {
+            text: kept,
+            dropped: false,
+            ..
+        } if kept != text => text.clone_into(kept),
+        _ => return Vec::new(),
+    }
+    vec![Event::ItemAdded { item: edited }]
+}
+
 /// The user's answers to `questions`, as a message to the agent: each question, then its
 /// answer.
 pub fn answers_message(questions: &ItemContent, response: &RequestResponse) -> Option<String> {

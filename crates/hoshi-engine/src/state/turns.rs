@@ -225,6 +225,7 @@ impl State {
                     self.turn_ended(thread_id, turn_id, outcome);
                 }
                 self.deliver_task_result(thread_id, outcome);
+                self.continue_in_worktree(thread_id, outcome);
             }
             self.send_after_compaction(thread_id);
             self.start_next_queued(thread_id);
@@ -354,7 +355,7 @@ impl State {
     }
 
     /// Ends a parked turn the user stopped before what it waited for was done.
-    pub(crate) fn interrupt_parked(&mut self, thread_id: &str) {
+    pub(crate) fn interrupt_parked(&mut self, thread_id: &str) -> bool {
         let mut stopped = Vec::new();
         for turns in self.parked.values_mut() {
             turns.retain(|turn| {
@@ -365,6 +366,7 @@ impl State {
                 !parked
             });
         }
+        let parked = !stopped.is_empty();
         for turn_id in stopped {
             let outcome = TurnOutcome::Interrupted;
             self.receive(
@@ -373,6 +375,7 @@ impl State {
                 ProviderOutput::TurnCompleted { outcome },
             );
         }
+        parked
     }
 
     /// Drops what the engine keeps for a thread that is gone.
@@ -397,6 +400,7 @@ impl State {
         self.pending_wakes.remove(thread_id);
         self.titles_to_refine.remove(thread_id);
         self.session_moves.remove(thread_id);
+        self.continuations.remove(thread_id);
         self.recovery.forget(thread_id);
         if let Some(folder) = self.chat_folder(thread_id) {
             let _ = std::fs::remove_dir_all(folder);
@@ -406,11 +410,13 @@ impl State {
     /// Passes a message sent to a busy thread on to its running turn, or keeps it for a turn
     /// of its own when the turn is ending.
     pub(crate) fn join_turn(&mut self, thread_id: &str, message: QueuedMessage) {
+        let own_turn = self.own_turns.remove(&message.id);
         let attachments = self.turn_attachments(message.attachments.clone());
-        let joined = self.turns.get(thread_id).is_some_and(|turn| {
-            turn.running
-                .steer(&message.id, &message.text, &attachments, message.from_user)
-        });
+        let joined = !own_turn
+            && self.turns.get(thread_id).is_some_and(|turn| {
+                turn.running
+                    .steer(&message.id, &message.text, &attachments, message.from_user)
+            });
         if joined {
             return;
         }
