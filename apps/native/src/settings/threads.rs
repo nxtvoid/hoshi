@@ -328,10 +328,11 @@ impl SettingsView {
 
     fn interrupted_threads(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let general = &self.settings(cx).general;
-        let (after_restart, after_limit, snooze_limited) = (
+        let (after_restart, after_limit, snooze_limited, keep_awake) = (
             general.continue_after_restart,
             general.resume_after_usage_limit,
             general.snooze_until_limit_resets,
+            general.keep_awake_while_agents_work,
         );
         SettingsGroup::new()
             .title(m::settings_interrupted_threads())
@@ -365,6 +366,17 @@ impl SettingsView {
                             .checked(snooze_limited)
                             .on_change(self.toggler(cx, |settings, on| {
                                 settings.general.snooze_until_limit_resets = on
+                            })),
+                    ),
+            )
+            .child(
+                SettingsRow::new(m::keep_awake_setting())
+                    .description(m::keep_awake_setting_description())
+                    .control(
+                        Switch::new("settings-keep-awake")
+                            .checked(keep_awake)
+                            .on_change(self.toggler(cx, |settings, on| {
+                                settings.general.keep_awake_while_agents_work = on
                             })),
                     ),
             )

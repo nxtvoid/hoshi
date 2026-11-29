@@ -80,6 +80,9 @@ pub struct GeneralSettings {
     /// The worktree folders of threads whose pull request merged are removed by themselves;
     /// their branches stay.
     pub delete_merged_worktrees: bool,
+    /// The computer does not sleep while an agent works, and for a minute after; its display
+    /// may still turn off.
+    pub keep_awake_while_agents_work: bool,
 }
 
 impl Default for GeneralSettings {
@@ -96,6 +99,7 @@ impl Default for GeneralSettings {
             snooze_until_limit_resets: false,
             snooze_presets: default_snooze_presets(),
             delete_merged_worktrees: false,
+            keep_awake_while_agents_work: true,
         }
     }
 }

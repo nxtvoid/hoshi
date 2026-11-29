@@ -424,6 +424,7 @@ impl State {
                 turn.running.interrupt();
             }
         }
+        self.keep_awake.set_busy(!self.turns.is_empty());
         let orphaned: Vec<_> = self
             .lingering
             .keys()

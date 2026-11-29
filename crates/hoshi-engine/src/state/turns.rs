@@ -200,6 +200,7 @@ impl State {
                 Some(turn) if turn.id == turn_id => self.turns.remove(thread_id),
                 _ => None,
             };
+            self.keep_awake.set_busy(!self.turns.is_empty());
             let compacts_when_idle = ended == Some(TurnOutcome::Completed)
                 && ended_turn.as_ref().is_some_and(|turn| !turn.compacting);
             let workspace = ended_turn.and_then(|mut turn| {

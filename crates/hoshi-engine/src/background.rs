@@ -274,6 +274,7 @@ impl State {
             .cwd(thread_id)
             .map(|cwd| self.turn_workspace(thread_id, &turn_id, &cwd))
             .unwrap_or_default();
+        self.keep_awake.set_busy(true);
         self.turns.insert(
             thread_id.to_owned(),
             Turn {

@@ -58,6 +58,7 @@ fn configure(engine: &Engine, settings: &AppSettings, home: &Path) {
     engine.set_resume_after_usage_limit(settings.general.resume_after_usage_limit);
     engine.set_snooze_until_limit_resets(settings.general.snooze_until_limit_resets);
     engine.set_delete_merged_worktrees(settings.general.delete_merged_worktrees);
+    engine.set_keep_awake(settings.general.keep_awake_while_agents_work);
     engine.set_codex(codex_setup(settings, home));
 }
 

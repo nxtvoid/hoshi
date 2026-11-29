@@ -80,7 +80,7 @@ pub fn nav_groups() -> [(Option<String>, &'static [Section]); 3] {
 }
 
 /// Every setting a search can find, with the section that holds it.
-fn search_items() -> [(String, Section); 34] {
+fn search_items() -> [(String, Section); 35] {
     [
         (m::language(), Section::General),
         (m::startup_view(), Section::General),
@@ -102,6 +102,7 @@ fn search_items() -> [(String, Section); 34] {
         (m::continue_after_restart_setting(), Section::Threads),
         (m::resume_after_usage_limit_setting(), Section::Threads),
         (m::snooze_until_limit_resets_setting(), Section::Threads),
+        (m::keep_awake_setting(), Section::Threads),
         (m::settings_snooze_options(), Section::Threads),
         (m::settings_thread_titles(), Section::Threads),
         (m::thread_titles_generate(), Section::Threads),

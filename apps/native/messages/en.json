@@ -1560,6 +1560,8 @@
   "startup_view_description": "What the app shows when it opens.",
   "startup_last_project": "Last project",
   "inactive_after": "Inactive after",
+  "keep_awake_setting": "Keep the computer awake while agents work",
+  "keep_awake_setting_description": "Prevents the computer from sleeping while any agent runs, and for a minute after the last one stops. The display may still turn off.",
   "delete_merged_worktrees_setting": "Delete merged worktrees",
   "delete_merged_worktrees_setting_description": "Remove the worktree folder of a thread whose pull request merged. Its branch stays, and its next message makes the folder again. Worktrees with local files or commits after the merge are kept.",
   "merged_cleanup_now": "Clean up now",

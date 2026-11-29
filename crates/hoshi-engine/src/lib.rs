@@ -16,6 +16,7 @@ mod git;
 mod git_actions;
 mod handoffs;
 mod html_pages;
+mod keep_awake;
 mod mcp;
 mod merged_worktrees;
 use delegation::Delegation;
@@ -230,6 +231,7 @@ struct State {
     sequence: u64,
     /// Running turns by thread id.
     turns: HashMap<String, Turn>,
+    keep_awake: keep_awake::KeepAwake,
     /// Agent processes kept after their turn for the commands it left running in the
     /// background, by thread id.
     lingering: HashMap<String, Lingering>,
@@ -621,6 +623,7 @@ impl Engine {
             sequence: snapshot.sequence,
             store,
             turns: HashMap::new(),
+            keep_awake: keep_awake::KeepAwake::new(),
             lingering: HashMap::new(),
             processes: 0,
             adapter: None,
@@ -1472,6 +1475,7 @@ fn start_turn(
                 owes_answer: lingering.owes_answer,
             };
             state.turns.insert(thread_id.to_owned(), turn);
+            state.keep_awake.set_busy(true);
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
             }
@@ -1511,6 +1515,7 @@ fn start_turn(
                 owes_answer: false,
             };
             state.turns.insert(thread_id.to_owned(), turn);
+            state.keep_awake.set_busy(true);
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
             }
