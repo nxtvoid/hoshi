@@ -188,13 +188,23 @@ impl Delimited {
         self.columns
     }
 
+    #[cfg(test)]
     pub fn row(&self, index: usize) -> Vec<String> {
+        self.row_in(index, 0..usize::MAX)
+    }
+
+    /// The cells of row `index` in `columns`, the first of them first; the row may have fewer.
+    pub fn row_in(&self, index: usize, columns: std::ops::Range<usize>) -> Vec<String> {
         let bytes = self.text.as_bytes();
         let end = |start| row_end(bytes, start, self.separator).0;
         let Some(start) = self.rows.start(index, end) else {
             return Vec::new();
         };
-        split(without_break(&self.text[start..end(start)]), self.separator)
+        split(
+            without_break(&self.text[start..end(start)]),
+            self.separator,
+            columns,
+        )
     }
 
     fn line_starts(&self) -> &Starts {
@@ -309,25 +319,32 @@ fn index_lines(bytes: &[u8]) -> Starts {
     lines
 }
 
-/// The cells of one row: a cell that starts with a quote runs to its closing quote, with `""`
-/// for a quote inside it.
-fn split(row: &str, separator: u8) -> Vec<String> {
+/// The cells of one row in `columns`: a cell that starts with a quote runs to its closing
+/// quote, with `""` for a quote inside it. Cells outside `columns` are never built.
+fn split(row: &str, separator: u8, columns: std::ops::Range<usize>) -> Vec<String> {
     let separator = char::from(separator);
     let mut cells = Vec::new();
     let mut cell = String::new();
+    let mut column = 0;
     let mut quoted = false;
     let mut field_start = true;
     let mut chars = row.chars().peekable();
     while let Some(char) = chars.next() {
+        if column >= columns.end {
+            return cells;
+        }
+        let kept = column >= columns.start;
         if quoted {
             if char == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    cell.push('"');
+                    if kept {
+                        cell.push('"');
+                    }
                 } else {
                     quoted = false;
                 }
-            } else {
+            } else if kept {
                 cell.push(char);
             }
             continue;
@@ -336,14 +353,21 @@ fn split(row: &str, separator: u8) -> Vec<String> {
             quoted = true;
             field_start = false;
         } else if char == separator {
-            cells.push(std::mem::take(&mut cell));
+            if kept {
+                cells.push(std::mem::take(&mut cell));
+            }
+            column += 1;
             field_start = true;
         } else {
-            cell.push(char);
+            if kept {
+                cell.push(char);
+            }
             field_start = false;
         }
     }
-    cells.push(cell);
+    if columns.contains(&column) {
+        cells.push(cell);
+    }
     cells
 }
 
@@ -353,6 +377,17 @@ mod tests {
 
     fn rows(table: &Delimited) -> Vec<Vec<String>> {
         (0..table.rows()).map(|index| table.row(index)).collect()
+    }
+
+    #[test]
+    fn a_row_is_split_only_in_the_columns_asked() {
+        let table = Delimited::new("a,\"b,\"\"c\",d,e\n".into(), b',');
+
+        assert_eq!(table.row_in(0, 1..3), ["b,\"c", "d"]);
+        assert_eq!(table.row_in(0, 3..10), ["e"]);
+        assert!(table.row_in(0, 4..10).is_empty());
+        assert!(table.row_in(0, 2..2).is_empty());
+        assert_eq!(table.row_in(0, 0..1), ["a"]);
     }
 
     #[test]

@@ -276,10 +276,8 @@ impl Grid {
     pub fn row_in(&self, index: usize, columns: std::ops::Range<usize>) -> Vec<Value> {
         match &self.cells {
             Cells::Text(table) => table
-                .row(index)
+                .row_in(index, columns)
                 .into_iter()
-                .skip(columns.start)
-                .take(columns.len())
                 .map(|text| Value {
                     kind: text_kind(&text),
                     text,
