@@ -587,13 +587,7 @@ impl Composer {
             TriggerKind::PullRequest => m::composer_suggestions_pull_requests(),
             TriggerKind::Skill => m::composer_suggestions_skills(),
         };
-        let first_path = models
-            .then(|| {
-                self.suggestions
-                    .iter()
-                    .position(|item| matches!(item, Suggestion::Path(_)))
-            })
-            .flatten();
+        let first_path = files_section(&self.suggestions);
         let items = self.suggestions.iter().enumerate().map(|(index, item)| {
             choice(index, item, &colors)
                 .when(first_path == Some(index), |choice| {
@@ -610,6 +604,17 @@ impl Composer {
                 .into_any_element(),
         )
     }
+}
+
+/// Where the files and folders start under a heading of their own: after the models, when
+/// models come first.
+pub(super) fn files_section(suggestions: &[Suggestion]) -> Option<usize> {
+    if !matches!(suggestions.first(), Some(Suggestion::Model(_))) {
+        return None;
+    }
+    suggestions
+        .iter()
+        .position(|item| matches!(item, Suggestion::Path(_)))
 }
 
 /// A model as the model picker lists it: its mark on a tile of its provider's tint, its name,

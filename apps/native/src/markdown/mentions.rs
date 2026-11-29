@@ -852,6 +852,14 @@ mod tests {
     }
 
     #[test]
+    fn a_model_of_a_provider_hoshi_does_not_run_stays_text() {
+        let written = "try model:meta-llama/Llama-3.1-8B or model:claude/claude-opus-5-5";
+        let (text, mentions) = tag(written, &known());
+        assert_eq!(text, written);
+        assert!(mentions.is_empty());
+    }
+
+    #[test]
     fn line_breaks_stay_as_written() {
         let (text, _) = tag("one\ntwo\n\n```\na\nb\n```", &known());
         assert_eq!(text, "one\\\ntwo\n\n```\na\nb\n```");
