@@ -200,7 +200,6 @@ impl State {
                 Some(turn) if turn.id == turn_id => self.turns.remove(thread_id),
                 _ => None,
             };
-            self.keep_awake.set_busy(!self.turns.is_empty());
             let compacts_when_idle = ended == Some(TurnOutcome::Completed)
                 && ended_turn.as_ref().is_some_and(|turn| !turn.compacting);
             let workspace = ended_turn.and_then(|mut turn| {
@@ -233,6 +232,7 @@ impl State {
             if compacts_when_idle {
                 self.schedule_idle_compaction(thread_id);
             }
+            self.refresh_keep_awake();
         }
     }
 
@@ -352,6 +352,7 @@ impl State {
                 Some(turn.runs_on),
             );
         }
+        self.refresh_keep_awake();
     }
 
     /// Ends a parked turn the user stopped before what it waited for was done.
@@ -384,6 +385,7 @@ impl State {
         for turns in self.parked.values_mut() {
             turns.retain(|turn| turn.thread_id != thread_id);
         }
+        self.refresh_keep_awake();
         if let Some(mcp) = &self.mcp {
             mcp.forget(thread_id);
         }

@@ -74,6 +74,12 @@ impl Lingering {
                 .is_some_and(|background| !background.tasks.is_empty())
     }
 
+    /// Its agent awaits commands it runs, or holds back a task's answer until they end. A
+    /// command it left running unawaited, such as a dev server, is not work it waits on.
+    pub fn keeps_agent_working(&self) -> bool {
+        !self.ended && (self.holds_answer || (self.waits() && self.runs_background_work()))
+    }
+
     /// The commands it ran just ended, so its agent may wake for them.
     fn may_wake(&self) -> bool {
         self.ended
@@ -91,6 +97,18 @@ impl State {
         self.lingering
             .get(thread_id)
             .is_some_and(|lingering| lingering.runs_background_work() || lingering.may_wake())
+    }
+
+    /// Whether agents work: a turn runs or waits to start, or an agent awaits its commands.
+    /// The release grace covers the moment between its commands ending and its agent waking.
+    pub(crate) fn agents_work(&self) -> bool {
+        !self.turns.is_empty()
+            || self.parked.values().any(|turns| !turns.is_empty())
+            || self.lingering.values().any(Lingering::keeps_agent_working)
+    }
+
+    pub(crate) fn refresh_keep_awake(&self) {
+        self.keep_awake.set_busy(self.agents_work());
     }
 
     fn lingering_of(&self, provider: &str) -> impl Iterator<Item = (&String, &Lingering)> {
@@ -215,14 +233,13 @@ impl State {
             lingering.heard_at = SystemTime::now();
         }
         match output {
-            ProviderOutput::BackgroundTasks { tasks, waiting } => {
-                if tasks.is_empty() {
-                    if let Some(lingering) = self.lingering.get_mut(thread_id) {
-                        lingering.ended = true;
-                    }
-                    self.save_recovery(thread_id);
-                    return;
+            ProviderOutput::BackgroundTasks { tasks, .. } if tasks.is_empty() => {
+                if let Some(lingering) = self.lingering.get_mut(thread_id) {
+                    lingering.ended = true;
                 }
+                self.save_recovery(thread_id);
+            }
+            ProviderOutput::BackgroundTasks { tasks, waiting } => {
                 let background = ThreadBackgroundTasks {
                     thread_id: thread_id.to_owned(),
                     tasks,
@@ -243,6 +260,7 @@ impl State {
             }
             _ => {}
         }
+        self.refresh_keep_awake();
     }
 
     /// The agent went on by itself after its turn, as a command it left running ended: a
@@ -261,7 +279,6 @@ impl State {
         let Some(lingering) = self.lingering.remove(thread_id) else {
             return;
         };
-        self.keep_awake.set_busy(true);
         if lingering.owes_answer {
             self.reopen_task(thread_id);
         }
@@ -291,6 +308,7 @@ impl State {
                 owes_answer: false,
             },
         );
+        self.refresh_keep_awake();
     }
 
     /// Keeps the process of a turn that just completed while it runs commands in the
@@ -337,6 +355,7 @@ impl State {
         if let Some(lingering) = self.lingering.remove(thread_id) {
             self.answer_held(thread_id, &lingering);
             self.end_lingering(thread_id, lingering);
+            self.refresh_keep_awake();
         }
     }
 

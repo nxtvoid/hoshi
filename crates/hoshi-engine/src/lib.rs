@@ -624,7 +624,7 @@ impl Engine {
             sequence: snapshot.sequence,
             store,
             turns: HashMap::new(),
-            keep_awake: keep_awake::KeepAwake::new(),
+            keep_awake: keep_awake::KeepAwake::system(),
             lingering: HashMap::new(),
             processes: 0,
             adapter: None,
@@ -1357,6 +1357,7 @@ fn start_turn(
             attachments,
             runs_on,
         });
+        state.refresh_keep_awake();
         return;
     }
     // Turns hoshi starts itself, such as a task's answer, come here without the restore a
@@ -1476,7 +1477,7 @@ fn start_turn(
                 owes_answer: lingering.owes_answer,
             };
             state.turns.insert(thread_id.to_owned(), turn);
-            state.keep_awake.set_busy(true);
+            state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
             }
@@ -1516,7 +1517,7 @@ fn start_turn(
                 owes_answer: false,
             };
             state.turns.insert(thread_id.to_owned(), turn);
-            state.keep_awake.set_busy(true);
+            state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
             }

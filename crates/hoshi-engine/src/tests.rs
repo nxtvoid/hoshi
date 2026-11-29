@@ -6,6 +6,8 @@ use hoshi_core::{
 use hoshi_providers::OutputSink;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+mod keep_awake;
+
 #[derive(Debug, Clone, PartialEq)]
 struct Request {
     cwd: String,
