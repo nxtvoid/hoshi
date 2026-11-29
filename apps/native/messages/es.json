@@ -689,6 +689,7 @@
   "code_language_none": "Ningún lenguaje coincide",
   "code_language_plain": "Texto sin formato",
   "composer_suggestions_files": "Archivos y carpetas",
+  "composer_suggestions_models": "Modelos",
   "composer_suggestions_commands": "Comandos",
   "composer_suggestions_searching_files": "Buscando archivos…",
   "composer_suggestions_no_files": "Ningún archivo o carpeta coincide",

@@ -689,6 +689,7 @@
   "code_language_none": "No matching languages",
   "code_language_plain": "Plain text",
   "composer_suggestions_files": "Files and folders",
+  "composer_suggestions_models": "Models",
   "composer_suggestions_commands": "Commands",
   "composer_suggestions_searching_files": "Searching files…",
   "composer_suggestions_no_files": "No matching files or folders",

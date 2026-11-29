@@ -580,6 +580,74 @@ fn an_at_mention_becomes_a_chip_the_prompt_writes_as_a_path(cx: &mut TestAppCont
     assert_eq!(value(&mut h), "read");
 }
 
+#[gpui_kit::test]
+fn a_model_mention_names_the_model_and_leaves_the_threads(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "model-mention");
+    let model = |slug: &str, name: &str| hoshi_core::ModelInfo {
+        slug: slug.into(),
+        name: name.into(),
+        short_name: name.into(),
+        legacy: false,
+        is_new: false,
+        update_required: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        fast_mode: false,
+        ultracode: false,
+    };
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![hoshi_core::ProviderModels {
+            provider: "codex".into(),
+            default_model: None,
+            models: vec![
+                model("gpt-6.1", "GPT-6.1"),
+                model("gpt-6.1-mini", "GPT-6.1 Mini"),
+            ],
+            compacts_idle_threads: false,
+        }];
+    });
+    let before = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.model.thread("t").cloned())
+        .map(|thread| (thread.provider, thread.model));
+    h.cx.simulate_input("review it @gpt:codex");
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+
+    let offered = h.composer.read_with(&h.cx, |composer, _| {
+        composer
+            .suggestions()
+            .iter()
+            .map(|item| match item {
+                super::Suggestion::Model(mention) => mention.model.slug.clone(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(offered, ["gpt-6.1", "gpt-6.1-mini"]);
+
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "review it model:codex/gpt-6.1");
+    let editor = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor().clone());
+    let labels = editor.read_with(&h.cx, |editor, cx| {
+        editor
+            .tokens(cx)
+            .iter()
+            .map(|span| span.token().label().to_string())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(labels, ["GPT-6.1"]);
+    let after = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.model.thread("t").cloned())
+        .map(|thread| (thread.provider, thread.model));
+    assert_eq!(before, after);
+}
+
 /// Puts a request in the read model as if the agent had asked it. The engine never saw it,
 /// so answering it fails with `RequestNotPending`: that failure proves the answer went out.
 fn ask(h: &mut Harness, id: &str, content: ItemContent) {

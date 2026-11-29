@@ -1,7 +1,8 @@
-//! The composer's chips: files, pull requests and skills mentioned in the text, and the images
+//! The composer's chips: models, files, pull requests and skills mentioned in the text, and the images
 //! and files attached to the draft, as the web composer shows them.
 
 use super::attachments::{AttachmentKind, Source, format_size};
+use super::model_picker::{provider_mark, provider_tint};
 use crate::drafts::{Chip, Draft};
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::InlineTokenContext;
@@ -183,7 +184,13 @@ pub fn render_chip(
 ) -> AnyElement {
     let token = context.token();
     let id = token.id().as_ref();
-    let tint = if id.starts_with("pr:") {
+    let provider = id
+        .strip_prefix("model:")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(provider, _)| provider);
+    let tint = if let Some(provider) = provider {
+        provider_tint(provider, colors)
+    } else if id.starts_with("pr:") {
         colors.pr_open
     } else if id.starts_with("skill:") {
         colors.provider_claude
@@ -191,13 +198,23 @@ pub fn render_chip(
         colors.link
     };
     let attachment = attachment_key(id).and_then(|key| attachments.get(&key));
-    let leading: Option<AnyElement> = attachment.map(|info| match info.kind {
-        AttachmentKind::Image => img(info.source.preview())
-            .size(px(14.))
-            .rounded(px(3.))
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
-        AttachmentKind::File => Icon::new(IconName::FileText).size_3p5().into_any_element(),
+    let mark = provider.map(|provider| {
+        svg()
+            .path(provider_mark(provider))
+            .size_3()
+            .flex_none()
+            .text_color(tint)
+            .into_any_element()
+    });
+    let leading: Option<AnyElement> = mark.or_else(|| {
+        attachment.map(|info| match info.kind {
+            AttachmentKind::Image => img(info.source.preview())
+                .size(px(14.))
+                .rounded(px(3.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            AttachmentKind::File => Icon::new(IconName::FileText).size_3p5().into_any_element(),
+        })
     });
     div()
         .flex()

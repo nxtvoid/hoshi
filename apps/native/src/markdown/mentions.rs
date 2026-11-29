@@ -1,9 +1,10 @@
-//! A sent message's mentions as chips, as the composer showed them: `@file`, the `/command` it
-//! starts with, and the `#123`, `$name`, `[Image #n]` and `[File #n]` its attachments stand
-//! for. Each one becomes an inline tag before the text view parses the markdown, so it is a
+//! A sent message's mentions as chips, as the composer showed them: `@file`,
+//! `model:<provider>/<model>`, the `/command` it starts with, and the `#123`, `$name`,
+//! `[Image #n]` and `[File #n]` its attachments stand for. Each one becomes an inline tag before the text view parses the markdown, so it is a
 //! node of its own that a chip draws whole.
 
 use super::{images, open_local};
+use crate::composer::{provider_mark, provider_tint, written_model_at};
 use gpui_kit::component::text::{InlineElement, InlineRenderContext, MarkdownNode};
 use gpui_kit::component::text::{MarkdownParseContext, MarkdownPlugin, markdown_ast};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,6 +20,7 @@ const TAG: &str = "hoshi-mention";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MentionKind {
     File,
+    Model,
     Command,
     PullRequest,
     Skill,
@@ -158,6 +160,11 @@ pub fn segments(text: &str, known: &Known, leading: bool) -> Vec<Segment> {
             '@' if starts_word(text, at) => {
                 if let Some(end) = file_mention(text, at) {
                     chips.push(chip(MentionKind::File, at..end, None));
+                }
+            }
+            'm' if text[at..].starts_with("model:") => {
+                if let Some(found) = written_model_at(text, at) {
+                    chips.push(chip(MentionKind::Model, found.range, None));
                 }
             }
             '#' if starts_word(text, at) => {
@@ -623,6 +630,11 @@ fn attachment_name(attachment: &MessageAttachment) -> SharedString {
 /// icon, name and size.
 pub fn chip(mention: &Mention, at: usize, font_size: Pixels, cx: &App) -> Stateful<Div> {
     let colors = cx.hoshi().clone();
+    if mention.kind == MentionKind::Model
+        && let Some(written) = written_model_at(&mention.text, 0)
+    {
+        return model_chip(&written.provider, &written.model, at, font_size, cx);
+    }
     let tint = match mention.kind {
         MentionKind::PullRequest => colors.pr_open,
         MentionKind::Skill => colors.provider_claude,
@@ -682,6 +694,45 @@ pub fn chip(mention: &Mention, at: usize, font_size: Pixels, cx: &App) -> Statef
         })
         .press_selects_nothing()
         .on_click(move |_, window, cx| open_attachment(&attachment, window, cx))
+}
+
+/// A model named for delegation: its provider's mark and tint, and its short name, or its
+/// slug when no catalog lists it.
+fn model_chip(provider: &str, slug: &str, at: usize, font_size: Pixels, cx: &App) -> Stateful<Div> {
+    let colors = cx.hoshi();
+    let tint = provider_tint(provider, colors);
+    let name = super::workspace(cx)
+        .and_then(|workspace| {
+            workspace
+                .read(cx)
+                .models
+                .iter()
+                .find(|catalog| catalog.provider == provider)?
+                .models
+                .iter()
+                .find(|model| model.slug == slug)
+                .map(|model| model.short_name.clone())
+        })
+        .unwrap_or_else(|| slug.to_owned());
+    div()
+        .id(("mention", at))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px(px(2.))
+        .rounded_sm()
+        .bg(tint.opacity(0.12))
+        .text_color(tint)
+        .text_size(font_size)
+        .whitespace_nowrap()
+        .child(
+            svg()
+                .path(provider_mark(provider))
+                .size(font_size * 0.85)
+                .flex_none()
+                .text_color(tint),
+        )
+        .child(name)
 }
 
 /// An image opens large over the window; a file where the system or the editor opens it.
@@ -770,6 +821,33 @@ mod tests {
         assert_eq!(
             kinds(r#"open @"My Docs/a.md" now"#, false),
             [(MentionKind::File, r#"@"My Docs/a.md""#)]
+        );
+    }
+
+    #[test]
+    fn a_model_named_for_delegation_is_a_chip() {
+        let (text, mentions) = tag(
+            "review it with model:codex/gpt-6.1, then model:claudeCode/claude-opus-5-5.
+
+`model:codex/gpt-6.1`",
+            &known(),
+        );
+        assert_eq!(
+            text,
+            "review it with <hoshi-mention i=\"0\"/>, then <hoshi-mention i=\"1\"/>.
+
+`model:codex/gpt-6.1`"
+        );
+        let written: Vec<(MentionKind, &str)> = mentions
+            .iter()
+            .map(|mention| (mention.kind, mention.text.as_ref()))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                (MentionKind::Model, "model:codex/gpt-6.1"),
+                (MentionKind::Model, "model:claudeCode/claude-opus-5-5"),
+            ]
         );
     }
 

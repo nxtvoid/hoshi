@@ -98,14 +98,17 @@ impl RenderOnce for ChoiceMenu {
     }
 }
 
-/// A choice of a [`ChoiceMenu`]: an icon, its label, a code-like hint, and a muted detail.
+/// A choice of a [`ChoiceMenu`]: an icon, its label, a code-like hint, a muted detail and a
+/// muted note at its end, under the heading of the section it starts.
 #[derive(IntoElement)]
 pub struct Choice {
     id: ElementId,
+    section: Option<SharedString>,
     icon: Option<AnyElement>,
     label: SharedString,
     hint: Option<SharedString>,
     detail: Option<SharedString>,
+    trailing: Option<SharedString>,
     active: bool,
     on_click: Option<ClickHandler>,
 }
@@ -114,10 +117,12 @@ impl Choice {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),
+            section: None,
             icon: None,
             label: label.into(),
             hint: None,
             detail: None,
+            trailing: None,
             active: false,
             on_click: None,
         }
@@ -135,6 +140,17 @@ impl Choice {
 
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Starts a section of the menu under `heading`.
+    pub fn section(mut self, heading: impl Into<SharedString>) -> Self {
+        self.section = Some(heading.into());
+        self
+    }
+
+    pub fn trailing(mut self, trailing: impl Into<SharedString>) -> Self {
+        self.trailing = Some(trailing.into());
         self
     }
 
@@ -157,7 +173,7 @@ impl RenderOnce for Choice {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.hoshi();
         let mono = cx.theme().mono_font_family.clone();
-        div()
+        let row = div()
             .id(self.id)
             .flex()
             .items_center()
@@ -211,5 +227,31 @@ impl RenderOnce for Choice {
                         .child(detail),
                 )
             })
+            .when_some(self.trailing, |row, trailing| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .ml_auto()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(trailing),
+                )
+            });
+        match self.section {
+            Some(heading) => div()
+                .child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.muted_foreground)
+                        .child(heading),
+                )
+                .child(row)
+                .into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 }

@@ -15,6 +15,8 @@ mod footer;
 mod handoff;
 mod held;
 mod history;
+mod model_mentions;
+pub(crate) use model_mentions::written_model_at;
 mod model_picker;
 mod notices;
 mod planning_note;

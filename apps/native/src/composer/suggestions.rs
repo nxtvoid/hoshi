@@ -1,7 +1,9 @@
-//! The `@`, `/`, `#` and `$` menu above the composer: files and folders, commands, pull
+//! The `@`, `/`, `#` and `$` menu above the composer: models and files, commands, pull
 //! requests and skills, and what picking one writes in the prompt.
 
 use super::Composer;
+use super::model_mentions::{ModelMention, model_mention_source, rank_model_mentions};
+use super::model_picker::{provider_label, provider_mark, provider_tint};
 use super::trigger::{Trigger, TriggerKind, detect_trigger, rank_commands};
 use crate::m;
 use gpui_kit::component::Icon;
@@ -60,6 +62,7 @@ impl ComposerAction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Suggestion {
+    Model(ModelMention),
     Path(WorkspaceEntry),
     Command {
         command: SlashCommand,
@@ -216,7 +219,16 @@ impl Composer {
             return;
         };
         match trigger.kind {
-            TriggerKind::Path => self.search_paths(trigger, cx),
+            TriggerKind::Path => {
+                let models = self.model_suggestions(&trigger.query, cx);
+                let paths: Vec<Suggestion> = self
+                    .suggestions
+                    .drain(..)
+                    .filter(|item| matches!(item, Suggestion::Path(_)))
+                    .collect();
+                self.suggestions = models.into_iter().chain(paths).collect();
+                self.search_paths(trigger, cx)
+            }
             TriggerKind::PullRequest => self.search_pull_requests(trigger, cx),
             TriggerKind::Command | TriggerKind::Skill => {
                 self.load_commands(cx);
@@ -224,6 +236,19 @@ impl Composer {
             }
         }
         cx.notify();
+    }
+
+    fn model_suggestions(&self, query: &str, cx: &App) -> Vec<Suggestion> {
+        let workspace = self.workspace.read(cx);
+        rank_model_mentions(
+            &workspace.models,
+            &workspace.settings.favorite_models,
+            query,
+            provider_label,
+        )
+        .into_iter()
+        .map(Suggestion::Model)
+        .collect()
     }
 
     fn searching(&mut self, message: String) {
@@ -257,10 +282,17 @@ impl Composer {
                 .unwrap_or_default();
             this.update(cx, |this, cx| {
                 if this.search == generation {
-                    this.status = found
-                        .is_empty()
+                    let models: Vec<Suggestion> = this
+                        .suggestions
+                        .drain(..)
+                        .filter(|item| matches!(item, Suggestion::Model(_)))
+                        .collect();
+                    this.status = (found.is_empty() && models.is_empty())
                         .then(|| m::composer_suggestions_no_files().into());
-                    this.suggestions = found.into_iter().map(Suggestion::Path).collect();
+                    this.suggestions = models
+                        .into_iter()
+                        .chain(found.into_iter().map(Suggestion::Path))
+                        .collect();
                     this.active = 0;
                     cx.notify();
                 }
@@ -449,6 +481,12 @@ impl Composer {
         self.search += 1;
         let range = trigger.range.clone();
         match item {
+            Suggestion::Model(mention) => {
+                let source = model_mention_source(&mention.provider, &mention.model.slug);
+                let token =
+                    InlineToken::new(source.clone(), source).with_label(mention.model.short_name);
+                self.replace_with_token(range, token, window, cx);
+            }
             Suggestion::Path(entry) => {
                 let directory = entry.kind == EntryKind::Directory;
                 if directory && !entry.path.chars().any(char::is_whitespace) {
@@ -541,18 +579,26 @@ impl Composer {
             return None;
         }
         let colors = cx.hoshi().clone();
+        let models = matches!(self.suggestions.first(), Some(Suggestion::Model(_)));
         let heading = match trigger.kind {
+            TriggerKind::Path if models => m::composer_suggestions_models(),
             TriggerKind::Path => m::composer_suggestions_files(),
             TriggerKind::Command => m::composer_suggestions_commands(),
             TriggerKind::PullRequest => m::composer_suggestions_pull_requests(),
             TriggerKind::Skill => m::composer_suggestions_skills(),
         };
+        let first_path = models
+            .then(|| {
+                self.suggestions
+                    .iter()
+                    .position(|item| matches!(item, Suggestion::Path(_)))
+            })
+            .flatten();
         let items = self.suggestions.iter().enumerate().map(|(index, item)| {
-            let (icon, label, hint, detail) = describe(item, &colors);
-            Choice::new(("suggestion", index), label)
-                .icon(icon)
-                .hint(hint)
-                .detail(detail)
+            choice(index, item, &colors)
+                .when(first_path == Some(index), |choice| {
+                    choice.section(m::composer_suggestions_files())
+                })
                 .active(index == self.active)
                 .on_click(cx.listener(move |this, _, window, cx| this.pick(index, window, cx)))
         });
@@ -566,9 +612,32 @@ impl Composer {
     }
 }
 
-fn describe(item: &Suggestion, colors: &Colors) -> (AnyElement, String, Option<String>, String) {
+/// A model as the model picker lists it: its mark on a tile of its provider's tint, its name,
+/// and its provider at the end.
+fn model_choice(index: usize, mention: &ModelMention, colors: &Colors) -> Choice {
+    let tint = provider_tint(&mention.provider, colors);
+    let tile = div()
+        .size_5()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(tint.opacity(0.15))
+        .child(
+            svg()
+                .path(provider_mark(&mention.provider))
+                .size_3()
+                .text_color(tint),
+        );
+    Choice::new(("suggestion", index), mention.model.name.clone())
+        .icon(tile)
+        .trailing(provider_label(&mention.provider))
+}
+
+fn choice(index: usize, item: &Suggestion, colors: &Colors) -> Choice {
     let icon = |name: IconName| Icon::new(name).size_4().into_any_element();
-    match item {
+    let (icon, label, hint, detail) = match item {
+        Suggestion::Model(mention) => return model_choice(index, mention, colors),
         Suggestion::Path(entry) => {
             let directory = entry.kind == EntryKind::Directory;
             let (parent, name) = match entry.path.rfind('/') {
@@ -615,7 +684,11 @@ fn describe(item: &Suggestion, colors: &Colors) -> (AnyElement, String, Option<S
             command.argument_hint.clone(),
             command.description.clone(),
         ),
-    }
+    };
+    Choice::new(("suggestion", index), label)
+        .icon(icon)
+        .hint(hint)
+        .detail(detail)
 }
 
 #[cfg(test)]
