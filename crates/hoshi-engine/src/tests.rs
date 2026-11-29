@@ -3471,6 +3471,61 @@ fn an_agent_sends_no_work_to_a_thread_that_may_do_more_than_it() {
     assert_eq!(adapter.requests.lock().unwrap().len(), 3);
 }
 
+fn plan_a_task(harness: &Harness, caller: &str) -> crate::delegation::Delegating {
+    let mut state = lock(&harness.engine.state);
+    let arguments = serde_json::json!({ "task": "count the files" });
+    let target =
+        crate::delegation::Target::read(state.delegation_target(caller, &arguments).unwrap());
+    state.plan_delegation(caller, &arguments, &target).unwrap()
+}
+
+#[test]
+fn a_task_does_not_start_under_a_caller_cancelled_while_it_was_planned() {
+    let harness = Harness::in_memory("delegate-cancelled-caller", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    let task = delegate(&harness, serde_json::json!({ "task": "delegate the wait" }));
+    let child = task["taskId"].as_str().unwrap().to_owned();
+    let mut planned = plan_a_task(&harness, &child);
+
+    let mut state = lock(&harness.engine.state);
+    state.cancel_task(&child);
+    let refused = state
+        .finish_delegation(&child, &mut planned, None)
+        .unwrap_err();
+    drop(state);
+
+    assert!(refused.contains("was not started"), "{refused}");
+    assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+    assert_eq!(lock(&harness.engine.state).delegations.len(), 0);
+}
+
+#[test]
+fn a_task_does_not_start_in_broader_modes_than_its_caller_has_by_then() {
+    let harness = Harness::in_memory("delegate-narrowed-caller", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    set_modes(&harness, "t", AccessMode::FullAccess, false);
+    let mut planned = plan_a_task(&harness, "t");
+    let mut narrowed = plan_a_task(&harness, "t");
+    set_modes(&harness, "t", AccessMode::Ask, false);
+
+    let refused = lock(&harness.engine.state)
+        .finish_delegation("t", &mut planned, None)
+        .unwrap_err();
+    assert!(refused.contains("narrowed"), "{refused}");
+    set_modes(&harness, "t", AccessMode::AcceptEdits, true);
+    let refused = lock(&harness.engine.state)
+        .finish_delegation("t", &mut narrowed, None)
+        .unwrap_err();
+    assert!(refused.contains("narrowed"), "{refused}");
+
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+    assert!(lock(&harness.engine.state).delegations.is_empty());
+}
+
 #[test]
 fn a_task_never_works_in_broader_modes_than_its_parent() {
     let harness = Harness::in_memory("delegate-limit", Vec::new());

@@ -150,7 +150,7 @@ pub(crate) fn page(text: &str, offset: usize, max_chars: usize) -> (String, Opti
         .nth(offset)
         .map_or("", |(index, _)| &text[index..]);
     let (page, cut_off) = cut(rest, max_chars);
-    (page, cut_off.then_some(offset + max_chars))
+    (page, cut_off.then(|| offset + max_chars))
 }
 
 /// What a person would read of an item: their messages, the agent's answers and plans.
@@ -433,6 +433,7 @@ pub(crate) fn wait_for_thread(
 
 #[cfg(test)]
 mod tests {
+    use super::page;
     use crate::{Engine, Notify, QueuedMessage, lock};
     use chrono::{Duration, Utc};
     use hoshi_core::{
@@ -630,5 +631,10 @@ mod tests {
             })
             .unwrap();
         assert!(refused(json!({ "threadId": "o", "until": later })).contains("is archived"));
+    }
+
+    #[test]
+    fn a_page_past_the_end_of_a_short_text_is_empty_whatever_the_offset() {
+        assert_eq!(page("short", usize::MAX, 10), (String::new(), None));
     }
 }

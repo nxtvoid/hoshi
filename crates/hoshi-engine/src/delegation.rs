@@ -417,7 +417,7 @@ impl State {
 
     /// Checks a `delegate_task` call and settles what its task is; a task in a worktree of
     /// its own also gets where that goes, reserved.
-    fn plan_delegation(
+    pub(crate) fn plan_delegation(
         &mut self,
         caller: &str,
         arguments: &Value,
@@ -512,9 +512,34 @@ impl State {
         })
     }
 
+    /// Why a task planned for `caller` can no longer start: its turn was stopped or the thread
+    /// cancelled, or it now may do less than the task was planned to.
+    fn refuse_to_start(&self, caller: &str, turn: &str, create: &Command) -> Option<String> {
+        let stopped = "this thread's turn was stopped, so the task was not started";
+        let Some(thread) = self.model.thread(caller) else {
+            return Some(stopped.to_owned());
+        };
+        if thread.task_cancelled || !self.turn_goes_on(caller, turn) {
+            return Some(stopped.to_owned());
+        }
+        let Command::ThreadCreate {
+            access_mode,
+            plan_mode,
+            ..
+        } = create
+        else {
+            return None;
+        };
+        let limit = self.mode_limit(thread);
+        (*access_mode > limit.access || (limit.plan && !plan_mode)).then(|| {
+            "this thread's access or plan mode was narrowed meanwhile, so the task was not started"
+                .to_owned()
+        })
+    }
+
     /// Creates the task's thread, in the worktree `created` made if it has its own, and
     /// sends it its task.
-    fn finish_delegation(
+    pub(crate) fn finish_delegation(
         &mut self,
         caller: &str,
         delegating: &mut Delegating,
@@ -533,14 +558,15 @@ impl State {
             return Err("this task was already delegated".into());
         };
         let worktree = delegating.worktree.take();
-        if !self.turn_goes_on(caller, turn) {
+        let refusal = self.refuse_to_start(caller, turn, &create);
+        if let Some(refusal) = refusal {
             if let Some((plan, op)) = worktree {
                 if matches!(created, Some(Ok(_))) {
                     thread::spawn(move || plan.discard());
                 }
                 self.end_op(op, None).map_err(|error| error.to_string())?;
             }
-            return Err("this thread's turn was stopped, so the task was not started".into());
+            return Err(refusal);
         }
         let op = match (worktree, created) {
             (Some((plan, op)), Some(Ok(made))) => {
