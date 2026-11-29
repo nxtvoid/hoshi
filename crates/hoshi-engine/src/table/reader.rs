@@ -268,10 +268,11 @@ fn text_held(sheets: &[String], cells: &Sheet) -> usize {
     names.chain(cells).fold(0, usize::saturating_add)
 }
 
-/// A date as a serial day of the 1900 system, which a workbook may have counted from 1904.
+/// A date as a serial day of the 1900 system, which a workbook may have counted from 1904. A
+/// time without a day stays one.
 fn serial_1900(date: &ExcelDateTime) -> f64 {
     let as_1900 = ExcelDateTime::new(date.as_f64(), ExcelDateTimeType::DateTime, false);
-    if as_1900.as_datetime() == date.as_datetime() {
+    if (0.0..1.0).contains(&date.as_f64()) || as_1900.as_datetime() == date.as_datetime() {
         date.as_f64()
     } else {
         date.as_f64() + 1462.

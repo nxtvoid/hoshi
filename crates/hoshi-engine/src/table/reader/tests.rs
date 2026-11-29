@@ -197,16 +197,31 @@ fn a_date_or_duration_too_far_to_tell_reads_as_its_number() {
 
 #[test]
 fn a_date_counted_from_1904_reads_as_the_same_day() {
-    let date = ExcelDateTime::new(44_564., ExcelDateTimeType::DateTime, true);
-    let mut range = Range::new((0, 0), (0, 0));
-    range.set_value((0, 0), Data::DateTime(date));
+    for from_1904 in [false, true] {
+        let date = ExcelDateTime::new(44_564.5, ExcelDateTimeType::DateTime, from_1904);
+        let time = ExcelDateTime::new(0.437_5, ExcelDateTimeType::DateTime, from_1904);
+        let mut range = Range::new((0, 0), (0, 1));
+        range.set_value((0, 0), Data::DateTime(date));
+        range.set_value((0, 1), Data::DateTime(time));
 
-    let (_, read) = round_trip(Ok((Vec::new(), Sheet::from(&range)))).unwrap();
+        let (_, read) = round_trip(Ok((Vec::new(), Sheet::from(&range)))).unwrap();
 
-    let Some(Data::DateTime(read)) = read.get(0, 0) else {
-        panic!("{read:?}");
-    };
-    assert_eq!(read.as_datetime(), date.as_datetime());
+        let Some(Data::DateTime(read_date)) = read.get(0, 0) else {
+            panic!("{read:?}");
+        };
+        assert_eq!(read_date.as_datetime(), date.as_datetime());
+        let texts: Vec<_> = read
+            .values(0, 0..2)
+            .into_iter()
+            .map(|value| value.text)
+            .collect();
+        let day = if from_1904 {
+            "2026-01-04"
+        } else {
+            "2022-01-03"
+        };
+        assert_eq!(texts, [format!("{day} 12:00:00"), "10:30:00".to_owned()]);
+    }
 }
 
 #[test]
