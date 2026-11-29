@@ -379,13 +379,14 @@ fn tools() -> Value {
         },
         {
             "name": "thread_queue",
-            "description": "A hoshi thread's queued messages, waiting for its running turn to end. Omit threadId for this thread. list: in send order; read: one whole; edit: its text; cancel; move: before beforeMessageId, or last; steer: into the running turn now.",
+            "description": "A hoshi thread's queued messages, waiting for its running turn to end. Omit threadId for this thread. list: in send order; read: one, textOffset=nextTextOffset until null; edit: its text; cancel; move: before beforeMessageId, or last; steer: into the running turn now.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "threadId": { "type": "string" },
                     "action": { "type": "string", "enum": ["list", "read", "edit", "cancel", "move", "steer"] },
                     "messageId": { "type": "string" },
+                    "textOffset": { "type": "integer" },
                     "text": { "type": "string" },
                     "beforeMessageId": { "type": "string" },
                 },

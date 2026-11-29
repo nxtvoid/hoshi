@@ -886,6 +886,14 @@ impl State {
         }
     }
 
+    /// Whether the thread still runs `turn_id` and the user has not stopped it.
+    pub(crate) fn turn_goes_on(&self, thread_id: &str, turn_id: &str) -> bool {
+        self.model
+            .thread(thread_id)
+            .is_some_and(|thread| thread.active_turn_id.as_deref() == Some(turn_id))
+            && self.recovery.stopped.get(thread_id).map(String::as_str) != Some(turn_id)
+    }
+
     /// The user stopped the thread: what waits in its queue, and what queues next, waits for
     /// them, and a usage limit's resumption no longer starts it. `false` when it runs no turn
     /// and waits for nothing, so there is nothing to stop.

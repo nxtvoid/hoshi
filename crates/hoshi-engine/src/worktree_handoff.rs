@@ -17,6 +17,7 @@ struct Moving {
     op: WorkspaceOp,
     setup: bool,
     prompt: Option<String>,
+    turn_id: Option<String>,
 }
 
 /// `move_to_worktree` from the MCP server: git makes the worktree outside the lock.
@@ -76,6 +77,7 @@ impl State {
             op,
             setup: arguments["setup"].as_bool().unwrap_or(true),
             prompt: text("prompt"),
+            turn_id: self.turns.get(caller).map(|turn| turn.id.clone()),
         })
     }
 
@@ -92,6 +94,7 @@ impl State {
             op,
             setup,
             prompt,
+            turn_id: moving_turn,
         } = moving;
         let (path, branch) = match created {
             Ok(ThreadWorkspace::Worktree { path, branch }) => (path, branch),
@@ -131,8 +134,8 @@ impl State {
             }
             turn.id.clone()
         });
-        if let Some(turn_id) = turn_id {
-            self.follow_turn(caller, &turn_id, &path, true);
+        if let Some(turn_id) = &turn_id {
+            self.follow_turn(caller, turn_id, &path, true);
         }
         let setup = match (setup, self.setup_launch(caller)) {
             (false, _) => "skipped",
@@ -142,7 +145,10 @@ impl State {
                 "started"
             }
         };
-        if let Some(prompt) = &prompt {
+        if let Some(prompt) = &prompt
+            && turn_id.is_some()
+            && turn_id == moving_turn
+        {
             self.continuations.insert(caller.to_owned(), prompt.clone());
         }
         self.end_op(op, None).map_err(|error| error.to_string())?;

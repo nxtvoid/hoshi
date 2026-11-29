@@ -64,7 +64,14 @@ impl Engine {
     /// Hands a delegated task's answer back to its thread now, as it stands, with its plan
     /// when it still plans.
     pub fn send_task_answer(&self, thread_id: &str) {
-        lock(&self.state).hand_back(thread_id, &TurnOutcome::Completed);
+        let mut state = lock(&self.state);
+        let resting = state
+            .model
+            .thread(thread_id)
+            .is_some_and(|thread| thread.active_turn_id.is_none());
+        if resting {
+            state.hand_back(thread_id, &TurnOutcome::Completed);
+        }
     }
 
     /// The user cancels a delegated task: it stops if it runs, its answer never goes back,

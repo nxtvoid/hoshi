@@ -23,6 +23,12 @@ const OTHER: &str = "b";
 const TIMEOUT: Duration = Duration::from_secs(360);
 const QUIET: Duration = Duration::from_secs(6);
 
+/// A command that takes about `seconds`: Claude Code refuses a standalone `sleep`.
+fn ping(seconds: u32) -> String {
+    let count = if cfg!(windows) { "-n" } else { "-c" };
+    format!("ping {count} {seconds} 127.0.0.1")
+}
+
 fn git(folder: &Path, arguments: &[&str]) {
     let done = std::process::Command::new("git")
         .current_dir(folder)
@@ -227,7 +233,10 @@ fn stopping_a_parent_stops_the_task_it_delegated() {
     live.thread(ROOT, "Parent", AccessMode::FullAccess);
     live.say(
         ROOT,
-        "Delegate one task with the hoshi delegate_task tool: \"Run the command `ping -n 150 127.0.0.1` in the foreground and wait for it to finish, then answer exactly B READY.\" Right after delegating, run `ping -n 120 127.0.0.1` in the foreground yourself and wait for it before you end your turn.",
+        &format!(
+            "Delegate one task with the hoshi delegate_task tool: \"Run the command `{}` in the foreground and wait for it to finish, then answer exactly B READY.\" Right after delegating, run `{}` in the foreground yourself and wait for it before you end your turn.",
+            ping(150), ping(120)
+        ),
     );
     live.until("the task to work", |live| {
         live.engine.snapshot().threads.iter().any(|thread| {
@@ -276,7 +285,10 @@ fn stopping_a_resting_parent_stops_its_tasks() {
     live.thread(ROOT, "Parent", AccessMode::FullAccess);
     live.say(
         ROOT,
-        "Delegate one task with the hoshi delegate_task tool: \"Run the command `ping -n 150 127.0.0.1` in the foreground and wait for it to finish, then answer exactly B READY.\" Then end your turn at once, without waiting for it.",
+        &format!(
+            "Delegate one task with the hoshi delegate_task tool: \"Run the command `{}` in the foreground and wait for it to finish, then answer exactly B READY.\" Then end your turn at once, without waiting for it.",
+            ping(150)
+        ),
     );
     let task_works = |live: &Live| {
         live.engine.snapshot().threads.iter().any(|thread| {
@@ -353,7 +365,10 @@ fn a_queued_message_is_edited_before_it_runs() {
     live.thread(OTHER, "Busy", AccessMode::FullAccess);
     live.say(
         OTHER,
-        "Run the command `ping -n 90 127.0.0.1` in the foreground and wait for it to finish, then answer exactly FIRST.",
+        &format!(
+            "Run the command `{}` in the foreground and wait for it to finish, then answer exactly FIRST.",
+            ping(90)
+        ),
     );
     live.until("the other thread to work", |live| live.working(OTHER));
     live.say(
@@ -382,7 +397,10 @@ fn a_steer_changes_the_running_turn() {
     live.thread(OTHER, "Busy", AccessMode::FullAccess);
     live.say(
         OTHER,
-        "Run the command `ping -n 45 127.0.0.1` in the foreground and wait for it to finish, then answer exactly FIRST.",
+        &format!(
+            "Run the command `{}` in the foreground and wait for it to finish, then answer exactly FIRST.",
+            ping(45)
+        ),
     );
     live.until("the other thread to work", |live| live.working(OTHER));
     live.say(

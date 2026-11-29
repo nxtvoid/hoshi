@@ -1,7 +1,7 @@
 //! Tools an agent controls other threads with: how a message reaches a thread, its queue, the
 //! questions it waits on, what it runs on, and how the user's sidebar keeps it.
 
-use crate::thread_tools::cut;
+use crate::thread_tools::{cut, page};
 use crate::{QueuedMessage, State, delegation, now};
 use hoshi_core::{
     Command, ItemContent, ModelChoice, RequestResponse, Thread, edit_queued_message, mark_unread,
@@ -25,10 +25,15 @@ fn text_argument<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
 
 fn entry(message: &QueuedMessage, max_chars: usize) -> Value {
     let (text, truncated) = cut(&message.text, max_chars);
-    let mut entry = json!({ "messageId": message.id, "text": text });
+    let mut entry = entry_with(message, text);
     if truncated {
         entry["truncated"] = json!(true);
     }
+    entry
+}
+
+fn entry_with(message: &QueuedMessage, text: String) -> Value {
+    let mut entry = json!({ "messageId": message.id, "text": text });
     if !message.attachments.is_empty() {
         entry["attachments"] = json!(message.attachments.len());
     }
@@ -142,7 +147,11 @@ impl State {
                 format!("thread {thread_id} has no queued message {message_id}; it may have gone")
             })?;
         if action == "read" {
-            let mut read = entry(&self.queued[thread_id][at], READ_CHARS);
+            let message = &self.queued[thread_id][at];
+            let offset = arguments["textOffset"].as_u64().unwrap_or(0) as usize;
+            let (text, next) = page(&message.text, offset, READ_CHARS);
+            let mut read = entry_with(message, text);
+            read["nextTextOffset"] = json!(next);
             read["threadId"] = json!(thread_id);
             return Ok(read);
         }

@@ -27,6 +27,8 @@ const TITLE_MAX_CHARS: usize = 60;
 /// A `delegate_task` call checked under the lock, waiting for its worktree if it has one.
 pub(crate) struct Delegating {
     child: String,
+    /// The caller's turn that delegated it.
+    turn: String,
     title: String,
     task: String,
     create: Option<Command>,
@@ -426,9 +428,9 @@ impl State {
             .thread(caller)
             .cloned()
             .ok_or("this thread no longer exists")?;
-        if parent.active_turn_id.is_none() {
+        let Some(turn) = parent.active_turn_id.clone() else {
             return Err("delegate_task works only while this thread's turn runs".into());
-        }
+        };
         if self.depth(caller) >= MAX_DEPTH {
             return Err("this task is too deep to delegate further: do the work yourself".into());
         }
@@ -501,6 +503,7 @@ impl State {
         };
         Ok(Delegating {
             child,
+            turn,
             title,
             task: task.to_owned(),
             create: Some(create),
@@ -519,6 +522,7 @@ impl State {
     ) -> Result<Value, String> {
         let Delegating {
             child,
+            turn,
             title,
             task,
             shared,
@@ -529,6 +533,15 @@ impl State {
             return Err("this task was already delegated".into());
         };
         let worktree = delegating.worktree.take();
+        if !self.turn_goes_on(caller, turn) {
+            if let Some((plan, op)) = worktree {
+                if matches!(created, Some(Ok(_))) {
+                    thread::spawn(move || plan.discard());
+                }
+                self.end_op(op, None).map_err(|error| error.to_string())?;
+            }
+            return Err("this thread's turn was stopped, so the task was not started".into());
+        }
         let op = match (worktree, created) {
             (Some((plan, op)), Some(Ok(made))) => {
                 if let Command::ThreadCreate { workspace, .. } = &mut create {
@@ -727,11 +740,14 @@ impl State {
         }
         let kept = self.lingering.contains_key(child);
         self.close_lingering(child);
-        let running = self.turns.get(child);
-        if let Some(turn) = running {
-            turn.running.interrupt();
-        }
-        running.is_some() || kept || stopped
+        let running = match self.turns.get(child) {
+            Some(turn) => {
+                turn.running.interrupt();
+                true
+            }
+            None => self.interrupt_parked(child),
+        };
+        running || kept || stopped
     }
 
     /// Whether a task `parent` delegated is still to answer it.

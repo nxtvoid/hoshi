@@ -3767,6 +3767,20 @@ fn a_task_still_planning_tells_its_status_and_answers_as_is_when_the_user_says()
 }
 
 #[test]
+fn a_running_task_s_answer_is_not_sent_as_it_stands() {
+    let harness = Harness::in_memory("delegate-answer-running", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send("t", "m1", "split the work");
+    let task = delegate(&harness, serde_json::json!({ "task": "count the files" }));
+    let child = task["taskId"].as_str().unwrap().to_owned();
+
+    harness.engine.send_task_answer(&child);
+
+    assert!(harness.engine.snapshot().pending_tasks.contains(&child));
+}
+
+#[test]
 fn a_task_whose_plan_the_user_sent_back_answers_only_once_it_ends_otherwise() {
     let harness = Harness::in_memory("delegate-plan", Vec::new());
     let adapter = adapter(None);

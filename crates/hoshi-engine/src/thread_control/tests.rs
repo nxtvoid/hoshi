@@ -330,6 +330,27 @@ fn queued_messages_are_listed_read_edited_moved_cancelled_and_steered() {
 }
 
 #[test]
+fn a_long_queued_message_is_read_a_page_at_a_time() {
+    let (engine, _turns) = engine("queue-pages");
+    send(&engine, "start", "auto");
+    wait_until("started", || running(&engine, "o"));
+    let long = format!("{}tail", "x".repeat(16_000));
+    let id = send(&engine, &long, "queue")["messageId"].clone();
+    let read = |offset: Value| {
+        let arguments =
+            json!({ "threadId": "o", "action": "read", "messageId": id, "textOffset": offset });
+        call(&engine, "thread_queue", arguments).unwrap()
+    };
+
+    let first = read(json!(null));
+    let rest = read(first["nextTextOffset"].clone());
+
+    assert_eq!(first["text"].as_str().unwrap().len(), 16_000);
+    assert_eq!(rest["text"], "tail");
+    assert_eq!(rest["nextTextOffset"], json!(null));
+}
+
+#[test]
 fn pending_questions_are_listed_read_and_answered_but_never_approvals() {
     let (engine, turns) = engine("questions");
     send(&engine, "start", "auto");

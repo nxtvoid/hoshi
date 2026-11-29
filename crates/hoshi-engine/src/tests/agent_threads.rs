@@ -248,4 +248,14 @@ fn a_thread_search_finds_names_first_then_messages_and_skips_tasks_and_archived_
         .unwrap();
     assert_eq!(by_project["threads"][0]["matched"], "project");
     assert_eq!(by_project["more"], true);
+    said(&harness, "quiet", "a4", invoice("the invoice is late"));
+    let by_message = lock(&harness.engine.state)
+        .call_tool(
+            "t",
+            "thread_list",
+            &json!({ "query": "the invoice", "limit": 1 }),
+        )
+        .unwrap();
+    assert_eq!(by_message["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(by_message["more"], true);
 }

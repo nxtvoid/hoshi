@@ -9,7 +9,9 @@ use hoshi_core::{
     PullRequestDetail, PullRequestWatch, Snapshot, TaskPreview, Thread, ThreadContextUsage,
     ThreadItem, ThreadPullRequest, ThreadStatus, TurnOutcome, UsageLimits, task_preview,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::types::{Type, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -370,7 +372,7 @@ const SEARCH_MESSAGES: &str = "
               IN ('userMessage', 'assistantMessage', 'messageToUser')
           AND json_extract(content_json, '$.taskResult') IS NULL
           AND json_extract(content_json, '$.pullRequestUpdate') IS NULL
-          AND instr(lower(json_extract(content_json, '$.text')), ?2) > 0)
+          AND instr(unicode_lower(json_extract(content_json, '$.text')), ?2) > 0)
     WHERE rank = 1
     ORDER BY ordinal DESC
     LIMIT ?4";
@@ -438,6 +440,17 @@ impl Store {
 
     fn init(mut conn: Connection) -> Result<Self, StoreError> {
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        conn.create_scalar_function(
+            "unicode_lower",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| {
+                Ok(match context.get_raw(0) {
+                    ValueRef::Text(text) => Some(String::from_utf8_lossy(text).to_lowercase()),
+                    _ => None,
+                })
+            },
+        )?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let tx = conn.transaction()?;
         for migration in MIGRATIONS.iter().skip(version as usize) {
@@ -980,8 +993,8 @@ impl Store {
         Ok((items, earlier))
     }
 
-    /// The latest message of each of `thread_ids` whose text holds `query`, ASCII case
-    /// aside, newest first and at most `limit`. Only the newest `scan` messages of all
+    /// The latest message of each of `thread_ids` whose text holds `query`, case aside,
+    /// newest first and at most `limit`. Only the newest `scan` messages of all
     /// threads are read, so a search stays quick however long the transcripts grow.
     pub fn search_messages(
         &self,
@@ -1420,7 +1433,7 @@ fn project(tx: &Transaction, event: &Event, sequence: i64) -> Result<(), StoreEr
             )?;
             execute(
                 tx,
-                "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
+                "UPDATE threads SET updated_at = max(updated_at, ?2) WHERE id = ?1",
                 params![item.thread_id, item.created_at],
             )?;
         }

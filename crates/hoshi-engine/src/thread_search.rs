@@ -42,8 +42,9 @@ fn matched_in(state: &State, thread: &Thread, query: &str) -> Option<&'static st
 /// The part of `text` around the first place it holds `query`, which is lowercase.
 fn snippet(text: &str, query: &str) -> String {
     let lower = text.to_lowercase();
+    let one_to_one = text.chars().all(|c| c.to_lowercase().count() == 1);
     let at = match lower.find(query) {
-        Some(byte) if lower.len() == text.len() => text[..byte].chars().count(),
+        Some(byte) if one_to_one => lower[..byte].chars().count(),
         _ => 0,
     };
     let chars: Vec<char> = text.chars().collect();
@@ -88,7 +89,7 @@ impl State {
         }
         let by_message = self
             .store
-            .search_messages(&rest, query, MESSAGES_SCANNED, limit)
+            .search_messages(&rest, query, MESSAGES_SCANNED, limit + 1)
             .map_err(|error| error.to_string())?;
         let message_slots = by_message.len().min(limit / 5);
         let names = by_name.len().min(limit - message_slots);
@@ -140,6 +141,10 @@ mod tests {
         assert_eq!(
             snippet("Ünïcode then invoice", "invoice"),
             "Ünïcode then invoice"
+        );
+        assert_eq!(
+            snippet("\u{23a}\u{3c9}\u{2126}", "\u{3c9}"),
+            "\u{23a}\u{3c9}\u{2126}"
         );
     }
 }

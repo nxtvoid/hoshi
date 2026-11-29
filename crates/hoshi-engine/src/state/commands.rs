@@ -398,7 +398,9 @@ impl State {
         if let Some(thread_id) = interrupt {
             match self.turns.get(&thread_id) {
                 Some(turn) => turn.running.interrupt(),
-                None => self.interrupt_parked(&thread_id),
+                None => {
+                    self.interrupt_parked(&thread_id);
+                }
             }
         }
         if let Some((thread_id, request_id, response)) = answer

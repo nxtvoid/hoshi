@@ -143,6 +143,16 @@ pub(crate) fn cut(text: &str, max_chars: usize) -> (String, bool) {
     }
 }
 
+/// At most `max_chars` of `text` from character `offset`, and the offset of the rest.
+pub(crate) fn page(text: &str, offset: usize, max_chars: usize) -> (String, Option<usize>) {
+    let rest = text
+        .char_indices()
+        .nth(offset)
+        .map_or("", |(index, _)| &text[index..]);
+    let (page, cut_off) = cut(rest, max_chars);
+    (page, cut_off.then_some(offset + max_chars))
+}
+
 /// What a person would read of an item: their messages, the agent's answers and plans.
 fn readable(item: &ThreadItem) -> Option<(&'static str, &str)> {
     match &item.content {
@@ -295,16 +305,12 @@ impl State {
         let (kind, text) =
             item_text(&item).ok_or_else(|| format!("item {item_id} has no text to read"))?;
         let offset = arguments["textOffset"].as_u64().unwrap_or(0) as usize;
-        let rest = text
-            .char_indices()
-            .nth(offset)
-            .map_or("", |(index, _)| &text[index..]);
-        let (page, cut_off) = cut(rest, max_chars);
+        let (text, next) = page(&text, offset, max_chars);
         let mut read = json!({
             "id": item.id,
             "kind": kind,
-            "text": page,
-            "nextTextOffset": cut_off.then_some(offset + max_chars),
+            "text": text,
+            "nextTextOffset": next,
         });
         if item.thread_id != thread.id {
             read["sourceThreadId"] = json!(item.thread_id);

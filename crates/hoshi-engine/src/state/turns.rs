@@ -355,7 +355,7 @@ impl State {
     }
 
     /// Ends a parked turn the user stopped before what it waited for was done.
-    pub(crate) fn interrupt_parked(&mut self, thread_id: &str) {
+    pub(crate) fn interrupt_parked(&mut self, thread_id: &str) -> bool {
         let mut stopped = Vec::new();
         for turns in self.parked.values_mut() {
             turns.retain(|turn| {
@@ -366,6 +366,7 @@ impl State {
                 !parked
             });
         }
+        let parked = !stopped.is_empty();
         for turn_id in stopped {
             let outcome = TurnOutcome::Interrupted;
             self.receive(
@@ -374,6 +375,7 @@ impl State {
                 ProviderOutput::TurnCompleted { outcome },
             );
         }
+        parked
     }
 
     /// Drops what the engine keeps for a thread that is gone.

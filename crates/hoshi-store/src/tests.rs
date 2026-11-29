@@ -1834,6 +1834,25 @@ fn a_message_search_finds_the_latest_match_of_each_thread_among_the_newest_messa
 }
 
 #[test]
+fn a_message_search_ignores_the_case_of_letters_beyond_ascii() {
+    let mut store = Store::open_in_memory().unwrap();
+    let said = item(
+        "a",
+        "a1",
+        ItemContent::AssistantMessage {
+            text: "Über das Ärgernis".into(),
+        },
+    );
+    store.append(&[said], NOW).unwrap();
+
+    let found = store
+        .search_messages(&["a".to_owned()], "über das ärgernis", 100, 10)
+        .unwrap();
+
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
 fn a_database_from_before_the_indexes_keeps_its_items_and_events() {
     let mut conn = Connection::open_in_memory().unwrap();
     let before = MIGRATIONS
