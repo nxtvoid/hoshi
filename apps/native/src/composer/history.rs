@@ -13,7 +13,7 @@ pub struct Entry {
 }
 
 /// What the user wrote among `items`, leaving out what agents and hoshi sent in their place and
-/// repeats of the prompt just before.
+/// repeats of the prompt just before, which keep the first one's message.
 pub fn entries(items: &[ThreadItem]) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for item in items {
@@ -32,14 +32,13 @@ pub fn entries(items: &[ThreadItem]) -> Vec<Entry> {
         if text.is_empty() {
             continue;
         }
-        let entry = Entry {
+        if entries.last().is_some_and(|last| last.text == text) {
+            continue;
+        }
+        entries.push(Entry {
             item_id: item.id.clone(),
             text: text.to_owned(),
-        };
-        match entries.last_mut() {
-            Some(last) if last.text == entry.text => *last = entry,
-            _ => entries.push(entry),
-        }
+        });
     }
     entries
 }
@@ -168,7 +167,7 @@ mod tests {
             message("m3", "  "),
             message("m4", "b"),
         ];
-        assert_eq!(entries(&items), [entry("m2", "a"), entry("m4", "b")]);
+        assert_eq!(entries(&items), [entry("m1", "a"), entry("m4", "b")]);
     }
 
     #[test]

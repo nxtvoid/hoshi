@@ -567,6 +567,34 @@ fn up_skips_what_agents_and_hoshi_sent_in_the_user_s_place(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn a_recalled_prompt_keeps_its_place_when_it_is_sent_again(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-repeat");
+    for text in ["first", "second"] {
+        h.cx.simulate_input(text);
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+    }
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "second");
+
+    let engine = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.engine.clone());
+    engine
+        .dispatch(Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: "again".into(),
+            text: "second".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
+        })
+        .unwrap();
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "first");
+}
+
+#[gpui_kit::test]
 fn a_recalled_prompt_keeps_its_place_as_older_messages_load_above(cx: &mut TestAppContext) {
     let mut h = harness(cx, "history-older");
     for text in ["first", "second"] {
