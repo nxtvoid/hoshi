@@ -432,6 +432,43 @@ fn a_project_signals_its_strongest_news() {
 }
 
 #[test]
+fn a_project_whose_thread_only_waits_on_its_tasks_stays_quiet_until_one_needs_the_user() {
+    let parent = thread("parent", Some("p"));
+    let mut task = thread("task", Some("p"));
+    task.parent_thread_id = Some("parent".into());
+    task.status = ThreadStatus::Working;
+    let none = HashSet::new();
+    assert_eq!(
+        project_signal(&[parent.clone(), task.clone()], Some("p"), &none),
+        None
+    );
+
+    let unseen = HashSet::from(["parent".to_owned()]);
+    assert_eq!(
+        project_signal(&[parent.clone(), task.clone()], Some("p"), &unseen),
+        Some(Signal::Done)
+    );
+
+    let asking = Thread {
+        status: ThreadStatus::WaitingForInput,
+        ..task.clone()
+    };
+    assert_eq!(
+        project_signal(&[parent.clone(), asking], Some("p"), &none),
+        Some(Signal::Waiting)
+    );
+
+    let working = Thread {
+        status: ThreadStatus::Working,
+        ..parent
+    };
+    assert_eq!(
+        project_signal(&[working, task], Some("p"), &none),
+        Some(Signal::Working)
+    );
+}
+
+#[test]
 fn an_age_reads_in_its_largest_whole_unit() {
     let at = |seconds: i64| (now() - Duration::seconds(seconds)).to_rfc3339();
     assert_eq!(short_age(&at(20), now()), "now");

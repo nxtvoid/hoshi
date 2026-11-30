@@ -501,21 +501,29 @@ pub enum Signal {
 }
 
 /// A failure first, then a question, then a finished turn not seen, then work going on.
-/// `None` stands for the chats.
+/// A thread that only waits on its tasks stays quiet, as its row does. `None` stands for the
+/// chats.
 pub fn project_signal(
     threads: &[Thread],
     project_id: Option<&str>,
     unseen: &HashSet<String>,
 ) -> Option<Signal> {
+    let working: HashSet<&str> = threads
+        .iter()
+        .filter(|thread| thread.status == ThreadStatus::Working)
+        .map(|thread| thread.id.as_str())
+        .collect();
     with_delegated_work(threads)
         .iter()
         .filter(|thread| thread.project_id.as_deref() == project_id && !thread.archived)
         .filter_map(|thread| match thread.status {
             ThreadStatus::Error => Some(Signal::Error),
             ThreadStatus::WaitingForInput => Some(Signal::Waiting),
-            ThreadStatus::Working => Some(Signal::Working),
-            ThreadStatus::Idle if unseen.contains(&thread.id) => Some(Signal::Done),
-            ThreadStatus::Idle => None,
+            ThreadStatus::Working if working.contains(thread.id.as_str()) => Some(Signal::Working),
+            ThreadStatus::Working | ThreadStatus::Idle if unseen.contains(&thread.id) => {
+                Some(Signal::Done)
+            }
+            ThreadStatus::Working | ThreadStatus::Idle => None,
         })
         .max()
 }
