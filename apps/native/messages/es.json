@@ -1597,6 +1597,8 @@
   "startup_view_description": "Lo que muestra la app al abrirse.",
   "startup_last_project": "Último proyecto",
   "inactive_after": "Inactivo después de",
+  "keep_awake_setting": "Mantener el equipo despierto mientras los agentes trabajan",
+  "keep_awake_setting_description": "Evita que el equipo se suspenda mientras algún agente se ejecuta, y un minuto después de que el último termine. La pantalla aún puede apagarse.",
   "delete_merged_worktrees_setting": "Eliminar worktrees fusionados",
   "delete_merged_worktrees_setting_description": "Quita la carpeta del worktree de un hilo cuyo pull request se fusionó. Su rama se queda, y su próximo mensaje vuelve a crear la carpeta. Se conservan los worktrees con archivos locales o commits posteriores a la fusión.",
   "merged_cleanup_now": "Limpiar ahora",

@@ -16,6 +16,7 @@ mod git;
 mod git_actions;
 mod handoffs;
 mod html_pages;
+mod keep_awake;
 mod mcp;
 mod merged_worktrees;
 use delegation::Delegation;
@@ -94,6 +95,7 @@ use hoshi_providers::{
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
+pub use keep_awake::SUPPORTED as KEEP_AWAKE_SUPPORTED;
 pub use merged_worktrees::{KeptReason, MergedCleanup};
 use pull_request_cache::{PullRequestCache, Version};
 use pull_request_watch::Wake;
@@ -235,6 +237,7 @@ struct State {
     sequence: u64,
     /// Running turns by thread id.
     turns: HashMap<String, Turn>,
+    keep_awake: keep_awake::KeepAwake,
     /// Agent processes kept after their turn for the commands it left running in the
     /// background, by thread id.
     lingering: HashMap<String, Lingering>,
@@ -641,6 +644,7 @@ impl Engine {
             sequence: snapshot.sequence,
             store,
             turns: HashMap::new(),
+            keep_awake: keep_awake::KeepAwake::system(),
             lingering: HashMap::new(),
             processes: 0,
             adapter: None,
@@ -1381,6 +1385,7 @@ fn start_turn(
             attachments,
             runs_on,
         });
+        state.refresh_keep_awake();
         return;
     }
     // Turns hoshi starts itself, such as a task's answer, come here without the restore a
@@ -1505,6 +1510,7 @@ fn start_turn(
                 modes,
             };
             state.turns.insert(thread_id.to_owned(), turn);
+            state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
             }
@@ -1545,6 +1551,7 @@ fn start_turn(
                 modes,
             };
             state.turns.insert(thread_id.to_owned(), turn);
+            state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
             }

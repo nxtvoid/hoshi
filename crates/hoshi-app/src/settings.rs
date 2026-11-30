@@ -322,6 +322,7 @@ mod tests {
                     },
                 ],
                 delete_merged_worktrees: true,
+                keep_awake_while_agents_work: false,
             },
             browser: BrowserSettings {
                 agent_access: false,

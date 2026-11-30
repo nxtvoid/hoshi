@@ -12,7 +12,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hoshi_core::{Effort, NewThreadModel, NewThreadWorkspace};
-use hoshi_engine::{KeptReason, MergedCleanup};
+use hoshi_engine::{KEEP_AWAKE_SUPPORTED, KeptReason, MergedCleanup};
 use hoshi_ui::prelude::*;
 
 const INACTIVE_DAYS: [u32; 5] = [1, 3, 7, 14, 30];
@@ -328,10 +328,11 @@ impl SettingsView {
 
     fn interrupted_threads(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let general = &self.settings(cx).general;
-        let (after_restart, after_limit, snooze_limited) = (
+        let (after_restart, after_limit, snooze_limited, keep_awake) = (
             general.continue_after_restart,
             general.resume_after_usage_limit,
             general.snooze_until_limit_resets,
+            general.keep_awake_while_agents_work,
         );
         SettingsGroup::new()
             .title(m::settings_interrupted_threads())
@@ -368,6 +369,17 @@ impl SettingsView {
                             })),
                     ),
             )
+            .children(KEEP_AWAKE_SUPPORTED.then(|| {
+                SettingsRow::new(m::keep_awake_setting())
+                    .description(m::keep_awake_setting_description())
+                    .control(
+                        Switch::new("settings-keep-awake")
+                            .checked(keep_awake)
+                            .on_change(self.toggler(cx, |settings, on| {
+                                settings.general.keep_awake_while_agents_work = on
+                            })),
+                    )
+            }))
             .into_any_element()
     }
 

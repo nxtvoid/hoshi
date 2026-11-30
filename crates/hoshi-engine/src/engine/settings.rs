@@ -33,6 +33,11 @@ impl Engine {
         lock(&self.state).recovery.continue_after_restart = on;
     }
 
+    /// Whether the computer stays awake while any agent works, and for a minute after.
+    pub fn set_keep_awake(&self, on: bool) {
+        lock(&self.state).keep_awake.set_enabled(on);
+    }
+
     /// Whether a thread whose turn failed on its plan's usage limit goes on by itself once the
     /// limit resets.
     pub fn set_resume_after_usage_limit(&self, on: bool) {

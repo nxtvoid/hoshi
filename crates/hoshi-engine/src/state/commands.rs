@@ -445,6 +445,7 @@ impl State {
         for thread_id in orphaned {
             self.close_lingering(&thread_id);
         }
+        self.refresh_keep_awake();
         let State {
             model,
             context_usages,
