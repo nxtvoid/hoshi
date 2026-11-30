@@ -619,6 +619,7 @@ impl State {
             message_id: new_id(),
             text: task,
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::Agent,
         };
         match op {
             Some(op) => self.end_op(op, Some(send)),

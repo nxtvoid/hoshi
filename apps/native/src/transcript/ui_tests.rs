@@ -31,6 +31,7 @@ fn user(id: &str, text: &str, task_result: Option<&str>) -> ThreadItem {
             rewind: Some(Rewind::Start),
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     )
 }
@@ -255,6 +256,7 @@ fn a_pull_request_update_is_one_line_that_opens_to_what_the_agent_was_told(
             rewind: Some(Rewind::Start),
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     );
     let (mut cx, view) = open(cx, vec![update, answer("a1")], false);
@@ -521,6 +523,7 @@ fn dropped_steer(id: &str, text: &str) -> ThreadItem {
             rewind: None,
             dropped: true,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     )
 }
@@ -884,6 +887,7 @@ fn a_turn_hoshi_resumed_opens_with_a_notice_and_a_recovered_provider_leaves_one(
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     );
     let items = vec![

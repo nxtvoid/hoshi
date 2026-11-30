@@ -240,6 +240,18 @@ pub enum CompactionStatus {
     Failed,
 }
 
+/// Who wrote a message the thread got in the user's place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageAuthor {
+    #[default]
+    User,
+    /// Another thread's agent: a delegated task, a launched thread or a message sent to it.
+    Agent,
+    /// Hoshi itself, such as a compaction or a prompt it wrote for the user.
+    Hoshi,
+}
+
 /// The point of the conversation a user message started from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -499,6 +511,8 @@ pub enum ItemContent {
         /// turn before.
         #[serde(default)]
         model_switch: Option<Box<ModelSwitch>>,
+        #[serde(default)]
+        author: MessageAuthor,
     },
     AssistantMessage {
         text: String,

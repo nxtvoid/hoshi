@@ -54,6 +54,7 @@ pub fn subagent_items(
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::Agent,
         },
     };
     let mut shown = vec![asked];

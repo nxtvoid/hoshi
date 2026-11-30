@@ -148,6 +148,7 @@ fn record(scenario: Scenario) {
                 message_id: format!("{number:08}-1111-4111-8111-111111111111"),
                 text: text.into(),
                 attachments: Vec::new(),
+                author: hoshi_core::MessageAuthor::User,
             })
             .unwrap();
     };

@@ -30,6 +30,7 @@ fn message(id: &str, second: u32, text: &str, steer: bool, task: Option<&str>) -
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     )
 }

@@ -130,6 +130,7 @@ impl State {
                 message_id: delegation::new_id(),
                 text: COMPACT_COMMAND.to_owned(),
                 attachments: Vec::new(),
+                author: hoshi_core::MessageAuthor::Hoshi,
             };
             if let Err(error) = self.run_command(compact) {
                 eprintln!("hoshi: failed to compact an idle thread: {error}");
@@ -219,6 +220,7 @@ impl State {
             message_id,
             text,
             attachments,
+            author,
         } = command
         else {
             return false;
@@ -256,6 +258,7 @@ impl State {
             text: text.trim().to_owned(),
             attachments: attachments.clone(),
             from_user: true,
+            author: *author,
             held: false,
             to: picked,
             sent_on: None,
@@ -345,6 +348,7 @@ impl State {
                     message_id: message.id.clone(),
                     text: message.text.clone(),
                     attachments: message.attachments.clone(),
+                    author: message.author,
                 };
                 self.send_routed(&message.id, Some(to), send)
             }

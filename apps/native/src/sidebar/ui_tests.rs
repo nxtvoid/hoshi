@@ -1051,6 +1051,7 @@ fn a_turn_that_ends_on_screen_is_seen_and_its_merged_thread_is_done_once_left(
             message_id: "m1".into(),
             text: "Read the file".into(),
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
         })
         .unwrap();
     wait_for(&mut h, "the turn to end and be seen", |h| {

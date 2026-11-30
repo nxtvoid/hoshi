@@ -44,6 +44,7 @@ impl Engine {
                 message_id: delegation::new_id(),
                 text: recovery::LIMIT_RESET_PROMPT.to_owned(),
                 attachments: Vec::new(),
+                author: MessageAuthor::Hoshi,
             })?;
         }
         lock(&self.state).release_queue(thread_id);
@@ -138,6 +139,7 @@ impl Engine {
             message_id: message_id.to_owned(),
             text: text.clone(),
             attachments: attachments.clone(),
+            author: MessageAuthor::User,
         };
         if busy {
             if !state.queue_to_switch(&send) {
@@ -154,6 +156,7 @@ impl Engine {
                 text,
                 attachments,
                 from_user: true,
+                author: MessageAuthor::User,
                 held: false,
                 to,
                 sent_on: None,
@@ -164,6 +167,7 @@ impl Engine {
             message_id: delegation::new_id(),
             text: COMPACT_COMMAND.to_owned(),
             attachments: Vec::new(),
+            author: MessageAuthor::Hoshi,
         });
         if compacted.is_err()
             && state

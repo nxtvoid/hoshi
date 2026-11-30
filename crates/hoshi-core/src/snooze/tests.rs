@@ -448,6 +448,7 @@ fn the_user_s_message_answer_secret_pin_archive_or_wake_end_the_snooze() {
         message_id: "m".into(),
         text: "hi".into(),
         attachments: Vec::new(),
+        author: crate::MessageAuthor::User,
     };
     let mut sent = model(vec![snoozed("t")], Vec::new());
     assert_eq!(woke(&run(&mut sent, message, NOW)), Some(None));

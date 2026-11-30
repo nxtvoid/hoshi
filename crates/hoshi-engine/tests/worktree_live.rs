@@ -90,6 +90,7 @@ fn thread_follows(name: &str, prompt: &str) {
             message_id: "22222222-2222-4222-8222-222222222222".into(),
             text: prompt.replace("{branch}", BRANCH),
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
         })
         .unwrap();
 

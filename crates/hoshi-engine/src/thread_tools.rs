@@ -598,6 +598,7 @@ mod tests {
                 text: "also this".into(),
                 attachments: Vec::new(),
                 from_user: true,
+                author: hoshi_core::MessageAuthor::User,
                 held: false,
                 to: None,
                 sent_on: None,

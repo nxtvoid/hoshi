@@ -84,6 +84,7 @@ impl State {
             message_id: message_id.clone(),
             text,
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::Agent,
         };
         if let Err(error) = self.send_routed(&message_id, None, send) {
             self.own_turns.remove(&message_id);

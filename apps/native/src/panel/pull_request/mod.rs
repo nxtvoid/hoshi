@@ -633,6 +633,7 @@ impl PullRequestSurface {
             message_id: uuid::Uuid::new_v4().to_string(),
             text: prompt,
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::Hoshi,
         };
         cx.spawn(async move |this, cx| {
             let sent = cx

@@ -424,6 +424,7 @@ mod tests {
                 rewind: None,
                 dropped: false,
                 model_switch: None,
+                author: hoshi_core::MessageAuthor::User,
             },
         }
     }

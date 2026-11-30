@@ -93,8 +93,8 @@ pub use terminal::{TerminalAttach, TerminalEvent, TerminalExit};
 pub use theme_import::{ExtensionTheme, ThemeExtension, ThemeExtensionSort};
 pub use thread::{
     AccessMode, BackgroundTask, CompactionStatus, Effort, ForkOrigin, ForkPoint, HandoffDelivery,
-    HandoffSource, HandoffStrategy, ItemContent, ModelChoice, ModelSwitch, OpenToolCall,
-    PendingHandoff, ProviderSession, Resumption, Rewind, Task, TaskStatus, Thread,
+    HandoffSource, HandoffStrategy, ItemContent, MessageAuthor, ModelChoice, ModelSwitch,
+    OpenToolCall, PendingHandoff, ProviderSession, Resumption, Rewind, Task, TaskStatus, Thread,
     ThreadBackgroundTasks, ThreadItem, ThreadStatus, ThreadWorkspace, ToolDetail, TranscriptPage,
     TurnFailure, TurnOutcome, TurnPoint, TurnRetry, TurnStatus,
 };

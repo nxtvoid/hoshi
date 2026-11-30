@@ -113,6 +113,7 @@ mod tests {
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         })
     }
 
@@ -138,6 +139,7 @@ mod tests {
                 }],
                 dropped: false,
                 model_switch: None,
+                author: hoshi_core::MessageAuthor::User,
             }),
             item(ItemContent::Reasoning {
                 text: "thinking".into(),
