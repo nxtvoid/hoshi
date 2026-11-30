@@ -19,7 +19,7 @@ use crate::m;
 use crate::palette;
 use crate::sections::{
     self, Filter, Query, Section, SectionId, Seen, Signal, Sort, View, inbox_sections,
-    project_signal, relative_time, sidebar_sections,
+    relative_time, sidebar_sections, signals_by_project,
 };
 use crate::state::Workspace;
 use crate::updates::UpdatesButton;
@@ -146,11 +146,11 @@ pub struct Sidebar {
     rail_scroll: ScrollHandle,
     updates: Entity<UpdatesButton>,
     /// The rail and the sections of threads, views of their own so that frames for the rest of
-    /// the window, or of the rail's signal rings, draw what didn't change from the cache.
+    /// the window, or of the rail's signal borders, draw what didn't change from the cache.
     rail_part: Entity<Part>,
     list_part: Entity<Part>,
-    /// The rail's signal rings, by element id.
-    rings: HashMap<SharedString, Entity<SignalRing>>,
+    /// The rail's signal borders, by element id.
+    borders: HashMap<SharedString, Entity<SignalBorder>>,
     /// Redraws the rows' relative times.
     _clock: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -235,7 +235,7 @@ impl Sidebar {
             updates,
             rail_part,
             list_part,
-            rings: HashMap::new(),
+            borders: HashMap::new(),
             _clock: cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(CLOCK_EVERY).await;
@@ -408,7 +408,15 @@ pub(crate) fn project_mark(
             .size(size)
             .rounded(radius)
             .object_fit(ObjectFit::Contain)
-            .with_fallback(move || div().child(initials.clone()).into_any_element())
+            .with_fallback(move || {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(initials.clone())
+                    .into_any_element()
+            })
             .into_any_element(),
         None => div().child(initials).into_any_element(),
     }
@@ -611,48 +619,392 @@ impl Render for Part {
     }
 }
 
-/// A rail button's signal ring, a view of its own so that its animation redraws only itself
-/// and what holds it.
-struct SignalRing {
-    signal: Signal,
+const BORDER_WIDTH: f32 = 1.5;
+const BORDER_GAP: f32 = 2.;
+/// The shortest arc a state gets, so that one thread among many still shows.
+const MIN_ARC: f32 = 4.;
+const TOOLTIP_THREADS: usize = 6;
+
+fn home_folder() -> Option<&'static str> {
+    static HOME: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+        std::env::home_dir().map(|home| home.to_string_lossy().into_owned())
+    });
+    HOME.as_deref()
 }
 
-impl Render for SignalRing {
+/// The folder that holds `path`, written with `separator`, and with the user's `home` as `~`
+/// whatever its case. `\` parts folders only where it is the `separator`; a root is its own
+/// folder.
+fn parent_folder(path: &str, home: Option<&str>, separator: char) -> String {
+    let parts_folders = |char: char| char == '/' || (separator == '\\' && char == '\\');
+    let folders = |text: &'_ str| -> Vec<String> {
+        text.trim_end_matches(parts_folders)
+            .split(parts_folders)
+            .map(str::to_owned)
+            .collect()
+    };
+    let joined = |folders: &[String]| match folders {
+        [root] if root.is_empty() || root.ends_with(':') => format!("{root}{separator}"),
+        _ => folders.join(&separator.to_string()),
+    };
+    let mut parent = folders(path);
+    if parent.len() > 1 {
+        parent.pop();
+    }
+    let home = home
+        .map(folders)
+        .filter(|home| home.iter().any(|folder| !folder.is_empty()));
+    match home {
+        Some(home)
+            if home.len() <= parent.len()
+                && home
+                    .iter()
+                    .zip(&parent)
+                    .all(|(home, folder)| home.to_lowercase() == folder.to_lowercase()) =>
+        {
+            std::iter::once("~")
+                .chain(parent[home.len()..].iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(&separator.to_string())
+        }
+        _ => joined(&parent),
+    }
+}
+
+/// What a project's rail button says on hover: its mark, name and folder, and the threads behind
+/// its border.
+fn project_tooltip(
+    mark: AnyElement,
+    title: String,
+    folder: String,
+    threads: ListedThreads,
+    mono: SharedString,
+    colors: &Colors,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(rems(1.625))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(rems(0.375))
+                        .bg(colors.background.opacity(0.14))
+                        .text_size(rems(0.625))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(mark),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .opacity(0.6)
+                                .font_family(mono.clone())
+                                .text_size(rems(0.6875))
+                                .child(folder),
+                        ),
+                ),
+        )
+        .children(signal_list(threads, mono, colors))
+}
+
+/// The threads behind a rail button's border as its tooltip lists them: the first few, each with
+/// its title and branch, and how many more there are.
+#[derive(Clone, Default)]
+struct ListedThreads {
+    shown: Vec<(Signal, String, Option<String>)>,
+    hidden: usize,
+}
+
+fn listed_threads(signals: Vec<(Signal, Thread)>) -> ListedThreads {
+    let hidden = signals.len().saturating_sub(TOOLTIP_THREADS);
+    let shown = signals
+        .into_iter()
+        .take(TOOLTIP_THREADS)
+        .map(|(signal, thread)| {
+            let title = if thread.title.is_empty() {
+                m::untitled_thread()
+            } else {
+                thread.title
+            };
+            (signal, title, thread.branch)
+        })
+        .collect();
+    ListedThreads { shown, hidden }
+}
+
+/// A rail button's border split into one arc per signal, each as long as its share of the
+/// threads, clockwise from the top; the arc of the threads at work breathes. A view of its own
+/// so that its animation redraws only itself and what holds it.
+struct SignalBorder {
+    /// Strongest first.
+    signals: Vec<Signal>,
+}
+
+impl Render for SignalBorder {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.hoshi().clone();
-        signal_ring(self.signal, &colors, cx)
+        let groups = signal_groups(&self.signals);
+        let counts: Vec<usize> = groups.iter().map(|(_, count)| *count).collect();
+        let working = groups.iter().any(|(signal, _)| *signal == Signal::Working);
+        let still = groups.iter().any(|(signal, _)| *signal != Signal::Working);
+        let painted = |at_work: bool| {
+            let counts = counts.clone();
+            let shown: Vec<Option<Hsla>> = groups
+                .iter()
+                .map(|(signal, _)| {
+                    ((*signal == Signal::Working) == at_work)
+                        .then(|| signal_color(*signal, &colors))
+                })
+                .collect();
+            div().absolute().top_0().left_0().size_full().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| paint_arcs(bounds, &counts, &shown, window),
+                )
+                .size_full(),
+            )
+        };
+        div()
+            .absolute()
+            .top(px(-1.))
+            .left(px(-1.))
+            .right(px(-1.))
+            .bottom(px(-1.))
+            .when(still, |this| this.child(painted(false)))
+            .when(working, |this| {
+                this.child(painted(true).with_loop(
+                    hoshi_ui::looping(Duration::from_millis(2600)),
+                    |arc, delta| {
+                        let wave = (1. + (delta * std::f32::consts::TAU).cos()) / 2.;
+                        arc.opacity(0.45 + 0.55 * wave)
+                    },
+                ))
+            })
     }
 }
 
-/// A ring in the signal's color that grows from a rail button and fades, again and again, as the
-/// web's `animate-signal`. Still when the system asks for less motion.
-fn signal_ring(signal: Signal, colors: &Colors, cx: &App) -> AnyElement {
-    let ring = div()
-        .absolute()
-        .top(px(-1.))
-        .left(px(-1.))
-        .right(px(-1.))
-        .bottom(px(-1.))
-        .rounded_lg()
-        .border_2()
-        .border_color(signal_color(signal, colors));
-    if cx.reduce_motion() {
-        return ring.opacity(0.).into_any_element();
+/// Paints the arcs of `counts` that have a color in `shown`.
+fn paint_arcs(
+    bounds: Bounds<Pixels>,
+    counts: &[usize],
+    shown: &[Option<Hsla>],
+    window: &mut Window,
+) {
+    let inset = BORDER_WIDTH / 2.;
+    let (width, height) = (
+        f32::from(bounds.size.width) - BORDER_WIDTH,
+        f32::from(bounds.size.height) - BORDER_WIDTH,
+    );
+    let corner = f32::from(window.rem_size()) * 0.5;
+    let radius = (corner - inset).max(0.).min(width / 2.).min(height / 2.);
+    let perimeter = outline_length(width, height, radius);
+    let gapped = counts.len() > 1;
+    for ((from, to), color) in arc_spans(counts, perimeter).into_iter().zip(shown) {
+        let Some(color) = color else {
+            continue;
+        };
+        if to <= from {
+            continue;
+        }
+        let steps = (to - from).ceil().max(1.) as usize;
+        let mut path = PathBuilder::stroke(px(BORDER_WIDTH));
+        for step in 0..=steps {
+            let distance = from + (to - from) * step as f32 / steps as f32;
+            let (x, y) = outline_point(width, height, radius, distance);
+            let at = point(
+                bounds.origin.x + px(inset + x),
+                bounds.origin.y + px(inset + y),
+            );
+            if step == 0 {
+                path.move_to(at);
+            } else {
+                path.line_to(at);
+            }
+        }
+        if !gapped {
+            path.close();
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, *color);
+        }
     }
-    ring.with_loop(
-        hoshi_ui::looping(Duration::from_millis(2400)),
-        |ring, delta| {
-            let progress = (delta / 0.7).min(1.);
-            let eased = 1. - (1. - progress).powi(2);
-            let grow = px(-1. - 4.8 * eased);
-            ring.top(grow)
-                .left(grow)
-                .right(grow)
-                .bottom(grow)
-                .opacity(0.6 * (1. - eased))
-        },
+}
+
+/// How many threads stand at each signal, in the order given.
+fn signal_groups(signals: &[Signal]) -> Vec<(Signal, usize)> {
+    let mut groups: Vec<(Signal, usize)> = Vec::new();
+    for signal in signals {
+        match groups.last_mut() {
+            Some(last) if last.0 == *signal => last.1 += 1,
+            _ => groups.push((*signal, 1)),
+        }
+    }
+    groups
+}
+
+/// Where each group's arc starts and ends along an outline of `perimeter`, as long as its share
+/// of the threads and never shorter than [`MIN_ARC`], with a gap between arcs.
+fn arc_spans(counts: &[usize], perimeter: f32) -> Vec<(f32, f32)> {
+    if counts.len() <= 1 {
+        return counts.iter().map(|_| (0., perimeter)).collect();
+    }
+    let total = counts.iter().sum::<usize>().max(1) as f32;
+    let usable = perimeter - BORDER_GAP * counts.len() as f32;
+    let mut lengths: Vec<f32> = counts
+        .iter()
+        .map(|count| usable * *count as f32 / total)
+        .collect();
+    let longest = (0..lengths.len())
+        .max_by(|a, b| lengths[*a].total_cmp(&lengths[*b]))
+        .unwrap_or(0);
+    let lacking: f32 = lengths
+        .iter()
+        .map(|length| (MIN_ARC - length).max(0.))
+        .sum();
+    for length in &mut lengths {
+        *length = length.max(MIN_ARC);
+    }
+    lengths[longest] -= lacking;
+    let mut cursor = 0.;
+    lengths
+        .into_iter()
+        .map(|length| {
+            let from = cursor + BORDER_GAP / 2.;
+            cursor += length + BORDER_GAP;
+            (from, from + length)
+        })
+        .collect()
+}
+
+fn outline_length(width: f32, height: f32, radius: f32) -> f32 {
+    2. * (width + height - 4. * radius) + 2. * std::f32::consts::PI * radius
+}
+
+/// The point `distance` along a rounded rectangle's outline, clockwise from its top middle.
+fn outline_point(width: f32, height: f32, radius: f32, distance: f32) -> (f32, f32) {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let quarter = FRAC_PI_2 * radius;
+    let (across, down) = (width - 2. * radius, height - 2. * radius);
+    let corner = |x: f32, y: f32, from: f32, along: f32| {
+        let angle = from + along / radius.max(f32::EPSILON);
+        (x + radius * angle.cos(), y + radius * angle.sin())
+    };
+    let mut left = distance.max(0.);
+    let half = across / 2.;
+    if left <= half {
+        return (width / 2. + left, 0.);
+    }
+    left -= half;
+    if left <= quarter {
+        return corner(width - radius, radius, -FRAC_PI_2, left);
+    }
+    left -= quarter;
+    if left <= down {
+        return (width, radius + left);
+    }
+    left -= down;
+    if left <= quarter {
+        return corner(width - radius, height - radius, 0., left);
+    }
+    left -= quarter;
+    if left <= across {
+        return (width - radius - left, height);
+    }
+    left -= across;
+    if left <= quarter {
+        return corner(radius, height - radius, FRAC_PI_2, left);
+    }
+    left -= quarter;
+    if left <= down {
+        return (0., height - radius - left);
+    }
+    left -= down;
+    if left <= quarter {
+        return corner(radius, radius, PI, left);
+    }
+    left -= quarter;
+    (radius + left.min(half), 0.)
+}
+
+/// The threads behind a rail button's border, under a rule in its tooltip.
+fn signal_list(threads: ListedThreads, mono: SharedString, colors: &Colors) -> Option<Div> {
+    let ListedThreads { shown, hidden } = threads;
+    if shown.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .mt_2()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(colors.background.opacity(0.18))
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .children(shown.into_iter().map(|(signal, title, branch)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(signal_icon(signal, colors))
+                    .child(div().min_w_0().truncate().child(title))
+                    .children(branch.map(|branch| {
+                        div()
+                            .flex_none()
+                            .max_w(rems(7.5))
+                            .truncate()
+                            .ml_auto()
+                            .pl_2()
+                            .opacity(0.6)
+                            .font_family(mono.clone())
+                            .text_size(rems(0.6875))
+                            .child(branch)
+                    }))
+            }))
+            .when(hidden > 0, |this| {
+                this.child(div().opacity(0.7).child(m::threads_more(hidden)))
+            }),
     )
-    .into_any_element()
+}
+
+fn signal_icon(signal: Signal, colors: &Colors) -> AnyElement {
+    let name = match signal {
+        Signal::Error => IconName::TriangleAlert,
+        Signal::Waiting => IconName::MessageCircleQuestionMark,
+        Signal::Done => IconName::CircleCheck,
+        Signal::Working => IconName::LoaderCircle,
+    };
+    let icon = Icon::new(name)
+        .size_3()
+        .flex_none()
+        .text_color(signal_color(signal, colors));
+    if signal == Signal::Working {
+        return icon
+            .with_loop(hoshi_ui::looping(Duration::from_secs(1)), |icon, delta| {
+                icon.transform(Transformation::rotate(percentage(delta)))
+            })
+            .into_any_element();
+    }
+    icon.into_any_element()
 }
 
 fn count_badge(count: usize, colors: &Colors) -> impl IntoElement {
@@ -687,15 +1039,6 @@ fn signal_color(signal: Signal, colors: &Colors) -> Hsla {
     }
 }
 
-fn signal_label(signal: Signal) -> String {
-    match signal {
-        Signal::Error => m::status_error(),
-        Signal::Waiting => m::status_waiting_for_input(),
-        Signal::Done => m::status_completed(),
-        Signal::Working => m::status_working(),
-    }
-}
-
 fn section_label(id: SectionId) -> String {
     match id {
         SectionId::Pinned => m::section_pinned(),
@@ -725,8 +1068,9 @@ fn empty_message(text: String, colors: &Colors) -> AnyElement {
 mod tests {
     use super::prefs::sample_thread;
     use super::{
-        MergedCleanup, Problem, branch_mismatch, delegated_tasks, merged_cleanup,
-        pull_request_problem,
+        BORDER_GAP, MIN_ARC, MergedCleanup, Problem, Signal, arc_spans, branch_mismatch,
+        delegated_tasks, merged_cleanup, outline_length, outline_point, parent_folder,
+        pull_request_problem, signal_groups,
     };
     use hoshi_core::{PullRequest, PullRequestState};
 
@@ -748,6 +1092,108 @@ mod tests {
             "updatedAt": "2026-11-13T10:00:00Z"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn each_signal_takes_its_share_of_the_border() {
+        let signals = [
+            Signal::Error,
+            Signal::Waiting,
+            Signal::Working,
+            Signal::Working,
+        ];
+        assert_eq!(
+            signal_groups(&signals),
+            vec![
+                (Signal::Error, 1),
+                (Signal::Waiting, 1),
+                (Signal::Working, 2)
+            ]
+        );
+        let spans = arc_spans(&[1, 1, 2], 106.);
+        assert_eq!(spans, vec![(1., 26.), (28., 53.), (55., 105.)]);
+        assert_eq!(arc_spans(&[3], 100.), vec![(0., 100.)]);
+        assert!(arc_spans(&[], 100.).is_empty());
+    }
+
+    #[test]
+    fn one_thread_among_many_keeps_a_visible_arc() {
+        let perimeter = 110.;
+        let spans = arc_spans(&[1, 60], perimeter);
+        let (error, working) = (spans[0], spans[1]);
+        assert!(error.1 - error.0 >= MIN_ARC - 0.001, "{spans:?}");
+        assert!(
+            (working.1 + BORDER_GAP / 2. - perimeter).abs() < 0.001,
+            "{spans:?}"
+        );
+        assert!(error.1 < working.0, "{spans:?}");
+    }
+
+    #[test]
+    fn a_project_shows_the_folder_that_holds_it_with_home_as_a_tilde() {
+        let home = Some(r"C:\Users\dev");
+        let windows = |path: &str| parent_folder(path, home, '\\');
+        assert_eq!(
+            windows(r"C:\Users\dev\Desktop\projects\acme-shop"),
+            r"~\Desktop\projects"
+        );
+        assert_eq!(windows(r"C:\Users\dev\acme-shop\"), "~");
+        assert_eq!(windows(r"c:\users\DEV\Desktop\acme-shop"), r"~\Desktop");
+        assert_eq!(windows("C:/Users/dev/Desktop/acme-shop"), r"~\Desktop");
+        assert_eq!(windows(r"C:\Users\devops\shop"), r"C:\Users\devops");
+        assert_eq!(windows(r"D:\shop"), r"D:\");
+        assert_eq!(parent_folder("/srv/shop", Some("/home/dev"), '/'), "/srv");
+        assert_eq!(
+            parent_folder("/home/dev/work/shop", Some("/home/dev/"), '/'),
+            "~/work"
+        );
+        assert_eq!(parent_folder("/shop", None, '/'), "/");
+        assert_eq!(windows(r"D:\"), r"D:\");
+        assert_eq!(parent_folder("/", None, '/'), "/");
+        assert_eq!(
+            parent_folder(r"/srv/team\shop", Some("/home/dev"), '/'),
+            "/srv"
+        );
+        assert_eq!(
+            parent_folder(r"C:\Users\GROẞ\work\shop", Some(r"C:\Users\groß"), '\\'),
+            r"~\work"
+        );
+    }
+
+    #[test]
+    fn the_border_goes_clockwise_from_the_top_middle() {
+        let (width, height, radius) = (30., 30., 7.);
+        let length = outline_length(width, height, radius);
+        let near = |(x, y): (f32, f32), (ex, ey): (f32, f32)| {
+            assert!(
+                (x - ex).abs() < 0.01 && (y - ey).abs() < 0.01,
+                "{x},{y} vs {ex},{ey}"
+            );
+        };
+        near(outline_point(width, height, radius, 0.), (15., 0.));
+        near(
+            outline_point(width, height, radius, length / 4.),
+            (30., 15.),
+        );
+        near(
+            outline_point(width, height, radius, length / 2.),
+            (15., 30.),
+        );
+        near(
+            outline_point(width, height, radius, length * 3. / 4.),
+            (0., 15.),
+        );
+        near(outline_point(width, height, radius, length), (15., 0.));
+        let diagonal = radius * std::f32::consts::FRAC_1_SQRT_2;
+        near(
+            outline_point(
+                width,
+                height,
+                radius,
+                8. + radius * std::f32::consts::FRAC_PI_4,
+            ),
+            (23. + diagonal, 7. - diagonal),
+        );
     }
 
     #[test]

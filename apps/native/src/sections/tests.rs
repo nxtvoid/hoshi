@@ -418,6 +418,116 @@ fn the_inbox_holds_what_waits_and_what_finished_unseen() {
     assert_eq!(inbox_count(&sections), 2);
 }
 
+fn project_signal(
+    threads: &[Thread],
+    project_id: Option<&str>,
+    unseen: &HashSet<String>,
+) -> Option<Signal> {
+    signals_by_project(threads, &at_work(threads), unseen)
+        .remove(&project_id.map(str::to_owned))?
+        .first()
+        .map(|(signal, _)| *signal)
+}
+
+fn at_work(threads: &[Thread]) -> HashSet<String> {
+    threads
+        .iter()
+        .filter(|thread| thread.status == ThreadStatus::Working)
+        .map(|thread| thread.id.clone())
+        .collect()
+}
+
+#[test]
+fn a_thread_listed_as_working_only_for_its_tasks_stays_out_of_the_working_arc() {
+    let parent = Thread {
+        status: ThreadStatus::Working,
+        ..thread("parent", Some("p"))
+    };
+    let task = Thread {
+        status: ThreadStatus::Working,
+        parent_thread_id: Some("parent".into()),
+        ..thread("task", Some("p"))
+    };
+    let failed = Thread {
+        status: ThreadStatus::Error,
+        ..thread("failed", Some("p"))
+    };
+    let resting = HashSet::from(["task".to_owned()]);
+    let signals = signals_by_project(
+        &[parent.clone(), task.clone(), failed],
+        &resting,
+        &HashSet::new(),
+    );
+    let listed: Vec<(Signal, &str)> = signals[&Some("p".to_owned())]
+        .iter()
+        .map(|(signal, thread)| (*signal, thread.id.as_str()))
+        .collect();
+    assert_eq!(listed, vec![(Signal::Error, "failed")]);
+
+    let busy = HashSet::from(["parent".to_owned(), "task".to_owned()]);
+    let signals = signals_by_project(&[parent, task], &busy, &HashSet::new());
+    assert_eq!(signals[&Some("p".to_owned())][0].0, Signal::Working);
+}
+
+#[test]
+fn a_project_lists_each_thread_with_news_strongest_then_latest_first() {
+    let working = |id: &str, updated_at: &str| Thread {
+        status: ThreadStatus::Working,
+        updated_at: updated_at.into(),
+        ..thread(id, Some("p"))
+    };
+    let older = working("older", "2026-05-10T09:00:00.000Z");
+    let newer = working("newer", "2026-05-10T11:00:00.000Z");
+    let finished = thread("finished", Some("p"));
+    let asking = Thread {
+        status: ThreadStatus::WaitingForInput,
+        ..thread("asking", Some("p"))
+    };
+    let failed = Thread {
+        status: ThreadStatus::Error,
+        ..thread("failed", Some("p"))
+    };
+    let quiet = thread("quiet", Some("p"));
+    let elsewhere = Thread {
+        status: ThreadStatus::Error,
+        ..thread("elsewhere", Some("q"))
+    };
+    let chat = working("chat", "2026-05-10T10:00:00.000Z");
+    let chat = Thread {
+        project_id: None,
+        ..chat
+    };
+    let unseen = HashSet::from(["finished".to_owned()]);
+    let threads = [
+        older, finished, asking, quiet, newer, failed, elsewhere, chat,
+    ];
+    let mut by_project = signals_by_project(&threads, &at_work(&threads), &unseen);
+    let ids = |signals: Vec<(Signal, Thread)>| -> Vec<(Signal, String)> {
+        signals
+            .into_iter()
+            .map(|(signal, thread)| (signal, thread.id))
+            .collect()
+    };
+    assert_eq!(
+        ids(by_project.remove(&Some("p".to_owned())).unwrap()),
+        vec![
+            (Signal::Error, "failed".to_owned()),
+            (Signal::Waiting, "asking".to_owned()),
+            (Signal::Done, "finished".to_owned()),
+            (Signal::Working, "newer".to_owned()),
+            (Signal::Working, "older".to_owned()),
+        ]
+    );
+    assert_eq!(
+        ids(by_project.remove(&Some("q".to_owned())).unwrap()),
+        vec![(Signal::Error, "elsewhere".to_owned())]
+    );
+    assert_eq!(
+        ids(by_project.remove(&None).unwrap()),
+        vec![(Signal::Working, "chat".to_owned())]
+    );
+}
+
 #[test]
 fn a_project_signals_its_strongest_news() {
     let mut working = thread("working", Some("p"));
