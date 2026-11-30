@@ -130,6 +130,29 @@ fn the_task_list_and_compaction_show_and_the_messages_hoshi_sent_do_not(cx: &mut
 }
 
 #[gpui_kit::test]
+fn each_agent_in_a_card_shows_the_mark_of_its_own_provider(cx: &mut TestAppContext) {
+    let items = vec![
+        user("u1", "Review it on each", None),
+        call(
+            "d1",
+            "mcp__hoshi__delegate_task",
+            r#"{"task":"Review it"}"#,
+            None,
+        ),
+        call(
+            "d2",
+            "mcp__hoshi__delegate_task",
+            r#"{"task":"Review it","provider":"codex","model":"gpt-6.1"}"#,
+            None,
+        ),
+    ];
+    let (mut cx, _) = open(cx, items, true);
+    assert_eq!(hoshi_core::default_provider(), "claudeCode");
+    assert!(shows(&mut cx, "agent-group-agents:d1-avatar-0-claudeCode"));
+    assert!(shows(&mut cx, "agent-group-agents:d1-avatar-1-codex"));
+}
+
+#[gpui_kit::test]
 fn agents_started_together_are_one_card_that_opens_on_each(cx: &mut TestAppContext) {
     let items = vec![
         user("u1", "Look around", None),

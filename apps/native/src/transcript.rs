@@ -985,12 +985,15 @@ fn render_agents(indices: &[usize], ctx: &WorkContext, cx: &App) -> AnyElement {
     let board = workspace
         .as_ref()
         .map(|workspace| crate::delegations::TaskBoard::new(workspace.read(cx)));
+    let own = crate::subagents::thread_provider(&first.thread_id, cx);
     let agents = items
         .iter()
         .map(|item| match &item.content {
             ItemContent::ToolCall { name, .. } if is_delegation(name) => (
                 crate::delegations::delegation_state(item, board.as_ref()),
                 crate::delegations::delegation_started(item, board.as_ref()).to_owned(),
+                crate::delegations::delegation_provider(item, board.as_ref())
+                    .unwrap_or_else(|| own.clone()),
             ),
             ItemContent::ToolCall {
                 output,
@@ -1000,8 +1003,9 @@ fn render_agents(indices: &[usize], ctx: &WorkContext, cx: &App) -> AnyElement {
             } => (
                 Some(subagent_state(output.is_some(), *is_error, *interrupted)),
                 item.created_at.clone(),
+                own.clone(),
             ),
-            _ => (None, item.created_at.clone()),
+            _ => (None, item.created_at.clone(), own.clone()),
         })
         .collect();
     let lines = open.then(|| {
@@ -1010,11 +1014,7 @@ fn render_agents(indices: &[usize], ctx: &WorkContext, cx: &App) -> AnyElement {
             .map(|item| agent_row(item, true, ctx, cx))
             .collect()
     });
-    let provider = items
-        .first()
-        .map(|item| crate::subagents::thread_provider(&item.thread_id, cx))
-        .unwrap_or_else(hoshi_core::default_provider);
-    crate::subagents::agent_group(&key, &provider, agents, lines, ctx.toggle(&key), ctx.colors)
+    crate::subagents::agent_group(&key, agents, lines, ctx.toggle(&key), ctx.colors)
 }
 
 fn agent_row(item: &ThreadItem, grouped: bool, ctx: &WorkContext, cx: &App) -> AnyElement {

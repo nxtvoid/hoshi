@@ -402,22 +402,20 @@ pub fn group_counts(states: &[Option<AgentState>]) -> Vec<String> {
 }
 
 /// Agents started one after another, subagents and delegated tasks alike, as one card that
-/// says how they stand; open, it has a line each. `agents` are their states and when each
-/// started.
-#[allow(clippy::too_many_arguments)]
+/// says how they stand; open, it has a line each. `agents` are their states, when each
+/// started and the provider each runs on.
 pub fn agent_group(
     key: &str,
-    provider: &str,
-    agents: Vec<(Option<AgentState>, String)>,
+    agents: Vec<(Option<AgentState>, String, String)>,
     lines: Option<Vec<AnyElement>>,
     toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     colors: &Colors,
 ) -> AnyElement {
-    let states: Vec<Option<AgentState>> = agents.iter().map(|(state, _)| *state).collect();
+    let states: Vec<Option<AgentState>> = agents.iter().map(|(state, ..)| *state).collect();
     let active: Vec<&String> = agents
         .iter()
-        .filter(|(state, _)| state.is_some_and(AgentState::is_active))
-        .map(|(_, started)| started)
+        .filter(|(state, ..)| state.is_some_and(AgentState::is_active))
+        .map(|(_, started, _)| started)
         .collect();
     let started = active
         .iter()
@@ -428,16 +426,19 @@ pub fn agent_group(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64);
     let open = lines.is_some();
-    let avatars = agents
-        .iter()
-        .take(MAX_AVATARS)
-        .enumerate()
-        .map(|(index, (state, _))| {
-            avatar(*state, provider, colors)
-                .when(index > 0, |avatar| avatar.ml(px(-4.)))
-                .border_2()
-                .border_color(colors.background)
-        });
+    let avatars =
+        agents
+            .iter()
+            .take(MAX_AVATARS)
+            .enumerate()
+            .map(|(index, (state, _, provider))| {
+                let selector = format!("agent-group-{key}-avatar-{index}-{provider}");
+                avatar(*state, provider, colors)
+                    .debug_selector(move || selector.clone())
+                    .when(index > 0, |avatar| avatar.ml(px(-4.)))
+                    .border_2()
+                    .border_color(colors.background)
+            });
     let selector = format!("agent-group-{key}");
     let header = div()
         .id(SharedString::from(selector.clone()))
