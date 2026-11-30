@@ -1934,6 +1934,7 @@
   "server_port": ":{port}",
   "server_opens": "Opens {path}",
   "servers_more": "+{count} more",
+  "threads_more": "+{count} more",
   "error_server_gone": "That server already stopped.",
   "error_server_stop_refused": "This server shares its process with hoshi, an agent or a terminal, so it can't be stopped here.",
   "server_age_seconds": "{count} sec",

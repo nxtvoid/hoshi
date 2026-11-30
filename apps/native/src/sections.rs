@@ -491,7 +491,7 @@ pub fn inbox_count(sections: &[Section]) -> usize {
         .sum()
 }
 
-/// The strongest thing a project's threads have to tell, for its rail button.
+/// What a thread has to tell on its project's rail button, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Signal {
     Working,
@@ -500,32 +500,48 @@ pub enum Signal {
     Error,
 }
 
-/// A failure first, then a question, then a finished turn not seen, then work going on.
-/// A thread that only waits on its tasks stays quiet, as its row does. `None` stands for the
-/// chats.
-pub fn project_signal(
+/// Each project's threads with something to tell, by project (`None` for the chats), the
+/// strongest first: a failure, then a question, then a finished turn not seen, then work going
+/// on; the latest first within each. A thread that only waits on its tasks stays quiet, as its
+/// row does.
+pub fn signals_by_project(
     threads: &[Thread],
-    project_id: Option<&str>,
     unseen: &HashSet<String>,
-) -> Option<Signal> {
+) -> HashMap<Option<String>, Vec<(Signal, Thread)>> {
     let working: HashSet<&str> = threads
         .iter()
         .filter(|thread| thread.status == ThreadStatus::Working)
         .map(|thread| thread.id.as_str())
         .collect();
-    with_delegated_work(threads)
-        .iter()
-        .filter(|thread| thread.project_id.as_deref() == project_id && !thread.archived)
-        .filter_map(|thread| match thread.status {
-            ThreadStatus::Error => Some(Signal::Error),
-            ThreadStatus::WaitingForInput => Some(Signal::Waiting),
-            ThreadStatus::Working if working.contains(thread.id.as_str()) => Some(Signal::Working),
-            ThreadStatus::Working | ThreadStatus::Idle if unseen.contains(&thread.id) => {
-                Some(Signal::Done)
-            }
-            ThreadStatus::Working | ThreadStatus::Idle => None,
-        })
-        .max()
+    let mut by_project: HashMap<Option<String>, Vec<(Signal, Thread)>> = HashMap::new();
+    let signalled = with_delegated_work(threads)
+        .into_iter()
+        .filter(|thread| !thread.archived)
+        .filter_map(|thread| {
+            let signal = match thread.status {
+                ThreadStatus::Error => Signal::Error,
+                ThreadStatus::WaitingForInput => Signal::Waiting,
+                ThreadStatus::Working if working.contains(thread.id.as_str()) => Signal::Working,
+                ThreadStatus::Working | ThreadStatus::Idle if unseen.contains(&thread.id) => {
+                    Signal::Done
+                }
+                ThreadStatus::Working | ThreadStatus::Idle => return None,
+            };
+            Some((signal, thread))
+        });
+    for (signal, thread) in signalled {
+        by_project
+            .entry(thread.project_id.clone())
+            .or_default()
+            .push((signal, thread));
+    }
+    for signals in by_project.values_mut() {
+        signals.sort_by(|(a, first), (b, second)| {
+            b.cmp(a)
+                .then_with(|| second.updated_at.cmp(&first.updated_at))
+        });
+    }
+    by_project
 }
 
 /// How long ago `at` was, as the sidebar shows it: "now", "5m ago", "yesterday".

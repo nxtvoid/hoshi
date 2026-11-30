@@ -1,21 +1,27 @@
 use super::*;
 
 impl Sidebar {
-    /// The ring with this id, kept from the rail's last draw in `before` when it had one.
-    pub(super) fn ring(
+    /// The signal border with this id, kept from the rail's last draw in `before` when it had
+    /// one; `None` without signals.
+    pub(super) fn border(
         &mut self,
-        before: &mut HashMap<SharedString, Entity<SignalRing>>,
+        before: &mut HashMap<SharedString, Entity<SignalBorder>>,
         id: impl Into<SharedString>,
-        signal: Signal,
+        signals: Vec<Signal>,
         cx: &mut App,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
+        if signals.is_empty() {
+            return None;
+        }
         let id: SharedString = id.into();
-        let ring = before
-            .remove(&id)
-            .unwrap_or_else(|| cx.new(|_| SignalRing { signal }));
-        ring.update(cx, |ring, _| ring.signal = signal);
-        self.rings.insert(id, ring.clone());
-        ring.into_any_element()
+        let border = before.remove(&id).unwrap_or_else(|| {
+            cx.new(|_| SignalBorder {
+                signals: Vec::new(),
+            })
+        });
+        border.update(cx, |border, _| border.signals = signals);
+        self.borders.insert(id, border.clone());
+        Some(border.into_any_element())
     }
 
     pub(super) fn icon(&mut self, project_id: &str, cx: &mut Context<Self>) -> Option<PathBuf> {
@@ -49,7 +55,7 @@ impl Sidebar {
     }
 
     pub(super) fn rail(&mut self, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
-        let mut rings = std::mem::take(&mut self.rings);
+        let mut borders = std::mem::take(&mut self.borders);
         let projects = self.ordered_projects(cx);
         let workspace = self.workspace.read(cx);
         let threads: Vec<Thread> = workspace.listed_threads();
@@ -96,12 +102,16 @@ impl Sidebar {
         } else {
             Signal::Done
         });
-        let inbox_ring =
-            inbox_signal.map(|signal| self.ring(&mut rings, "signal-inbox", signal, cx));
+        let inbox_border = self.border(
+            &mut borders,
+            "signal-inbox",
+            inbox_signal.into_iter().collect(),
+            cx,
+        );
         let inbox_button = rail_button("rail-inbox", colors)
             .when(view == View::Inbox, |this| selected(this, colors))
-            .when_some(inbox_signal, |this, signal| {
-                this.border_color(signal_color(signal, colors))
+            .when(inbox_border.is_some(), |this| {
+                this.border_color(transparent_black())
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 let view = if this.prefs.view == View::Inbox {
@@ -111,21 +121,30 @@ impl Sidebar {
                 };
                 this.set_view(view, cx)
             }))
-            .children(inbox_ring)
+            .children(inbox_border)
             .child(Icon::new(IconName::Inbox).size_4())
             .when(inbox_count > 0, |this| {
                 this.child(count_badge(inbox_count, colors))
             })
             .with_tooltip(rail_tooltip(Tooltip::new(inbox_label)));
 
-        let chats_signal = project_signal(&awake, None, &unseen);
-        let chats_ring =
-            chats_signal.map(|signal| self.ring(&mut rings, "signal-chats", signal, cx));
+        let mono = cx.theme().mono_font_family.clone();
+        let mut signals = signals_by_project(&awake, &unseen);
+        let chats_signals = signals.remove(&None).unwrap_or_default();
+        let chats_border = self.border(
+            &mut borders,
+            "signal-chats",
+            chats_signals.iter().map(|(signal, _)| *signal).collect(),
+            cx,
+        );
+        let chats_listed = listed_threads(chats_signals);
+        let chats_mono = mono.clone();
         let chats_button = rail_button("rail-chats", colors)
             .when(view == View::Chats, |this| selected(this, colors))
-            .when_some(chats_signal, |this, signal| {
-                this.border_color(signal_color(signal, colors))
+            .when(chats_border.is_some(), |this| {
+                this.border_color(transparent_black())
             })
+            .children(chats_border)
             .on_click(cx.listener(|this, _, _, cx| {
                 if this.prefs.view == View::Chats {
                     this.set_view(View::Project, cx)
@@ -133,25 +152,49 @@ impl Sidebar {
                     this.open_new_draft(None, cx)
                 }
             }))
-            .children(chats_ring)
             .child(Icon::new(IconName::MessageCircle).size_4())
-            .with_tooltip(rail_tooltip(Tooltip::new(m::chats())));
+            .with_tooltip(rail_tooltip(
+                Tooltip::element(move |_, cx| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(m::chats()))
+                        .children(signal_list(
+                            chats_listed.clone(),
+                            chats_mono.clone(),
+                            cx.hoshi(),
+                        ))
+                })
+                .max_width(rems(22.)),
+            ));
 
         let in_project = view == View::Project;
         let buttons: Vec<AnyElement> = projects
             .into_iter()
             .map(|project| {
-                let signal = project_signal(&awake, Some(&project.id), &unseen);
-                let ring = signal.map(|signal| {
-                    self.ring(&mut rings, format!("signal-{}", project.id), signal, cx)
-                });
+                let signals = signals
+                    .remove(&Some(project.id.clone()))
+                    .unwrap_or_default();
+                let border = self.border(
+                    &mut borders,
+                    format!("signal-{}", project.id),
+                    signals.iter().map(|(signal, _)| *signal).collect(),
+                    cx,
+                );
+                let listed = listed_threads(signals);
+                let mono = mono.clone();
                 let icon = self.icon(&project.id, cx);
                 let chosen = in_project && self.project_id.as_deref() == Some(project.id.as_str());
                 let holds_open =
                     !in_project && open_project.as_deref() == Some(project.id.as_str());
                 let initials = initials(&project.title);
-                let (title, root) = (project.title.clone(), project.workspace_root.clone());
-                let status = signal.map(signal_label);
+                let title = project.title.clone();
+                let folder = parent_folder(
+                    &project.workspace_root,
+                    home_folder(),
+                    std::path::MAIN_SEPARATOR,
+                );
+                let tooltip_mark = (icon.clone(), initials.clone());
                 let id = project.id.clone();
                 let drag = ProjectDrag {
                     id: project.id.clone(),
@@ -168,8 +211,8 @@ impl Sidebar {
                     .when(holds_open, |this| {
                         this.bg(colors.sidebar_accent.opacity(0.6))
                     })
-                    .when_some(signal, |this, signal| {
-                        this.border_color(signal_color(signal, colors))
+                    .when(border.is_some(), |this| {
+                        this.border_color(transparent_black())
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_project(id.clone(), window, cx)
@@ -187,21 +230,31 @@ impl Sidebar {
                     .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .drag_over::<ProjectDrag>({
                         let ring = colors.sidebar_ring;
-                        move |style, _, _, _| style.border_color(ring)
+                        move |style, _, _, _| style.border_color(ring).bg(ring.opacity(0.25))
                     })
                     .on_drop(cx.listener(move |this, drag: &ProjectDrag, _, cx| {
                         this.move_project(&drag.id, &dropped_on, cx)
                     }))
-                    .children(ring)
+                    .children(border)
                     .child(project_mark(icon, initials, px(20.), px(5.)))
-                    .with_tooltip(rail_tooltip(Tooltip::element(move |_, _| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().font_weight(FontWeight::MEDIUM).child(title.clone()))
-                            .child(div().opacity(0.7).child(root.clone()))
-                            .children(status.clone())
-                    })))
+                    .with_tooltip(rail_tooltip(
+                        Tooltip::element(move |_, cx| {
+                            project_tooltip(
+                                project_mark(
+                                    tooltip_mark.0.clone(),
+                                    tooltip_mark.1.clone(),
+                                    px(18.),
+                                    px(4.),
+                                ),
+                                title.clone(),
+                                folder.clone(),
+                                listed.clone(),
+                                mono.clone(),
+                                cx.hoshi(),
+                            )
+                        })
+                        .max_width(rems(22.)),
+                    ))
                     .into_any_element()
             })
             .collect();

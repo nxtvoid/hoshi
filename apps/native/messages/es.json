@@ -1934,6 +1934,7 @@
   "server_port": ":{port}",
   "server_opens": "Abre {path}",
   "servers_more": "+{count} más",
+  "threads_more": "+{count} más",
   "error_server_gone": "Ese servidor ya se detuvo.",
   "error_server_stop_refused": "Este servidor comparte su proceso con hoshi, un agente o una terminal, así que no se puede detener aquí.",
   "server_age_seconds": "{count} s",
