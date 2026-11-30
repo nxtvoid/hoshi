@@ -502,17 +502,13 @@ pub enum Signal {
 
 /// Each project's threads with something to tell, by project (`None` for the chats), the
 /// strongest first: a failure, then a question, then a finished turn not seen, then work going
-/// on; the latest first within each. A thread that only waits on its tasks stays quiet, as its
-/// row does.
+/// on; the latest first within each. Only the threads in `working`, those at work themselves,
+/// show as working: one that only waits on its tasks stays quiet, as its row does.
 pub fn signals_by_project(
     threads: &[Thread],
+    working: &HashSet<String>,
     unseen: &HashSet<String>,
 ) -> HashMap<Option<String>, Vec<(Signal, Thread)>> {
-    let working: HashSet<&str> = threads
-        .iter()
-        .filter(|thread| thread.status == ThreadStatus::Working)
-        .map(|thread| thread.id.as_str())
-        .collect();
     let mut by_project: HashMap<Option<String>, Vec<(Signal, Thread)>> = HashMap::new();
     let signalled = with_delegated_work(threads)
         .into_iter()

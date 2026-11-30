@@ -91,6 +91,14 @@ impl Sidebar {
             .filter(|thread| !is_snoozed(&workspace.model, thread, now))
             .cloned()
             .collect();
+        let working: HashSet<String> = workspace
+            .model
+            .threads()
+            .filter(|thread| {
+                thread.status == ThreadStatus::Working || workspace.awaits_background(&thread.id)
+            })
+            .map(|thread| thread.id.clone())
+            .collect();
 
         let inbox_label = if inbox_count > 0 {
             m::inbox_waiting(inbox_count)
@@ -129,7 +137,7 @@ impl Sidebar {
             .with_tooltip(rail_tooltip(Tooltip::new(inbox_label)));
 
         let mono = cx.theme().mono_font_family.clone();
-        let mut signals = signals_by_project(&awake, &unseen);
+        let mut signals = signals_by_project(&awake, &working, &unseen);
         let chats_signals = signals.remove(&None).unwrap_or_default();
         let chats_border = self.border(
             &mut borders,

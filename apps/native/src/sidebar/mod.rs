@@ -624,7 +624,6 @@ const BORDER_GAP: f32 = 2.;
 /// The shortest arc a state gets, so that one thread among many still shows.
 const MIN_ARC: f32 = 4.;
 const TOOLTIP_THREADS: usize = 6;
-const SEPARATORS: [char; 2] = ['\\', '/'];
 
 fn home_folder() -> Option<&'static str> {
     static HOME: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
@@ -634,34 +633,41 @@ fn home_folder() -> Option<&'static str> {
 }
 
 /// The folder that holds `path`, written with `separator`, and with the user's `home` as `~`
-/// whatever its case or separators.
+/// whatever its case. `\` parts folders only where it is the `separator`; a root is its own
+/// folder.
 fn parent_folder(path: &str, home: Option<&str>, separator: char) -> String {
-    let unified = |text: &str| -> String {
-        text.trim_end_matches(SEPARATORS)
-            .chars()
-            .map(|char| {
-                if SEPARATORS.contains(&char) {
-                    separator
-                } else {
-                    char
-                }
-            })
+    let parts_folders = |char: char| char == '/' || (separator == '\\' && char == '\\');
+    let folders = |text: &'_ str| -> Vec<String> {
+        text.trim_end_matches(parts_folders)
+            .split(parts_folders)
+            .map(str::to_owned)
             .collect()
     };
-    let path = unified(path);
-    let parent = match path.rfind(separator) {
-        Some(at) if at == 0 || path[..at].ends_with(':') => &path[..=at],
-        Some(at) => &path[..at],
-        None => &path,
+    let joined = |folders: &[String]| match folders {
+        [root] if root.is_empty() || root.ends_with(':') => format!("{root}{separator}"),
+        _ => folders.join(&separator.to_string()),
     };
-    let home = home.map(unified).filter(|home| !home.is_empty());
-    let rest = home.and_then(|home| {
-        let head = parent.get(..home.len())?;
-        (head.to_lowercase() == home.to_lowercase()).then(|| &parent[home.len()..])
-    });
-    match rest {
-        Some(rest) if rest.is_empty() || rest.starts_with(separator) => format!("~{rest}"),
-        _ => parent.to_owned(),
+    let mut parent = folders(path);
+    if parent.len() > 1 {
+        parent.pop();
+    }
+    let home = home
+        .map(folders)
+        .filter(|home| home.iter().any(|folder| !folder.is_empty()));
+    match home {
+        Some(home)
+            if home.len() <= parent.len()
+                && home
+                    .iter()
+                    .zip(&parent)
+                    .all(|(home, folder)| home.to_lowercase() == folder.to_lowercase()) =>
+        {
+            std::iter::once("~")
+                .chain(parent[home.len()..].iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(&separator.to_string())
+        }
+        _ => joined(&parent),
     }
 }
 
@@ -671,7 +677,7 @@ fn project_tooltip(
     mark: AnyElement,
     title: String,
     folder: String,
-    threads: Vec<(Signal, String, Option<String>)>,
+    threads: ListedThreads,
     mono: SharedString,
     colors: &Colors,
 ) -> Div {
@@ -720,10 +726,19 @@ fn project_tooltip(
         .children(signal_list(threads, mono, colors))
 }
 
-/// The threads behind a rail button's border as its tooltip lists them.
-fn listed_threads(signals: Vec<(Signal, Thread)>) -> Vec<(Signal, String, Option<String>)> {
-    signals
+/// The threads behind a rail button's border as its tooltip lists them: the first few, each with
+/// its title and branch, and how many more there are.
+#[derive(Clone, Default)]
+struct ListedThreads {
+    shown: Vec<(Signal, String, Option<String>)>,
+    hidden: usize,
+}
+
+fn listed_threads(signals: Vec<(Signal, Thread)>) -> ListedThreads {
+    let hidden = signals.len().saturating_sub(TOOLTIP_THREADS);
+    let shown = signals
         .into_iter()
+        .take(TOOLTIP_THREADS)
         .map(|(signal, thread)| {
             let title = if thread.title.is_empty() {
                 m::untitled_thread()
@@ -732,7 +747,8 @@ fn listed_threads(signals: Vec<(Signal, Thread)>) -> Vec<(Signal, String, Option
             };
             (signal, title, thread.branch)
         })
-        .collect()
+        .collect();
+    ListedThreads { shown, hidden }
 }
 
 /// A rail button's border split into one arc per signal, each as long as its share of the
@@ -930,15 +946,11 @@ fn outline_point(width: f32, height: f32, radius: f32, distance: f32) -> (f32, f
 }
 
 /// The threads behind a rail button's border, under a rule in its tooltip.
-fn signal_list(
-    threads: Vec<(Signal, String, Option<String>)>,
-    mono: SharedString,
-    colors: &Colors,
-) -> Option<Div> {
-    if threads.is_empty() {
+fn signal_list(threads: ListedThreads, mono: SharedString, colors: &Colors) -> Option<Div> {
+    let ListedThreads { shown, hidden } = threads;
+    if shown.is_empty() {
         return None;
     }
-    let hidden = threads.len().saturating_sub(TOOLTIP_THREADS);
     Some(
         div()
             .mt_2()
@@ -948,31 +960,26 @@ fn signal_list(
             .flex()
             .flex_col()
             .gap_0p5()
-            .children(
-                threads
-                    .into_iter()
-                    .take(TOOLTIP_THREADS)
-                    .map(|(signal, title, branch)| {
+            .children(shown.into_iter().map(|(signal, title, branch)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(signal_icon(signal, colors))
+                    .child(div().min_w_0().truncate().child(title))
+                    .children(branch.map(|branch| {
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(signal_icon(signal, colors))
-                            .child(div().min_w_0().truncate().child(title))
-                            .children(branch.map(|branch| {
-                                div()
-                                    .flex_none()
-                                    .max_w(rems(7.5))
-                                    .truncate()
-                                    .ml_auto()
-                                    .pl_2()
-                                    .opacity(0.6)
-                                    .font_family(mono.clone())
-                                    .text_size(rems(0.6875))
-                                    .child(branch)
-                            }))
-                    }),
-            )
+                            .flex_none()
+                            .max_w(rems(7.5))
+                            .truncate()
+                            .ml_auto()
+                            .pl_2()
+                            .opacity(0.6)
+                            .font_family(mono.clone())
+                            .text_size(rems(0.6875))
+                            .child(branch)
+                    }))
+            }))
             .when(hidden > 0, |this| {
                 this.child(div().opacity(0.7).child(m::threads_more(hidden)))
             }),
@@ -1141,6 +1148,16 @@ mod tests {
             "~/work"
         );
         assert_eq!(parent_folder("/shop", None, '/'), "/");
+        assert_eq!(windows(r"D:\"), r"D:\");
+        assert_eq!(parent_folder("/", None, '/'), "/");
+        assert_eq!(
+            parent_folder(r"/srv/team\shop", Some("/home/dev"), '/'),
+            "/srv"
+        );
+        assert_eq!(
+            parent_folder(r"C:\Users\GROẞ\work\shop", Some(r"C:\Users\groß"), '\\'),
+            r"~\work"
+        );
     }
 
     #[test]
