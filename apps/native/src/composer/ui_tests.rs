@@ -580,6 +580,246 @@ fn an_at_mention_becomes_a_chip_the_prompt_writes_as_a_path(cx: &mut TestAppCont
     assert_eq!(value(&mut h), "read");
 }
 
+#[gpui_kit::test]
+fn a_model_mention_names_the_model_and_leaves_the_threads(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "model-mention");
+    let model = |slug: &str, name: &str| hoshi_core::ModelInfo {
+        slug: slug.into(),
+        name: name.into(),
+        short_name: name.into(),
+        legacy: false,
+        is_new: false,
+        update_required: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        fast_mode: false,
+        ultracode: false,
+    };
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![hoshi_core::ProviderModels {
+            provider: "codex".into(),
+            default_model: None,
+            models: vec![
+                model("gpt-6.1", "GPT-6.1"),
+                model("gpt-6.1-mini", "GPT-6.1 Mini"),
+            ],
+            compacts_idle_threads: false,
+        }];
+    });
+    let before = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.model.thread("t").cloned())
+        .map(|thread| (thread.provider, thread.model));
+    h.cx.simulate_input("review it @gpt:codex");
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+
+    let offered = h.composer.read_with(&h.cx, |composer, _| {
+        composer
+            .suggestions()
+            .iter()
+            .map(|item| match item {
+                super::Suggestion::Model(mention) => mention.model.slug.clone(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(offered, ["gpt-6.1", "gpt-6.1-mini"]);
+
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "review it model:codex/gpt-6.1");
+    let editor = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor().clone());
+    let labels = editor.read_with(&h.cx, |editor, cx| {
+        editor
+            .tokens(cx)
+            .iter()
+            .map(|span| span.token().label().to_string())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(labels, ["GPT-6.1"]);
+    let after = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.model.thread("t").cloned())
+        .map(|thread| (thread.provider, thread.model));
+    assert_eq!(before, after);
+}
+
+fn catalog(provider: &str, models: &[(&str, &str)]) -> hoshi_core::ProviderModels {
+    hoshi_core::ProviderModels {
+        provider: provider.into(),
+        default_model: None,
+        models: models
+            .iter()
+            .map(|(slug, name)| hoshi_core::ModelInfo {
+                slug: (*slug).into(),
+                name: (*name).into(),
+                short_name: (*name).into(),
+                legacy: false,
+                is_new: false,
+                update_required: false,
+                efforts: Vec::new(),
+                default_effort: None,
+                fast_mode: false,
+                ultracode: false,
+            })
+            .collect(),
+        compacts_idle_threads: false,
+    }
+}
+
+fn offered(h: &mut Harness) -> Vec<String> {
+    h.composer.read_with(&h.cx, |composer, _| {
+        composer
+            .suggestions()
+            .iter()
+            .map(|item| match item {
+                super::Suggestion::Model(mention) => format!("model {}", mention.model.slug),
+                super::Suggestion::Path(entry) => format!("path {}", entry.path),
+                _ => String::new(),
+            })
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn letters_naming_only_a_provider_keep_files_first(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "provider-letters");
+    let root = h.workspace.read_with(&h.cx, |workspace, _| {
+        workspace.model.project("p").unwrap().workspace_root.clone()
+    });
+    std::fs::create_dir_all(std::path::Path::new(&root).join("config")).unwrap();
+    std::fs::write(std::path::Path::new(&root).join("config/app.toml"), "").unwrap();
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![
+            catalog("claudeCode", &[("claude-sonnet-5-5", "Claude Sonnet 5.5")]),
+            catalog("codex", &[("gpt-6.1", "GPT-6.1")]),
+            catalog("copilot", &[("claude-opus-5.5", "Claude Opus 5.5")]),
+        ];
+    });
+    h.cx.simulate_input("read @co");
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+
+    let offered = offered(&mut h);
+    assert!(
+        offered
+            .first()
+            .is_some_and(|first| first.starts_with("path ")),
+        "{offered:?}"
+    );
+    assert!(
+        !offered.iter().any(|item| item.starts_with("model ")),
+        "{offered:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn models_lead_and_files_start_a_section_of_their_own(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "models-and-files");
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![catalog("codex", &[("maia-1", "Maia 1")])];
+    });
+    h.cx.simulate_input("read @mai");
+    h.cx.run_until_parked();
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+
+    let listed = offered(&mut h);
+    assert_eq!(listed[0], "model maia-1");
+    assert!(
+        listed.contains(&"path src/main.rs".to_owned()),
+        "{listed:?}"
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|item| item.starts_with("model "))
+            .count(),
+        1
+    );
+    let (section, active) = h.composer.read_with(&h.cx, |composer, _| {
+        (
+            super::suggestions::files_section(composer.suggestions()),
+            composer.active,
+        )
+    });
+    assert_eq!(section, Some(1));
+    assert_eq!(active, 0);
+
+    h.cx.simulate_input("n");
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+
+    let listed = offered(&mut h);
+    assert!(
+        listed.iter().all(|item| item.starts_with("path ")),
+        "{listed:?}"
+    );
+    let section = h.composer.read_with(&h.cx, |composer, _| {
+        super::suggestions::files_section(composer.suggestions())
+    });
+    assert_eq!(section, None);
+}
+
+#[gpui_kit::test]
+fn a_new_query_drops_the_previous_empty_result_message(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "stale-status");
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![catalog("codex", &[("maia-1", "Maia 1")])];
+    });
+    h.cx.simulate_input("read @zzq");
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+    let status = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.status.clone());
+    assert!(status.is_some());
+
+    h.cx.simulate_keystrokes("backspace backspace backspace");
+    h.cx.simulate_input("mai");
+    h.cx.run_until_parked();
+
+    let (listed, status) = h.composer.read_with(&h.cx, |composer, _| {
+        (composer.suggestions().len(), composer.status.clone())
+    });
+    assert_eq!(listed, 1);
+    assert_eq!(status, None);
+}
+
+#[gpui_kit::test]
+fn finishing_the_file_search_keeps_the_highlighted_model(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "keep-highlight");
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![catalog(
+            "codex",
+            &[("maia-1", "Maia 1"), ("maia-2", "Maia 2")],
+        )];
+    });
+    h.cx.simulate_input("read @mai");
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("down");
+    let active = h.composer.read_with(&h.cx, |composer, _| composer.active);
+    assert_eq!(active, 1);
+
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+
+    let active = h.composer.read_with(&h.cx, |composer, _| composer.active);
+    assert_eq!(active, 1);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "read model:codex/maia-2");
+}
+
 /// Puts a request in the read model as if the agent had asked it. The engine never saw it,
 /// so answering it fails with `RequestNotPending`: that failure proves the answer went out.
 fn ask(h: &mut Harness, id: &str, content: ItemContent) {

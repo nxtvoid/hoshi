@@ -188,6 +188,29 @@ pub fn delegation_state(item: &ThreadItem, board: Option<&TaskBoard>) -> Option<
     }
 }
 
+/// The provider the delegated task of `item` runs on: its thread's, else the one the call
+/// named.
+pub fn delegation_provider(item: &ThreadItem, board: Option<&TaskBoard>) -> Option<String> {
+    let ItemContent::ToolCall { input, output, .. } = &item.content else {
+        return None;
+    };
+    let task = output
+        .as_deref()
+        .and_then(|output| serde_json::from_str::<Value>(output).ok())
+        .and_then(|value| value.get("taskId")?.as_str().map(str::to_owned));
+    board
+        .zip(task)
+        .and_then(|(board, id)| board.thread(&id))
+        .map(|thread| thread.provider.clone())
+        .or_else(|| {
+            serde_json::from_str::<Value>(input)
+                .ok()?
+                .get("provider")?
+                .as_str()
+                .map(str::to_owned)
+        })
+}
+
 /// When the delegated task of `item` started: its thread's start, else the call's.
 pub fn delegation_started<'a>(item: &'a ThreadItem, board: Option<&'a TaskBoard>) -> &'a str {
     let ItemContent::ToolCall { output, .. } = &item.content else {

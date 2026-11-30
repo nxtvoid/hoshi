@@ -686,6 +686,48 @@ fn another_providers_agent_is_a_task_on_it() {
 
 #[test]
 #[ignore = "spends tokens on real Claude Code turns"]
+fn a_model_mention_is_a_task_on_that_model() {
+    run(Case {
+        name: "model-mention-is-a-task",
+        kind: Kind::Bad,
+        files: &[MATH],
+        prompt: "find the bugs in src/math.ts model:codex/gpt-5.5",
+        then: Vec::new(),
+        calls: vec![Call {
+            tool: "delegate_task",
+            input: &["\"provider\":\"codex\"", "\"model\":\"gpt-5.5\""],
+        }],
+        must_not: vec![call("Agent")],
+        order: &[],
+        answer: &[],
+        at_most: &[],
+        effort: None,
+    });
+}
+
+#[test]
+#[ignore = "spends tokens on real Claude Code turns"]
+fn a_thread_on_a_mentioned_model_is_launched() {
+    run(Case {
+        name: "model-mention-thread-is-launched",
+        kind: Kind::Bad,
+        files: &[MATH],
+        prompt: "Start a new thread of my own that adds tests for src/math.ts model:codex/gpt-5.5",
+        then: Vec::new(),
+        calls: vec![Call {
+            tool: "thread_launch",
+            input: &["\"provider\":\"codex\"", "\"model\":\"gpt-5.5\""],
+        }],
+        must_not: vec![call("delegate_task")],
+        order: &[],
+        answer: &[],
+        at_most: &[],
+        effort: None,
+    });
+}
+
+#[test]
+#[ignore = "spends tokens on real Claude Code turns"]
 fn subagents_asked_for_stay_native() {
     run(Case {
         name: "native-agents-for-parallel-audit",
