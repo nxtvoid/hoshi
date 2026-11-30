@@ -227,6 +227,7 @@ impl Composer {
                     .filter(|item| matches!(item, Suggestion::Path(_)))
                     .collect();
                 self.suggestions = models.into_iter().chain(paths).collect();
+                self.status = None;
                 self.search_paths(trigger, cx)
             }
             TriggerKind::PullRequest => self.search_pull_requests(trigger, cx),
@@ -287,13 +288,14 @@ impl Composer {
                         .drain(..)
                         .filter(|item| matches!(item, Suggestion::Model(_)))
                         .collect();
+                    let kept = (this.active < models.len()).then_some(this.active);
                     this.status = (found.is_empty() && models.is_empty())
                         .then(|| m::composer_suggestions_no_files().into());
                     this.suggestions = models
                         .into_iter()
                         .chain(found.into_iter().map(Suggestion::Path))
                         .collect();
-                    this.active = 0;
+                    this.active = kept.unwrap_or(0);
                     cx.notify();
                 }
             })

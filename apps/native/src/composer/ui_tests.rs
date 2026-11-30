@@ -768,6 +768,58 @@ fn models_lead_and_files_start_a_section_of_their_own(cx: &mut TestAppContext) {
     assert_eq!(section, None);
 }
 
+#[gpui_kit::test]
+fn a_new_query_drops_the_previous_empty_result_message(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "stale-status");
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![catalog("codex", &[("maia-1", "Maia 1")])];
+    });
+    h.cx.simulate_input("read @zzq");
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+    let status = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.status.clone());
+    assert!(status.is_some());
+
+    h.cx.simulate_keystrokes("backspace backspace backspace");
+    h.cx.simulate_input("mai");
+    h.cx.run_until_parked();
+
+    let (listed, status) = h.composer.read_with(&h.cx, |composer, _| {
+        (composer.suggestions().len(), composer.status.clone())
+    });
+    assert_eq!(listed, 1);
+    assert_eq!(status, None);
+}
+
+#[gpui_kit::test]
+fn finishing_the_file_search_keeps_the_highlighted_model(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "keep-highlight");
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![catalog(
+            "codex",
+            &[("maia-1", "Maia 1"), ("maia-2", "Maia 2")],
+        )];
+    });
+    h.cx.simulate_input("read @mai");
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("down");
+    let active = h.composer.read_with(&h.cx, |composer, _| composer.active);
+    assert_eq!(active, 1);
+
+    h.cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    h.cx.run_until_parked();
+
+    let active = h.composer.read_with(&h.cx, |composer, _| composer.active);
+    assert_eq!(active, 1);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "read model:codex/maia-2");
+}
+
 /// Puts a request in the read model as if the agent had asked it. The engine never saw it,
 /// so answering it fails with `RequestNotPending`: that failure proves the answer went out.
 fn ask(h: &mut Harness, id: &str, content: ItemContent) {
