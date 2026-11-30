@@ -526,8 +526,12 @@ pub fn local_path(url: &str) -> Option<String> {
     if url.contains(['\n', '\r']) {
         return None;
     }
-    let path = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://") {
-        let path = percent_decoded(&url[7..]);
+    let path = if let Some(rest) = url
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| &url[7..])
+    {
+        let path = percent_decoded(rest);
         let bytes = path.as_bytes();
         if bytes.len() >= 4
             && bytes[0] == b'/'
@@ -599,6 +603,13 @@ mod tests {
         assert_eq!(local_path("#section"), None);
         assert!(opens_in_editor("C:/a/b.rs"));
         assert!(!opens_in_editor("C:/a/b.PNG"));
+    }
+
+    #[test]
+    fn a_multibyte_char_in_the_scheme_bytes_is_not_a_file_url() {
+        assert_eq!(local_path("/home…").as_deref(), Some("/home…"));
+        assert_eq!(local_path("fi…le://x"), None);
+        assert_eq!(local_path("ñ"), None);
     }
 }
 
