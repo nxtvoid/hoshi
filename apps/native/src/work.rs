@@ -105,14 +105,30 @@ fn label(text: impl Into<SharedString>, running: bool, colors: &Colors) -> AnyEl
     }
 }
 
-fn target(text: String, cx: &App) -> impl IntoElement {
+fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
     div()
         .min_w_0()
         .flex_shrink(1.)
-        .truncate()
-        .font_family(cx.theme().mono_font_family.clone())
-        .text_xs()
-        .child(text.replace(['\n', '\r'], " "))
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(!text.is_empty(), |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .size(px(4.))
+                    .rounded_full()
+                    .bg(colors.muted_foreground.opacity(0.6)),
+            )
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .child(text.replace(['\n', '\r'], " ")),
+        )
 }
 
 /// A run of tool calls and reasoning: one line naming what it did, or while it runs, what
@@ -285,7 +301,7 @@ fn live_line(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> Vec<AnyElement> 
             vec![
                 mark,
                 label(shown, status != CallStatus::Failed, colors),
-                target(target_text, cx).into_any_element(),
+                target(target_text, colors, cx).into_any_element(),
             ]
         }
         _ => vec![
@@ -397,7 +413,9 @@ pub fn tool_call(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
         .when_some(shown.source.filter(|_| !hoshi), |row, source| {
             row.child(div().flex_none().text_xs().child(source))
         })
-        .when(!hoshi, |row| row.child(target(target_text.clone(), cx)))
+        .when(!hoshi, |row| {
+            row.child(target(target_text.clone(), colors, cx))
+        })
         .child(div().flex_1())
         .when(running && is_workflow(name), |row| {
             row.child(stop_workflow(item, ctx))
