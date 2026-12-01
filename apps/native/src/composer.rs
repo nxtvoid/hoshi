@@ -115,9 +115,8 @@ pub struct Composer {
     model_tab: Option<ModelTab>,
     /// The docked editor outgrew one line; it stays wide until it is emptied.
     tall: bool,
-    /// Past prompts, oldest first, for ↑.
-    history: Vec<String>,
-    recalled: Option<history::Recalled>,
+    /// The past prompt the composer shows, while its text is still that prompt.
+    recalled: Option<history::Entry>,
     /// Where the text on screen is kept as a draft.
     draft_key: Option<String>,
     /// Images and files still being saved when the composer left their draft, by its key.
@@ -208,7 +207,7 @@ impl Composer {
                 }
             }
         });
-        let mut composer = Self {
+        Self {
             workspace,
             editor,
             trigger: None,
@@ -238,7 +237,6 @@ impl Composer {
             model_search,
             model_tab: None,
             tall: false,
-            history: Vec::new(),
             recalled: None,
             draft_key: None,
             parked: HashMap::new(),
@@ -246,9 +244,7 @@ impl Composer {
             notices: Default::default(),
             _ticker: ticker,
             _subscriptions: subscriptions,
-        };
-        composer.load_history(cx);
-        composer
+        }
     }
 
     /// Keeps what is written as the draft of where it goes, then shows the draft of where the
@@ -551,7 +547,6 @@ impl Composer {
             Some(thread_id) => {
                 let engine = workspace.engine.clone();
                 let message_id = uuid::Uuid::new_v4().to_string();
-                let text = text.clone();
                 cx.background_spawn(async move {
                     if compact_first {
                         engine.compact_then_send(&thread_id, &message_id, text, attachments)
@@ -561,16 +556,14 @@ impl Composer {
                             message_id,
                             text,
                             attachments,
+                            author: hoshi_core::MessageAuthor::User,
                         })
                     }
                 })
             }
-            None if workspace.draft.is_some() => {
-                let draft = text.clone();
-                self.workspace.update(cx, |workspace, cx| {
-                    workspace.send_draft(draft, attachments, cx)
-                })
-            }
+            None if workspace.draft.is_some() => self.workspace.update(cx, |workspace, cx| {
+                workspace.send_draft(text, attachments, cx)
+            }),
             None => {
                 self.attachments = taken;
                 return;
@@ -581,12 +574,7 @@ impl Composer {
         self.recalled = None;
         self.error = None;
         cx.spawn_in(window, async move |this, cx| {
-            let result = sending.await;
-            if result.is_ok() {
-                this.update(cx, |this, cx| this.remember_prompt(&text, cx))
-                    .ok();
-            }
-            if let Err(error) = result {
+            if let Err(error) = sending.await {
                 this.update_in(cx, |this, window, cx| {
                     this.error = Some(command_error_message(&error).into());
                     this.set_text(&raw, window, cx);

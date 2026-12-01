@@ -783,6 +783,7 @@ fn send_text(message_id: &str) -> Command {
         message_id: message_id.into(),
         text: "Read the file".into(),
         attachments: Vec::new(),
+        author: hoshi_core::MessageAuthor::User,
     }
 }
 
@@ -792,6 +793,7 @@ fn send(model: &ReadModel) -> Vec<Event> {
         message_id: "m1".into(),
         text: "Read the file".into(),
         attachments: Vec::new(),
+        author: hoshi_core::MessageAuthor::User,
     };
     decide(model, command, NOW).unwrap()
 }
@@ -924,6 +926,7 @@ fn thread_projection_matches_the_read_model_through_a_switch_a_fork_and_a_merge_
         message_id: "m2".into(),
         text: "Go on".into(),
         attachments: Vec::new(),
+        author: hoshi_core::MessageAuthor::User,
     };
     let events = decide(&model, second, NOW).unwrap();
     commit(&mut store, &mut model, events);
@@ -1340,6 +1343,7 @@ fn message_with(thread_id: &str, id: &str, attachments: Vec<MessageAttachment>) 
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     )
 }

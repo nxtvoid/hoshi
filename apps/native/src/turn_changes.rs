@@ -668,6 +668,7 @@ mod tests {
                 rewind: None,
                 dropped: false,
                 model_switch: None,
+                author: hoshi_core::MessageAuthor::User,
             },
         )
     }
@@ -859,6 +860,7 @@ mod ui_tests {
                     rewind: None,
                     dropped: false,
                     model_switch: None,
+                    author: hoshi_core::MessageAuthor::User,
                 },
             ),
             item(
@@ -923,6 +925,7 @@ mod ui_tests {
                     rewind: None,
                     dropped: false,
                     model_switch: None,
+                    author: hoshi_core::MessageAuthor::User,
                 },
             ),
             item(

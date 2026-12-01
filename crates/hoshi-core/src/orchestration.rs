@@ -1,11 +1,11 @@
 use crate::snooze;
 use crate::{
     AccessMode, ApprovalDecision, CompactionStatus, DiffFile, Effort, ForkOrigin, HandoffStrategy,
-    ItemContent, MessageAttachment, ModelChoice, ModelSwitch, OpenToolCall, PendingHandoff,
-    Project, ProjectSettings, ProviderOutput, ProviderSession, PullRequestUpdate, RequestResponse,
-    RequestStatus, Resumption, Rewind, Thread, ThreadBackgroundTasks, ThreadContextUsage,
-    ThreadItem, ThreadPullRequest, ThreadStatus, ThreadWorkspace, ToolDetail, TurnFailure,
-    TurnOutcome, TurnPoint, TurnRetry, TurnStatus, WorktreeSetup,
+    ItemContent, MessageAttachment, MessageAuthor, ModelChoice, ModelSwitch, OpenToolCall,
+    PendingHandoff, Project, ProjectSettings, ProviderOutput, ProviderSession, PullRequestUpdate,
+    RequestResponse, RequestStatus, Resumption, Rewind, Thread, ThreadBackgroundTasks,
+    ThreadContextUsage, ThreadItem, ThreadPullRequest, ThreadStatus, ThreadWorkspace, ToolDetail,
+    TurnFailure, TurnOutcome, TurnPoint, TurnRetry, TurnStatus, WorktreeSetup,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

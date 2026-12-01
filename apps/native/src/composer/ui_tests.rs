@@ -494,6 +494,215 @@ fn up_recalls_sent_prompts_and_down_steps_back_to_empty(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn up_recalls_only_what_was_sent_in_the_open_thread(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-per-thread");
+    h.cx.simulate_input("in the first thread");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    let engine = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.engine.clone());
+    engine
+        .dispatch(Command::ThreadCreate {
+            thread_id: "u".into(),
+            project_id: Some("p".into()),
+            title: "other".into(),
+            workspace: ThreadWorkspace::Local,
+            provider: hoshi_core::default_provider(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: AccessMode::default(),
+            plan_mode: false,
+        })
+        .unwrap();
+    h.workspace
+        .update(&mut h.cx, |workspace, cx| workspace.open_thread("u", cx));
+    h.cx.run_until_parked();
+
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "");
+
+    h.workspace
+        .update(&mut h.cx, |workspace, cx| workspace.open_thread("t", cx));
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "in the first thread");
+}
+
+#[gpui_kit::test]
+fn up_skips_what_agents_and_hoshi_sent_in_the_user_s_place(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-authors");
+    h.cx.simulate_input("mine");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    let engine = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.engine.clone());
+    for (id, text, author) in [
+        (
+            "a",
+            "a task from another thread",
+            hoshi_core::MessageAuthor::Agent,
+        ),
+        ("h", "/compact", hoshi_core::MessageAuthor::Hoshi),
+    ] {
+        engine
+            .dispatch(Command::MessageSend {
+                thread_id: "t".into(),
+                message_id: id.into(),
+                text: text.into(),
+                attachments: Vec::new(),
+                author,
+            })
+            .unwrap();
+    }
+    h.cx.run_until_parked();
+
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "mine");
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "mine");
+}
+
+#[gpui_kit::test]
+fn a_recalled_prompt_keeps_its_place_when_the_same_prompt_arrives(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-repeat");
+    for text in ["first", "second"] {
+        h.cx.simulate_input(text);
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+    }
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "second");
+
+    let engine = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.engine.clone());
+    engine
+        .dispatch(Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: "again".into(),
+            text: "second".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
+        })
+        .unwrap();
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "first");
+}
+
+#[gpui_kit::test]
+fn up_past_the_oldest_page_read_reads_the_one_before(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-pages");
+    for text in ["one", "two", "three"] {
+        h.cx.simulate_input(text);
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+    }
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let open = workspace.open.clone().unwrap();
+        open.update(cx, |thread, _| {
+            let two = thread
+                .items
+                .iter()
+                .position(|item| {
+                    matches!(&item.content, ItemContent::UserMessage { text, .. } if text == "two")
+                })
+                .unwrap();
+            thread.items.drain(..two);
+            thread.has_older = true;
+        });
+    });
+
+    h.cx.simulate_keystrokes("up");
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "two");
+    h.cx.simulate_keystrokes("up");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "two");
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "one");
+}
+
+#[gpui_kit::test]
+fn down_empties_the_composer_once_the_recalled_prompt_is_gone(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-gone");
+    h.cx.simulate_input("gone");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "gone");
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let open = workspace.open.clone().unwrap();
+        open.update(cx, |thread, _| thread.items.clear());
+    });
+    h.cx.simulate_keystrokes("down");
+    assert_eq!(value(&mut h), "");
+}
+
+#[gpui_kit::test]
+fn a_recalled_prompt_keeps_its_place_when_an_older_page_repeats_it(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-older-repeat");
+    for text in ["second", "third"] {
+        h.cx.simulate_input(text);
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+    }
+    h.cx.simulate_keystrokes("up");
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "second");
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let open = workspace.open.clone().unwrap();
+        open.update(cx, |thread, _| {
+            let older = ["first", "second"].map(|text| {
+                let mut item = thread.items[0].clone();
+                item.id = format!("older-{text}");
+                if let ItemContent::UserMessage { text: sent, .. } = &mut item.content {
+                    *sent = text.into();
+                }
+                item
+            });
+            thread.items.splice(0..0, older);
+        });
+    });
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "first");
+}
+
+#[gpui_kit::test]
+fn a_recalled_prompt_keeps_its_place_as_older_messages_load_above(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-older");
+    for text in ["first", "second"] {
+        h.cx.simulate_input(text);
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+    }
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "second");
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let open = workspace.open.clone().unwrap();
+        open.update(cx, |thread, _| {
+            let mut older = thread.items[0].clone();
+            older.id = "older".into();
+            if let ItemContent::UserMessage { text, .. } = &mut older.content {
+                *text = "older".into();
+            }
+            thread.items.insert(0, older);
+        });
+    });
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "first");
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "older");
+}
+
+#[gpui_kit::test]
 fn arrows_typed_elsewhere_leave_the_composer_alone(cx: &mut TestAppContext) {
     let mut h = harness(cx, "history-unfocused");
     h.cx.simulate_input("first");

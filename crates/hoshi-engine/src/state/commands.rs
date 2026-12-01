@@ -414,6 +414,7 @@ impl State {
                 message_id: delegation::new_id(),
                 text,
                 attachments: Vec::new(),
+                author: hoshi_core::MessageAuthor::Hoshi,
             })?;
         }
         if let Some((thread_id, tool_use_id)) = stop
@@ -507,6 +508,7 @@ impl State {
                                     attachments,
                                     task_result,
                                     pull_request_update,
+                                    author,
                                     ..
                                 },
                             ..
@@ -517,6 +519,7 @@ impl State {
                         text: text.clone(),
                         attachments: attachments.clone(),
                         from_user: task_result.is_none() && pull_request_update.is_none(),
+                        author: *author,
                         held: false,
                         to: None,
                         sent_on: None,

@@ -27,6 +27,7 @@ fn user(thread_id: &str, id: &str) -> ThreadItem {
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     )
 }

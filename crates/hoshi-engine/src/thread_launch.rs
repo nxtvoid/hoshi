@@ -180,6 +180,7 @@ impl State {
             message_id: new_id(),
             text: launching.prompt.clone(),
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::Agent,
         };
         match op {
             Some((_, op)) => {

@@ -70,14 +70,14 @@ use hoshi_core::{
 use hoshi_core::{
     ChangesSummary, Command, CommandError, ContextUsage, DiffFile, DiffScope, Editor, Event,
     EventEnvelope, FileDiff, FolderListing, ForgeAccount, ForgeKind, ItemContent,
-    MessageAttachment, ProviderModels, ProviderOutput, PullRequest, PullRequestAction,
-    PullRequestDetail, PullRequestLabel, ReadModel, RemoteRepository, SlashCommand, Snapshot,
-    StreamDelta, StreamKind, SubagentEffort, TerminalAttach, ThreadBackgroundTasks,
-    ThreadContextUsage, ThreadItem, ThreadPullRequest, ThreadPullRequestDetail, ThreadStatus,
-    ThreadTitleSettings, ThreadWorkspace, TurnFailure, TurnOutcome, UsageLimits, WorkspaceEntry,
-    answers_message, close_stale_turn, decide, record_branch, record_conversation_cursor,
-    record_output, record_title, record_turn_changes, record_worktree, record_worktree_left,
-    retry_settled, start_queued_turn, turn_failed,
+    MessageAttachment, MessageAuthor, ProviderModels, ProviderOutput, PullRequest,
+    PullRequestAction, PullRequestDetail, PullRequestLabel, ReadModel, RemoteRepository,
+    SlashCommand, Snapshot, StreamDelta, StreamKind, SubagentEffort, TerminalAttach,
+    ThreadBackgroundTasks, ThreadContextUsage, ThreadItem, ThreadPullRequest,
+    ThreadPullRequestDetail, ThreadStatus, ThreadTitleSettings, ThreadWorkspace, TurnFailure,
+    TurnOutcome, UsageLimits, WorkspaceEntry, answers_message, close_stale_turn, decide,
+    record_branch, record_conversation_cursor, record_output, record_title, record_turn_changes,
+    record_worktree, record_worktree_left, retry_settled, start_queued_turn, turn_failed,
 };
 use hoshi_core::{
     CodexAccount, DEFAULT_PROVIDER, ProviderAccountStatus, ProviderSignIn, ProviderSignInFailure,
@@ -369,6 +369,8 @@ struct QueuedMessage {
     /// The user sent it, so a running turn reads it at once. News hoshi brings, such as a
     /// task's answer, waits for the agent to finish its step.
     from_user: bool,
+    #[serde(default)]
+    author: MessageAuthor,
     /// It waits for the user to go on with the thread, as after its turn failed.
     #[serde(default)]
     held: bool,

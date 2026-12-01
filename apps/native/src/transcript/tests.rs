@@ -385,6 +385,7 @@ fn user(id: &str, created_at: &str) -> ThreadItem {
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     }
 }
@@ -402,6 +403,7 @@ fn a_user_message_rewraps_when_the_column_widens(cx: &mut TestAppContext) {
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
         ..user("u1", "2026-11-12T10:00:00Z")
     };

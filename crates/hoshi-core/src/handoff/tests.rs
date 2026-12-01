@@ -23,6 +23,7 @@ fn user(id: &str, text: &str, rewind: Option<Rewind>) -> ThreadItem {
             dropped: false,
             resumed: None,
             model_switch: None,
+            author: crate::MessageAuthor::User,
         },
     )
 }

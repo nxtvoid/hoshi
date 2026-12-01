@@ -105,6 +105,8 @@ pub enum Command {
         text: String,
         #[serde(default)]
         attachments: Vec<MessageAttachment>,
+        #[serde(default)]
+        author: MessageAuthor,
     },
     TurnInterrupt {
         thread_id: String,

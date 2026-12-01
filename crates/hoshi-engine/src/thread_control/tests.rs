@@ -254,6 +254,24 @@ fn a_send_starts_steers_queues_or_restarts_as_its_mode_says() {
     turns.refuses.store(true, Ordering::Release);
     assert_eq!(send(&engine, "five", "auto")["delivery"], "queued");
     assert_eq!(queued(&engine), ["five"]);
+
+    let authors: Vec<_> = lock(&engine.state)
+        .store
+        .thread_items("o")
+        .unwrap()
+        .into_iter()
+        .filter_map(|item| match item.content {
+            ItemContent::UserMessage { text, author, .. } => Some((text, author)),
+            _ => None,
+        })
+        .collect();
+    assert!(authors.len() >= 5, "{authors:?}");
+    assert!(
+        authors
+            .iter()
+            .all(|(_, author)| *author == hoshi_core::MessageAuthor::Agent),
+        "{authors:?}"
+    );
 }
 
 #[test]

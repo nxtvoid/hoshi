@@ -55,6 +55,7 @@ fn an_agent_delegates_a_task_and_gets_its_answer_back() {
             message_id: "11111111-1111-4111-8111-111111111111".into(),
             text: "Use the hoshi delegate_task tool to delegate this task: \"Reply with exactly the word PINEAPPLE.\" Then end your turn. When the task's answer arrives, tell me the word it answered.".into(),
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
         })
         .unwrap();
 

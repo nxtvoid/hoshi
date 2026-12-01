@@ -902,6 +902,7 @@ impl Harness {
                 message_id: message_id.into(),
                 text: text.into(),
                 attachments: Vec::new(),
+                author: hoshi_core::MessageAuthor::User,
             })
             .unwrap();
     }
@@ -1074,6 +1075,7 @@ fn a_sent_image_reaches_the_provider_and_goes_away_with_its_thread() {
             message_id: "m1".into(),
             text: "look".into(),
             attachments: vec![image.clone()],
+            author: hoshi_core::MessageAuthor::User,
         })
         .unwrap();
     harness.wait_for_turn_end();
@@ -1101,6 +1103,7 @@ fn removing_a_project_forgets_what_the_engine_kept_for_its_threads() {
             text: "later".into(),
             attachments: Vec::new(),
             from_user: true,
+            author: hoshi_core::MessageAuthor::User,
             held: false,
             to: None,
             sent_on: None,
@@ -1737,6 +1740,7 @@ fn a_restart_s_cut_commands_reach_the_next_message_when_threads_do_not_go_on() {
                 message_id: message_id.into(),
                 text: text.into(),
                 attachments: Vec::new(),
+                author: hoshi_core::MessageAuthor::User,
             })
             .unwrap();
         wait_for_turn_start(&engine, &events);
@@ -1787,6 +1791,7 @@ fn messages_queued_before_a_restart_wait_for_the_user_then_follow() {
             message_id: "m3".into(),
             text: "and this".into(),
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
         })
         .unwrap();
     assert_eq!(wait_for_turn_start(&engine, &events), "m3");
@@ -1928,6 +1933,7 @@ fn a_running_turn_can_be_snoozed_but_not_a_message_the_user_queued() {
             text: "the pull request changed".into(),
             attachments: Vec::new(),
             from_user: false,
+            author: hoshi_core::MessageAuthor::Hoshi,
             held: false,
             to: None,
             sent_on: None,
@@ -6664,6 +6670,7 @@ fn quitting_ends_the_commands_left_running_and_the_next_message_says_so() {
             message_id: "m2".into(),
             text: "is it up?".into(),
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
         })
         .unwrap();
     wait_for_turn_start(&engine, &events);

@@ -754,6 +754,7 @@ impl Workspace {
             message_id: uuid::Uuid::new_v4().to_string(),
             text,
             attachments,
+            author: hoshi_core::MessageAuthor::User,
         };
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {

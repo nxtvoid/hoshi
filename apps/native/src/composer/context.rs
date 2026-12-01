@@ -92,6 +92,7 @@ impl Composer {
                 message_id: uuid::Uuid::new_v4().to_string(),
                 text: COMPACT_COMMAND.to_owned(),
                 attachments: Vec::new(),
+                author: hoshi_core::MessageAuthor::Hoshi,
             },
             cx,
         );

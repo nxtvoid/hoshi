@@ -464,13 +464,14 @@ pub fn decide(model: &ReadModel, command: Command, now: &str) -> Result<Vec<Even
             message_id,
             text,
             attachments,
+            author,
         } => message_events(
             model,
             thread_id,
             message_id,
             text,
             attachments,
-            Origin::User,
+            Origin::User(author),
             now,
         ),
         Command::TurnInterrupt { thread_id } => {
@@ -671,7 +672,8 @@ pub(super) fn working_again(model: &ReadModel, thread: &Thread, closed: &str) ->
 /// A message to the thread: it starts a turn, or joins the running one.
 /// Who a message comes from: the user, or hoshi on the agent's behalf.
 pub(super) enum Origin {
-    User,
+    /// Sent in the user's place, written by `0`.
+    User(MessageAuthor),
     /// The answer of the task child thread `0` worked on.
     TaskResult(String),
     PullRequest(PullRequestUpdate),
@@ -712,7 +714,7 @@ pub(super) fn message_events(
             archived: false,
         });
     }
-    if matches!(origin, Origin::User) {
+    if matches!(origin, Origin::User(_)) {
         events.extend(snooze::unsnoozed(thread, None));
     }
     if thread.title.is_empty() {
@@ -722,19 +724,23 @@ pub(super) fn message_events(
         });
     }
     let compacts = crate::is_compact_command(&text);
-    let shown = matches!(origin, Origin::User) && !compacts;
+    let shown = matches!(origin, Origin::User(_)) && !compacts;
     let switch = (thread.active_turn_id.is_none() && shown)
         .then(|| switch_provider(thread, &message_id))
         .flatten();
     let rewind = match switch {
         Some(_) => None,
-        None => rewind_point(thread, !matches!(origin, Origin::User)),
+        None => rewind_point(thread, !matches!(origin, Origin::User(_))),
     };
     // Only a turn the transcript opens with the user's message records what it runs on, so a
     // change shows over that message rather than over one hoshi sent unseen.
     let runs_on = (thread.active_turn_id.is_none() && shown).then(|| runs_on(thread));
     let model_switch = runs_on.as_ref().and_then(|to| turn_switch(thread, to));
     events.extend(switch);
+    let author = match origin {
+        Origin::User(author) => author,
+        Origin::TaskResult(_) | Origin::PullRequest(_) => MessageAuthor::Hoshi,
+    };
     events.push(Event::ItemAdded {
         item: ThreadItem {
             id: message_id.clone(),
@@ -756,6 +762,7 @@ pub(super) fn message_events(
                 resumed: None,
                 dropped: false,
                 model_switch,
+                author,
             },
         },
     });

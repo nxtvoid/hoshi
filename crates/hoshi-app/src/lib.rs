@@ -18,6 +18,7 @@ use std::sync::Arc;
 /// Opens the engine on `home` and configures it from the saved settings.
 pub fn open_engine(home: &Path, notify: Notify) -> Result<Engine, StoreError> {
     let engine = Engine::open(home, notify)?;
+    home::forget_prompt_history(home);
     let settings = settings::load(&home::settings_path(home));
     engine.set_adapters(adapters_for(&settings, home));
     configure(&engine, &settings, home);

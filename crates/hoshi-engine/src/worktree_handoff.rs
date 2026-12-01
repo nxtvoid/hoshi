@@ -178,6 +178,7 @@ impl State {
             message_id: delegation::new_id(),
             text: prompt,
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::Agent,
         };
         if let Err(error) = self.run_command(send) {
             eprintln!("hoshi: failed to go on in the new worktree: {error}");

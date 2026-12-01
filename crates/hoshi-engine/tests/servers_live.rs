@@ -91,6 +91,7 @@ fn stopping_a_background_command_ends_its_server_and_leaves_the_agent_at_rest() 
             message_id: "33333333-3333-4333-8333-333333333333".into(),
             text: "levanta el server de dev en segundo plano con la herramienta Bash, con este comando tal cual, y avisame cuando responda:\n\n./dev.sh".into(),
             attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
         })
         .unwrap();
 

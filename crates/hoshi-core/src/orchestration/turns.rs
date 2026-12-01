@@ -589,6 +589,7 @@ pub fn start_resumed_turn(
                 rewind: None,
                 dropped: false,
                 model_switch: None,
+                author: crate::MessageAuthor::Hoshi,
             },
         },
     };

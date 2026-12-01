@@ -37,6 +37,7 @@ fn user(thread_id: &str, id: &str) -> ThreadItem {
             rewind: Some(Rewind::Start),
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     }
 }

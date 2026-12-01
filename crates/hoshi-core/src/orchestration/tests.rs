@@ -53,6 +53,7 @@ fn send(message_id: &str, text: &str) -> Command {
         message_id: message_id.into(),
         text: text.into(),
         attachments: Vec::new(),
+        author: crate::MessageAuthor::User,
     }
 }
 
@@ -127,6 +128,7 @@ fn compact_shows_its_compaction_at_once_and_ends_it_with_the_turn() {
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: crate::MessageAuthor::User,
         },
     };
     let started = start_queued_turn(&model, "t", "c3", Some(&queued), false, NOW);
@@ -433,6 +435,7 @@ fn an_image_alone_is_a_message_named_after_it() {
         message_id: "m1".into(),
         text: " ".into(),
         attachments: vec![image("screenshot.png")],
+        author: crate::MessageAuthor::User,
     };
 
     let events = run(&mut model, command).unwrap();
@@ -450,6 +453,7 @@ fn an_image_alone_is_a_message_named_after_it() {
             rewind: Some(Rewind::Start),
             dropped: false,
             model_switch: None,
+            author: crate::MessageAuthor::User,
         }
     )));
 }
@@ -468,6 +472,7 @@ fn a_file_alone_is_a_message_named_after_it() {
         message_id: "m1".into(),
         text: String::new(),
         attachments: vec![file],
+        author: crate::MessageAuthor::User,
     };
 
     run(&mut model, command).unwrap();
@@ -580,6 +585,7 @@ fn a_mention_without_text_or_image_is_empty() {
         message_id: "m1".into(),
         text: String::new(),
         attachments: vec![MessageAttachment::Skill { name: "pdf".into() }],
+        author: crate::MessageAuthor::User,
     };
 
     assert_eq!(
@@ -1266,6 +1272,7 @@ fn only_a_turn_the_user_s_message_opens_records_what_it_runs_on() {
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: crate::MessageAuthor::User,
         },
     };
     let late = start_queued_turn(&model, "t", "q2", Some(&kept), false, NOW);
@@ -2496,4 +2503,60 @@ fn a_resumed_turn_opens_with_hoshis_message_marked_as_such() {
     ));
     let busy = start_resumed_turn(&model, "t", "r2", "x", Resumption::Restart, NOW);
     assert!(busy.is_empty());
+}
+
+#[test]
+fn a_message_keeps_who_wrote_it_and_hoshi_writes_a_task_s_answer() {
+    let mut model = model_with_thread();
+    let author_of = |events: &[Event]| {
+        events.iter().find_map(|event| match event {
+            Event::ItemAdded {
+                item:
+                    ThreadItem {
+                        content: ItemContent::UserMessage { author, .. },
+                        ..
+                    },
+            } => Some(*author),
+            _ => None,
+        })
+    };
+    let from_agent = Command::MessageSend {
+        thread_id: "t".into(),
+        message_id: "m1".into(),
+        text: "a task".into(),
+        attachments: Vec::new(),
+        author: crate::MessageAuthor::Agent,
+    };
+    let sent = run(&mut model, from_agent).unwrap();
+    assert_eq!(author_of(&sent), Some(crate::MessageAuthor::Agent));
+
+    let answer = send_task_result(&model, "t", "child", "r1", "done", NOW).unwrap();
+    assert_eq!(author_of(&answer), Some(crate::MessageAuthor::Hoshi));
+}
+
+#[test]
+fn a_message_saved_before_authors_were_kept_reads_as_the_user_s() {
+    let content: ItemContent =
+        serde_json::from_value(serde_json::json!({ "kind": "userMessage", "text": "hi" })).unwrap();
+    assert!(matches!(
+        content,
+        ItemContent::UserMessage {
+            author: crate::MessageAuthor::User,
+            ..
+        }
+    ));
+    let written = serde_json::to_value(ItemContent::UserMessage {
+        text: "hi".into(),
+        attachments: Vec::new(),
+        steer: false,
+        task_result: None,
+        pull_request_update: None,
+        resumed: None,
+        rewind: None,
+        dropped: false,
+        model_switch: None,
+        author: crate::MessageAuthor::Agent,
+    })
+    .unwrap();
+    assert_eq!(written["author"], "agent");
 }

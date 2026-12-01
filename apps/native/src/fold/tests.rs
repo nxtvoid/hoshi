@@ -39,6 +39,7 @@ fn message(id: &str, seconds: u32, steer: bool) -> ThreadItem {
             rewind: None,
             dropped: false,
             model_switch: None,
+            author: hoshi_core::MessageAuthor::User,
         },
     )
 }
