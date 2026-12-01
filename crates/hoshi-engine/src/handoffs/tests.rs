@@ -577,7 +577,7 @@ fn messages_held_for_git_work_keep_where_they_go() {
         message_id: "agent".into(),
         text: "From another agent.".into(),
         attachments: Vec::new(),
-        author: hoshi_core::MessageAuthor::User,
+        author: hoshi_core::MessageAuthor::Agent,
     };
     lock(&setup.engine.state)
         .send_routed("agent", None, send)

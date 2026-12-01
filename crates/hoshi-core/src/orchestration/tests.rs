@@ -2533,3 +2533,30 @@ fn a_message_keeps_who_wrote_it_and_hoshi_writes_a_task_s_answer() {
     let answer = send_task_result(&model, "t", "child", "r1", "done", NOW).unwrap();
     assert_eq!(author_of(&answer), Some(crate::MessageAuthor::Hoshi));
 }
+
+#[test]
+fn a_message_saved_before_authors_were_kept_reads_as_the_user_s() {
+    let content: ItemContent =
+        serde_json::from_value(serde_json::json!({ "kind": "userMessage", "text": "hi" })).unwrap();
+    assert!(matches!(
+        content,
+        ItemContent::UserMessage {
+            author: crate::MessageAuthor::User,
+            ..
+        }
+    ));
+    let written = serde_json::to_value(ItemContent::UserMessage {
+        text: "hi".into(),
+        attachments: Vec::new(),
+        steer: false,
+        task_result: None,
+        pull_request_update: None,
+        resumed: None,
+        rewind: None,
+        dropped: false,
+        model_switch: None,
+        author: crate::MessageAuthor::Agent,
+    })
+    .unwrap();
+    assert_eq!(written["author"], "agent");
+}

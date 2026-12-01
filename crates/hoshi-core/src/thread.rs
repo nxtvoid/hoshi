@@ -246,7 +246,8 @@ pub enum CompactionStatus {
 pub enum MessageAuthor {
     #[default]
     User,
-    /// Another thread's agent: a delegated task, a launched thread or a message sent to it.
+    /// An agent: a delegated task, a launched thread, a message sent to it, or the prompt its
+    /// own agent left to go on with in a new worktree.
     Agent,
     /// Hoshi itself, such as a compaction or a prompt it wrote for the user.
     Hoshi,

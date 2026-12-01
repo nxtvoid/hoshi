@@ -595,6 +595,56 @@ fn a_recalled_prompt_keeps_its_place_when_it_is_sent_again(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn up_past_the_oldest_page_read_reads_the_one_before(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-pages");
+    for text in ["one", "two", "three"] {
+        h.cx.simulate_input(text);
+        h.cx.simulate_keystrokes("enter");
+        h.cx.run_until_parked();
+    }
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let open = workspace.open.clone().unwrap();
+        open.update(cx, |thread, _| {
+            let two = thread
+                .items
+                .iter()
+                .position(|item| {
+                    matches!(&item.content, ItemContent::UserMessage { text, .. } if text == "two")
+                })
+                .unwrap();
+            thread.items.drain(..two);
+            thread.has_older = true;
+        });
+    });
+
+    h.cx.simulate_keystrokes("up");
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "two");
+    h.cx.simulate_keystrokes("up");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "two");
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "one");
+}
+
+#[gpui_kit::test]
+fn down_empties_the_composer_once_the_recalled_prompt_is_gone(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "history-gone");
+    h.cx.simulate_input("gone");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("up");
+    assert_eq!(value(&mut h), "gone");
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let open = workspace.open.clone().unwrap();
+        open.update(cx, |thread, _| thread.items.clear());
+    });
+    h.cx.simulate_keystrokes("down");
+    assert_eq!(value(&mut h), "");
+}
+
+#[gpui_kit::test]
 fn a_recalled_prompt_keeps_its_place_when_an_older_page_repeats_it(cx: &mut TestAppContext) {
     let mut h = harness(cx, "history-older-repeat");
     for text in ["second", "third"] {

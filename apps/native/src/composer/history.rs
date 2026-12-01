@@ -29,7 +29,7 @@ pub fn entries(items: &[ThreadItem]) -> Vec<Entry> {
             continue;
         };
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() || hoshi_core::is_compact_command(text) {
             continue;
         }
         match entries.last_mut() {
@@ -87,10 +87,11 @@ impl Composer {
         if !allowed {
             return false;
         }
-        let entries = match &self.workspace.read(cx).open {
-            Some(open) => entries(&open.read(cx).items),
-            None => Vec::new(),
-        };
+        let open = self.workspace.read(cx).open.clone();
+        let entries = open
+            .as_ref()
+            .map(|open| entries(&open.read(cx).items))
+            .unwrap_or_default();
         let position = showing.and_then(|recalled| {
             entries.iter().position(|entry| {
                 entry
@@ -99,10 +100,18 @@ impl Composer {
                     .any(|id| recalled.item_ids.contains(id))
             })
         });
-        let Some(next) = step(&entries, position, back) else {
-            return false;
+        let lost = showing.is_some() && position.is_none();
+        let next = match step(&entries, position, back) {
+            Some(next) => next.cloned(),
+            None if lost => None,
+            None => {
+                let Some(open) = open.filter(|open| back && open.read(cx).has_more_above()) else {
+                    return false;
+                };
+                open.update(cx, |thread, cx| thread.load_older(cx));
+                return true;
+            }
         };
-        let next = next.cloned();
         let text = next
             .as_ref()
             .map(|entry| entry.text.clone())
@@ -167,6 +176,7 @@ mod tests {
             message("m2", "a"),
             written_by("agent", "a task from another thread", MessageAuthor::Agent),
             written_by("compact", "/compact", MessageAuthor::Hoshi),
+            message("typed-compact", "/compact"),
             message("m3", "  "),
             message("m4", "b"),
         ];

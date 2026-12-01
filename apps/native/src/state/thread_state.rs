@@ -181,6 +181,11 @@ impl ThreadState {
         .detach();
     }
 
+    /// Whether items older than those read are left: its own, or the history it inherited.
+    pub fn has_more_above(&self) -> bool {
+        self.has_older || self.next_history < self.lineage.len()
+    }
+
     /// Sets the forks the thread's inherited history comes from, once it is known to be one.
     pub fn set_lineage(&mut self, lineage: Vec<(String, String)>, cx: &mut Context<Self>) {
         if self.lineage == lineage || self.inherited > 0 {
