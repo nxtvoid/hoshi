@@ -347,6 +347,9 @@ pub fn tool_target(name: &str, input: &str, cwd: Option<&str>) -> String {
     let Some(value) = parse_input(input) else {
         return input.to_owned();
     };
+    if value.is_empty() {
+        return String::new();
+    }
     for key in TARGET_KEYS {
         if let Some(Value::String(target)) = value.get(key) {
             return if PATH_KEYS.contains(&key) {
@@ -668,6 +671,7 @@ mod tests {
             r#"{"limit":3}"#
         );
         assert_eq!(tool_target("Bash", "not json", None), "not json");
+        assert_eq!(tool_target("Read", "{}", None), "");
     }
 
     #[test]
