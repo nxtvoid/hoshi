@@ -339,9 +339,21 @@ fn parse_input(input: &str) -> Option<Map<String, Value>> {
     }
 }
 
+/// Input with nothing in it: blank, JSON `null`, or a JSON object without fields.
+pub fn is_empty_input(input: &str) -> bool {
+    if input.trim().is_empty() {
+        return true;
+    }
+    match serde_json::from_str(input) {
+        Ok(Value::Null) => true,
+        Ok(Value::Object(map)) => map.is_empty(),
+        _ => false,
+    }
+}
+
 /// The one argument that says what a call did, with paths made relative to `cwd`.
 pub fn tool_target(name: &str, input: &str, cwd: Option<&str>) -> String {
-    if name == "ToolSearch" {
+    if name == "ToolSearch" || is_empty_input(input) {
         return String::new();
     }
     let Some(value) = parse_input(input) else {
@@ -595,8 +607,8 @@ pub fn thought_line(thought: &str) -> String {
 mod tests {
     use super::{
         CallStatus, HoshiTool, SummaryPart, ToolAction, ToolName, call_status, hoshi_label,
-        input_lines, reasoning_preview, relative_path, summarize, summary_text, thought_line,
-        tool_action, tool_name, tool_target, verb,
+        input_lines, is_empty_input, reasoning_preview, relative_path, summarize, summary_text,
+        thought_line, tool_action, tool_name, tool_target, verb,
     };
 
     #[test]
@@ -668,6 +680,19 @@ mod tests {
             r#"{"limit":3}"#
         );
         assert_eq!(tool_target("Bash", "not json", None), "not json");
+        assert_eq!(tool_target("Read", "{}", None), "");
+        assert_eq!(tool_target("Read", "{ }", None), "");
+        assert_eq!(tool_target("mcp__x__y", "null", None), "");
+    }
+
+    #[test]
+    fn input_without_fields_is_empty() {
+        assert!(is_empty_input(""));
+        assert!(is_empty_input("{}"));
+        assert!(is_empty_input(" { \n } "));
+        assert!(is_empty_input("null"));
+        assert!(!is_empty_input(r#"{"limit":3}"#));
+        assert!(!is_empty_input("not json"));
     }
 
     #[test]

@@ -3,9 +3,9 @@
 use crate::request_rows::{CallApproval, approval_badge};
 use crate::state::ThreadState;
 use crate::tool_calls::{
-    CallStatus, HoshiTool, ToolAction, call_status, hoshi_label, input_lines, is_workflow,
-    reasoning_preview, summarize, summary_text, thought_line, tool_action, tool_name, tool_target,
-    verb,
+    CallStatus, HoshiTool, ToolAction, call_status, hoshi_label, input_lines, is_empty_input,
+    is_workflow, reasoning_preview, summarize, summary_text, thought_line, tool_action, tool_name,
+    tool_target, verb,
 };
 use crate::transcript::TranscriptView;
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -105,14 +105,32 @@ fn label(text: impl Into<SharedString>, running: bool, colors: &Colors) -> AnyEl
     }
 }
 
-fn target(text: String, cx: &App) -> impl IntoElement {
+/// What a call acted on, after a dot that sets it apart from the call's name.
+pub fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
+    let text = text.replace(['\n', '\r'], " ");
     div()
         .min_w_0()
         .flex_shrink(1.)
-        .truncate()
-        .font_family(cx.theme().mono_font_family.clone())
-        .text_xs()
-        .child(text.replace(['\n', '\r'], " "))
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(!text.trim().is_empty(), |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .size(px(4.))
+                    .rounded_full()
+                    .bg(colors.muted_foreground.opacity(0.6)),
+            )
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .child(text),
+        )
 }
 
 /// A run of tool calls and reasoning: one line naming what it did, or while it runs, what
@@ -285,7 +303,7 @@ fn live_line(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> Vec<AnyElement> 
             vec![
                 mark,
                 label(shown, status != CallStatus::Failed, colors),
-                target(target_text, cx).into_any_element(),
+                target(target_text, colors, cx).into_any_element(),
             ]
         }
         _ => vec![
@@ -397,7 +415,9 @@ pub fn tool_call(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
         .when_some(shown.source.filter(|_| !hoshi), |row, source| {
             row.child(div().flex_none().text_xs().child(source))
         })
-        .when(!hoshi, |row| row.child(target(target_text.clone(), cx)))
+        .when(!hoshi, |row| {
+            row.child(target(target_text.clone(), colors, cx))
+        })
         .child(div().flex_1())
         .when(running && is_workflow(name), |row| {
             row.child(stop_workflow(item, ctx))
@@ -431,11 +451,6 @@ fn stop_workflow(item: &ThreadItem, ctx: &WorkContext) -> Button {
             cx.background_spawn(async move { engine.dispatch(command) })
                 .detach();
         })
-}
-
-fn is_empty_input(input: &str) -> bool {
-    let input = input.trim();
-    input.is_empty() || input == "{}"
 }
 
 fn call_body(

@@ -3,7 +3,7 @@
 use crate::m;
 use crate::tool_calls::tool_target;
 use crate::transcript::TranscriptView;
-use crate::work::WorkContext;
+use crate::work::{WorkContext, target};
 use chrono::{DateTime, Local, TimeZone};
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::*;
@@ -174,14 +174,11 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
                     standalone_approval_label(tool_name, *status, *decision),
                     colors,
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .child(tool_target(tool_name, input, ctx.thread.cwd.as_deref())),
-                ),
+                .child(target(
+                    tool_target(tool_name, input, ctx.thread.cwd.as_deref()),
+                    colors,
+                    cx,
+                )),
             )
             .when_some(said.as_deref(), |row, said| {
                 row.child(feedback(said, colors))
