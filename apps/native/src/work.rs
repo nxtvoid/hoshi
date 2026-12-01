@@ -105,14 +105,16 @@ fn label(text: impl Into<SharedString>, running: bool, colors: &Colors) -> AnyEl
     }
 }
 
-fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
+/// What a call acted on, after a dot that sets it apart from the call's name.
+pub fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
+    let text = text.replace(['\n', '\r'], " ");
     div()
         .min_w_0()
         .flex_shrink(1.)
         .flex()
         .items_center()
         .gap_2()
-        .when(!text.is_empty(), |row| {
+        .when(!text.trim().is_empty(), |row| {
             row.child(
                 div()
                     .flex_none()
@@ -127,7 +129,7 @@ fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
                 .truncate()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
-                .child(text.replace(['\n', '\r'], " ")),
+                .child(text),
         )
 }
 

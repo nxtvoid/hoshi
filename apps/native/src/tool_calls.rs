@@ -339,22 +339,26 @@ fn parse_input(input: &str) -> Option<Map<String, Value>> {
     }
 }
 
-/// Input with nothing in it: blank, or a JSON object without fields.
+/// Input with nothing in it: blank, JSON `null`, or a JSON object without fields.
 pub fn is_empty_input(input: &str) -> bool {
-    input.trim().is_empty() || parse_input(input).is_some_and(|value| value.is_empty())
+    if input.trim().is_empty() {
+        return true;
+    }
+    match serde_json::from_str(input) {
+        Ok(Value::Null) => true,
+        Ok(Value::Object(map)) => map.is_empty(),
+        _ => false,
+    }
 }
 
 /// The one argument that says what a call did, with paths made relative to `cwd`.
 pub fn tool_target(name: &str, input: &str, cwd: Option<&str>) -> String {
-    if name == "ToolSearch" {
+    if name == "ToolSearch" || is_empty_input(input) {
         return String::new();
     }
     let Some(value) = parse_input(input) else {
         return input.to_owned();
     };
-    if value.is_empty() {
-        return String::new();
-    }
     for key in TARGET_KEYS {
         if let Some(Value::String(target)) = value.get(key) {
             return if PATH_KEYS.contains(&key) {
@@ -678,6 +682,7 @@ mod tests {
         assert_eq!(tool_target("Bash", "not json", None), "not json");
         assert_eq!(tool_target("Read", "{}", None), "");
         assert_eq!(tool_target("Read", "{ }", None), "");
+        assert_eq!(tool_target("mcp__x__y", "null", None), "");
     }
 
     #[test]
@@ -685,6 +690,7 @@ mod tests {
         assert!(is_empty_input(""));
         assert!(is_empty_input("{}"));
         assert!(is_empty_input(" { \n } "));
+        assert!(is_empty_input("null"));
         assert!(!is_empty_input(r#"{"limit":3}"#));
         assert!(!is_empty_input("not json"));
     }
