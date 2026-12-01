@@ -3,9 +3,9 @@
 use crate::request_rows::{CallApproval, approval_badge};
 use crate::state::ThreadState;
 use crate::tool_calls::{
-    CallStatus, HoshiTool, ToolAction, call_status, hoshi_label, input_lines, is_workflow,
-    reasoning_preview, summarize, summary_text, thought_line, tool_action, tool_name, tool_target,
-    verb,
+    CallStatus, HoshiTool, ToolAction, call_status, hoshi_label, input_lines, is_empty_input,
+    is_workflow, reasoning_preview, summarize, summary_text, thought_line, tool_action, tool_name,
+    tool_target, verb,
 };
 use crate::transcript::TranscriptView;
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -449,11 +449,6 @@ fn stop_workflow(item: &ThreadItem, ctx: &WorkContext) -> Button {
             cx.background_spawn(async move { engine.dispatch(command) })
                 .detach();
         })
-}
-
-fn is_empty_input(input: &str) -> bool {
-    let input = input.trim();
-    input.is_empty() || input == "{}"
 }
 
 fn call_body(

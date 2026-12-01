@@ -339,6 +339,11 @@ fn parse_input(input: &str) -> Option<Map<String, Value>> {
     }
 }
 
+/// Input with nothing in it: blank, or a JSON object without fields.
+pub fn is_empty_input(input: &str) -> bool {
+    input.trim().is_empty() || parse_input(input).is_some_and(|value| value.is_empty())
+}
+
 /// The one argument that says what a call did, with paths made relative to `cwd`.
 pub fn tool_target(name: &str, input: &str, cwd: Option<&str>) -> String {
     if name == "ToolSearch" {
@@ -598,8 +603,8 @@ pub fn thought_line(thought: &str) -> String {
 mod tests {
     use super::{
         CallStatus, HoshiTool, SummaryPart, ToolAction, ToolName, call_status, hoshi_label,
-        input_lines, reasoning_preview, relative_path, summarize, summary_text, thought_line,
-        tool_action, tool_name, tool_target, verb,
+        input_lines, is_empty_input, reasoning_preview, relative_path, summarize, summary_text,
+        thought_line, tool_action, tool_name, tool_target, verb,
     };
 
     #[test]
@@ -672,6 +677,16 @@ mod tests {
         );
         assert_eq!(tool_target("Bash", "not json", None), "not json");
         assert_eq!(tool_target("Read", "{}", None), "");
+        assert_eq!(tool_target("Read", "{ }", None), "");
+    }
+
+    #[test]
+    fn input_without_fields_is_empty() {
+        assert!(is_empty_input(""));
+        assert!(is_empty_input("{}"));
+        assert!(is_empty_input(" { \n } "));
+        assert!(!is_empty_input(r#"{"limit":3}"#));
+        assert!(!is_empty_input("not json"));
     }
 
     #[test]
