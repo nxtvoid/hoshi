@@ -567,7 +567,7 @@ fn up_skips_what_agents_and_hoshi_sent_in_the_user_s_place(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-fn a_recalled_prompt_keeps_its_place_when_it_is_sent_again(cx: &mut TestAppContext) {
+fn a_recalled_prompt_keeps_its_place_when_the_same_prompt_arrives(cx: &mut TestAppContext) {
     let mut h = harness(cx, "history-repeat");
     for text in ["first", "second"] {
         h.cx.simulate_input(text);
