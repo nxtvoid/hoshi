@@ -5,15 +5,15 @@ use super::Composer;
 use gpui_kit::*;
 use hoshi_core::{ItemContent, MessageAuthor, ThreadItem};
 
-/// A prompt the user sent, with the message it was sent as.
+/// A prompt the user sent, with the messages it was sent as: one, or a run of repeats.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    pub item_id: String,
+    pub item_ids: Vec<String>,
     pub text: String,
 }
 
 /// What the user wrote among `items`, leaving out what agents and hoshi sent in their place and
-/// repeats of the prompt just before, which keep the first one's message.
+/// folding repeats of the prompt just before into it.
 pub fn entries(items: &[ThreadItem]) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for item in items {
@@ -32,13 +32,13 @@ pub fn entries(items: &[ThreadItem]) -> Vec<Entry> {
         if text.is_empty() {
             continue;
         }
-        if entries.last().is_some_and(|last| last.text == text) {
-            continue;
+        match entries.last_mut() {
+            Some(last) if last.text == text => last.item_ids.push(item.id.clone()),
+            _ => entries.push(Entry {
+                item_ids: vec![item.id.clone()],
+                text: text.to_owned(),
+            }),
         }
-        entries.push(Entry {
-            item_id: item.id.clone(),
-            text: text.to_owned(),
-        });
     }
     entries
 }
@@ -92,9 +92,12 @@ impl Composer {
             None => Vec::new(),
         };
         let position = showing.and_then(|recalled| {
-            entries
-                .iter()
-                .position(|entry| entry.item_id == recalled.item_id)
+            entries.iter().position(|entry| {
+                entry
+                    .item_ids
+                    .iter()
+                    .any(|id| recalled.item_ids.contains(id))
+            })
         });
         let Some(next) = step(&entries, position, back) else {
             return false;
@@ -139,9 +142,9 @@ mod tests {
         written_by(id, text, MessageAuthor::User)
     }
 
-    fn entry(id: &str, text: &str) -> Entry {
+    fn entry(ids: &[&str], text: &str) -> Entry {
         Entry {
-            item_id: id.into(),
+            item_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
             text: text.into(),
         }
     }
@@ -167,12 +170,15 @@ mod tests {
             message("m3", "  "),
             message("m4", "b"),
         ];
-        assert_eq!(entries(&items), [entry("m1", "a"), entry("m4", "b")]);
+        assert_eq!(
+            entries(&items),
+            [entry(&["m1", "m2"], "a"), entry(&["m4"], "b")]
+        );
     }
 
     #[test]
     fn steps_back_from_the_newest_and_forward_to_empty() {
-        let entries = [entry("1", "a"), entry("2", "b")];
+        let entries = [entry(&["1"], "a"), entry(&["2"], "b")];
         assert_eq!(step(&entries, None, true), Some(Some(&entries[1])));
         assert_eq!(step(&entries, Some(1), true), Some(Some(&entries[0])));
         assert_eq!(step(&entries, Some(0), true), None);
