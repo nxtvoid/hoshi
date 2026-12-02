@@ -329,7 +329,7 @@ fn an_outdated_cli_is_updated_and_checked_again() {
         missing: false,
     })));
 
-    let checked = engine.check_provider_version().unwrap();
+    let checked = checked_version(&engine);
     assert!(checked.update_available);
     assert!(checked.update_command.is_some());
 
@@ -368,6 +368,19 @@ fn while_update_waits(
     work(&engine);
     drop(checking);
     (engine, updates, dir)
+}
+
+/// The CLI as checked, by this ask or by the check `set_adapter` starts, which this ask
+/// skips while it runs.
+fn checked_version(engine: &Engine) -> ProviderVersion {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(version) = engine.check_provider_version() {
+            return version;
+        }
+        assert!(Instant::now() < deadline, "the CLI was never checked");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn wait_until_updated(engine: &Engine) {
@@ -433,7 +446,7 @@ fn a_missing_cli_is_installed_and_its_account_checked_again() {
         marker: dir.join("updated"),
         missing: true,
     })));
-    let checked = engine.check_provider_version().unwrap();
+    let checked = checked_version(&engine);
     assert_eq!(checked.installed, None);
     assert!(!checked.update_available);
 
