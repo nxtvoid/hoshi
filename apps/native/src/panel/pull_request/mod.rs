@@ -251,6 +251,36 @@ fn subject(action: &PullRequestAction) -> Option<String> {
     })
 }
 
+/// Changes that show at once still on their way to the forge, oldest first.
+#[derive(Default)]
+struct InFlight {
+    asks: Vec<(u64, PullRequestAction)>,
+    last: u64,
+}
+
+impl InFlight {
+    /// Keeps `action` until [`done`](Self::done) with the returned ask; `None` when the
+    /// latest ask on its subject is this same one.
+    fn ask(&mut self, action: &PullRequestAction) -> Option<u64> {
+        let latest = self
+            .asks
+            .iter()
+            .rev()
+            .map(|(_, asked)| asked)
+            .find(|asked| subject(asked) == subject(action));
+        if latest == Some(action) {
+            return None;
+        }
+        self.last += 1;
+        self.asks.push((self.last, action.clone()));
+        Some(self.last)
+    }
+
+    fn done(&mut self, ask: u64) {
+        self.asks.retain(|(id, _)| *id != ask);
+    }
+}
+
 /// How long the checkout command shows as copied.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
@@ -265,8 +295,7 @@ pub struct PullRequestSurface {
     forge: Arc<dyn PullRequestForge>,
     /// A change is on its way to the forge.
     pending: bool,
-    /// Changes that show at once still on their way to the forge, oldest first.
-    in_flight: Vec<PullRequestAction>,
+    in_flight: InFlight,
     /// Why the last change failed, until dismissed or the next one.
     error: Option<String>,
     title: Option<(Entity<gpui_kit::component::input::InputState>, Subscription)>,
@@ -340,7 +369,7 @@ impl PullRequestSurface {
             sending: false,
             forge,
             pending: false,
-            in_flight: Vec::new(),
+            in_flight: InFlight::default(),
             error: None,
             title: None,
             body: None,
@@ -510,17 +539,14 @@ impl PullRequestSurface {
         if self.pending && !at_once {
             return;
         }
-        if at_once {
-            let last = self
-                .in_flight
-                .iter()
-                .rev()
-                .find(|asked| subject(asked) == subject(&action));
-            if last == Some(&action) {
-                return;
+        let ask = if at_once {
+            match self.in_flight.ask(&action) {
+                Some(ask) => Some(ask),
+                None => return,
             }
-            self.in_flight.push(action.clone());
-        }
+        } else {
+            None
+        };
         let forge_id = self
             .detail(cx)
             .map(|detail| detail.forge_id)
@@ -538,12 +564,9 @@ impl PullRequestSurface {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                if at_once {
-                    if let Some(index) = this.in_flight.iter().position(|asked| *asked == action) {
-                        this.in_flight.remove(index);
-                    }
-                } else {
-                    this.pending = false;
+                match ask {
+                    Some(ask) => this.in_flight.done(ask),
+                    None => this.pending = false,
                 }
                 match result {
                     Ok(()) => done(this, window, cx),
@@ -1193,8 +1216,33 @@ impl Render for PullRequestSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::{address_prompt, checks_summary, format_review_threads, label_color};
-    use hoshi_core::{ChecksState, PullRequestCheck, PullRequestTask, ReviewComment, ReviewThread};
+    use super::{InFlight, address_prompt, checks_summary, format_review_threads, label_color};
+    use hoshi_core::{
+        ChecksState, PullRequestAction, PullRequestCheck, PullRequestTask, ReviewComment,
+        ReviewThread,
+    };
+
+    #[test]
+    fn a_switch_done_out_of_order_still_lets_the_next_ask_through() {
+        let resolve = |resolved| PullRequestAction::SetThreadResolved {
+            thread_id: "r1".into(),
+            resolved,
+        };
+        let mut in_flight = InFlight::default();
+        let first = in_flight.ask(&resolve(true)).unwrap();
+        assert_eq!(in_flight.ask(&resolve(true)), None, "the same click twice");
+        let undo = in_flight.ask(&resolve(false)).unwrap();
+        let again = in_flight.ask(&resolve(true)).unwrap();
+
+        in_flight.done(again);
+        assert!(
+            in_flight.ask(&resolve(true)).is_some(),
+            "the latest ask still on its way is the undo"
+        );
+        in_flight.done(first);
+        in_flight.done(undo);
+        assert_eq!(in_flight.ask(&resolve(true)), None);
+    }
 
     fn check(state: ChecksState) -> PullRequestCheck {
         PullRequestCheck {
