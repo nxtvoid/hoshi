@@ -60,6 +60,7 @@ impl State {
         if self.recovery.quitting {
             return;
         }
+        self.startup_moved(thread_id, turn_id, &output);
         let now = now();
         let settled = retry_settled(&self.model, thread_id, turn_id, &output, &now);
         if let Err(error) = self.commit(&settled, &now) {
@@ -88,6 +89,53 @@ impl State {
                 delta,
             }]));
         }
+    }
+
+    /// Sets how far the thread's running turn's provider got, and tells the app when that
+    /// changed.
+    pub(crate) fn set_startup(&mut self, thread_id: &str, phase: Option<StartupPhase>) {
+        let Some(turn) = self.turns.get_mut(thread_id) else {
+            return;
+        };
+        if turn.startup == phase {
+            return;
+        }
+        turn.startup = phase;
+        (self.notify)(Notification::TurnStartup(ThreadStartup {
+            thread_id: thread_id.to_owned(),
+            phase,
+        }));
+    }
+
+    /// Moves the running turn's startup on: to connecting once its provider is up, and away
+    /// with its first output or its end.
+    fn startup_moved(&mut self, thread_id: &str, turn_id: &str, output: &ProviderOutput) {
+        let starting = self
+            .turns
+            .get(thread_id)
+            .is_some_and(|turn| turn.id == turn_id && turn.startup.is_some());
+        if !starting {
+            return;
+        }
+        let next = match output {
+            ProviderOutput::SessionStarted { .. } => Some(StartupPhase::Connecting),
+            ProviderOutput::TextDelta { .. }
+            | ProviderOutput::ReasoningDelta { .. }
+            | ProviderOutput::ToolOutput { .. }
+            | ProviderOutput::Reasoning { .. }
+            | ProviderOutput::AssistantMessage { .. }
+            | ProviderOutput::ToolCallStarted { .. }
+            | ProviderOutput::ToolCallDetail { .. }
+            | ProviderOutput::ToolCallCompleted { .. }
+            | ProviderOutput::ToolCallStopped { .. }
+            | ProviderOutput::Subagent { .. }
+            | ProviderOutput::RequestOpened { .. }
+            | ProviderOutput::TaskList { .. }
+            | ProviderOutput::CompactionStarted
+            | ProviderOutput::TurnCompleted { .. } => None,
+            _ => return,
+        };
+        self.set_startup(thread_id, next);
     }
 
     pub(crate) fn record(&mut self, thread_id: &str, turn_id: &str, output: ProviderOutput) {

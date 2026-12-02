@@ -94,9 +94,10 @@ pub use theme_import::{ExtensionTheme, ThemeExtension, ThemeExtensionSort};
 pub use thread::{
     AccessMode, BackgroundTask, CompactionStatus, Effort, ForkOrigin, ForkPoint, HandoffDelivery,
     HandoffSource, HandoffStrategy, ItemContent, MessageAuthor, ModelChoice, ModelSwitch,
-    OpenToolCall, PendingHandoff, ProviderSession, Resumption, Rewind, Task, TaskStatus, Thread,
-    ThreadBackgroundTasks, ThreadItem, ThreadStatus, ThreadWorkspace, ToolDetail, TranscriptPage,
-    TurnFailure, TurnOutcome, TurnPoint, TurnRetry, TurnStatus,
+    OpenToolCall, PendingHandoff, ProviderSession, Resumption, Rewind, StartupPhase, Task,
+    TaskStatus, Thread, ThreadBackgroundTasks, ThreadItem, ThreadStartup, ThreadStatus,
+    ThreadWorkspace, ToolDetail, TranscriptPage, TurnFailure, TurnOutcome, TurnPoint, TurnRetry,
+    TurnStatus,
 };
 pub use usage::{
     BankedGrant, BankedResetFailure, BankedResetSpend, BankedResets, ContextUsage, ExtraUsage,

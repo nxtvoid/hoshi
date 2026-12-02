@@ -433,6 +433,7 @@ impl State {
             .cloned()
             .collect();
         for thread_id in orphaned {
+            self.set_startup(&thread_id, None);
             if let Some(turn) = self.turns.remove(&thread_id) {
                 turn.running.interrupt();
             }

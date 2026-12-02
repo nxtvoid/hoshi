@@ -1,5 +1,6 @@
 //! Finished turns fold their work behind one line, with the agent's answer kept in view.
 
+use crate::delegations::delegation_of;
 use crate::tool_calls::{is_agent, is_delegation, is_html_render, is_subagent};
 use crate::transcript::Row;
 use hoshi_core::{ItemContent, ThreadItem};
@@ -31,16 +32,13 @@ pub struct Fold {
     pub after: After,
     /// From what started the work to its end, in milliseconds; `None` when unknown.
     pub duration: Option<i64>,
-    /// Settled work on delegated tasks, folded apart from the turn's.
-    pub tasks: bool,
 }
 
 impl Fold {
     /// The key it opens under.
     pub fn key(&self, items: &[ThreadItem]) -> String {
         let start = items.get(self.start).map_or("", |item| item.id.as_str());
-        let kind = if self.tasks { "tasks" } else { "fold" };
-        format!("{kind}:{start}")
+        format!("fold:{start}")
     }
 }
 
@@ -133,24 +131,61 @@ pub fn fold_turns(
     folder.folded
 }
 
-/// Whether a row stays in view when its turn folds: a delegated task, which runs on its own,
-/// a page or a message the agent showed, or a subagent without its answer.
-pub fn stays_in_view(row: &Row, items: &[ThreadItem]) -> bool {
-    match indexed_item(row, items).map(|(_, item)| &item.content) {
-        Some(ItemContent::MessageToUser { .. }) => true,
-        Some(ItemContent::ToolCall {
-            name,
-            output,
-            interrupted,
-            is_error,
+/// Whether a row stays in view when its turn folds: a delegated task until its answer
+/// `returned`, where its card shows then, a page or a message the agent showed, or a subagent
+/// without its answer.
+pub fn stays_in_view(row: &Row, items: &[ThreadItem], returned: &HashSet<&str>) -> bool {
+    match indexed_item(row, items).map(|(_, item)| item) {
+        Some(ThreadItem {
+            content: ItemContent::MessageToUser { .. },
             ..
-        }) => {
-            is_delegation(name)
+        }) => true,
+        Some(
+            item @ ThreadItem {
+                content:
+                    ItemContent::ToolCall {
+                        name,
+                        output,
+                        interrupted,
+                        is_error,
+                        ..
+                    },
+                ..
+            },
+        ) => {
+            (is_delegation(name) && !returned_delegation(item, returned))
                 || (is_html_render(name) && output.is_some() && !is_error)
                 || (is_subagent(name) && output.is_none() && !interrupted)
         }
         _ => false,
     }
+}
+
+/// A delegation whose task's answer `returned`: its card shows where the answer did.
+pub fn returned_delegation(item: &ThreadItem, returned: &HashSet<&str>) -> bool {
+    match &item.content {
+        ItemContent::ToolCall {
+            name,
+            input,
+            output,
+            is_error,
+            ..
+        } if is_delegation(name) => delegation_of(input, output.as_deref(), *is_error)
+            .task_id
+            .is_some_and(|task| returned.contains(task.as_str())),
+        _ => false,
+    }
+}
+
+/// The tasks whose answer reached the thread.
+pub fn returned_tasks(items: &[ThreadItem]) -> HashSet<&str> {
+    items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::UserMessage { task_result, .. } => task_result.as_deref(),
+            _ => None,
+        })
+        .collect()
 }
 
 fn indexed_item<'a>(row: &Row, items: &'a [ThreadItem]) -> Option<(usize, &'a ThreadItem)> {
@@ -243,7 +278,6 @@ impl<'a> Folder<'a> {
             ending,
             after: self.after,
             duration,
-            tasks: false,
         }));
         folded.extend(live);
         folded

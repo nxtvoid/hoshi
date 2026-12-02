@@ -48,7 +48,6 @@ mod state;
 mod subagent_view;
 mod subagents;
 mod task_list;
-mod task_runs;
 mod terminal;
 mod themes;
 mod thread_header;
@@ -247,12 +246,18 @@ impl HoshiWindow {
                 let retry = wanted
                     .as_deref()
                     .and_then(|id| workspace.read(cx).model.retry(id).cloned());
+                let startup = wanted.as_deref().and_then(|id| {
+                    let workspace = workspace.read(cx);
+                    let phase = *workspace.startups.get(id)?;
+                    Some((phase, workspace.model.thread(id)?.provider.clone()))
+                });
                 let stopping = wanted
                     .as_deref()
                     .and_then(|id| workspace.read(cx).stopping_since(id));
                 transcript.update(cx, |transcript, cx| {
                     transcript.set_background(background, cx);
                     transcript.set_retry(retry, cx);
+                    transcript.set_startup(startup, cx);
                     transcript.set_stopping(stopping, cx);
                 });
             }

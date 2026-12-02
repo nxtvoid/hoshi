@@ -3,6 +3,7 @@ use crate::transcript::{Row, group};
 use hoshi_core::{
     HandoffDelivery, HandoffSource, ItemContent, Resumption, ThreadItem, TurnFailure,
 };
+use std::collections::HashSet;
 
 fn item(id: &str, created_at: &str, content: ItemContent) -> ThreadItem {
     ThreadItem {
@@ -114,11 +115,9 @@ fn fold(items: &[ThreadItem], working: bool) -> Vec<Row> {
 fn shape(rows: &[Row], items: &[ThreadItem]) -> Vec<String> {
     rows.iter()
         .map(|row| match row {
-            Row::Item(index) | Row::Note(index, _) => items[*index].id.clone(),
+            Row::Item(index) => items[*index].id.clone(),
             Row::Work(_) => "work".into(),
-            Row::Streaming(_) | Row::ReplyBlock { .. } | Row::StreamingNote(..) => {
-                "streaming".into()
-            }
+            Row::Streaming(_) | Row::ReplyBlock { .. } => "streaming".into(),
             Row::Status(_) => "status".into(),
             Row::Background => "background".into(),
             Row::Agents(_) => "agents".into(),
@@ -240,12 +239,25 @@ fn a_delegated_task_stays_in_view_after_its_turn_folds() {
         running_tool("busy", "Agent"),
         answer("a1", 10),
     ];
-    let live = |row: &Row| stays_in_view(row, &items);
+    let live = |row: &Row| stays_in_view(row, &items, &HashSet::new());
     let rows = fold_turns(group(&items), &items, false, &live);
     assert_eq!(
         shape(&rows, &items),
         ["u1", "answered:start:2", "task", "busy", "a1"]
     );
+}
+
+#[test]
+fn a_delegated_task_folds_with_its_turn_once_its_answer_came_back() {
+    let mut task = tool("task", "mcp__hoshi__delegate_task");
+    if let ItemContent::ToolCall { output, .. } = &mut task.content {
+        *output = Some(r#"{"taskId":"child"}"#.into());
+    }
+    let items = [user("u1", 0), tool("r", "Read"), task, answer("a1", 10)];
+    let returned = HashSet::from(["child"]);
+    let live = |row: &Row| stays_in_view(row, &items, &returned);
+    let rows = fold_turns(group(&items), &items, false, &live);
+    assert_eq!(shape(&rows, &items), ["u1", "answered:start:2", "a1"]);
 }
 
 #[test]
