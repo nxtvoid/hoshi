@@ -319,3 +319,42 @@ fn the_pill_sends_it_to_the_panel_or_closes_it(cx: &mut TestAppContext) {
     assert!(!h.panel.read_with(&h.cx, |panel, _| panel.is_open("t")));
     assert_eq!(h.viewers(), 0);
 }
+
+#[gpui_kit::test]
+fn a_page_dragged_against_the_readable_chat_keeps_its_right_gap_as_the_window_widens(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(1300., 800., cx);
+    receive(&mut h, agent_page());
+    let pill = h.hover_handle();
+    let frame = point(pill.left() + px(1.5), pill.center().y);
+    h.drag(frame, frame - point(px(700.), px(0.)));
+    let player = h.player().unwrap();
+    assert_eq!(player.left(), px(48. + 640. + 12.));
+
+    h.cx.simulate_resize(size(px(1900.), px(800.)));
+    redraw(&mut h.cx);
+    let wide = h.player().unwrap();
+    assert_eq!(wide.right(), player.right() + px(600.));
+    assert_eq!(wide.top(), player.top());
+}
+
+#[gpui_kit::test]
+fn a_page_resized_over_the_composer_in_a_narrow_chat_keeps_its_top_when_the_window_widens(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(700., 800., cx);
+    receive(&mut h, agent_page());
+    let before = h.player().unwrap();
+    let south = point(before.center().x, before.bottom());
+    h.drag(south, south + point(px(0.), px(100.)));
+    let resized = h.player().unwrap();
+    assert!(resized.size.height > before.size.height);
+    assert!(resized.bottom() <= px(800. - COMPOSER - 12.), "{resized:?}");
+
+    h.cx.simulate_resize(size(px(1400.), px(800.)));
+    redraw(&mut h.cx);
+    let wide = h.player().unwrap();
+    assert_eq!(wide.top(), resized.top());
+    assert_eq!(wide.size, resized.size);
+}

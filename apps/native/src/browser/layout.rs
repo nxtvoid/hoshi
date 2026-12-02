@@ -441,6 +441,56 @@ pub struct Placement {
     pub position: Option<Point>,
     pub width: Option<f64>,
     pub interaction: Interaction,
+    pub anchor: Option<Anchor>,
+}
+
+impl Placement {
+    /// The placement in a chat of size `container`, the player as far from its anchored
+    /// edges as it was.
+    pub fn in_container(self, container: Size) -> Self {
+        let (Some(position), Some(anchor)) = (self.position, self.anchor) else {
+            return self;
+        };
+        let shift = |at: f64, from_end: bool, before: f64, now: f64| {
+            if from_end { at + now - before } else { at }
+        };
+        Self {
+            position: Some(Point {
+                x: shift(
+                    position.x,
+                    anchor.right,
+                    anchor.container.width,
+                    container.width,
+                ),
+                y: shift(
+                    position.y,
+                    anchor.bottom,
+                    anchor.container.height,
+                    container.height,
+                ),
+            }),
+            ..self
+        }
+    }
+}
+
+/// The chat's edges a placed player keeps its distance to as the chat changes size: the
+/// nearer ones when the user left it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub container: Size,
+    pub right: bool,
+    pub bottom: bool,
+}
+
+impl Anchor {
+    pub fn of(frame: Frame, container: Size) -> Self {
+        Self {
+            container,
+            right: frame.x + frame.width / 2. >= container.width / 2.,
+            bottom: frame.y + frame.height / 2. >= container.height / 2.,
+        }
+    }
 }
 
 /// The chat column.
@@ -469,6 +519,7 @@ pub fn resolve_canvas(
     composer_height: f64,
     details_card: Option<DetailsCard>,
 ) -> Canvas {
+    let player = player.in_container(container);
     let centered_width = MAX_CHAT_WIDTH.min(container.width - PADDING * 2.).max(0.);
     let lane_right = details_card.map_or(container.width - PADDING, |card| {
         card.left - DETAILS_CLEARANCE
@@ -489,12 +540,24 @@ pub fn resolve_canvas(
         NO_OBSTACLES,
     );
     // The chat keeps a readable lane while the player still has room to move beside it.
-    let minimum_x =
-        if resized || container.width <= PADDING + MIN_CHAT_WIDTH + frame.width + EDGE_GAP * 2. {
-            EDGE_GAP
-        } else {
-            PADDING + MIN_CHAT_WIDTH + EDGE_GAP
-        };
+    let beside_x = PADDING + MIN_CHAT_WIDTH + EDGE_GAP;
+    let fits_beside = container.width > beside_x + frame.width + EDGE_GAP;
+    let minimum_x = if resized || !fits_beside {
+        EDGE_GAP
+    } else {
+        beside_x
+    };
+    let chat_resized = player
+        .anchor
+        .is_some_and(|anchor| anchor.container != container);
+    let left_without_room = player.anchor.is_some_and(|anchor| {
+        !anchor.right
+            && anchor.container.width != container.width
+            && anchor.container.width <= beside_x + frame.width + EDGE_GAP
+    });
+    if left_without_room && fits_beside && frame.x < beside_x {
+        frame.x = container.width - EDGE_GAP - frame.width;
+    }
     if player.position.is_none() {
         frame.y = container.height - frame.height - EDGE_GAP;
     }
@@ -522,7 +585,11 @@ pub fn resolve_canvas(
         NO_OBSTACLES,
         minimum_x,
     ));
-    let card = if resized { None } else { details_card };
+    let card = if resized && !chat_resized {
+        None
+    } else {
+        details_card
+    };
     frame = frame.moved_to(clamp_position(
         frame.position(),
         container,
@@ -616,7 +683,7 @@ pub fn lane_room(canvas: &Canvas, container: Size) -> Option<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Composer, DetailsCard, EDGE_GAP, Frame, Interaction, Obstacles, Placement, Point,
+        Anchor, Composer, DetailsCard, EDGE_GAP, Frame, Interaction, Obstacles, Placement, Point,
         ResizeDirection, Size, clamp_position, resize_frame, resolve_canvas, resolve_frame,
     };
 
@@ -797,6 +864,7 @@ mod tests {
         position: None,
         width: None,
         interaction: Interaction::Drag,
+        anchor: None,
     };
 
     #[test]
@@ -846,5 +914,181 @@ mod tests {
         assert_eq!(left + canvas.chat.width + right, wide.width);
         let still = resolve_canvas(size(1900., 800.), OPENED, DESKTOP, 120., None);
         assert_eq!(super::lane_room(&still, size(1900., 800.)), None);
+    }
+
+    #[test]
+    fn a_placed_player_keeps_its_distance_to_the_nearer_edges_as_the_chat_resizes() {
+        let narrow = size(700., 800.);
+        let wide = size(1400., 600.);
+        let at = |x: f64, y: f64| Frame {
+            x,
+            y,
+            width: 320.,
+            height: 200.,
+        };
+        let placed = |frame: Frame| Placement {
+            position: Some(frame.position()),
+            anchor: Some(Anchor::of(frame, narrow)),
+            ..OPENED
+        };
+        let corner = placed(at(368., 588.)).in_container(wide);
+        assert_eq!(corner.position, Some(point(1068., 388.)));
+        let top_left = placed(at(12., 12.)).in_container(wide);
+        assert_eq!(top_left.position, Some(point(12., 12.)));
+        let canvas = resolve_canvas(wide, placed(at(368., 588.)), DESKTOP, 120., None);
+        assert_eq!(canvas.frame.x + canvas.frame.width, wide.width - EDGE_GAP);
+        assert!(canvas.chat.left + canvas.chat.width <= canvas.frame.x - EDGE_GAP);
+        assert_eq!(canvas.chat.width, 768.);
+    }
+
+    #[test]
+    fn a_resized_player_keeps_off_the_details_card_once_the_chat_resizes() {
+        let narrow = size(900., 800.);
+        let wide = size(1400., 800.);
+        let frame = Frame {
+            x: 568.,
+            y: 12.,
+            width: 320.,
+            height: 200.,
+        };
+        let player = Placement {
+            position: Some(frame.position()),
+            width: Some(320.),
+            interaction: Interaction::Resize,
+            anchor: Some(Anchor::of(frame, narrow)),
+        };
+        let card = DetailsCard {
+            left: 1100.,
+            right: 1388.,
+            bottom: 200.,
+        };
+        let shown = resolve_canvas(wide, player, DESKTOP, 120., Some(card)).frame;
+        assert!(
+            shown.y >= card.bottom + EDGE_GAP || shown.x + shown.width <= card.left - EDGE_GAP,
+            "{shown:?}"
+        );
+        let same = resolve_canvas(narrow, player, DESKTOP, 120., None).frame;
+        assert_eq!(same.position(), frame.position());
+    }
+
+    #[test]
+    fn shrinking_or_widening_a_right_anchored_player_clamps_smoothly_at_the_readable_chat_edge() {
+        let wide = size(1400., 800.);
+        let at_lane = Frame {
+            x: 48. + 640. + EDGE_GAP,
+            y: 588.,
+            width: 320.,
+            height: 200.,
+        };
+        let placed = Placement {
+            position: Some(at_lane.position()),
+            anchor: Some(Anchor::of(at_lane, wide)),
+            ..OPENED
+        };
+        let shrunk = resolve_canvas(size(1399., 800.), placed, DESKTOP, 120., None);
+        assert_eq!(shrunk.frame.x, 48. + 640. + EDGE_GAP);
+
+        let narrow = size(700., 800.);
+        let inset = Frame {
+            x: 300.,
+            y: 400.,
+            width: 320.,
+            height: 200.,
+        };
+        let inset_placed = Placement {
+            position: Some(inset.position()),
+            anchor: Some(Anchor::of(inset, narrow)),
+            ..OPENED
+        };
+        assert_eq!(
+            resolve_canvas(size(1099., 800.), inset_placed, DESKTOP, 120., None)
+                .frame
+                .x,
+            48. + 640. + EDGE_GAP
+        );
+        assert_eq!(
+            resolve_canvas(size(1100., 800.), inset_placed, DESKTOP, 120., None)
+                .frame
+                .x,
+            48. + 640. + EDGE_GAP
+        );
+    }
+
+    #[test]
+    fn a_player_resized_over_a_narrow_chat_moves_beside_it_when_the_chat_widens() {
+        let narrow = size(700., 800.);
+        let wide = size(1400., 800.);
+
+        let full_width = Frame {
+            x: EDGE_GAP,
+            y: 200.,
+            width: narrow.width - EDGE_GAP * 2.,
+            height: 423.,
+        };
+        let full_placed = Placement {
+            position: Some(full_width.position()),
+            width: Some(full_width.width),
+            interaction: Interaction::Resize,
+            anchor: Some(Anchor::of(full_width, narrow)),
+        };
+        let full_wide = resolve_canvas(wide, full_placed, DESKTOP, 120., None);
+        assert!(!full_wide.overlaps_chat);
+        assert_eq!(
+            full_wide.frame.x + full_wide.frame.width,
+            wide.width - EDGE_GAP
+        );
+        assert_eq!(
+            resolve_canvas(narrow, full_placed, DESKTOP, 120., None)
+                .frame
+                .x,
+            full_width.x
+        );
+
+        let left_resized = Frame {
+            x: EDGE_GAP,
+            y: 200.,
+            width: 360.,
+            height: 225.,
+        };
+        let left_placed = Placement {
+            position: Some(left_resized.position()),
+            width: Some(left_resized.width),
+            interaction: Interaction::Resize,
+            anchor: Some(Anchor::of(left_resized, narrow)),
+        };
+        let left_wide = resolve_canvas(wide, left_placed, DESKTOP, 120., None);
+        assert!(!left_wide.overlaps_chat);
+        assert_eq!(
+            left_wide.frame.x + left_wide.frame.width,
+            wide.width - EDGE_GAP
+        );
+        assert_eq!(
+            resolve_canvas(narrow, left_placed, DESKTOP, 120., None)
+                .frame
+                .x,
+            left_resized.x
+        );
+    }
+
+    #[test]
+    fn a_player_resized_over_a_chat_it_had_room_beside_stays_there_as_the_chat_resizes() {
+        let wide = size(1400., 800.);
+        let over = Frame {
+            x: 100.,
+            y: 200.,
+            width: 400.,
+            height: 250.,
+        };
+        let placed = Placement {
+            position: Some(over.position()),
+            width: Some(over.width),
+            interaction: Interaction::Resize,
+            anchor: Some(Anchor::of(over, wide)),
+        };
+        for width in [1401., 1600., 1300.] {
+            let canvas = resolve_canvas(size(width, 800.), placed, DESKTOP, 120., None);
+            assert_eq!(canvas.frame.position(), over.position(), "{width}");
+            assert!(canvas.overlaps_chat);
+        }
     }
 }
