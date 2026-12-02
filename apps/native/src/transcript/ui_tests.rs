@@ -204,6 +204,42 @@ fn a_delegated_task_alone_is_its_own_card(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_task_the_agent_is_still_writing_shows_until_its_card_does(cx: &mut TestAppContext) {
+    let (mut cx, view) = open(cx, vec![user("u1", "Fix it elsewhere", None)], true);
+    let write = |name: &str| crate::state::Streaming {
+        item_id: format!("w-{name}"),
+        kind: hoshi_core::StreamKind::ToolCall,
+        text: name.into(),
+    };
+    view.update(&mut cx, |view, cx| {
+        view.thread.update(cx, |thread, cx| {
+            thread.streaming.push(write("mcp__hoshi__delegate_task"));
+            thread.streaming.push(write("Bash"));
+            cx.notify();
+        });
+    });
+    redraw(&mut cx);
+    assert!(shows(&mut cx, "writing-w-mcp__hoshi__delegate_task"));
+    assert!(!shows(&mut cx, "writing-w-Bash"));
+
+    view.update(&mut cx, |view, cx| {
+        view.thread.update(cx, |thread, cx| {
+            thread.streaming.clear();
+            thread.items.push(call(
+                "w-mcp__hoshi__delegate_task",
+                "mcp__hoshi__delegate_task",
+                r#"{"task":"Fix the build"}"#,
+                None,
+            ));
+            cx.notify();
+        });
+    });
+    redraw(&mut cx);
+    assert!(!shows(&mut cx, "writing-w-mcp__hoshi__delegate_task"));
+    assert!(shows(&mut cx, "delegation-w-mcp__hoshi__delegate_task"));
+}
+
+#[gpui_kit::test]
 fn a_task_answer_shows_the_task_s_card_between_the_runs_it_parts(cx: &mut TestAppContext) {
     let items = vec![
         user("u1", "Fix it elsewhere", None),

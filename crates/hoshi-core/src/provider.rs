@@ -38,6 +38,11 @@ pub enum ProviderOutput {
     WorkingDirectory {
         path: String,
     },
+    /// The model began writing a call to `name`; it starts, with its input, once written.
+    ToolCallWriting {
+        item_id: String,
+        name: String,
+    },
     ToolCallStarted {
         item_id: String,
         name: String,

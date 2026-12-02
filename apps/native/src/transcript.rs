@@ -596,6 +596,7 @@ fn build_rows(thread: &ThreadState, working: bool, background: bool, task_waits:
             .filter(move |(_, streaming)| match streaming.kind {
                 StreamKind::ToolOutput => false,
                 StreamKind::Reasoning => !text,
+                StreamKind::ToolCall => !text && work::shows_writing(&streaming.text),
                 StreamKind::Text => text,
             })
             .map(|(index, _)| Row::Streaming(index))
@@ -922,6 +923,9 @@ fn render_row(row: &Row, last: bool, ctx: &WorkContext, cx: &App) -> AnyElement 
             .map(|streaming| match streaming.kind {
                 StreamKind::Reasoning => {
                     work::reasoning(&streaming.item_id, &streaming.text, true, ctx)
+                }
+                StreamKind::ToolCall => {
+                    work::writing_call(&streaming.item_id, &streaming.text, ctx.colors)
                 }
                 _ => render_text(&streaming.item_id, &streaming.text, false, ctx.colors),
             })

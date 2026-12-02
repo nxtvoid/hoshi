@@ -145,6 +145,7 @@ pub fn retry_settled(
             | ProviderOutput::ReasoningDelta { .. }
             | ProviderOutput::Reasoning { .. }
             | ProviderOutput::AssistantMessage { .. }
+            | ProviderOutput::ToolCallWriting { .. }
             | ProviderOutput::ToolCallStarted { .. }
             | ProviderOutput::RequestOpened { .. }
             | ProviderOutput::TaskList { .. }
@@ -221,6 +222,7 @@ fn record_turn_output(
         ProviderOutput::TextDelta { .. }
         | ProviderOutput::ReasoningDelta { .. }
         | ProviderOutput::ToolOutput { .. }
+        | ProviderOutput::ToolCallWriting { .. }
         | ProviderOutput::ContextUsage(_)
         | ProviderOutput::UsageLimits(_)
         | ProviderOutput::WorkingDirectory { .. }

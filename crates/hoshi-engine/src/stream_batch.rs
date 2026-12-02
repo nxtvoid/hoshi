@@ -1,6 +1,6 @@
 use crate::throttle::Throttle;
 use crate::{Notification, Notify};
-use hoshi_core::{StreamDelta, StreamKind};
+use hoshi_core::StreamDelta;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ pub(crate) fn batch_streams(notify: Notify) -> Notify {
 }
 
 /// Text is appended to what waits for its item; a tool's output is its whole output so far,
-/// so it replaces the one before.
+/// and a call being written its tool's name, so each replaces the one before.
 fn merge(waiting: &mut Vec<StreamDelta>, more: Vec<StreamDelta>) {
     for delta in more {
         let same = waiting.iter_mut().find(|other| {
@@ -35,7 +35,7 @@ fn merge(waiting: &mut Vec<StreamDelta>, more: Vec<StreamDelta>) {
                 && other.kind == delta.kind
         });
         match same {
-            Some(same) if delta.kind == StreamKind::ToolOutput => same.delta = delta.delta,
+            Some(same) if delta.kind.replaces() => same.delta = delta.delta,
             Some(same) => same.delta.push_str(&delta.delta),
             None => waiting.push(delta),
         }
@@ -45,7 +45,7 @@ fn merge(waiting: &mut Vec<StreamDelta>, more: Vec<StreamDelta>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hoshi_core::{Event, EventEnvelope};
+    use hoshi_core::{Event, EventEnvelope, StreamKind};
     use std::sync::Mutex;
 
     fn delta(item_id: &str, kind: StreamKind, text: &str) -> StreamDelta {
@@ -67,6 +67,8 @@ mod tests {
                 delta("a", StreamKind::Text, "lo"),
                 delta("a", StreamKind::Reasoning, "hm"),
                 delta("o", StreamKind::ToolOutput, "line 1\nline 2\n"),
+                delta("o", StreamKind::ToolCall, "Bash"),
+                delta("o", StreamKind::ToolCall, "Bash"),
             ],
         );
         assert_eq!(
@@ -75,6 +77,7 @@ mod tests {
                 delta("a", StreamKind::Text, "Hello"),
                 delta("o", StreamKind::ToolOutput, "line 1\nline 2\n"),
                 delta("a", StreamKind::Reasoning, "hm"),
+                delta("o", StreamKind::ToolCall, "Bash"),
             ]
         );
     }
