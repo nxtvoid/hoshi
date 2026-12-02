@@ -907,6 +907,58 @@ fn a_retry_shows_beside_the_status_until_it_clears(cx: &mut TestAppContext) {
     assert!(!shows(&mut cx, "turn-retry"));
 }
 
+#[gpui_kit::test]
+fn the_provider_s_startup_shows_under_the_status_until_its_first_output(cx: &mut TestAppContext) {
+    use hoshi_core::StartupPhase;
+    let (mut cx, view) = open(cx, vec![user("u1", "Go", None)], true);
+    let startup = |phase| Some((phase, "claudeCode".to_owned()));
+    view.update(&mut cx, |view, cx| {
+        view.set_startup(startup(StartupPhase::Starting), cx)
+    });
+    redraw(&mut cx);
+    let status = cx.debug_bounds("turn-startup").expect("the startup shows");
+
+    view.update(&mut cx, |view, cx| {
+        view.set_startup(startup(StartupPhase::Connecting), cx)
+    });
+    redraw(&mut cx);
+    assert_eq!(cx.debug_bounds("turn-startup"), Some(status));
+
+    view.update(&mut cx, |view, cx| view.set_startup(None, cx));
+    redraw(&mut cx);
+    assert!(!shows(&mut cx, "turn-startup"));
+
+    view.update(&mut cx, |view, cx| {
+        view.set_startup(startup(StartupPhase::Starting), cx);
+        view.set_retry(
+            Some(TurnRetry {
+                attempt: 2,
+                max_attempts: Some(10),
+                retry_in_ms: Some(30_000),
+                error: None,
+                at: "2026-11-13T10:00:00Z".into(),
+            }),
+            cx,
+        );
+    });
+    redraw(&mut cx);
+    assert!(shows(&mut cx, "turn-retry"));
+    assert!(
+        !shows(&mut cx, "turn-startup"),
+        "a retry takes the startup's place"
+    );
+
+    view.update(&mut cx, |view, cx| {
+        view.set_retry(None, cx);
+        view.set_working(false, cx);
+    });
+    redraw(&mut cx);
+    assert!(
+        !shows(&mut cx, "turn-startup"),
+        "only a running turn shows it"
+    );
+}
+
 /// Where each piece of the reply's text is drawn, from the first piece.
 fn reply_layout(cx: &mut VisualTestContext, reply: &str) -> Vec<(String, Point<gpui_kit::Pixels>)> {
     cx.run_until_parked();

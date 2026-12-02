@@ -974,6 +974,8 @@
   "working": "Trabajando…",
   "scroll_to_end": "Ir al final",
   "reasoning_thinking": "Pensando",
+  "provider_starting": "Iniciando {provider}",
+  "provider_connecting": "Conectando con {provider}",
   "reasoning_thought": "Pensó",
   "tool_live_command": "Ejecutando",
   "tool_live_edit": "Editando",

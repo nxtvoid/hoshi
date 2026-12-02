@@ -327,8 +327,10 @@ impl State {
                 handoff: None,
                 owes_answer: false,
                 modes: lingering.modes,
+                startup: None,
             },
         );
+        self.set_startup(thread_id, Some(hoshi_core::StartupPhase::Connecting));
         self.refresh_keep_awake();
     }
 

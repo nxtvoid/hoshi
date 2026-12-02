@@ -13,8 +13,8 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::text::TextView;
 use gpui_kit::*;
 use hoshi_core::{
-    Command, HandoffDelivery, HandoffSource, ItemContent, StreamKind, ThreadBackgroundTasks,
-    ThreadItem, TurnRetry,
+    Command, HandoffDelivery, HandoffSource, ItemContent, StartupPhase, StreamKind,
+    ThreadBackgroundTasks, ThreadItem, TurnRetry,
 };
 use hoshi_ui::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -91,6 +91,9 @@ pub struct TranscriptView {
     background: Option<ThreadBackgroundTasks>,
     /// How the running turn's provider retries to reach the model, beside its status.
     retry: Option<TurnRetry>,
+    /// How far the running turn's provider got before its first output, and the provider,
+    /// under its status.
+    startup: Option<(StartupPhase, String)>,
     /// When the user stopped the running turn, which has yet to end.
     stopping: Option<std::time::Instant>,
     /// When the user stopped what still works for the resting thread.
@@ -175,6 +178,7 @@ impl TranscriptView {
             working,
             background: None,
             retry: None,
+            startup: None,
             stopping: None,
             work_stop: None,
             tasks: Vec::new(),
@@ -245,6 +249,14 @@ impl TranscriptView {
     pub fn set_retry(&mut self, retry: Option<TurnRetry>, cx: &mut Context<Self>) {
         if self.retry != retry {
             self.retry = retry;
+            cx.notify();
+        }
+    }
+
+    /// How far the running turn's provider got, shown under its status until its first output.
+    pub fn set_startup(&mut self, startup: Option<(StartupPhase, String)>, cx: &mut Context<Self>) {
+        if self.startup != startup {
+            self.startup = startup;
             cx.notify();
         }
     }
@@ -757,6 +769,7 @@ impl Render for TranscriptView {
         let turn_changes = self.turn_changes.clone();
         let background = self.background.clone();
         let retry = self.retry.clone();
+        let startup = self.startup.clone().filter(|_| self.working);
         let stopping = self.stopping;
         let work_stopping = self.work_stopping();
         let live_work = self.working.then(|| live_work_row(&self.rows)).flatten();
@@ -817,14 +830,29 @@ impl Render for TranscriptView {
                                 live_tasks: live_tasks.as_deref(),
                             };
                             let row = match rows.get(index) {
-                                Some(Row::Status(since)) => turn_status::status_row(
-                                    since
-                                        .and_then(|since| ctx.thread.items.get(since))
-                                        .map(|item| item.created_at.as_str()),
-                                    stopping,
-                                    retry.as_ref(),
-                                    ctx.colors,
-                                ),
+                                Some(Row::Status(since)) => div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(ROW_GAP)
+                                    .child(turn_status::status_row(
+                                        since
+                                            .and_then(|since| ctx.thread.items.get(since))
+                                            .map(|item| item.created_at.as_str()),
+                                        stopping,
+                                        retry.as_ref(),
+                                        ctx.colors,
+                                    ))
+                                    .children(
+                                        startup
+                                            .as_ref()
+                                            .filter(|_| stopping.is_none() && retry.is_none())
+                                            .map(|(phase, provider)| {
+                                                turn_status::startup_row(
+                                                    *phase, provider, ctx.colors,
+                                                )
+                                            }),
+                                    )
+                                    .into_any_element(),
                                 Some(Row::Background) => match &background {
                                     Some(background) => turn_status::background_rows(
                                         background,

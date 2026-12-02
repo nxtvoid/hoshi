@@ -150,6 +150,7 @@ struct Harness {
     engine: Engine,
     adapter: Arc<FakeAdapter>,
     events: Receiver<Event>,
+    startups: Receiver<hoshi_core::ThreadStartup>,
     root: String,
     data_dir: PathBuf,
 }
@@ -836,10 +837,15 @@ impl Harness {
     /// An engine with project `p` on `root` and a local thread `t`.
     fn new(name: &str, root: PathBuf, store: Store, script: Vec<ProviderOutput>) -> Self {
         let (sender, events) = mpsc::channel();
-        let notify: Notify = Arc::new(move |notification| {
-            if let Notification::Event(envelope) = notification {
+        let (startup, startups) = mpsc::channel();
+        let notify: Notify = Arc::new(move |notification| match notification {
+            Notification::Event(envelope) => {
                 let _ = sender.send(envelope.event);
             }
+            Notification::TurnStartup(update) => {
+                let _ = startup.send(update);
+            }
+            _ => {}
         });
         let data_dir = scratch_dir(&format!("{name}-data"));
         let engine = Engine::from_store(store, &data_dir, notify).unwrap();
@@ -867,6 +873,7 @@ impl Harness {
             engine,
             adapter,
             events,
+            startups,
             root,
             data_dir,
         };
@@ -997,6 +1004,65 @@ fn completed_turn() -> Vec<ProviderOutput> {
             outcome: TurnOutcome::Completed,
         },
     ]
+}
+
+/// The startup phases the app heard of, until the startup ended.
+fn startup_phases(harness: &Harness) -> Vec<Option<StartupPhase>> {
+    let mut phases = Vec::new();
+    loop {
+        let update = harness
+            .startups
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the startup goes on");
+        assert_eq!(update.thread_id, "t");
+        phases.push(update.phase);
+        if update.phase.is_none() {
+            return phases;
+        }
+    }
+}
+
+#[test]
+fn a_turn_starts_connects_once_its_provider_is_up_and_settles_at_its_first_streamed_text() {
+    let harness = Harness::in_memory(
+        "startup",
+        vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s1".into(),
+            },
+            ProviderOutput::TextDelta {
+                item_id: "a".into(),
+                delta: "Hi".into(),
+            },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [
+            Some(StartupPhase::Starting),
+            Some(StartupPhase::Connecting),
+            None
+        ]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(harness.startups.try_recv().is_err(), "it ended once");
+}
+
+#[test]
+fn a_turn_that_ends_before_any_output_ends_its_startup() {
+    let harness = Harness::in_memory(
+        "startup-ended",
+        vec![ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        }],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
 }
 
 #[test]
@@ -3932,6 +3998,7 @@ fn a_task_a_restart_cut_short_answers_once_the_user_has_it_finish() {
         engine,
         adapter: again.clone(),
         events,
+        startups: mpsc::channel().1,
         root: String::new(),
         data_dir,
     };
@@ -6836,6 +6903,41 @@ fn a_command_left_running_that_ends_wakes_the_agent_in_a_turn_of_its_own() {
     );
     assert!(running_in_background(&harness).is_empty());
     assert!(lock(&harness.engine.state).lingering.is_empty());
+}
+
+#[test]
+fn a_turn_in_a_process_still_up_starts_connecting() {
+    let (harness, process) = leave_dev_server_running("kept-process-startup");
+    assert_eq!(
+        startup_phases(&harness),
+        [
+            Some(StartupPhase::Starting),
+            Some(StartupPhase::Connecting),
+            None
+        ]
+    );
+    let said = |text: &str| ProviderOutput::TextDelta {
+        item_id: "a".into(),
+        delta: text.into(),
+    };
+
+    harness.send("t", "m2", "and now?");
+    process.report(said("Sure"));
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Connecting), None]
+    );
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+
+    process.report(ProviderOutput::Woke);
+    process.report(said("It ended"));
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Connecting), None]
+    );
 }
 
 #[test]

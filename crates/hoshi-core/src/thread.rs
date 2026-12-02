@@ -720,6 +720,25 @@ pub struct TurnRetry {
     pub at: String,
 }
 
+/// How far the running turn's provider got before its first output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartupPhase {
+    /// The provider's process or session is starting.
+    Starting,
+    /// The provider is up and waits for the model's first answer.
+    Connecting,
+}
+
+/// How far a thread's running turn's provider got; `None` once it gave its first output or the
+/// turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadStartup {
+    pub thread_id: String,
+    pub phase: Option<StartupPhase>,
+}
+
 /// One step of the agent's task list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

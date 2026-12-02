@@ -63,7 +63,8 @@ use checkpoint::{Checkpointer, Moment};
 use chrono::{SecondsFormat, Utc};
 pub use delegation::task_said;
 use hoshi_core::{
-    BankedResetFailure, BankedResetSpend, HeldMessage, ModelChoice, ThreadHeldMessage,
+    BankedResetFailure, BankedResetSpend, HeldMessage, ModelChoice, StartupPhase,
+    ThreadHeldMessage, ThreadStartup,
 };
 use hoshi_core::{
     BrowserFrame, BrowserInput, BrowserPage, BrowserSettings, GitActionProgress, ProviderUpdate,
@@ -131,6 +132,9 @@ pub enum Notification {
     /// The commands a thread's agent runs in the background, during its turn or after it;
     /// empty once none is left.
     BackgroundTasks(ThreadBackgroundTasks),
+    /// How far a running turn's provider got before its first output; not part of the event
+    /// log.
+    TurnStartup(ThreadStartup),
     /// The provider plan's limits, as a running turn last reported them.
     UsageLimits(UsageLimits),
     ProviderVersion(ProviderVersionUpdate),
@@ -599,6 +603,8 @@ struct Turn {
     owes_answer: bool,
     /// The modes it started in, which it keeps when the user changes the thread's.
     modes: thread_tools::Modes,
+    /// How far its provider got, until its first output.
+    startup: Option<StartupPhase>,
 }
 
 /// What a background check for a worktree the turn created needs from the state.
@@ -1521,8 +1527,10 @@ fn start_turn(
                 handoff,
                 owes_answer: lingering.owes_answer,
                 modes,
+                startup: None,
             };
             state.turns.insert(thread_id.to_owned(), turn);
+            state.set_startup(thread_id, Some(StartupPhase::Connecting));
             state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
@@ -1562,8 +1570,10 @@ fn start_turn(
                 handoff,
                 owes_answer: false,
                 modes,
+                startup: None,
             };
             state.turns.insert(thread_id.to_owned(), turn);
+            state.set_startup(thread_id, Some(StartupPhase::Starting));
             state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
