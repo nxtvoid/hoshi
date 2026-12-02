@@ -377,7 +377,13 @@ fn merge_methods_follow_what_the_branch_allows() {
         [
             (MergeMethod::Rebase, "rebase_merge"),
             (MergeMethod::Squash, "squash_fast_forward"),
+            (MergeMethod::FastForward, "fast_forward"),
         ]
+    );
+    assert_eq!(
+        merge_methods(&branch(&["fast_forward"], Some("fast_forward"))),
+        [(MergeMethod::FastForward, "fast_forward")],
+        "a branch that only fast-forwards still merges"
     );
     let only_squash = branch(&["squash"], Some("squash"));
     assert_eq!(merge_strategy(&only_squash, MergeMethod::Squash), "squash");

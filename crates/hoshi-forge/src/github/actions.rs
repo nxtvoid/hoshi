@@ -53,11 +53,14 @@ pub(super) fn plan(
     let repo = format!("/repos/{}/{}", repository.owner, repository.name);
     let rest = |method, path: String, body: Option<Value>| Call::Rest { method, path, body };
     match action {
-        PullRequestAction::Merge { method } => rest(
-            Method::Put,
-            format!("{repo}/pulls/{number}/merge"),
-            Some(json!({ "merge_method": merge_method(*method) })),
-        ),
+        PullRequestAction::Merge { method } => match merge_method(*method) {
+            Some(method) => rest(
+                Method::Put,
+                format!("{repo}/pulls/{number}/merge"),
+                Some(json!({ "merge_method": method })),
+            ),
+            None => Call::Unsupported("GitHub can't fast-forward a pull request"),
+        },
         PullRequestAction::SetOpen { open } => rest(
             Method::Patch,
             format!("{repo}/pulls/{number}"),
@@ -179,11 +182,12 @@ pub(super) fn logins_from(data: AssignableData) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn merge_method(method: MergeMethod) -> &'static str {
+fn merge_method(method: MergeMethod) -> Option<&'static str> {
     match method {
-        MergeMethod::Merge => "merge",
-        MergeMethod::Squash => "squash",
-        MergeMethod::Rebase => "rebase",
+        MergeMethod::Merge => Some("merge"),
+        MergeMethod::Squash => Some("squash"),
+        MergeMethod::Rebase => Some("rebase"),
+        MergeMethod::FastForward => None,
     }
 }
 

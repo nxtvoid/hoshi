@@ -1006,14 +1006,14 @@ fn standard_blocker(check: &RawMergeCheck) -> MergeBlocker {
 }
 
 /// Bitbucket's strategies behind each of hoshi's merge methods, most wanted first.
-/// A plain fast-forward has no method of its own and is left out.
-const STRATEGIES: [(MergeMethod, &[&str]); 3] = [
+const STRATEGIES: [(MergeMethod, &[&str]); 4] = [
     (MergeMethod::Merge, &["merge_commit"]),
     (MergeMethod::Squash, &["squash", "squash_fast_forward"]),
     (
         MergeMethod::Rebase,
         &["rebase_fast_forward", "rebase_merge"],
     ),
+    (MergeMethod::FastForward, &["fast_forward"]),
 ];
 
 /// The methods the destination branch allows with the strategy each one merges with, the
@@ -1021,7 +1021,7 @@ const STRATEGIES: [(MergeMethod, &[&str]); 3] = [
 pub fn merge_methods(branch: &Branch) -> Vec<(MergeMethod, &'static str)> {
     let default = branch.default_merge_strategy.as_deref();
     let allowed = |strategy: &str| {
-        branch.merge_strategies.is_empty()
+        (branch.merge_strategies.is_empty() && strategy != "fast_forward")
             || branch
                 .merge_strategies
                 .iter()

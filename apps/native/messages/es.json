@@ -388,6 +388,7 @@
   "merge_method_merge": "Crear un commit de fusión",
   "merge_method_squash": "Squash y fusionar",
   "merge_method_rebase": "Rebase y fusionar",
+  "merge_method_fast_forward": "Fast-forward",
   "merge_confirm": "¿Fusionar #{number} en {base} ({method})?",
   "merge_blocked_permission": "No puedes fusionar este pull request",
   "merge_blocked_draft": "Márcalo como listo para revisión antes de fusionarlo",

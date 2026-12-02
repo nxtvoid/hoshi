@@ -388,6 +388,7 @@
   "merge_method_merge": "Create a merge commit",
   "merge_method_squash": "Squash and merge",
   "merge_method_rebase": "Rebase and merge",
+  "merge_method_fast_forward": "Fast-forward",
   "merge_confirm": "Merge #{number} into {base} ({method})?",
   "merge_blocked_permission": "You can't merge this pull request",
   "merge_blocked_draft": "Mark it ready for review before merging",

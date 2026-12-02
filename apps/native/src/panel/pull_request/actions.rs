@@ -73,6 +73,7 @@ pub fn merge_method_label(method: MergeMethod) -> String {
         MergeMethod::Merge => m::merge_method_merge(),
         MergeMethod::Squash => m::merge_method_squash(),
         MergeMethod::Rebase => m::merge_method_rebase(),
+        MergeMethod::FastForward => m::merge_method_fast_forward(),
     }
 }
 

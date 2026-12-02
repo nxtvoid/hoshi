@@ -7449,7 +7449,12 @@ impl Forge for HeldForge {
         action: &PullRequestAction,
     ) -> Result<(), ForgeError> {
         self.asked.lock().unwrap().send(action.clone()).unwrap();
-        if !self.answers.lock().unwrap().recv().unwrap() {
+        let answer = self
+            .answers
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        if answer != Ok(true) {
             return Err(ForgeError::Rejected("refused".into()));
         }
         let mut detail = self.detail.lock().unwrap();

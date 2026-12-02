@@ -226,6 +226,14 @@ fn label_color(hex: &str) -> Option<Hsla> {
     (hex.trim_start_matches('#').len() == 6).then(|| rgb(value).into())
 }
 
+/// Markdown as typed, without the blank lines around it; a first line's indent is kept.
+fn markdown_sent(text: &str) -> String {
+    let start = text
+        .find(|c: char| !c.is_whitespace())
+        .map_or(0, |at| text[..at].rfind('\n').map_or(0, |line| line + 1));
+    text[start..].trim_end().to_owned()
+}
+
 /// What a change that shows at once switches; asking for it again while the same ask is
 /// on its way is the same click twice.
 fn subject(action: &PullRequestAction) -> Option<String> {
@@ -735,12 +743,10 @@ impl PullRequestSurface {
             });
             return;
         }
-        let Some(text) = self
-            .text_box(&editing)
-            .map(|state| state.read(cx).value().to_string())
-        else {
+        let Some(state) = self.text_box(&editing).cloned() else {
             return;
         };
+        let text = state.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
@@ -751,10 +757,10 @@ impl PullRequestSurface {
             },
             Editing::Reply(id) => PullRequestAction::ReplyToThread {
                 thread_id: id.clone(),
-                body: text.trim().to_owned(),
+                body: markdown_sent(&text),
             },
             Editing::Comment => PullRequestAction::Comment {
-                body: text.trim().to_owned(),
+                body: markdown_sent(&text),
             },
             Editing::Task => PullRequestAction::CreateTask {
                 body: text.trim().to_owned(),
@@ -762,17 +768,16 @@ impl PullRequestSurface {
             },
             Editing::EditComment(id) => PullRequestAction::EditComment {
                 comment_id: id.clone(),
-                body: text.trim().to_owned(),
+                body: markdown_sent(&text),
             },
             Editing::Title => return,
         };
         self.run(action, window, cx, move |this, window, cx| {
+            if this.text_box(&editing) != Some(&state) {
+                return;
+            }
             if editing == Editing::Comment {
-                if let Some(text_box) = &this.comment {
-                    text_box
-                        .state
-                        .update(cx, |state, cx| state.set_value("", window, cx));
-                }
+                state.update(cx, |state, cx| state.set_value("", window, cx));
             } else {
                 this.cancel(&editing, cx);
             }
@@ -1326,5 +1331,14 @@ for login",
         assert!(label_color("#0e8a16").is_some());
         assert!(label_color("zzz").is_none());
         assert!(label_color("fff").is_none());
+    }
+
+    #[test]
+    fn markdown_keeps_its_first_indent_and_loses_the_blank_lines_around() {
+        assert_eq!(
+            super::markdown_sent("\n\n    first();\n    second();\n  \n"),
+            "    first();\n    second();"
+        );
+        assert_eq!(super::markdown_sent("  Done  "), "  Done");
     }
 }

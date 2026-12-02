@@ -249,6 +249,7 @@ impl PullRequestCache {
         for change in self.changes.get(thread_id).into_iter().flatten() {
             detail.expect(&change.action, change.viewer.as_deref(), &change.at);
         }
+        detail.keep_blockers(read);
         detail
     }
 

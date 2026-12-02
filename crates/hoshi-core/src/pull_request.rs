@@ -419,6 +419,8 @@ pub enum MergeMethod {
     Merge,
     Squash,
     Rebase,
+    /// Moves the base branch up to the head without a commit of its own; Bitbucket only.
+    FastForward,
 }
 
 /// Whether the forge would merge the pull request as it stands.
@@ -565,6 +567,7 @@ impl PullRequestDetail {
     /// `viewer` makes it at `now`; what it adds has no forge id yet. A change only the forge
     /// can work out, such as a merge, leaves it as it is.
     pub fn expect(&mut self, action: &PullRequestAction, viewer: Option<&str>, now: &str) {
+        let before = self.reasons();
         match action {
             PullRequestAction::Edit { body, .. } => self.body = body.clone(),
             PullRequestAction::RemoveReviewers { names } => self.reviewers.retain(|reviewer| {
@@ -608,6 +611,7 @@ impl PullRequestDetail {
                         if comment.id == *comment_id {
                             comment.body = body.clone();
                             comment.source = String::new();
+                            comment.mentions = Vec::new();
                         }
                     }
                 }
@@ -636,7 +640,9 @@ impl PullRequestDetail {
             }
             PullRequestAction::CreateTask { body, comment_id } => {
                 let posted = self.tasks.iter().any(|task| {
-                    task.body.trim() == body.trim() && task.author.as_deref() == viewer
+                    task.body.trim() == body.trim()
+                        && task.author.as_deref() == viewer
+                        && task.comment_id == *comment_id
                 });
                 if !posted {
                     self.tasks.push(PullRequestTask {
@@ -655,19 +661,15 @@ impl PullRequestDetail {
                         task.resolved = *resolved;
                     }
                 }
-                self.lift_open_tasks();
             }
             PullRequestAction::DeleteTask { task_id } => {
                 self.tasks.retain(|task| task.id != *task_id);
-                self.lift_open_tasks();
             }
             PullRequestAction::SetApproved { approved } => {
-                self.vote(viewer, ReviewState::Approved, *approved);
-                self.lift_changes_requested();
+                self.vote(viewer, ReviewState::Approved, *approved)
             }
             PullRequestAction::SetChangesRequested { requested } => {
-                self.vote(viewer, ReviewState::ChangesRequested, *requested);
-                self.lift_changes_requested();
+                self.vote(viewer, ReviewState::ChangesRequested, *requested)
             }
             PullRequestAction::Merge { .. }
             | PullRequestAction::SetOpen { .. }
@@ -676,9 +678,33 @@ impl PullRequestDetail {
             | PullRequestAction::AddLabels { .. }
             | PullRequestAction::Comment { .. } => {}
         }
+        let now = self.reasons();
+        self.merge_blockers
+            .retain(|blocker| !lifted(blocker, before, now));
     }
 
-    /// The link the timeline knows comment `id` by, when no other comment there shares it.
+    /// The blockers `read` reported that still hold on this detail, which is `read` with
+    /// changes expected on it.
+    pub fn keep_blockers(&mut self, read: &PullRequestDetail) {
+        let (before, now) = (read.reasons(), self.reasons());
+        for blocker in &read.merge_blockers {
+            if !self.merge_blockers.contains(blocker) && !lifted(blocker, before, now) {
+                self.merge_blockers.push(blocker.clone());
+            }
+        }
+    }
+
+    /// What blockers rest on: a task is open, someone asks for changes.
+    fn reasons(&self) -> Reasons {
+        Reasons {
+            open_tasks: self.tasks.iter().any(|task| !task.resolved),
+            changes_requested: self
+                .votes()
+                .any(|vote| vote.state == ReviewState::ChangesRequested),
+        }
+    }
+
+    /// The link the timeline knows comment `id` by, when no other comment shares it.
     fn comment_url(&self, id: &str) -> Option<String> {
         let url = self
             .review_threads
@@ -686,31 +712,18 @@ impl PullRequestDetail {
             .flat_map(|thread| &thread.comments)
             .find(|comment| comment.id == id && !comment.url.is_empty())
             .map(|comment| comment.url.clone())?;
-        let shared = self
+        let in_threads = self
+            .review_threads
+            .iter()
+            .flat_map(|thread| &thread.comments)
+            .filter(|comment| comment.url == url)
+            .count();
+        let in_timeline = self
             .timeline
             .iter()
             .filter(|item| matches!(item, TimelineItem::Comment { url: at, .. } if *at == url))
             .count();
-        (shared == 1).then_some(url)
-    }
-
-    /// With nobody asking for changes, that no longer holds the merge back.
-    fn lift_changes_requested(&mut self) {
-        if !self
-            .votes()
-            .any(|vote| vote.state == ReviewState::ChangesRequested)
-        {
-            self.merge_blockers
-                .retain(|blocker| *blocker != MergeBlocker::ChangesRequested);
-        }
-    }
-
-    /// With no task left open, open tasks no longer hold the merge back.
-    fn lift_open_tasks(&mut self) {
-        if self.tasks.iter().all(|task| task.resolved) {
-            self.merge_blockers
-                .retain(|blocker| *blocker != MergeBlocker::OpenTasks);
-        }
+        (in_threads == 1 && in_timeline == 1).then_some(url)
     }
 
     fn thread(&mut self, id: &str) -> Option<&mut ReviewThread> {
@@ -749,6 +762,21 @@ impl PullRequestDetail {
             }),
             _ => {}
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Reasons {
+    open_tasks: bool,
+    changes_requested: bool,
+}
+
+/// Whether `blocker` lost the reason it rested on.
+fn lifted(blocker: &MergeBlocker, before: Reasons, now: Reasons) -> bool {
+    match blocker {
+        MergeBlocker::OpenTasks => before.open_tasks && !now.open_tasks,
+        MergeBlocker::ChangesRequested => before.changes_requested && !now.changes_requested,
+        _ => false,
     }
 }
 
@@ -940,12 +968,21 @@ mod tests {
             url: "https://forge/c1".into(),
         }];
         detail.merge_blockers = vec![MergeBlocker::OpenTasks, MergeBlocker::ChangesRequested];
+        detail.voters = vec![Reviewer {
+            name: "ana".into(),
+            state: ReviewState::ChangesRequested,
+        }];
+        detail.review_threads[0].comments[0].mentions = vec!["Bo".into()];
         let edit = PullRequestAction::EditComment {
             comment_id: "c1".into(),
             body: "New".into(),
         };
         detail.expect(&edit, Some("ana"), now);
         assert!(matches!(&detail.timeline[0], TimelineItem::Comment { body, .. } if body == "New"));
+        assert!(
+            detail.review_threads[0].comments[0].mentions.is_empty(),
+            "the new words name nobody until read"
+        );
         let delete = PullRequestAction::DeleteComment {
             comment_id: "c1".into(),
         };
@@ -972,6 +1009,52 @@ mod tests {
             detail.tasks.len(),
             2,
             "a task the read has already is not added twice"
+        );
+        let on_a_comment = PullRequestAction::CreateTask {
+            body: "Bump it".into(),
+            comment_id: Some("c9".into()),
+        };
+        detail.expect(&on_a_comment, Some("ana"), now);
+        assert_eq!(detail.tasks.len(), 3, "the same words on another comment");
+    }
+
+    #[test]
+    fn a_blocker_holds_while_its_reason_does() {
+        let read = PullRequestDetail {
+            merge_blockers: vec![MergeBlocker::OpenTasks, MergeBlocker::ChangesRequested],
+            ..bare_detail()
+        };
+        let now = "2026-11-02T00:00:00Z";
+        let toggle = |resolved| PullRequestAction::SetTaskResolved {
+            task_id: "7".into(),
+            resolved,
+        };
+        let mut shown = read.clone();
+        shown.expect(&toggle(true), Some("ana"), now);
+        assert_eq!(shown.merge_blockers, [MergeBlocker::ChangesRequested]);
+        shown.expect(&toggle(false), Some("ana"), now);
+        shown.keep_blockers(&read);
+        assert!(
+            shown.merge_blockers.contains(&MergeBlocker::OpenTasks),
+            "a reopened task holds the merge again"
+        );
+
+        let mut shown = read.clone();
+        shown.expect(
+            &PullRequestAction::SetApproved { approved: true },
+            None,
+            now,
+        );
+        shown.expect(
+            &PullRequestAction::SetChangesRequested { requested: false },
+            Some("ana"),
+            now,
+        );
+        assert!(
+            shown
+                .merge_blockers
+                .contains(&MergeBlocker::ChangesRequested),
+            "a request for changes nobody is known for stays"
         );
     }
 
@@ -1096,6 +1179,29 @@ mod tests {
         assert!(
             detail.review_threads.is_empty(),
             "a thread without comments is gone"
+        );
+
+        let mut detail = bare_detail();
+        let mut on_code = detail.review_threads[0].clone();
+        on_code.id = "t2".into();
+        on_code.path = Some("src/a.rs".into());
+        on_code.comments[0].id = "c2".into();
+        detail.review_threads.push(on_code);
+        for thread in &mut detail.review_threads {
+            thread.comments[0].url = shared.into();
+        }
+        detail.timeline = vec![said("Old")];
+        detail.expect(
+            &PullRequestAction::DeleteComment {
+                comment_id: "c2".into(),
+            },
+            me,
+            now,
+        );
+        assert_eq!(
+            detail.timeline.len(),
+            1,
+            "a comment on code leaves a general one with its link alone"
         );
     }
 

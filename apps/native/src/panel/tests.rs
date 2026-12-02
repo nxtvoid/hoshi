@@ -146,6 +146,13 @@ fn harness_with(cx: &mut TestAppContext, name: &str, big: usize, saves: bool) ->
     }
 }
 
+/// The keys that send what a pull request's editor holds.
+const SUBMIT: &str = if cfg!(target_os = "macos") {
+    "cmd-enter"
+} else {
+    "ctrl-enter"
+};
+
 fn redraw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
     for _ in 0..3 {
@@ -792,7 +799,7 @@ fn a_reply_goes_to_its_review_thread_and_a_refusal_shows_the_forges_words(cx: &m
     });
     redraw(&mut h.cx);
     *forge.refuse.lock().unwrap() = Some("Thread is outdated".into());
-    h.cx.simulate_keystrokes("ctrl-enter");
+    h.cx.simulate_keystrokes(SUBMIT);
     redraw(&mut h.cx);
     assert_eq!(
         surface.read_with(&h.cx, |surface, _| surface.error().map(str::to_owned)),
@@ -801,7 +808,7 @@ fn a_reply_goes_to_its_review_thread_and_a_refusal_shows_the_forges_words(cx: &m
     assert!(h.cx.debug_bounds("pr-error").is_some(), "the error shows");
     assert!(surface.read_with(&h.cx, |surface, _| surface.is_editing(&reply)));
 
-    h.cx.simulate_keystrokes("ctrl-enter");
+    h.cx.simulate_keystrokes(SUBMIT);
     redraw(&mut h.cx);
     assert_eq!(
         actions(&forge),
@@ -1271,7 +1278,7 @@ fn the_first_task_starts_from_the_empty_box_and_an_edit_saves_in_place(cx: &mut 
         surface.type_into(&Editing::Task, " Add a test ", window, cx)
     });
     redraw(&mut h.cx);
-    h.cx.simulate_keystrokes("ctrl-enter");
+    h.cx.simulate_keystrokes(SUBMIT);
     redraw(&mut h.cx);
     assert!(!surface.read_with(&h.cx, |surface, _| surface.is_editing(&Editing::Task)));
 
@@ -1285,7 +1292,7 @@ fn the_first_task_starts_from_the_empty_box_and_an_edit_saves_in_place(cx: &mut 
         h.cx.debug_bounds("comment-actions-c1").is_none(),
         "the menu hides while editing"
     );
-    h.cx.simulate_keystrokes("ctrl-enter");
+    h.cx.simulate_keystrokes(SUBMIT);
     redraw(&mut h.cx);
     assert!(!surface.read_with(&h.cx, |surface, _| surface.is_editing(&edit)));
     assert_eq!(
