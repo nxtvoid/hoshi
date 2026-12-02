@@ -436,6 +436,7 @@ fn timeline_item_from(node: TimelineNode) -> Option<TimelineItem> {
             body: node.body.unwrap_or_default(),
             created_at: node.created_at?,
             url: node.url.unwrap_or_default(),
+            mentions: Vec::new(),
         }),
         "PullRequestReview" => Some(TimelineItem::Review {
             author,

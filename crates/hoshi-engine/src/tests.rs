@@ -4594,6 +4594,7 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
             body: "Please rename this.".into(),
             created_at: commented_at,
             url: "https://github.com/o/r/pull/7#c1".into(),
+            mentions: Vec::new(),
         }],
     };
 

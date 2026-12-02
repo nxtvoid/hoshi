@@ -62,6 +62,7 @@ fn comment(author: &str, at: &str, url: &str) -> TimelineItem {
         body: "Please rename this.".into(),
         created_at: at.into(),
         url: url.into(),
+        mentions: Vec::new(),
     }
 }
 
@@ -195,6 +196,7 @@ fn new_comments_by_others_wake_and_a_conflict_is_told_once() {
             body: "Please   rename this.".into(),
             created_at: "2026-11-08T10:05:00Z".into(),
             url: "https://forge/c/1".into(),
+            mentions: Vec::new(),
         },
         TimelineItem::Comment {
             id: String::new(),
@@ -202,6 +204,7 @@ fn new_comments_by_others_wake_and_a_conflict_is_told_once() {
             body: "Done.".into(),
             created_at: "2026-11-08T10:06:00Z".into(),
             url: "https://forge/c/2".into(),
+            mentions: Vec::new(),
         },
         TimelineItem::Review {
             author: Some("lead".into()),

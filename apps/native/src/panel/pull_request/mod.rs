@@ -16,7 +16,7 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 use hoshi_core::{
     ChecksState, PullRequest, PullRequestAction, PullRequestCheck, PullRequestDetail,
-    PullRequestState, PullRequestTask, ReviewState, ReviewThread,
+    PullRequestState, PullRequestTask, ReviewState, ReviewThread, TimelineItem,
 };
 use hoshi_ui::prelude::*;
 use pickers::{LabelPicker, ReviewerPicker};
@@ -224,6 +224,32 @@ pub fn is_viewer(author: Option<&str>, viewer: Option<&str>) -> bool {
 fn label_color(hex: &str) -> Option<Hsla> {
     let value = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()?;
     (hex.trim_start_matches('#').len() == 6).then(|| rgb(value).into())
+}
+
+/// Who a comment on the pull request can mention by name: whoever wrote, voted or was
+/// named on it, its author and the viewer.
+fn people(
+    pull_request: &PullRequest,
+    detail: &PullRequestDetail,
+    viewer: Option<String>,
+) -> Vec<String> {
+    let said = detail.timeline.iter().flat_map(|item| match item {
+        TimelineItem::Comment {
+            author, mentions, ..
+        } => author.iter().chain(mentions).cloned().collect(),
+        TimelineItem::Review { author, .. } => author.iter().cloned().collect(),
+        TimelineItem::Commit { .. } => Vec::new(),
+    });
+    detail
+        .review_threads
+        .iter()
+        .flat_map(|thread| &thread.comments)
+        .flat_map(|comment| comment.author.iter().chain(&comment.mentions).cloned())
+        .chain(said)
+        .chain(detail.votes().map(|vote| vote.name.clone()))
+        .chain(pull_request.author.clone())
+        .chain(viewer)
+        .collect()
 }
 
 /// Markdown as typed, without the blank lines around it; a first line's indent is kept.
@@ -1191,7 +1217,9 @@ impl Render for PullRequestSurface {
                 .into_any_element(),
             (Some(_), Tab::Code) => self.code(&colors, cx),
             (Some(detail), Tab::Summary) => self.summary(&pull_request, detail, &colors, cx),
-            (Some(detail), Tab::Timeline) => self.timeline(detail, commenting, &colors, cx),
+            (Some(detail), Tab::Timeline) => {
+                self.timeline(&pull_request, detail, commenting, &colors, cx)
+            }
         };
         let scrolls = detail.is_none() || self.tab != Tab::Code;
         div()

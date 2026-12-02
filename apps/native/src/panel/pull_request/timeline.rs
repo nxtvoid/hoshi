@@ -1,17 +1,18 @@
 use super::super::panel_message;
-use super::{Editing, PullRequestSurface, card, review_look, section_title};
+use super::{Editing, PullRequestSurface, card, people, review_look, section_title};
 use crate::m;
 use crate::markdown::comment_markdown;
 use crate::sections::relative_time;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
-use hoshi_core::{PullRequestDetail, ReviewState, TimelineItem};
+use hoshi_core::{PullRequest, PullRequestDetail, ReviewState, TimelineItem};
 use hoshi_ui::prelude::*;
 
 impl PullRequestSurface {
     pub(super) fn timeline(
         &self,
+        pull_request: &PullRequest,
         detail: &PullRequestDetail,
         commenting: bool,
         colors: &Colors,
@@ -19,24 +20,7 @@ impl PullRequestSurface {
     ) -> AnyElement {
         let now = chrono::Utc::now();
         let mono = cx.theme().mono_font_family.clone();
-        let people: Vec<String> = detail
-            .timeline
-            .iter()
-            .filter_map(|item| match item {
-                TimelineItem::Comment { author, .. } | TimelineItem::Review { author, .. } => {
-                    author.clone()
-                }
-                TimelineItem::Commit { .. } => None,
-            })
-            .chain(
-                detail
-                    .review_threads
-                    .iter()
-                    .flat_map(|thread| &thread.comments)
-                    .flat_map(|comment| comment.author.iter().chain(&comment.mentions).cloned()),
-            )
-            .chain(detail.votes().map(|vote| vote.name.clone()))
-            .collect();
+        let people = people(pull_request, detail, self.viewer(cx));
         let items = if detail.timeline.is_empty() {
             panel_message(m::pr_no_activity(), colors).into_any_element()
         } else {

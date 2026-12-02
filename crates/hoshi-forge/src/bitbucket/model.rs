@@ -633,6 +633,7 @@ pub fn timeline(
                 body: review.body,
                 created_at: review.created_at,
                 url: review.url,
+                mentions: review.mentions,
             }
         })
         .collect();

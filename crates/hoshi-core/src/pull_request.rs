@@ -400,6 +400,9 @@ pub enum TimelineItem {
         body: String,
         created_at: String,
         url: String,
+        /// The people `body` mentions, as it names them; empty where the forge doesn't say.
+        #[serde(default)]
+        mentions: Vec<String>,
     },
     Review {
         author: Option<String>,
@@ -612,7 +615,7 @@ impl PullRequestDetail {
             PullRequestAction::EditComment { comment_id, body } => {
                 for thread in &mut self.review_threads {
                     for comment in &mut thread.comments {
-                        if comment.id == *comment_id {
+                        if !comment.id.is_empty() && comment.id == *comment_id {
                             comment.body = body.clone();
                             comment.source = String::new();
                             comment.mentions = Vec::new();
@@ -620,17 +623,25 @@ impl PullRequestDetail {
                     }
                 }
                 for item in &mut self.timeline {
-                    if let TimelineItem::Comment { id, body: said, .. } = item
+                    if let TimelineItem::Comment {
+                        id,
+                        body: said,
+                        mentions,
+                        ..
+                    } = item
                         && !id.is_empty()
                         && id == comment_id
                     {
                         *said = body.clone();
+                        mentions.clear();
                     }
                 }
             }
             PullRequestAction::DeleteComment { comment_id } => {
                 for thread in &mut self.review_threads {
-                    thread.comments.retain(|comment| comment.id != *comment_id);
+                    thread
+                        .comments
+                        .retain(|comment| comment.id.is_empty() || comment.id != *comment_id);
                 }
                 self.review_threads
                     .retain(|thread| !thread.comments.is_empty());
@@ -657,13 +668,14 @@ impl PullRequestDetail {
             }
             PullRequestAction::SetTaskResolved { task_id, resolved } => {
                 for task in &mut self.tasks {
-                    if task.id == *task_id {
+                    if !task.id.is_empty() && task.id == *task_id {
                         task.resolved = *resolved;
                     }
                 }
             }
             PullRequestAction::DeleteTask { task_id } => {
-                self.tasks.retain(|task| task.id != *task_id);
+                self.tasks
+                    .retain(|task| task.id.is_empty() || task.id != *task_id);
             }
             PullRequestAction::SetApproved { approved } => {
                 self.vote(viewer, ReviewState::Approved, *approved)
@@ -952,6 +964,7 @@ mod tests {
             body: "Old".into(),
             created_at: now.into(),
             url: "https://forge/c1".into(),
+            mentions: Vec::new(),
         }];
         detail.merge_blockers = vec![MergeBlocker::OpenTasks, MergeBlocker::ChangesRequested];
         detail.voters = vec![Reviewer {
@@ -1160,6 +1173,7 @@ mod tests {
             body: body.into(),
             created_at: now.into(),
             url: shared.into(),
+            mentions: Vec::new(),
         };
         detail.timeline = vec![said("c1", "Old"), said("n1", "A note of the author's")];
         let delete = |id: &str| PullRequestAction::DeleteComment {
@@ -1179,6 +1193,57 @@ mod tests {
         assert!(
             detail.review_threads.is_empty(),
             "a thread without comments is gone"
+        );
+    }
+
+    #[test]
+    fn a_change_without_an_id_leaves_what_the_forge_has_not_named_alone() {
+        let mut detail = bare_detail();
+        let now = "2026-11-02T00:00:00Z";
+        let me = Some("ana");
+        detail.expect(
+            &PullRequestAction::ReplyToThread {
+                thread_id: "t1".into(),
+                body: "On its way".into(),
+            },
+            me,
+            now,
+        );
+        detail.expect(
+            &PullRequestAction::CreateTask {
+                body: "Rename it".into(),
+                comment_id: None,
+            },
+            me,
+            now,
+        );
+        let comments = detail.review_threads[0].comments.len();
+        for action in [
+            PullRequestAction::EditComment {
+                comment_id: String::new(),
+                body: "Changed".into(),
+            },
+            PullRequestAction::DeleteComment {
+                comment_id: String::new(),
+            },
+            PullRequestAction::SetTaskResolved {
+                task_id: String::new(),
+                resolved: true,
+            },
+            PullRequestAction::DeleteTask {
+                task_id: String::new(),
+            },
+        ] {
+            detail.expect(&action, me, now);
+        }
+        let thread = &detail.review_threads[0];
+        assert_eq!(thread.comments.len(), comments);
+        assert_eq!(thread.comments[comments - 1].body, "On its way");
+        assert!(
+            detail
+                .tasks
+                .iter()
+                .any(|task| task.body == "Rename it" && !task.resolved)
         );
     }
 

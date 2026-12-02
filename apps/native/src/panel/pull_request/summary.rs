@@ -1,7 +1,7 @@
 use super::actions::{can_comment, editable};
 use super::{
     Editing, PullRequestSurface, address_prompt, card, chip, is_viewer, label_color, markdown,
-    review_look, section_title, thread_place,
+    people, review_look, section_title, thread_place,
 };
 use crate::m;
 use gpui_kit::component::ActiveTheme as _;
@@ -131,14 +131,7 @@ impl PullRequestSurface {
         let prompt = address_prompt(pull_request.number, &unresolved, &detail.tasks);
         let viewer = self.viewer(cx);
         let commenting = can_comment(pull_request);
-        let people: Vec<String> = unresolved
-            .iter()
-            .flat_map(|thread| &thread.comments)
-            .flat_map(|comment| comment.author.iter().chain(&comment.mentions).cloned())
-            .chain(viewer.clone())
-            .chain(pull_request.author.clone())
-            .chain(detail.votes().map(|vote| vote.name.clone()))
-            .collect();
+        let people = people(pull_request, detail, viewer.clone());
         let threads: Vec<AnyElement> = unresolved
             .iter()
             .map(|thread| {
