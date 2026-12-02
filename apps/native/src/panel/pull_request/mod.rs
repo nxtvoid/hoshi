@@ -346,6 +346,7 @@ impl PullRequestSurface {
                             true
                         }
                         (false, Editing::Comment) => false,
+                        (false, _) if this.pending => true,
                         (false, _) => {
                             this.cancel(&editing, cx);
                             true
@@ -749,7 +750,7 @@ impl PullRequestSurface {
             return;
         };
         if editing == Editing::Title {
-            let Some((title, _)) = &self.title else {
+            let Some(title) = self.title.as_ref().map(|(title, _)| title.clone()) else {
                 return;
             };
             let next = title.read(cx).value().trim().to_owned();
@@ -761,8 +762,10 @@ impl PullRequestSurface {
                 title: next,
                 body: detail.body,
             };
-            self.run(action, window, cx, |this, _, cx| {
-                this.cancel(&Editing::Title, cx)
+            self.run(action, window, cx, move |this, _, cx| {
+                if this.title.as_ref().map(|(shown, _)| shown) == Some(&title) {
+                    this.cancel(&Editing::Title, cx)
+                }
             });
             return;
         }
@@ -901,6 +904,7 @@ impl PullRequestSurface {
                                 .label(m::cancel())
                                 .size(ButtonSize::Xs)
                                 .variant(ButtonVariant::Ghost)
+                                .disabled(self.pending)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.cancel(&cancel_editing, cx)
                                 })),

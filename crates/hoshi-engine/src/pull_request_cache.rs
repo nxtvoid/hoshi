@@ -120,6 +120,8 @@ fn detail_fresh_for(detail: &PullRequestDetail) -> Duration {
 /// A change asked for from hoshi, shown on the detail until a read has it.
 struct Change {
     id: u64,
+    /// The pull request it was asked on, as a thread can move to another.
+    number: u32,
     action: PullRequestAction,
     viewer: Option<String>,
     at: String,
@@ -165,7 +167,7 @@ impl PullRequestCache {
         now: Instant,
     ) -> (Option<PullRequestDetail>, bool) {
         let (detail, stale) = self.details.get(thread_id, version, detail_fresh_for, now);
-        let detail = detail.map(|detail| self.shown(thread_id, detail));
+        let detail = detail.map(|detail| self.shown(thread_id, version.number, detail));
         let start = stale && self.details.start_reading(thread_id);
         if start {
             self.read_from.insert(thread_id.to_owned(), self.generation);
@@ -202,6 +204,7 @@ impl PullRequestCache {
     pub fn ask(
         &mut self,
         thread_id: &str,
+        number: u32,
         action: &PullRequestAction,
         viewer: Option<&str>,
         at: &str,
@@ -213,6 +216,7 @@ impl PullRequestCache {
             .or_default()
             .push(Change {
                 id,
+                number,
                 action: action.clone(),
                 viewer: viewer.map(str::to_owned),
                 at: at.to_owned(),
@@ -241,12 +245,13 @@ impl PullRequestCache {
 
     fn current(&self, thread_id: &str) -> Option<PullRequestDetail> {
         let entry = self.details.entries.get(thread_id)?;
-        Some(self.shown(thread_id, &entry.value))
+        Some(self.shown(thread_id, entry.version.number, &entry.value))
     }
 
-    fn shown(&self, thread_id: &str, read: &PullRequestDetail) -> PullRequestDetail {
+    fn shown(&self, thread_id: &str, number: u32, read: &PullRequestDetail) -> PullRequestDetail {
         let mut detail = read.clone();
-        for change in self.changes.get(thread_id).into_iter().flatten() {
+        let changes = self.changes.get(thread_id).into_iter().flatten();
+        for change in changes.filter(|change| change.number == number) {
             detail.expect(&change.action, change.viewer.as_deref(), &change.at);
         }
         detail.keep_blockers(read);
@@ -429,7 +434,7 @@ mod tests {
         let v1 = version(3, "a");
         cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
 
-        let (id, shown) = cache.ask("t", &approve(true), Some("ana"), "now");
+        let (id, shown) = cache.ask("t", 3, &approve(true), Some("ana"), "now");
         assert!(approved(shown));
         let later = now + DETAIL_FRESH_FOR + Duration::from_secs(1);
         assert!(
@@ -458,10 +463,10 @@ mod tests {
             task_id: "7".into(),
             resolved: true,
         };
-        assert_eq!(cache.ask("t", &toggle, Some("ana"), "now").1, None);
+        assert_eq!(cache.ask("t", 3, &toggle, Some("ana"), "now").1, None);
         cache.finish_detail("t", Some((version(3, "a"), detail(false))), now);
-        let (first, _) = cache.ask("t", &approve(true), Some("ana"), "now");
-        let (second, shown) = cache.ask("t", &approve(false), Some("ana"), "now");
+        let (first, _) = cache.ask("t", 3, &approve(true), Some("ana"), "now");
+        let (second, shown) = cache.ask("t", 3, &approve(false), Some("ana"), "now");
         assert!(!approved(shown), "the later change wins");
         assert!(approved(cache.answer("t", second, false)));
         assert!(!approved(cache.answer("t", first, false)));
@@ -473,7 +478,7 @@ mod tests {
         let now = Instant::now();
         let v1 = version(3, "a");
         cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
-        let (id, _) = cache.ask("t", &approve(true), Some("ana"), "now");
+        let (id, _) = cache.ask("t", 3, &approve(true), Some("ana"), "now");
         assert!(approved(cache.answer("t", id, true)));
         assert!(cache.detail("t", &v1, now).1, "an answer is read at once");
 
@@ -485,6 +490,19 @@ mod tests {
         );
         let (shown, again) = cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
         assert!(!approved(shown) && !again);
+    }
+
+    #[test]
+    fn a_change_stays_on_the_pull_request_it_was_asked_on() {
+        let mut cache = PullRequestCache::default();
+        let now = Instant::now();
+        cache.finish_detail("t", Some((version(3, "a"), detail(false))), now);
+        assert!(approved(
+            cache.ask("t", 3, &approve(true), Some("ana"), "now").1
+        ));
+
+        let (shown, _) = cache.finish_detail("t", Some((version(4, "a"), detail(false))), now);
+        assert!(!approved(shown), "the thread moved to another pull request");
     }
 
     #[test]

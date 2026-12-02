@@ -131,26 +131,27 @@ impl Engine {
             let mut state = lock(&self.state);
             let viewer = state.viewers.get(&forge.kind()).cloned();
             let asked = action.shows_at_once().then(|| {
-                let (id, shown) =
-                    state
-                        .pull_request_cache
-                        .ask(thread_id, action, viewer.as_deref(), &now());
+                let (id, shown) = state.pull_request_cache.ask(
+                    thread_id,
+                    number,
+                    action,
+                    viewer.as_deref(),
+                    &now(),
+                );
                 state.show_pull_request_detail(thread_id, shown);
                 id
             });
             (self.pull_request_turns.take(thread_id), viewer, asked)
         };
-        let result = {
-            let _turn = self.pull_request_turns.wait(thread_id, ticket);
-            forge.act(&repository, number, forge_id, action)
-        };
+        let turn = self.pull_request_turns.wait(thread_id, ticket);
+        let result = forge.act(&repository, number, forge_id, action);
         {
             let mut state = lock(&self.state);
             let cache = &mut state.pull_request_cache;
             let shown = match asked {
                 Some(id) => cache.answer(thread_id, id, result.is_ok()),
                 None if result.is_ok() => {
-                    let (id, _) = cache.ask(thread_id, action, viewer.as_deref(), &now());
+                    let (id, _) = cache.ask(thread_id, number, action, viewer.as_deref(), &now());
                     cache.answer(thread_id, id, true)
                 }
                 None => None,
@@ -158,6 +159,7 @@ impl Engine {
             state.show_pull_request_detail(thread_id, shown);
             state.pull_requests.check_soon(thread_id);
         }
+        drop(turn);
         let _ = self.pull_request_detail(thread_id);
         result.map_err(forge_error)
     }

@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hoshi_core::{
     ChecksState, ForgeKind, MergeMethod, Mergeability, PullRequest, PullRequestAction,
-    PullRequestDetail, PullRequestLabel, PullRequestState, PullRequestSupport, RemoteRepository,
+    PullRequestDetail, PullRequestLabel, PullRequestSupport, RemoteRepository,
 };
 use model::{
     Page, RawActivity, RawComment, RawCommit, RawDiffStat, RawMergeCheck, RawPullRequest,
@@ -846,7 +846,7 @@ impl Forge for Bitbucket {
         let mergeability = match merge_checks.as_deref().and_then(model::git_conflicts) {
             Some(true) => Mergeability::Conflicting,
             Some(false) => Mergeability::Mergeable,
-            None if raw.state() == PullRequestState::Merged => Mergeability::Unknown,
+            None if !open => Mergeability::Unknown,
             None => mergeability(best_effort(
                 self.get::<Page<Value>>(&format!("{path}/conflicts")),
             )?),

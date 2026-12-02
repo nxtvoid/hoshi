@@ -47,6 +47,8 @@ pub struct Known {
     files: Vec<MessageAttachment>,
     /// Longest first, so `@Ana Lee` wins over `@Ana`.
     people: Vec<String>,
+    /// A forge comment: only people are chips, and its line breaks are markdown's own.
+    comment: bool,
 }
 
 impl Known {
@@ -73,6 +75,7 @@ impl Known {
         people.dedup();
         Self {
             people,
+            comment: true,
             ..Self::default()
         }
     }
@@ -183,7 +186,7 @@ fn people(text: &str, known: &Known) -> Vec<Segment> {
 /// The chips of `text`, in order; `leading` when `text` starts the message, where a `/command`
 /// may stand.
 pub fn segments(text: &str, known: &Known, leading: bool) -> Vec<Segment> {
-    if !known.people.is_empty() {
+    if known.comment {
         return people(text, known);
     }
     let mut chips: Vec<Segment> = Vec::new();
@@ -331,14 +334,14 @@ fn collect(
                     found.mentions.push((start, Segment { range, ..segment }));
                 }
             }
-            for ending in line_endings(written) {
+            for ending in line_endings(written).into_iter().filter(|_| !known.comment) {
                 let ending = start + ending.start..start + ending.end;
                 found
                     .breaks
                     .push(line_break(source, ending, containers, "\\"));
             }
         }
-        Node::Break(_) => {
+        Node::Break(_) if !known.comment => {
             let Some(position) = node.position() else {
                 return;
             };
@@ -886,6 +889,15 @@ mod tests {
                 (MentionKind::Person, "@Test User"),
                 (MentionKind::Person, "@Test"),
             ]
+        );
+        assert!(segments(text, &Known::people([]), true).is_empty());
+
+        let text = "line one @Test\nline two";
+        let (tagged, mentions) = tag(text, &known);
+        assert_eq!(mentions.len(), 1);
+        assert!(
+            tagged.ends_with("/>\nline two"),
+            "a comment's line breaks are markdown's: {tagged}"
         );
     }
 

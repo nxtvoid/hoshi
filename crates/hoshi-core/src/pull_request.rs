@@ -585,7 +585,8 @@ impl PullRequestDetail {
             PullRequestAction::ReplyToThread { thread_id, body } => {
                 if let Some(thread) = self.thread(thread_id) {
                     let posted = thread.comments.iter().any(|comment| {
-                        comment.body.trim() == body.trim() && comment.author.as_deref() == viewer
+                        comment.body.trim() == body.trim()
+                            && same_person(comment.author.as_deref(), viewer)
                     });
                     if !posted {
                         thread.comments.push(ReviewComment {
@@ -640,7 +641,7 @@ impl PullRequestDetail {
             PullRequestAction::CreateTask { body, comment_id } => {
                 let posted = self.tasks.iter().any(|task| {
                     task.body.trim() == body.trim()
-                        && task.author.as_deref() == viewer
+                        && same_person(task.author.as_deref(), viewer)
                         && task.comment_id == *comment_id
                 });
                 if !posted {
@@ -754,6 +755,13 @@ fn lifted(blocker: &MergeBlocker, before: Reasons, now: Reasons) -> bool {
         MergeBlocker::OpenTasks => before.open_tasks && !now.open_tasks,
         MergeBlocker::ChangesRequested => before.changes_requested && !now.changes_requested,
         _ => false,
+    }
+}
+
+fn same_person(author: Option<&str>, viewer: Option<&str>) -> bool {
+    match (author, viewer) {
+        (Some(author), Some(viewer)) => author.eq_ignore_ascii_case(viewer),
+        (author, viewer) => author == viewer,
     }
 }
 

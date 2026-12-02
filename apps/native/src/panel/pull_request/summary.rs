@@ -385,12 +385,18 @@ impl PullRequestSurface {
                                 };
                                 this.run(action, window, cx, |_, _, _| {})
                             }))
-                    })
-                    .with_tooltip(if resolved {
-                        m::reopen_task()
-                    } else {
-                        m::resolve_task()
                     });
+                let check = if changeable {
+                    check
+                        .with_tooltip(if resolved {
+                            m::reopen_task()
+                        } else {
+                            m::resolve_task()
+                        })
+                        .into_any_element()
+                } else {
+                    check.into_any_element()
+                };
                 let place = task.comment_id.as_deref().and_then(place);
                 let meta = (task.author.is_some() || place.is_some()).then(|| {
                     div()

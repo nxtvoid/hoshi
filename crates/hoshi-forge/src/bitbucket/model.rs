@@ -348,7 +348,7 @@ pub fn encode_mentions(text: &str, users: &[User]) -> String {
     names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '.';
     let mut out = String::with_capacity(text.len());
-    let mut in_code = false;
+    let mut code: Option<usize> = None;
     let mut previous: Option<char> = None;
     let mut index = 0;
     while index < text.len() {
@@ -358,11 +358,15 @@ pub fn encode_mentions(text: &str, users: &[User]) -> String {
             let ticks = rest.chars().take_while(|tick| *tick == '`').count();
             out.push_str(&rest[..ticks]);
             index += ticks;
-            in_code = !in_code;
+            code = match code {
+                None => Some(ticks),
+                Some(open) if ticks == open || (open >= 3 && ticks > open) => None,
+                open => open,
+            };
             previous = Some('`');
             continue;
         }
-        if c == '@' && !in_code && !previous.is_some_and(word) {
+        if c == '@' && code.is_none() && !previous.is_some_and(word) {
             let after = &rest[1..];
             let found = names.iter().find(|(name, _)| {
                 after
@@ -924,8 +928,8 @@ fn number(value: Option<&serde_json::Value>, hint: &str) -> Option<u32> {
     match value? {
         serde_json::Value::Object(fields) => fields
             .iter()
-            .find(|(name, _)| name.contains(hint))
-            .and_then(|(_, field)| as_u32(field))
+            .filter(|(name, _)| !hint.is_empty() && name.contains(hint))
+            .find_map(|(_, field)| as_u32(field))
             .or_else(|| fields.values().find_map(as_u32)),
         value => as_u32(value),
     }
@@ -1020,13 +1024,18 @@ const STRATEGIES: [(MergeMethod, &[&str]); 4] = [
 /// The methods the destination branch allows with the strategy each one merges with, the
 /// branch's default first. A branch read without its strategies allows the usual three.
 pub fn merge_methods(branch: &Branch) -> Vec<(MergeMethod, &'static str)> {
-    let default = branch.default_merge_strategy.as_deref();
+    let listed = |strategy: &str| {
+        branch
+            .merge_strategies
+            .iter()
+            .any(|allowed| allowed == strategy)
+    };
+    let default = branch
+        .default_merge_strategy
+        .as_deref()
+        .filter(|default| branch.merge_strategies.is_empty() || listed(default));
     let allowed = |strategy: &str| {
-        (branch.merge_strategies.is_empty() && strategy != "fast_forward")
-            || branch
-                .merge_strategies
-                .iter()
-                .any(|allowed| allowed == strategy)
+        (branch.merge_strategies.is_empty() && strategy != "fast_forward") || listed(strategy)
     };
     let mut methods: Vec<(MergeMethod, &'static str)> = STRATEGIES
         .iter()

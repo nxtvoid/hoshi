@@ -355,6 +355,13 @@ fn merge_checks_read_from_a_page_with_nulls_and_named_counts() {
 }
 
 #[test]
+fn a_count_is_read_from_the_field_it_names_when_one_holds_a_number() {
+    let fields = serde_json::json!({"a_total": 9, "approval_rule": "x", "approvals": 2});
+    assert_eq!(number(Some(&fields), "approv"), Some(2));
+    assert_eq!(number(Some(&fields), ""), Some(9));
+}
+
+#[test]
 fn merge_methods_follow_what_the_branch_allows() {
     let branch = |strategies: &[&str], default: Option<&str>| Branch {
         name: "main".into(),
@@ -384,6 +391,11 @@ fn merge_methods_follow_what_the_branch_allows() {
         merge_methods(&branch(&["fast_forward"], Some("fast_forward"))),
         [(MergeMethod::FastForward, "fast_forward")],
         "a branch that only fast-forwards still merges"
+    );
+    assert_eq!(
+        merge_methods(&branch(&["squash"], Some("merge_commit"))),
+        [(MergeMethod::Squash, "squash")],
+        "a default the branch no longer allows is not offered"
     );
     let only_squash = branch(&["squash"], Some("squash"));
     assert_eq!(merge_strategy(&only_squash, MergeMethod::Squash), "squash");
@@ -528,25 +540,29 @@ fn account(id: &str, display_name: &str, nickname: Option<&str>) -> User {
 #[test]
 fn names_written_after_an_at_become_mentions_bitbucket_notifies() {
     let users = [
-        account("1:a", "Gabriel Jara", Some("gjara")),
-        account("2:b", "Gabriel", None),
+        account("1:a", "Ana Lee", Some("alee")),
+        account("2:b", "Ana", None),
     ];
 
     assert_eq!(
-        encode_mentions("@Gabriel Jara - ready, cc @gjara, @gabriel.", &users),
+        encode_mentions("@Ana Lee - ready, cc @alee, @ana.", &users),
         "@{1:a} - ready, cc @{1:a}, @{2:b}."
     );
 }
 
 #[test]
 fn mentions_skip_code_emails_and_unknown_names() {
-    let users = [account("1:a", "Gabriel Jara", None)];
+    let users = [account("1:a", "Ana Lee", None)];
 
     assert_eq!(
+        encode_mentions("`@Ana Lee` me@Ana Lee.com @Ana Leeson @Nobody", &users),
+        "`@Ana Lee` me@Ana Lee.com @Ana Leeson @Nobody"
+    );
+    assert_eq!(
         encode_mentions(
-            "`@Gabriel Jara` me@Gabriel Jara.com @Gabriel Jaramillo @Nobody",
+            "```\nlet said = `@Ana Lee`;\n``` and ``a ` @Ana Lee`` then @Ana Lee",
             &users
         ),
-        "`@Gabriel Jara` me@Gabriel Jara.com @Gabriel Jaramillo @Nobody"
+        "```\nlet said = `@Ana Lee`;\n``` and ``a ` @Ana Lee`` then @{1:a}"
     );
 }
