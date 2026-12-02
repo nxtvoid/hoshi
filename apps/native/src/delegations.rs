@@ -446,12 +446,16 @@ fn task_card(
         && child
             .zip(board.as_ref())
             .is_some_and(|(child, board)| board.planning(child));
-    let title: SharedString = child
+    let current = child
         .map(|child| child.title.clone())
-        .filter(|title| !title.is_empty())
-        .or(Some(delegation.title).filter(|title| !title.is_empty()))
-        .unwrap_or_else(m::delegation_task)
-        .into();
+        .filter(|title| !title.is_empty());
+    let named = Some(delegation.title).filter(|title| !title.is_empty());
+    let title: SharedString = match answer {
+        Some(_) => named.or(current),
+        None => current.or(named),
+    }
+    .unwrap_or_else(m::delegation_task)
+    .into();
     let preview = match answer {
         Some(answer) => answer.preview.clone(),
         None => child

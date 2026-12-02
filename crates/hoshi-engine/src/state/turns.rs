@@ -125,6 +125,9 @@ impl State {
             | ProviderOutput::Reasoning { .. }
             | ProviderOutput::AssistantMessage { .. }
             | ProviderOutput::ToolCallStarted { .. }
+            | ProviderOutput::ToolCallDetail { .. }
+            | ProviderOutput::ToolCallCompleted { .. }
+            | ProviderOutput::ToolCallStopped { .. }
             | ProviderOutput::Subagent { .. }
             | ProviderOutput::RequestOpened { .. }
             | ProviderOutput::TaskList { .. }

@@ -1051,6 +1051,35 @@ fn a_turn_starts_connects_once_its_provider_is_up_and_settles_at_its_first_strea
 }
 
 #[test]
+fn a_tool_call_s_end_settles_the_startup_too() {
+    let harness = Harness::in_memory(
+        "startup-tool-end",
+        vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s1".into(),
+            },
+            ProviderOutput::ToolCallCompleted {
+                item_id: "c1".into(),
+                output: "done".into(),
+                is_error: false,
+                detail: None,
+            },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [
+            Some(StartupPhase::Starting),
+            Some(StartupPhase::Connecting),
+            None
+        ]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+}
+
+#[test]
 fn a_turn_that_ends_before_any_output_ends_its_startup() {
     let harness = Harness::in_memory(
         "startup-ended",

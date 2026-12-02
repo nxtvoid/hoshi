@@ -737,7 +737,8 @@ impl State {
             return;
         };
         let text = format!(
-            "Delegated task {child} ({title}) [stopped]:\n{STOPPED_BY_USER}\n\n{}",
+            "{}\n{STOPPED_BY_USER}\n\n{}",
+            answer_head(child, &title, "stopped"),
             self.what_next(child, &parent)
         );
         self.reopen_task(&parent);
@@ -912,8 +913,8 @@ impl State {
             TurnOutcome::Failed { .. } => "failed",
         };
         let text = format!(
-            "Delegated task {child} ({}) [{status}]:\n{}\n\n{}",
-            delegation.title,
+            "{}\n{}\n\n{}",
+            answer_head(child, &delegation.title, status),
             self.answer_of(child),
             self.what_next(child, &delegation.parent)
         );
@@ -974,6 +975,12 @@ pub(crate) const ALL_ANSWERED: &str = "None of the tasks you delegated is still 
 pub(crate) const STOPPED_BY_USER: &str =
     "The user stopped this task before it answered. Don't start it again unless they ask.";
 const PLAN_NOT_APPROVED: &str = "The plan, not approved yet:";
+
+/// The line that opens a task's answer to its parent, which the app reads the task's card from.
+fn answer_head(child: &str, title: &str, status: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Delegated task {child} ({title}) [{status}]:")
+}
 
 /// What a delegated task said itself in the answer hoshi handed back to its parent: without
 /// the line naming it, what hoshi tells the parent to do next or that the user stopped it.
@@ -1216,5 +1223,12 @@ mod tests {
             task_said("Delegated task c (Audit) [failed]:\nNo luck"),
             "No luck"
         );
+    }
+
+    #[test]
+    fn a_task_s_answer_names_it_on_one_line() {
+        let head = answer_head("c", "Audit\nphase  2", "failed");
+        assert_eq!(head, "Delegated task c (Audit phase 2) [failed]:");
+        assert_eq!(task_said(&format!("{head}\nNo luck")), "No luck");
     }
 }
