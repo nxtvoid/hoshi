@@ -139,6 +139,7 @@ fn remarks(
                 body,
                 created_at,
                 url,
+                ..
             } => take(author, None, body.clone(), url, created_at),
             TimelineItem::Review {
                 author,

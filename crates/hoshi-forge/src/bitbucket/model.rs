@@ -624,6 +624,7 @@ pub fn timeline(
         .map(|comment| {
             let review = comment.review_comment(&url);
             TimelineItem::Comment {
+                id: review.id,
                 author: review.author,
                 body: review.body,
                 created_at: review.created_at,

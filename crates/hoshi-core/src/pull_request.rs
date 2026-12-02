@@ -392,6 +392,10 @@ pub struct PullRequestLabel {
 )]
 pub enum TimelineItem {
     Comment {
+        /// The forge's own id, as on review comments; empty where hoshi neither edits nor
+        /// deletes it, and in reads saved before hoshi kept it.
+        #[serde(default)]
+        id: String,
         author: Option<String>,
         body: String,
         created_at: String,
@@ -605,7 +609,6 @@ impl PullRequestDetail {
                 }
             }
             PullRequestAction::EditComment { comment_id, body } => {
-                let url = self.comment_url(comment_id);
                 for thread in &mut self.review_threads {
                     for comment in &mut thread.comments {
                         if comment.id == *comment_id {
@@ -616,26 +619,22 @@ impl PullRequestDetail {
                     }
                 }
                 for item in &mut self.timeline {
-                    if let TimelineItem::Comment {
-                        url: at,
-                        body: said,
-                        ..
-                    } = item
-                        && url.as_ref() == Some(at)
+                    if let TimelineItem::Comment { id, body: said, .. } = item
+                        && !id.is_empty()
+                        && id == comment_id
                     {
                         *said = body.clone();
                     }
                 }
             }
             PullRequestAction::DeleteComment { comment_id } => {
-                let url = self.comment_url(comment_id);
                 for thread in &mut self.review_threads {
                     thread.comments.retain(|comment| comment.id != *comment_id);
                 }
                 self.review_threads
                     .retain(|thread| !thread.comments.is_empty());
                 self.timeline.retain(|item| {
-                    !matches!(item, TimelineItem::Comment { url: at, .. } if url.as_ref() == Some(at))
+                    !matches!(item, TimelineItem::Comment { id, .. } if !id.is_empty() && id == comment_id)
                 });
             }
             PullRequestAction::CreateTask { body, comment_id } => {
@@ -702,28 +701,6 @@ impl PullRequestDetail {
                 .votes()
                 .any(|vote| vote.state == ReviewState::ChangesRequested),
         }
-    }
-
-    /// The link the timeline knows comment `id` by, when no other comment shares it.
-    fn comment_url(&self, id: &str) -> Option<String> {
-        let url = self
-            .review_threads
-            .iter()
-            .flat_map(|thread| &thread.comments)
-            .find(|comment| comment.id == id && !comment.url.is_empty())
-            .map(|comment| comment.url.clone())?;
-        let in_threads = self
-            .review_threads
-            .iter()
-            .flat_map(|thread| &thread.comments)
-            .filter(|comment| comment.url == url)
-            .count();
-        let in_timeline = self
-            .timeline
-            .iter()
-            .filter(|item| matches!(item, TimelineItem::Comment { url: at, .. } if *at == url))
-            .count();
-        (in_threads == 1 && in_timeline == 1).then_some(url)
     }
 
     fn thread(&mut self, id: &str) -> Option<&mut ReviewThread> {
@@ -962,6 +939,7 @@ mod tests {
         let now = "2026-11-02T00:00:00Z";
         detail.review_threads[0].comments[0].url = "https://forge/c1".into();
         detail.timeline = vec![TimelineItem::Comment {
+            id: "c1".into(),
             author: Some("ana".into()),
             body: "Old".into(),
             created_at: now.into(),
@@ -1160,28 +1138,6 @@ mod tests {
         );
 
         let shared = "https://forge/pull/1";
-        detail.review_threads[0].comments[0].url = shared.into();
-        let said = |body: &str| TimelineItem::Comment {
-            author: Some("ana".into()),
-            body: body.into(),
-            created_at: now.into(),
-            url: shared.into(),
-        };
-        detail.timeline = vec![said("Old"), said("Other")];
-        detail.expect(
-            &PullRequestAction::DeleteComment {
-                comment_id: "c1".into(),
-            },
-            me,
-            now,
-        );
-        assert_eq!(detail.timeline.len(), 2);
-        assert!(
-            detail.review_threads.is_empty(),
-            "a thread without comments is gone"
-        );
-
-        let mut detail = bare_detail();
         let mut on_code = detail.review_threads[0].clone();
         on_code.id = "t2".into();
         on_code.path = Some("src/a.rs".into());
@@ -1190,18 +1146,31 @@ mod tests {
         for thread in &mut detail.review_threads {
             thread.comments[0].url = shared.into();
         }
-        detail.timeline = vec![said("Old")];
-        detail.expect(
-            &PullRequestAction::DeleteComment {
-                comment_id: "c2".into(),
-            },
-            me,
-            now,
-        );
+        let said = |id: &str, body: &str| TimelineItem::Comment {
+            id: id.into(),
+            author: Some("ana".into()),
+            body: body.into(),
+            created_at: now.into(),
+            url: shared.into(),
+        };
+        detail.timeline = vec![said("c1", "Old"), said("n1", "A note of the author's")];
+        let delete = |id: &str| PullRequestAction::DeleteComment {
+            comment_id: id.into(),
+        };
+        detail.expect(&delete("c2"), me, now);
         assert_eq!(
             detail.timeline.len(),
-            1,
-            "a comment on code leaves a general one with its link alone"
+            2,
+            "a comment on code leaves the timeline alone, whatever link it shares"
+        );
+        detail.expect(&delete("c1"), me, now);
+        assert!(
+            matches!(&detail.timeline[..], [TimelineItem::Comment { id, .. }] if id == "n1"),
+            "only the deleted comment leaves the timeline"
+        );
+        assert!(
+            detail.review_threads.is_empty(),
+            "a thread without comments is gone"
         );
     }
 

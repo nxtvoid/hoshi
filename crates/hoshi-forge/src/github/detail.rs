@@ -431,6 +431,7 @@ fn timeline_item_from(node: TimelineNode) -> Option<TimelineItem> {
     let author = node.author.map(|author| author.login);
     match node.typename.as_str() {
         "IssueComment" => Some(TimelineItem::Comment {
+            id: String::new(),
             author,
             body: node.body.unwrap_or_default(),
             created_at: node.created_at?,

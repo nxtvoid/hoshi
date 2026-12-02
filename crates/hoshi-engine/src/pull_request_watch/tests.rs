@@ -57,6 +57,7 @@ fn detail(checks: Vec<PullRequestCheck>, mergeability: Mergeability) -> PullRequ
 
 fn comment(author: &str, at: &str, url: &str) -> TimelineItem {
     TimelineItem::Comment {
+        id: String::new(),
         author: Some(author.into()),
         body: "Please rename this.".into(),
         created_at: at.into(),
@@ -189,12 +190,14 @@ fn new_comments_by_others_wake_and_a_conflict_is_told_once() {
     let mut busy = detail(Vec::new(), Mergeability::Conflicting);
     busy.timeline = vec![
         TimelineItem::Comment {
+            id: String::new(),
             author: Some("reviewer".into()),
             body: "Please   rename this.".into(),
             created_at: "2026-11-08T10:05:00Z".into(),
             url: "https://forge/c/1".into(),
         },
         TimelineItem::Comment {
+            id: String::new(),
             author: Some("me".into()),
             body: "Done.".into(),
             created_at: "2026-11-08T10:06:00Z".into(),

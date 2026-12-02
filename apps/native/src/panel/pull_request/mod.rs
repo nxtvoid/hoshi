@@ -840,9 +840,12 @@ impl PullRequestSurface {
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(state) = self.text_box(&editing) else {
+        let Some(state) = self.text_box(&editing).cloned() else {
             return div().into_any_element();
         };
+        let pending = self.pending;
+        state.update(cx, |state, cx| state.set_disabled(pending, cx));
+        let state = &state;
         let empty = state.read(cx).value().trim().is_empty();
         let key = editing.key();
         let cancel_editing = editing.clone();

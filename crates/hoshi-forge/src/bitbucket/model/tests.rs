@@ -418,6 +418,10 @@ fn the_timeline_has_general_comments_votes_and_commits_in_order() {
         })
         .collect();
     assert_eq!(kinds, ["commit", "review", "review", "comment"]);
+    assert!(
+        matches!(&items[3], TimelineItem::Comment { id, .. } if id == "4"),
+        "a comment keeps its id to be edited from the timeline"
+    );
     let TimelineItem::Commit {
         sha,
         message,

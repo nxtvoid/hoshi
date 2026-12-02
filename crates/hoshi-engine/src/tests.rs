@@ -4589,6 +4589,7 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
         tasks: Vec::new(),
         merge_blockers: Vec::new(),
         timeline: vec![hoshi_core::TimelineItem::Comment {
+            id: String::new(),
             author: Some("reviewer".into()),
             body: "Please rename this.".into(),
             created_at: commented_at,
