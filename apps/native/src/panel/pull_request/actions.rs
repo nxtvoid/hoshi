@@ -1,7 +1,8 @@
 use crate::m;
 use hoshi_core::{
-    CommandError, ForgeKind, MergeMethod, Mergeability, PullRequest, PullRequestAction,
-    PullRequestDetail, PullRequestLabel, PullRequestState, ReviewState,
+    CommandError, ForgeKind, MergeBlocker as ForgeMergeBlocker, MergeMethod, Mergeability,
+    PullRequest, PullRequestAction, PullRequestDetail, PullRequestLabel, PullRequestState,
+    ReviewState,
 };
 use hoshi_engine::Engine;
 
@@ -72,23 +73,72 @@ pub fn merge_method_label(method: MergeMethod) -> String {
         MergeMethod::Merge => m::merge_method_merge(),
         MergeMethod::Squash => m::merge_method_squash(),
         MergeMethod::Rebase => m::merge_method_rebase(),
+        MergeMethod::FastForward => m::merge_method_fast_forward(),
     }
 }
 
 /// Why the pull request can't be merged now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergeBlocker {
     Permission,
     Draft,
     Conflicts,
+    /// A rule the forge holds the merge back for.
+    Rule(ForgeMergeBlocker),
 }
 
 impl MergeBlocker {
-    pub fn label(self) -> String {
+    pub fn label(&self, base_branch: &str) -> String {
+        let counted =
+            |current: Option<u32>,
+             required: Option<u32>,
+             plain: fn() -> String,
+             count: fn(u32, u32) -> String| match (current, required) {
+                (Some(current), Some(required)) => count(current, required),
+                _ => plain(),
+            };
         match self {
-            Self::Permission => m::merge_blocked_permission(),
+            Self::Permission | Self::Rule(ForgeMergeBlocker::Permission) => {
+                m::merge_blocked_permission()
+            }
             Self::Draft => m::merge_blocked_draft(),
-            Self::Conflicts => m::merge_blocked_conflicts(),
+            Self::Conflicts | Self::Rule(ForgeMergeBlocker::Conflicts) => {
+                m::merge_blocked_conflicts()
+            }
+            Self::Rule(ForgeMergeBlocker::Queued) => m::merge_blocked_queued(),
+            Self::Rule(ForgeMergeBlocker::Approvals {
+                required,
+                current,
+                default_reviewers: false,
+            }) => counted(
+                *current,
+                *required,
+                m::merge_blocked_approvals,
+                m::merge_blocked_approvals_count,
+            ),
+            Self::Rule(ForgeMergeBlocker::Approvals {
+                required,
+                current,
+                default_reviewers: true,
+            }) => counted(
+                *current,
+                *required,
+                m::merge_blocked_default_reviewers,
+                m::merge_blocked_default_reviewers_count,
+            ),
+            Self::Rule(ForgeMergeBlocker::Builds { required, current }) => counted(
+                *current,
+                *required,
+                m::merge_blocked_builds,
+                m::merge_blocked_builds_count,
+            ),
+            Self::Rule(ForgeMergeBlocker::OpenTasks) => m::merge_blocked_tasks(),
+            Self::Rule(ForgeMergeBlocker::ChangesRequested) => m::merge_blocked_changes_requested(),
+            Self::Rule(ForgeMergeBlocker::Behind { .. }) => m::merge_blocked_behind(base_branch),
+            Self::Rule(ForgeMergeBlocker::Other { name: Some(name) }) => {
+                m::merge_blocked_check(name)
+            }
+            Self::Rule(ForgeMergeBlocker::Other { name: None }) => m::merge_blocked_rule(),
         }
     }
 }
@@ -97,14 +147,21 @@ pub fn merge_blocker(
     pull_request: &PullRequest,
     detail: &PullRequestDetail,
 ) -> Option<MergeBlocker> {
-    if !detail.can_edit {
+    let forge_says = |blocker: ForgeMergeBlocker| detail.merge_blockers.contains(&blocker);
+    if !detail.can_edit || forge_says(ForgeMergeBlocker::Permission) {
         Some(MergeBlocker::Permission)
     } else if pull_request.state == PullRequestState::Draft {
         Some(MergeBlocker::Draft)
-    } else if detail.mergeability == Mergeability::Conflicting {
+    } else if detail.mergeability == Mergeability::Conflicting
+        || forge_says(ForgeMergeBlocker::Conflicts)
+    {
         Some(MergeBlocker::Conflicts)
     } else {
-        None
+        detail
+            .merge_blockers
+            .first()
+            .cloned()
+            .map(MergeBlocker::Rule)
     }
 }
 
@@ -119,8 +176,7 @@ pub fn shows_merge(pull_request: &PullRequest, detail: &PullRequestDetail) -> bo
 /// "ana, bo requested changes", when someone did.
 pub fn changes_requested_warning(detail: &PullRequestDetail) -> Option<String> {
     let names: Vec<&str> = detail
-        .reviewers
-        .iter()
+        .votes()
         .filter(|reviewer| reviewer.state == ReviewState::ChangesRequested)
         .map(|reviewer| reviewer.name.as_str())
         .collect();
@@ -177,6 +233,34 @@ pub fn state_actions(
     }
 }
 
+/// How the signed-in account voted on a pull request someone else opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Votes {
+    pub approved: bool,
+    pub changes_requested: bool,
+}
+
+/// `None` when the account can't vote: the forge doesn't let hoshi, or the pull request is
+/// finished. Bitbucket lets the author vote on their own.
+pub fn votes(
+    pull_request: &PullRequest,
+    detail: &PullRequestDetail,
+    viewer: Option<&str>,
+) -> Option<Votes> {
+    let viewer = viewer?;
+    if !detail.supports.votes || !can_comment(pull_request) {
+        return None;
+    }
+    let state = detail
+        .votes()
+        .find(|reviewer| reviewer.name.eq_ignore_ascii_case(viewer))
+        .map(|reviewer| reviewer.state);
+    Some(Votes {
+        approved: state == Some(ReviewState::Approved),
+        changes_requested: state == Some(ReviewState::ChangesRequested),
+    })
+}
+
 /// Reviewers, labels and the description can change.
 pub fn editable(pull_request: &PullRequest, detail: &PullRequestDetail) -> bool {
     detail.can_edit && pull_request.state != PullRequestState::Merged
@@ -218,9 +302,10 @@ pub fn matching_labels<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        MergeBlocker, StateActions, can_comment, changes_requested_warning, checkout_command,
-        editable, forge_error_message, matching_labels, merge_blocker, merge_question,
-        reviewer_choices, shows_merge, state_actions,
+        ForgeMergeBlocker, MergeBlocker, StateActions, Votes, can_comment,
+        changes_requested_warning, checkout_command, editable, forge_error_message,
+        matching_labels, merge_blocker, merge_question, reviewer_choices, shows_merge,
+        state_actions, votes,
     };
     use hoshi_core::{
         ChecksState, CommandError, ForgeKind, MergeMethod, Mergeability, PullRequest,
@@ -253,7 +338,7 @@ mod tests {
 
     fn detail() -> PullRequestDetail {
         PullRequestDetail {
-            supports: PullRequestSupport::all(),
+            supports: PullRequestSupport::github(),
             forge_id: "id".into(),
             repository: "a/b".into(),
             mergeability: Mergeability::Mergeable,
@@ -262,9 +347,12 @@ mod tests {
             body: String::new(),
             changed_files: 0,
             reviewers: Vec::new(),
+            voters: Vec::new(),
             labels: Vec::new(),
             checks: Vec::new(),
             review_threads: Vec::new(),
+            tasks: Vec::new(),
+            merge_blockers: Vec::new(),
             timeline: Vec::new(),
         }
     }
@@ -293,6 +381,37 @@ mod tests {
         assert_eq!(
             merge_blocker(&draft, &read_only),
             Some(MergeBlocker::Permission)
+        );
+    }
+
+    #[test]
+    fn the_forge_s_rules_block_after_permission_draft_and_conflicts() {
+        let open = pull_request(PullRequestState::Open);
+        let approvals = ForgeMergeBlocker::Approvals {
+            required: Some(2),
+            current: Some(1),
+            default_reviewers: false,
+        };
+        let mut ruled = PullRequestDetail {
+            merge_blockers: vec![approvals.clone(), ForgeMergeBlocker::Conflicts],
+            ..detail()
+        };
+        assert_eq!(merge_blocker(&open, &ruled), Some(MergeBlocker::Conflicts));
+        ruled.merge_blockers.pop();
+        let blocker = merge_blocker(&open, &ruled).unwrap();
+        assert_eq!(blocker, MergeBlocker::Rule(approvals));
+        assert_eq!(blocker.label("main"), "Needs more approvals (1 of 2)");
+        assert_eq!(
+            MergeBlocker::Rule(ForgeMergeBlocker::Behind {
+                maximum: None,
+                current: None
+            })
+            .label("main"),
+            "Update the branch first: it's too far behind main"
+        );
+        assert_eq!(
+            merge_blocker(&pull_request(PullRequestState::Draft), &ruled),
+            Some(MergeBlocker::Draft)
         );
     }
 
@@ -374,6 +493,9 @@ mod tests {
                 labels: false,
                 draft: false,
                 reopen: false,
+                tasks: true,
+                edit_comments: true,
+                votes: true,
             },
             ..detail()
         };
@@ -391,6 +513,44 @@ mod tests {
         assert!(editable(&open, &detail()));
         assert!(can_comment(&pull_request(PullRequestState::Draft)));
         assert!(!can_comment(&closed));
+    }
+
+    #[test]
+    fn an_open_pull_request_takes_a_vote_where_the_forge_allows() {
+        let open = pull_request(PullRequestState::Open);
+        let mut bitbucket = PullRequestDetail {
+            supports: PullRequestSupport {
+                votes: true,
+                ..PullRequestSupport::github()
+            },
+            ..detail()
+        };
+        assert_eq!(votes(&open, &detail(), Some("ana")), None);
+        assert_eq!(votes(&open, &bitbucket, Some("Me")), Some(Votes::default()));
+        assert_eq!(votes(&open, &bitbucket, None), None);
+        assert_eq!(
+            votes(
+                &pull_request(PullRequestState::Merged),
+                &bitbucket,
+                Some("ana")
+            ),
+            None
+        );
+        assert_eq!(
+            votes(&open, &bitbucket, Some("ana")),
+            Some(Votes::default())
+        );
+        bitbucket.reviewers = vec![Reviewer {
+            name: "Ana".into(),
+            state: ReviewState::Approved,
+        }];
+        assert_eq!(
+            votes(&open, &bitbucket, Some("ana")),
+            Some(Votes {
+                approved: true,
+                changes_requested: false
+            })
+        );
     }
 
     #[test]

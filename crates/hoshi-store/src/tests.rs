@@ -434,7 +434,7 @@ fn a_cached_detail_survives_a_restart_and_goes_with_its_thread() {
         number: 3,
         version: NOW.into(),
         detail: PullRequestDetail {
-            supports: hoshi_core::PullRequestSupport::all(),
+            supports: hoshi_core::PullRequestSupport::github(),
             forge_id: "PR_1".into(),
             repository: "o/r".into(),
             mergeability: Mergeability::Mergeable,
@@ -443,9 +443,12 @@ fn a_cached_detail_survives_a_restart_and_goes_with_its_thread() {
             body: "## Summary".into(),
             changed_files: 2,
             reviewers: Vec::new(),
+            voters: Vec::new(),
             labels: Vec::new(),
             checks: Vec::new(),
             review_threads: Vec::new(),
+            tasks: Vec::new(),
+            merge_blockers: Vec::new(),
             timeline: Vec::new(),
         },
     };

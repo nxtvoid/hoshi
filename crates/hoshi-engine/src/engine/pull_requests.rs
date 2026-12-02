@@ -113,7 +113,11 @@ impl Engine {
         file.patch.as_deref().map(diff::truncate)
     }
 
-    /// Asks the forge to change the thread's pull request, then reads it again soon.
+    /// Asks the forge to change the thread's pull request, then reads it again soon. The
+    /// change shows on the detail as soon as it is asked for when it
+    /// [shows at once](PullRequestAction::shows_at_once), else once the forge took it, and
+    /// stops showing if the forge refuses it. A thread's changes reach the forge one at a
+    /// time, in the order asked.
     pub fn run_pull_request_action(
         &self,
         thread_id: &str,
@@ -123,16 +127,41 @@ impl Engine {
         let (forge, repository, number) = self
             .pull_request_target(thread_id)
             .ok_or(CommandError::ForgeUnavailable)?;
-        forge
-            .act(&repository, number, forge_id, action)
-            .map_err(forge_error)?;
+        let (ticket, viewer, asked) = {
+            let mut state = lock(&self.state);
+            let viewer = state.viewers.get(&forge.kind()).cloned();
+            let asked = action.shows_at_once().then(|| {
+                let (id, shown) = state.pull_request_cache.ask(
+                    thread_id,
+                    number,
+                    action,
+                    viewer.as_deref(),
+                    &now(),
+                );
+                state.show_pull_request_detail(thread_id, shown);
+                id
+            });
+            (self.pull_request_turns.take(thread_id), viewer, asked)
+        };
+        let turn = self.pull_request_turns.wait(thread_id, ticket);
+        let result = forge.act(&repository, number, forge_id, action);
         {
             let mut state = lock(&self.state);
+            let cache = &mut state.pull_request_cache;
+            let shown = match asked {
+                Some(id) => cache.answer(thread_id, id, result.is_ok()),
+                None if result.is_ok() => {
+                    let (id, _) = cache.ask(thread_id, number, action, viewer.as_deref(), &now());
+                    cache.answer(thread_id, id, true)
+                }
+                None => None,
+            };
+            state.show_pull_request_detail(thread_id, shown);
             state.pull_requests.check_soon(thread_id);
-            state.pull_request_cache.invalidate(thread_id);
         }
+        drop(turn);
         let _ = self.pull_request_detail(thread_id);
-        Ok(())
+        result.map_err(forge_error)
     }
 
     /// Accounts the thread's pull request can ask for a review, matching `query`.

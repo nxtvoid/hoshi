@@ -6,7 +6,7 @@ mod pdf_surface;
 mod persist;
 mod pull_request;
 mod sheet_grid;
-pub(crate) use pull_request::{check_look, format_review_threads};
+pub(crate) use pull_request::{address_prompt, check_look};
 mod surfaces;
 
 use crate::m;

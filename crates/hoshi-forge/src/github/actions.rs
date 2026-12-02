@@ -38,6 +38,8 @@ pub(super) enum Call {
         query: &'static str,
         variables: Value,
     },
+    /// GitHub has no such thing, or hoshi doesn't do it there.
+    Unsupported(&'static str),
 }
 
 /// The request that carries out `action` on pull request `number`, whose GraphQL id is
@@ -51,11 +53,14 @@ pub(super) fn plan(
     let repo = format!("/repos/{}/{}", repository.owner, repository.name);
     let rest = |method, path: String, body: Option<Value>| Call::Rest { method, path, body };
     match action {
-        PullRequestAction::Merge { method } => rest(
-            Method::Put,
-            format!("{repo}/pulls/{number}/merge"),
-            Some(json!({ "merge_method": merge_method(*method) })),
-        ),
+        PullRequestAction::Merge { method } => match merge_method(*method) {
+            Some(method) => rest(
+                Method::Put,
+                format!("{repo}/pulls/{number}/merge"),
+                Some(json!({ "merge_method": method })),
+            ),
+            None => Call::Unsupported("GitHub can't fast-forward a pull request"),
+        },
         PullRequestAction::SetOpen { open } => rest(
             Method::Patch,
             format!("{repo}/pulls/{number}"),
@@ -110,6 +115,17 @@ pub(super) fn plan(
             },
             variables: json!({ "id": thread_id }),
         },
+        PullRequestAction::CreateTask { .. }
+        | PullRequestAction::SetTaskResolved { .. }
+        | PullRequestAction::DeleteTask { .. } => {
+            Call::Unsupported("GitHub pull requests have no tasks")
+        }
+        PullRequestAction::EditComment { .. }
+        | PullRequestAction::DeleteComment { .. }
+        | PullRequestAction::SetApproved { .. }
+        | PullRequestAction::SetChangesRequested { .. } => {
+            Call::Unsupported("hoshi can't do this on GitHub yet")
+        }
     }
 }
 
@@ -166,11 +182,12 @@ pub(super) fn logins_from(data: AssignableData) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn merge_method(method: MergeMethod) -> &'static str {
+fn merge_method(method: MergeMethod) -> Option<&'static str> {
     match method {
-        MergeMethod::Merge => "merge",
-        MergeMethod::Squash => "squash",
-        MergeMethod::Rebase => "rebase",
+        MergeMethod::Merge => Some("merge"),
+        MergeMethod::Squash => Some("squash"),
+        MergeMethod::Rebase => Some("rebase"),
+        MergeMethod::FastForward => None,
     }
 }
 
@@ -203,7 +220,7 @@ mod tests {
     fn rest(call: Call) -> (Method, String, Option<Value>) {
         match call {
             Call::Rest { method, path, body } => (method, path, body),
-            Call::Mutation { .. } => panic!("expected a REST call"),
+            Call::Mutation { .. } | Call::Unsupported(_) => panic!("expected a REST call"),
         }
     }
 

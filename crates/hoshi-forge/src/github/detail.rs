@@ -51,7 +51,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       }
       reviewThreads(first: 100) { nodes {
         id isResolved path line
-        comments(first: 50) { nodes { author { login } body createdAt url } }
+        comments(first: 50) { nodes { id author { login } body createdAt url } }
       } }
     }
   }
@@ -239,6 +239,8 @@ struct ThreadNode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CommentNode {
+    #[serde(default)]
+    id: String,
     author: Option<Author>,
     body: String,
     created_at: String,
@@ -314,7 +316,7 @@ pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeEr
         _ => Mergeability::Unknown,
     };
     Ok(PullRequestDetail {
-        supports: PullRequestSupport::all(),
+        supports: PullRequestSupport::github(),
         forge_id: pull_request.id,
         repository: repository.name_with_owner,
         mergeability,
@@ -323,6 +325,7 @@ pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeEr
         body: pull_request.body,
         changed_files: pull_request.changed_files,
         reviewers,
+        voters: Vec::new(),
         labels: pull_request
             .labels
             .nodes
@@ -339,6 +342,8 @@ pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeEr
             .into_iter()
             .map(thread_from)
             .collect(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: pull_request
             .timeline_items
             .nodes
@@ -402,7 +407,7 @@ fn check_from(context: CheckContext) -> Option<PullRequestCheck> {
 fn thread_from(thread: ThreadNode) -> ReviewThread {
     ReviewThread {
         id: thread.id,
-        path: thread.path,
+        path: Some(thread.path),
         line: thread.line,
         resolved: thread.is_resolved,
         comments: thread
@@ -410,10 +415,13 @@ fn thread_from(thread: ThreadNode) -> ReviewThread {
             .nodes
             .into_iter()
             .map(|comment| ReviewComment {
+                id: comment.id,
                 author: comment.author.map(|author| author.login),
                 body: comment.body,
                 created_at: comment.created_at,
                 url: comment.url,
+                source: String::new(),
+                mentions: Vec::new(),
             })
             .collect(),
     }
@@ -423,10 +431,12 @@ fn timeline_item_from(node: TimelineNode) -> Option<TimelineItem> {
     let author = node.author.map(|author| author.login);
     match node.typename.as_str() {
         "IssueComment" => Some(TimelineItem::Comment {
+            id: String::new(),
             author,
             body: node.body.unwrap_or_default(),
             created_at: node.created_at?,
             url: node.url.unwrap_or_default(),
+            mentions: Vec::new(),
         }),
         "PullRequestReview" => Some(TimelineItem::Review {
             author,
