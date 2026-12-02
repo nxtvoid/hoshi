@@ -2,7 +2,7 @@
 //! what it has, and says when that is old enough to read again in the background
 //! (stale-while-revalidate), so opening a pull request never waits on the network twice.
 
-use hoshi_core::{ChecksState, PullRequest, PullRequestDetail};
+use hoshi_core::{ChecksState, PullRequest, PullRequestAction, PullRequestDetail};
 use hoshi_forge::PullRequestFile;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -117,11 +117,28 @@ fn detail_fresh_for(detail: &PullRequestDetail) -> Duration {
     }
 }
 
-/// The detail and the changed files of each thread's pull request.
+/// A change asked for from hoshi, shown on the detail until a read has it.
+struct Change {
+    id: u64,
+    action: PullRequestAction,
+    viewer: Option<String>,
+    at: String,
+    /// The generation the forge took it at; `None` while it is still asked.
+    taken: Option<u64>,
+}
+
+/// The detail and the changed files of each thread's pull request. The detail shown is the
+/// last read with the changes hoshi asked for since laid over it, in the order asked.
 #[derive(Default)]
 pub struct PullRequestCache {
     details: Cache<PullRequestDetail>,
     files: Cache<Vec<PullRequestFile>>,
+    changes: HashMap<String, Vec<Change>>,
+    /// The generation each thread's detail read started at.
+    read_from: HashMap<String, u64>,
+    /// Counts the changes the forge took: a read started at it or later has them all.
+    generation: u64,
+    next_change: u64,
 }
 
 impl PullRequestCache {
@@ -148,18 +165,91 @@ impl PullRequestCache {
         now: Instant,
     ) -> (Option<PullRequestDetail>, bool) {
         let (detail, stale) = self.details.get(thread_id, version, detail_fresh_for, now);
-        let detail = detail.cloned();
+        let detail = detail.map(|detail| self.shown(thread_id, detail));
         let start = stale && self.details.start_reading(thread_id);
+        if start {
+            self.read_from.insert(thread_id.to_owned(), self.generation);
+        }
         (detail, start)
     }
 
+    /// Keeps the detail read and lets go of the changes it has: the detail to show now, and
+    /// whether to read again, when the forge took a change after this read started.
     pub fn finish_detail(
         &mut self,
         thread_id: &str,
         read: Option<(Version, PullRequestDetail)>,
         now: Instant,
-    ) {
+    ) -> (Option<PullRequestDetail>, bool) {
+        let from = self.read_from.remove(thread_id).unwrap_or(self.generation);
+        let landed = read.is_some();
         self.details.finish_reading(thread_id, read, now);
+        let mut again = false;
+        if landed && let Some(changes) = self.changes.get_mut(thread_id) {
+            changes.retain(|change| change.taken.is_none_or(|taken| taken > from));
+            again = changes.iter().any(|change| change.taken.is_some());
+        }
+        if again {
+            self.details.invalidate(thread_id);
+            self.details.start_reading(thread_id);
+            self.read_from.insert(thread_id.to_owned(), self.generation);
+        }
+        (self.current(thread_id), again)
+    }
+
+    /// Shows `action` on the detail while the forge is asked; the change's id and the
+    /// detail to show now.
+    pub fn ask(
+        &mut self,
+        thread_id: &str,
+        action: &PullRequestAction,
+        viewer: Option<&str>,
+        at: &str,
+    ) -> (u64, Option<PullRequestDetail>) {
+        self.next_change += 1;
+        let id = self.next_change;
+        self.changes
+            .entry(thread_id.to_owned())
+            .or_default()
+            .push(Change {
+                id,
+                action: action.clone(),
+                viewer: viewer.map(str::to_owned),
+                at: at.to_owned(),
+                taken: None,
+            });
+        (id, self.current(thread_id))
+    }
+
+    /// The forge took change `id`, or refused it and it no longer shows; the next read is
+    /// due at once. The detail to show now.
+    pub fn answer(&mut self, thread_id: &str, id: u64, taken: bool) -> Option<PullRequestDetail> {
+        self.generation += 1;
+        let generation = self.generation;
+        if let Some(changes) = self.changes.get_mut(thread_id) {
+            if taken {
+                if let Some(change) = changes.iter_mut().find(|change| change.id == id) {
+                    change.taken = Some(generation);
+                }
+            } else {
+                changes.retain(|change| change.id != id);
+            }
+        }
+        self.details.invalidate(thread_id);
+        self.current(thread_id)
+    }
+
+    fn current(&self, thread_id: &str) -> Option<PullRequestDetail> {
+        let entry = self.details.entries.get(thread_id)?;
+        Some(self.shown(thread_id, &entry.value))
+    }
+
+    fn shown(&self, thread_id: &str, read: &PullRequestDetail) -> PullRequestDetail {
+        let mut detail = read.clone();
+        for change in self.changes.get(thread_id).into_iter().flatten() {
+            detail.expect(&change.action, change.viewer.as_deref(), &change.at);
+        }
+        detail
     }
 
     /// The files to show now, if they are current; whether to start reading them.
@@ -192,15 +282,11 @@ impl PullRequestCache {
         self.files.entries.get(thread_id).map(|entry| &entry.value)
     }
 
-    /// After a change made from hoshi: show what is cached, but read everything again.
-    pub fn invalidate(&mut self, thread_id: &str) {
-        self.details.invalidate(thread_id);
-        self.files.invalidate(thread_id);
-    }
-
     pub fn forget(&mut self, thread_id: &str) {
         self.details.forget(thread_id);
         self.files.forget(thread_id);
+        self.changes.remove(thread_id);
+        self.read_from.remove(thread_id);
     }
 }
 
@@ -218,7 +304,7 @@ mod tests {
 
     fn detail(pending: bool) -> PullRequestDetail {
         PullRequestDetail {
-            supports: hoshi_core::PullRequestSupport::all(),
+            supports: hoshi_core::PullRequestSupport::github(),
             forge_id: "PR_1".into(),
             repository: "o/r".into(),
             mergeability: Mergeability::Mergeable,
@@ -227,6 +313,7 @@ mod tests {
             body: String::new(),
             changed_files: 1,
             reviewers: Vec::new(),
+            voters: Vec::new(),
             labels: Vec::new(),
             checks: vec![PullRequestCheck {
                 name: "build".into(),
@@ -238,6 +325,8 @@ mod tests {
                 url: None,
             }],
             review_threads: Vec::new(),
+            tasks: Vec::new(),
+            merge_blockers: Vec::new(),
             timeline: Vec::new(),
         }
     }
@@ -320,8 +409,85 @@ mod tests {
         );
     }
 
+    fn approve(approved: bool) -> PullRequestAction {
+        PullRequestAction::SetApproved { approved }
+    }
+
+    fn approved(detail: Option<PullRequestDetail>) -> bool {
+        detail.is_some_and(|detail| {
+            detail
+                .votes()
+                .any(|vote| vote.state == hoshi_core::ReviewState::Approved)
+        })
+    }
+
     #[test]
-    fn files_are_kept_until_the_pull_request_changes_or_is_invalidated() {
+    fn a_change_shows_until_a_read_started_after_the_forge_took_it() {
+        let mut cache = PullRequestCache::default();
+        let now = Instant::now();
+        let v1 = version(3, "a");
+        cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
+
+        let (id, shown) = cache.ask("t", &approve(true), Some("ana"), "now");
+        assert!(approved(shown));
+        let later = now + DETAIL_FRESH_FOR + Duration::from_secs(1);
+        assert!(
+            cache.detail("t", &v1, later).1,
+            "a read starts before the forge answers"
+        );
+        assert!(approved(cache.answer("t", id, true)));
+        let (shown, again) = cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
+        assert!(
+            approved(shown) && again,
+            "a read from before the answer still shows the change, and reads again"
+        );
+        assert!(!cache.detail("t", &v1, now).1, "already being read");
+        let (shown, again) = cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
+        assert!(
+            !approved(shown) && !again,
+            "a read from after the answer is the forge's word"
+        );
+    }
+
+    #[test]
+    fn a_refused_change_stops_showing_and_the_others_stay_in_order() {
+        let mut cache = PullRequestCache::default();
+        let now = Instant::now();
+        let toggle = PullRequestAction::SetTaskResolved {
+            task_id: "7".into(),
+            resolved: true,
+        };
+        assert_eq!(cache.ask("t", &toggle, Some("ana"), "now").1, None);
+        cache.finish_detail("t", Some((version(3, "a"), detail(false))), now);
+        let (first, _) = cache.ask("t", &approve(true), Some("ana"), "now");
+        let (second, shown) = cache.ask("t", &approve(false), Some("ana"), "now");
+        assert!(!approved(shown), "the later change wins");
+        assert!(approved(cache.answer("t", second, false)));
+        assert!(!approved(cache.answer("t", first, false)));
+    }
+
+    #[test]
+    fn a_failed_read_keeps_a_taken_change_showing_without_reading_in_a_loop() {
+        let mut cache = PullRequestCache::default();
+        let now = Instant::now();
+        let v1 = version(3, "a");
+        cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
+        let (id, _) = cache.ask("t", &approve(true), Some("ana"), "now");
+        assert!(approved(cache.answer("t", id, true)));
+        assert!(cache.detail("t", &v1, now).1, "an answer is read at once");
+
+        let (shown, again) = cache.finish_detail("t", None, now);
+        assert!(approved(shown) && !again, "a failed read says nothing new");
+        assert!(
+            cache.detail("t", &v1, now).1,
+            "the next look reads it again"
+        );
+        let (shown, again) = cache.finish_detail("t", Some((v1.clone(), detail(false))), now);
+        assert!(!approved(shown) && !again);
+    }
+
+    #[test]
+    fn files_are_kept_until_the_pull_request_changes() {
         let mut cache = PullRequestCache::default();
         let now = Instant::now();
         assert_eq!(cache.files("t", &version(3, "a"), now), (None, true));
@@ -334,7 +500,9 @@ mod tests {
         );
         assert_eq!(cache.files("t", &version(3, "b"), now), (None, true));
         cache.finish_files("t", Some((version(3, "b"), Vec::new())), now);
-        cache.invalidate("t");
-        assert_eq!(cache.files("t", &version(3, "b"), now), (None, true));
+        assert_eq!(
+            cache.files("t", &version(3, "b"), now),
+            (Some(&Vec::new()), false)
+        );
     }
 }

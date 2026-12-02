@@ -271,20 +271,33 @@ pub struct PullRequestCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewComment {
+    /// The forge's own id, to edit or delete it; empty in reads saved before hoshi kept it.
+    #[serde(default)]
+    pub id: String,
     pub author: Option<String>,
     pub body: String,
     /// RFC 3339.
     pub created_at: String,
     pub url: String,
+    /// The markdown to edit: as the forge keeps it, with its mentions named. Empty when it
+    /// is `body`.
+    #[serde(default)]
+    pub source: String,
+    /// The people `body` mentions, as it names them: `Ana Lee` for `@Ana Lee`.
+    #[serde(default)]
+    pub mentions: Vec<String>,
 }
 
-/// A conversation on a line of the diff.
+/// A conversation on a line of the diff, or on the whole pull request where the forge lets
+/// such a conversation be resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewThread {
     /// The forge's own id, to reply to or resolve the thread.
     pub id: String,
-    pub path: String,
+    /// `None` for a conversation on the whole pull request.
+    #[serde(default)]
+    pub path: Option<String>,
     /// `None` when the line is no longer in the diff.
     pub line: Option<u32>,
     pub resolved: bool,
@@ -308,6 +321,58 @@ pub struct Reviewer {
     /// A user's login or a team's name.
     pub name: String,
     pub state: ReviewState,
+}
+
+/// Something to do before merging, kept apart from comments; only Bitbucket has them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestTask {
+    pub id: String,
+    pub body: String,
+    pub resolved: bool,
+    pub author: Option<String>,
+    /// The comment it was added under, if any.
+    pub comment_id: Option<String>,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
+/// A rule the forge holds a merge back for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum MergeBlocker {
+    /// The signed-in account may not merge into the base branch.
+    Permission,
+    Conflicts,
+    /// It waits in the base branch's merge queue.
+    Queued,
+    /// Fewer approvals than required; `default_reviewers` when they must come from the
+    /// repository's default reviewers.
+    Approvals {
+        required: Option<u32>,
+        current: Option<u32>,
+        default_reviewers: bool,
+    },
+    /// Fewer passing builds than required, or one failing or running.
+    Builds {
+        required: Option<u32>,
+        current: Option<u32>,
+    },
+    OpenTasks,
+    ChangesRequested,
+    /// Too far behind the base branch.
+    Behind {
+        maximum: Option<u32>,
+        current: Option<u32>,
+    },
+    /// A check the forge or an app runs that hoshi has no name for; `name` when it gave one.
+    Other {
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,14 +476,41 @@ pub enum PullRequestAction {
         thread_id: String,
         resolved: bool,
     },
+    EditComment {
+        comment_id: String,
+        body: String,
+    },
+    DeleteComment {
+        comment_id: String,
+    },
+    /// Adds a task, under comment `comment_id` when one is given.
+    CreateTask {
+        body: String,
+        comment_id: Option<String>,
+    },
+    SetTaskResolved {
+        task_id: String,
+        resolved: bool,
+    },
+    DeleteTask {
+        task_id: String,
+    },
+    /// Approves, or takes the signed-in account's approval back.
+    SetApproved {
+        approved: bool,
+    },
+    /// Asks for changes, or takes that request back.
+    SetChangesRequested {
+        requested: bool,
+    },
 }
 
-/// What the side panel shows of a pull request, read on demand and not cached.
+/// What the side panel shows of a pull request, read on demand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestDetail {
     /// What the forge lets hoshi change; older cached details predate it and are GitHub's.
-    #[serde(default = "PullRequestSupport::all")]
+    #[serde(default = "PullRequestSupport::github")]
     pub supports: PullRequestSupport,
     /// The forge's own id, needed by some actions.
     pub forge_id: String,
@@ -433,10 +525,231 @@ pub struct PullRequestDetail {
     pub body: String,
     pub changed_files: u32,
     pub reviewers: Vec<Reviewer>,
+    /// Who voted without being asked to review, which Bitbucket keeps apart from its
+    /// reviewers.
+    #[serde(default)]
+    pub voters: Vec<Reviewer>,
     pub labels: Vec<PullRequestLabel>,
     pub checks: Vec<PullRequestCheck>,
     pub review_threads: Vec<ReviewThread>,
     pub timeline: Vec<TimelineItem>,
+    #[serde(default)]
+    pub tasks: Vec<PullRequestTask>,
+    /// What the forge says holds a merge back now, beyond draft state; empty when it
+    /// doesn't say.
+    #[serde(default)]
+    pub merge_blockers: Vec<MergeBlocker>,
+}
+
+impl PullRequestAction {
+    /// A switch or a removal, shown made the moment it is asked for; what carries typed
+    /// text shows once the forge took it, and what only the forge works out, like a merge,
+    /// once it is read again.
+    pub fn shows_at_once(&self) -> bool {
+        matches!(
+            self,
+            Self::SetThreadResolved { .. }
+                | Self::DeleteComment { .. }
+                | Self::SetTaskResolved { .. }
+                | Self::DeleteTask { .. }
+                | Self::SetApproved { .. }
+                | Self::SetChangesRequested { .. }
+                | Self::RemoveReviewers { .. }
+                | Self::RemoveLabel { .. }
+        )
+    }
+}
+
+impl PullRequestDetail {
+    /// The detail as it reads once the forge makes `action`, shown before it says so.
+    /// `viewer` makes it at `now`; what it adds has no forge id yet. A change only the forge
+    /// can work out, such as a merge, leaves it as it is.
+    pub fn expect(&mut self, action: &PullRequestAction, viewer: Option<&str>, now: &str) {
+        match action {
+            PullRequestAction::Edit { body, .. } => self.body = body.clone(),
+            PullRequestAction::RemoveReviewers { names } => self.reviewers.retain(|reviewer| {
+                !names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&reviewer.name))
+            }),
+            PullRequestAction::RemoveLabel { name } => {
+                self.labels.retain(|label| label.name != *name)
+            }
+            PullRequestAction::ReplyToThread { thread_id, body } => {
+                if let Some(thread) = self.thread(thread_id) {
+                    let posted = thread.comments.iter().any(|comment| {
+                        comment.body.trim() == body.trim() && comment.author.as_deref() == viewer
+                    });
+                    if !posted {
+                        thread.comments.push(ReviewComment {
+                            id: String::new(),
+                            author: viewer.map(str::to_owned),
+                            body: body.clone(),
+                            created_at: now.to_owned(),
+                            url: String::new(),
+                            source: String::new(),
+                            mentions: Vec::new(),
+                        });
+                    }
+                }
+            }
+            PullRequestAction::SetThreadResolved {
+                thread_id,
+                resolved,
+            } => {
+                if let Some(thread) = self.thread(thread_id) {
+                    thread.resolved = *resolved;
+                }
+            }
+            PullRequestAction::EditComment { comment_id, body } => {
+                let url = self.comment_url(comment_id);
+                for thread in &mut self.review_threads {
+                    for comment in &mut thread.comments {
+                        if comment.id == *comment_id {
+                            comment.body = body.clone();
+                            comment.source = String::new();
+                        }
+                    }
+                }
+                for item in &mut self.timeline {
+                    if let TimelineItem::Comment {
+                        url: at,
+                        body: said,
+                        ..
+                    } = item
+                        && url.as_ref() == Some(at)
+                    {
+                        *said = body.clone();
+                    }
+                }
+            }
+            PullRequestAction::DeleteComment { comment_id } => {
+                let url = self.comment_url(comment_id);
+                for thread in &mut self.review_threads {
+                    thread.comments.retain(|comment| comment.id != *comment_id);
+                }
+                self.review_threads
+                    .retain(|thread| !thread.comments.is_empty());
+                self.timeline.retain(|item| {
+                    !matches!(item, TimelineItem::Comment { url: at, .. } if url.as_ref() == Some(at))
+                });
+            }
+            PullRequestAction::CreateTask { body, comment_id } => {
+                let posted = self.tasks.iter().any(|task| {
+                    task.body.trim() == body.trim() && task.author.as_deref() == viewer
+                });
+                if !posted {
+                    self.tasks.push(PullRequestTask {
+                        id: String::new(),
+                        body: body.clone(),
+                        resolved: false,
+                        author: viewer.map(str::to_owned),
+                        comment_id: comment_id.clone(),
+                        created_at: now.to_owned(),
+                    })
+                }
+            }
+            PullRequestAction::SetTaskResolved { task_id, resolved } => {
+                for task in &mut self.tasks {
+                    if task.id == *task_id {
+                        task.resolved = *resolved;
+                    }
+                }
+                self.lift_open_tasks();
+            }
+            PullRequestAction::DeleteTask { task_id } => {
+                self.tasks.retain(|task| task.id != *task_id);
+                self.lift_open_tasks();
+            }
+            PullRequestAction::SetApproved { approved } => {
+                self.vote(viewer, ReviewState::Approved, *approved);
+                self.lift_changes_requested();
+            }
+            PullRequestAction::SetChangesRequested { requested } => {
+                self.vote(viewer, ReviewState::ChangesRequested, *requested);
+                self.lift_changes_requested();
+            }
+            PullRequestAction::Merge { .. }
+            | PullRequestAction::SetOpen { .. }
+            | PullRequestAction::SetDraft { .. }
+            | PullRequestAction::RequestReviewers { .. }
+            | PullRequestAction::AddLabels { .. }
+            | PullRequestAction::Comment { .. } => {}
+        }
+    }
+
+    /// The link the timeline knows comment `id` by, when no other comment there shares it.
+    fn comment_url(&self, id: &str) -> Option<String> {
+        let url = self
+            .review_threads
+            .iter()
+            .flat_map(|thread| &thread.comments)
+            .find(|comment| comment.id == id && !comment.url.is_empty())
+            .map(|comment| comment.url.clone())?;
+        let shared = self
+            .timeline
+            .iter()
+            .filter(|item| matches!(item, TimelineItem::Comment { url: at, .. } if *at == url))
+            .count();
+        (shared == 1).then_some(url)
+    }
+
+    /// With nobody asking for changes, that no longer holds the merge back.
+    fn lift_changes_requested(&mut self) {
+        if !self
+            .votes()
+            .any(|vote| vote.state == ReviewState::ChangesRequested)
+        {
+            self.merge_blockers
+                .retain(|blocker| *blocker != MergeBlocker::ChangesRequested);
+        }
+    }
+
+    /// With no task left open, open tasks no longer hold the merge back.
+    fn lift_open_tasks(&mut self) {
+        if self.tasks.iter().all(|task| task.resolved) {
+            self.merge_blockers
+                .retain(|blocker| *blocker != MergeBlocker::OpenTasks);
+        }
+    }
+
+    fn thread(&mut self, id: &str) -> Option<&mut ReviewThread> {
+        self.review_threads
+            .iter_mut()
+            .find(|thread| thread.id == id)
+    }
+
+    /// Each vote cast: the reviewers' and the others'.
+    pub fn votes(&self) -> impl Iterator<Item = &Reviewer> {
+        self.reviewers.iter().chain(&self.voters)
+    }
+
+    /// The viewer's vote set to `state`, or taken back: a reviewer's to a plain request,
+    /// anyone else's away.
+    fn vote(&mut self, viewer: Option<&str>, state: ReviewState, cast: bool) {
+        let Some(viewer) = viewer else { return };
+        let named = |reviewer: &Reviewer| reviewer.name.eq_ignore_ascii_case(viewer);
+        if let Some(reviewer) = self.reviewers.iter_mut().find(|reviewer| named(reviewer)) {
+            if cast {
+                reviewer.state = state;
+            } else if reviewer.state == state {
+                reviewer.state = ReviewState::Requested;
+            }
+            return;
+        }
+        let voted = self.voters.iter().position(named);
+        match (voted, cast) {
+            (Some(index), true) => self.voters[index].state = state,
+            (Some(index), false) if self.voters[index].state == state => {
+                self.voters.remove(index);
+            }
+            (None, true) => self.voters.push(Reviewer {
+                name: viewer.to_owned(),
+                state,
+            }),
+            _ => {}
+        }
+    }
 }
 
 /// The account a forge is signed in with; `None` when it is not signed in.
@@ -449,14 +762,26 @@ pub struct PullRequestSupport {
     pub draft: bool,
     /// Reopening it once closed.
     pub reopen: bool,
+    #[serde(default)]
+    pub tasks: bool,
+    /// Editing and deleting the signed-in account's comments.
+    #[serde(default)]
+    pub edit_comments: bool,
+    /// Approving and asking for changes, and taking either back.
+    #[serde(default)]
+    pub votes: bool,
 }
 
 impl PullRequestSupport {
-    pub fn all() -> Self {
+    /// GitHub's.
+    pub fn github() -> Self {
         Self {
             labels: true,
             draft: true,
             reopen: true,
+            tasks: false,
+            edit_comments: false,
+            votes: false,
         }
     }
 }
@@ -487,6 +812,292 @@ pub struct ThreadPullRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bare_detail() -> PullRequestDetail {
+        PullRequestDetail {
+            supports: PullRequestSupport::github(),
+            forge_id: "1".into(),
+            repository: "acme/shop".into(),
+            mergeability: Mergeability::Mergeable,
+            merge_methods: Vec::new(),
+            can_edit: true,
+            body: String::new(),
+            changed_files: 0,
+            reviewers: Vec::new(),
+            voters: Vec::new(),
+            labels: Vec::new(),
+            checks: Vec::new(),
+            review_threads: vec![ReviewThread {
+                id: "t1".into(),
+                path: None,
+                line: None,
+                resolved: false,
+                comments: vec![ReviewComment {
+                    id: "c1".into(),
+                    author: Some("ana".into()),
+                    body: "Old".into(),
+                    created_at: "2026-11-01T00:00:00Z".into(),
+                    url: String::new(),
+                    source: String::new(),
+                    mentions: Vec::new(),
+                }],
+            }],
+            timeline: Vec::new(),
+            tasks: vec![PullRequestTask {
+                id: "7".into(),
+                body: "Add a test".into(),
+                resolved: false,
+                author: Some("ana".into()),
+                comment_id: None,
+                created_at: "2026-11-01T00:00:00Z".into(),
+            }],
+            merge_blockers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_change_shows_as_the_forge_will_make_it() {
+        let mut detail = bare_detail();
+        let now = "2026-11-02T00:00:00Z";
+        let me = Some("Ana");
+        detail.expect(
+            &PullRequestAction::SetTaskResolved {
+                task_id: "7".into(),
+                resolved: true,
+            },
+            me,
+            now,
+        );
+        assert!(detail.tasks[0].resolved);
+        detail.expect(
+            &PullRequestAction::CreateTask {
+                body: "Bump it".into(),
+                comment_id: None,
+            },
+            me,
+            now,
+        );
+        assert_eq!(
+            (detail.tasks[1].id.as_str(), detail.tasks[1].body.as_str()),
+            ("", "Bump it")
+        );
+        detail.expect(
+            &PullRequestAction::DeleteTask {
+                task_id: "7".into(),
+            },
+            me,
+            now,
+        );
+        assert_eq!(detail.tasks.len(), 1);
+
+        detail.expect(
+            &PullRequestAction::EditComment {
+                comment_id: "c1".into(),
+                body: "New".into(),
+            },
+            me,
+            now,
+        );
+        detail.expect(
+            &PullRequestAction::ReplyToThread {
+                thread_id: "t1".into(),
+                body: "Done".into(),
+            },
+            me,
+            now,
+        );
+        detail.expect(
+            &PullRequestAction::SetThreadResolved {
+                thread_id: "t1".into(),
+                resolved: true,
+            },
+            me,
+            now,
+        );
+        let thread = &detail.review_threads[0];
+        assert!(thread.resolved);
+        let bodies: Vec<_> = thread.comments.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, ["New", "Done"]);
+        detail.expect(
+            &PullRequestAction::DeleteComment {
+                comment_id: "c1".into(),
+            },
+            me,
+            now,
+        );
+        assert_eq!(detail.review_threads[0].comments.len(), 1);
+    }
+
+    #[test]
+    fn a_change_reaches_the_timeline_and_the_merge_rules_and_lands_once() {
+        let mut detail = bare_detail();
+        let now = "2026-11-02T00:00:00Z";
+        detail.review_threads[0].comments[0].url = "https://forge/c1".into();
+        detail.timeline = vec![TimelineItem::Comment {
+            author: Some("ana".into()),
+            body: "Old".into(),
+            created_at: now.into(),
+            url: "https://forge/c1".into(),
+        }];
+        detail.merge_blockers = vec![MergeBlocker::OpenTasks, MergeBlocker::ChangesRequested];
+        let edit = PullRequestAction::EditComment {
+            comment_id: "c1".into(),
+            body: "New".into(),
+        };
+        detail.expect(&edit, Some("ana"), now);
+        assert!(matches!(&detail.timeline[0], TimelineItem::Comment { body, .. } if body == "New"));
+        let delete = PullRequestAction::DeleteComment {
+            comment_id: "c1".into(),
+        };
+        detail.expect(&delete, Some("ana"), now);
+        assert!(detail.timeline.is_empty());
+
+        let done = PullRequestAction::SetTaskResolved {
+            task_id: "7".into(),
+            resolved: true,
+        };
+        detail.expect(&done, Some("ana"), now);
+        assert_eq!(detail.merge_blockers, [MergeBlocker::ChangesRequested]);
+        let withdraw = PullRequestAction::SetChangesRequested { requested: false };
+        detail.expect(&withdraw, Some("ana"), now);
+        assert!(detail.merge_blockers.is_empty());
+
+        let create = PullRequestAction::CreateTask {
+            body: "Bump it".into(),
+            comment_id: None,
+        };
+        detail.expect(&create, Some("ana"), now);
+        detail.expect(&create, Some("ana"), now);
+        assert_eq!(
+            detail.tasks.len(),
+            2,
+            "a task the read has already is not added twice"
+        );
+    }
+
+    #[test]
+    fn a_vote_is_cast_and_taken_back_by_the_viewer() {
+        let mut detail = bare_detail();
+        let now = "2026-11-02T00:00:00Z";
+        let approve = |approved| PullRequestAction::SetApproved { approved };
+        detail.reviewers = vec![Reviewer {
+            name: "bo".into(),
+            state: ReviewState::Requested,
+        }];
+        detail.expect(&approve(true), Some("bo"), now);
+        assert_eq!(detail.reviewers[0].state, ReviewState::Approved);
+        detail.expect(
+            &PullRequestAction::SetChangesRequested { requested: false },
+            Some("bo"),
+            now,
+        );
+        assert_eq!(detail.reviewers[0].state, ReviewState::Approved);
+        detail.expect(&approve(false), Some("Bo"), now);
+        assert_eq!(detail.reviewers[0].state, ReviewState::Requested);
+
+        detail.expect(&approve(true), Some("ana"), now);
+        assert_eq!(detail.reviewers.len(), 1, "a vote doesn't make a reviewer");
+        assert_eq!(
+            detail.voters,
+            [Reviewer {
+                name: "ana".into(),
+                state: ReviewState::Approved
+            }]
+        );
+        detail.expect(&approve(false), Some("ana"), now);
+        assert!(detail.voters.is_empty());
+        detail.expect(&approve(true), None, now);
+        assert!(detail.voters.is_empty());
+
+        detail.expect(
+            &PullRequestAction::SetChangesRequested { requested: true },
+            Some("bo"),
+            now,
+        );
+        detail.merge_blockers = vec![MergeBlocker::ChangesRequested];
+        detail.expect(&approve(true), Some("bo"), now);
+        assert!(
+            detail.merge_blockers.is_empty(),
+            "approving replaces the only request for changes"
+        );
+    }
+
+    #[test]
+    fn a_removal_or_an_edit_shows_and_a_shared_link_is_left_alone() {
+        let mut detail = bare_detail();
+        let now = "2026-11-02T00:00:00Z";
+        let me = Some("ana");
+        detail.reviewers = ["bo", "cy"]
+            .map(|name| Reviewer {
+                name: name.into(),
+                state: ReviewState::Requested,
+            })
+            .into();
+        detail.labels = vec![PullRequestLabel {
+            name: "bug".into(),
+            color: "ff0000".into(),
+        }];
+        detail.expect(
+            &PullRequestAction::RemoveReviewers {
+                names: vec!["Bo".into()],
+            },
+            me,
+            now,
+        );
+        detail.expect(
+            &PullRequestAction::RemoveLabel { name: "bug".into() },
+            me,
+            now,
+        );
+        detail.expect(
+            &PullRequestAction::Edit {
+                title: "Title".into(),
+                body: "New body".into(),
+            },
+            me,
+            now,
+        );
+        assert_eq!(detail.reviewers.len(), 1);
+        assert_eq!(detail.reviewers[0].name, "cy");
+        assert!(detail.labels.is_empty());
+        assert_eq!(detail.body, "New body");
+
+        detail.expect(
+            &PullRequestAction::ReplyToThread {
+                thread_id: "t1".into(),
+                body: "Old\n".into(),
+            },
+            me,
+            now,
+        );
+        assert_eq!(
+            detail.review_threads[0].comments.len(),
+            1,
+            "a reply the read has already, spaces aside, is not added twice"
+        );
+
+        let shared = "https://forge/pull/1";
+        detail.review_threads[0].comments[0].url = shared.into();
+        let said = |body: &str| TimelineItem::Comment {
+            author: Some("ana".into()),
+            body: body.into(),
+            created_at: now.into(),
+            url: shared.into(),
+        };
+        detail.timeline = vec![said("Old"), said("Other")];
+        detail.expect(
+            &PullRequestAction::DeleteComment {
+                comment_id: "c1".into(),
+            },
+            me,
+            now,
+        );
+        assert_eq!(detail.timeline.len(), 2);
+        assert!(
+            detail.review_threads.is_empty(),
+            "a thread without comments is gone"
+        );
+    }
 
     fn action(by: &str, ask: ReviewAsk, at: &str) -> ReviewAction {
         ReviewAction {

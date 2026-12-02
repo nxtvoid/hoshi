@@ -4448,7 +4448,7 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
         updated_at: "2026-11-07T12:00:00Z".into(),
     };
     let detail = |state: hoshi_core::ChecksState| hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -4457,6 +4457,7 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
@@ -4464,6 +4465,8 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
             url: None,
         }],
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
     let call =
@@ -4570,7 +4573,7 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
     let commented_at =
         (Utc::now() + chrono::Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let detail = hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -4579,9 +4582,12 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: Vec::new(),
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: vec![hoshi_core::TimelineItem::Comment {
             author: Some("reviewer".into()),
             body: "Please rename this.".into(),
@@ -4645,7 +4651,7 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
         updated_at: "2026-11-07T12:00:00Z".into(),
     };
     let detail = |state: hoshi_core::ChecksState| hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -4654,6 +4660,7 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
@@ -4661,6 +4668,8 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
             url: None,
         }],
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
     lock(&harness.engine.state).pull_requests.record(
@@ -6160,7 +6169,7 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
         )
         .unwrap();
     let detail = hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -6169,6 +6178,7 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
@@ -6176,6 +6186,8 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
             url: None,
         }],
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
 
@@ -7383,3 +7395,226 @@ fn a_kept_file_holding_another_provider_s_models_is_ignored() {
 }
 
 mod agent_threads;
+
+/// A forge that holds each change until the test answers it, and makes the ones it takes.
+struct HeldForge {
+    detail: Mutex<PullRequestDetail>,
+    asked: Mutex<Sender<PullRequestAction>>,
+    answers: Mutex<Receiver<bool>>,
+}
+
+impl Forge for HeldForge {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Bitbucket
+    }
+    fn viewer(&self) -> Result<String, ForgeError> {
+        Ok("ana".into())
+    }
+    fn pull_request_for_branch(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Option<PullRequest>, ForgeError> {
+        Ok(None)
+    }
+    fn pull_request(&self, _: &RepositoryRef, _: u32) -> Result<PullRequest, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+    fn search_pull_requests(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<PullRequest>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn pull_request_detail(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<PullRequestDetail, ForgeError> {
+        Ok(self.detail.lock().unwrap().clone())
+    }
+    fn pull_request_files(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<Vec<hoshi_forge::PullRequestFile>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn act(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+        _: &str,
+        action: &PullRequestAction,
+    ) -> Result<(), ForgeError> {
+        self.asked.lock().unwrap().send(action.clone()).unwrap();
+        if !self.answers.lock().unwrap().recv().unwrap() {
+            return Err(ForgeError::Rejected("refused".into()));
+        }
+        let mut detail = self.detail.lock().unwrap();
+        detail.expect(action, Some("ana"), "2026-11-09T12:30:00Z");
+        for (index, comment) in detail
+            .review_threads
+            .iter_mut()
+            .flat_map(|thread| &mut thread.comments)
+            .enumerate()
+        {
+            if comment.id.is_empty() {
+                comment.id = format!("new{index}");
+            }
+        }
+        Ok(())
+    }
+    fn create_pull_request(
+        &self,
+        _: &RepositoryRef,
+        _: &hoshi_forge::NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+    fn reviewer_candidates(&self, _: &RepositoryRef, _: &str) -> Result<Vec<String>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn repository(&self, _: &RepositoryRef) -> Result<RemoteRepository, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+}
+
+#[test]
+fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_undoes_it() {
+    let harness = Harness::in_memory("pr-act", completed_turn());
+    let (asked_sender, asked) = mpsc::channel();
+    let (answer, answers) = mpsc::channel();
+    let forge = Arc::new(HeldForge {
+        detail: Mutex::new(PullRequestDetail {
+            supports: hoshi_core::PullRequestSupport::github(),
+            forge_id: "12".into(),
+            repository: "acme/shop".into(),
+            mergeability: hoshi_core::Mergeability::Mergeable,
+            merge_methods: Vec::new(),
+            can_edit: true,
+            body: String::new(),
+            changed_files: 1,
+            reviewers: Vec::new(),
+            voters: Vec::new(),
+            labels: Vec::new(),
+            checks: Vec::new(),
+            review_threads: vec![hoshi_core::ReviewThread {
+                id: "r1".into(),
+                path: None,
+                line: None,
+                resolved: false,
+                comments: vec![hoshi_core::ReviewComment {
+                    id: "c1".into(),
+                    author: Some("bo".into()),
+                    body: "Rename this".into(),
+                    created_at: "2026-11-09T12:00:00Z".into(),
+                    url: String::new(),
+                    source: String::new(),
+                    mentions: Vec::new(),
+                }],
+            }],
+            tasks: Vec::new(),
+            merge_blockers: Vec::new(),
+            timeline: Vec::new(),
+        }),
+        asked: Mutex::new(asked_sender),
+        answers: Mutex::new(answers),
+    });
+    harness.engine.set_forges(vec![forge.clone()]);
+    {
+        let mut state = lock(&harness.engine.state);
+        state.repositories.insert(
+            "p".into(),
+            RepositoryRef {
+                forge: ForgeKind::Bitbucket,
+                host: "bitbucket.org".into(),
+                owner: "acme".into(),
+                name: "shop".into(),
+            },
+        );
+        state.viewers.insert(ForgeKind::Bitbucket, "ana".into());
+        state.pull_requests.record(
+            "t",
+            ForgeKind::Bitbucket,
+            Ok(Some(FakeBitbucket::pull_request(
+                &hoshi_forge::NewPullRequest {
+                    head: "fix/login".into(),
+                    base: "main".into(),
+                    title: "Fix the login".into(),
+                    body: String::new(),
+                    draft: false,
+                },
+            ))),
+            false,
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+    }
+    let engine = &harness.engine;
+    let shown = |what: &str, check: &dyn Fn(&PullRequestDetail) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if engine
+                .pull_request_detail("t")
+                .is_some_and(|detail| check(&detail))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let resolved = |detail: &PullRequestDetail| detail.review_threads[0].resolved;
+    shown("the first read", &|detail| !resolved(detail));
+    let resolve = |resolved| PullRequestAction::SetThreadResolved {
+        thread_id: "r1".into(),
+        resolved,
+    };
+    let reply = PullRequestAction::ReplyToThread {
+        thread_id: "r1".into(),
+        body: "Renamed".into(),
+    };
+    let wait = Duration::from_secs(10);
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(true)));
+        assert_eq!(asked.recv_timeout(wait).unwrap(), resolve(true));
+        shown("a switch shows before the forge answers", &resolved);
+        let second = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(false)));
+        shown("the later ask shows over the earlier", &|detail| {
+            !resolved(detail)
+        });
+        assert!(
+            asked.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the next change waits for the one before"
+        );
+        answer.send(true).unwrap();
+        assert_eq!(asked.recv_timeout(wait).unwrap(), resolve(false));
+        answer.send(false).unwrap();
+        assert!(first.join().unwrap().is_ok());
+        assert!(second.join().unwrap().is_err());
+        shown("a refused change stops showing", &resolved);
+
+        let third = scope.spawn(|| engine.run_pull_request_action("t", "12", &reply));
+        assert_eq!(asked.recv_timeout(wait).unwrap(), reply);
+        let replies = |detail: &PullRequestDetail| detail.review_threads[0].comments.len();
+        assert_eq!(
+            engine
+                .pull_request_detail("t")
+                .map(|detail| replies(&detail)),
+            Some(1),
+            "typed text shows once the forge took it"
+        );
+        answer.send(true).unwrap();
+        assert!(third.join().unwrap().is_ok());
+        shown("the reply shows once taken", &|detail| replies(detail) == 2);
+    });
+    shown("the forge's read agrees", &|detail| {
+        resolved(detail) && detail.review_threads[0].comments.len() == 2
+    });
+}

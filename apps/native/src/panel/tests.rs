@@ -373,7 +373,7 @@ fn pull_request() -> hoshi_core::PullRequest {
 
 fn detail() -> hoshi_core::PullRequestDetail {
     hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "PR_1".into(),
         repository: "nxtvoid/hoshi".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -385,6 +385,7 @@ fn detail() -> hoshi_core::PullRequestDetail {
             name: "ana".into(),
             state: hoshi_core::ReviewState::Approved,
         }],
+        voters: Vec::new(),
         labels: vec![hoshi_core::PullRequestLabel {
             name: "ui".into(),
             color: "0e8a16".into(),
@@ -396,16 +397,21 @@ fn detail() -> hoshi_core::PullRequestDetail {
         }],
         review_threads: vec![hoshi_core::ReviewThread {
             id: "r1".into(),
-            path: "src/panel.rs".into(),
+            path: Some("src/panel.rs".into()),
             line: Some(3),
             resolved: false,
             comments: vec![hoshi_core::ReviewComment {
+                id: "c1".into(),
                 author: Some("ana".into()),
                 body: "Rename this".into(),
                 created_at: "2026-11-12T10:00:00Z".into(),
                 url: "https://example.com/c/1".into(),
+                source: String::new(),
+                mentions: Vec::new(),
             }],
         }],
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: vec![hoshi_core::TimelineItem::Commit {
             sha: "abcdef0123".into(),
             message: "feat: panel".into(),
@@ -1174,4 +1180,174 @@ fn a_pdf_opens_in_a_tab_of_its_own_beside_a_table(cx: &mut TestAppContext) {
             .count()
     });
     assert_eq!(pdfs, 1);
+}
+
+#[gpui_kit::test]
+fn tasks_votes_and_own_comments_reach_the_forge(cx: &mut TestAppContext) {
+    use hoshi_core::PullRequestAction;
+    let mut h = harness(cx, "pr-bitbucket", 0);
+    let forge = Arc::new(FakeForge::default());
+    let mut detail = detail();
+    detail.supports = hoshi_core::PullRequestSupport {
+        tasks: true,
+        edit_comments: true,
+        votes: true,
+        ..hoshi_core::PullRequestSupport::github()
+    };
+    detail.tasks = vec![hoshi_core::PullRequestTask {
+        id: "7".into(),
+        body: "Add a test".into(),
+        resolved: false,
+        author: Some("ana".into()),
+        comment_id: Some("c1".into()),
+        created_at: "2026-11-12T10:00:00Z".into(),
+    }];
+    let _surface = pull_request_surface(&mut h, forge.clone());
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .logins
+            .insert(hoshi_core::ForgeKind::Github, "ana".into());
+        workspace
+            .pull_request_details
+            .insert("t".into(), Some(detail));
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+
+    click(&mut h, "task-toggle-7");
+    click(&mut h, "delete-task-7");
+    click(&mut h, "pr-approve");
+    assert_eq!(
+        actions(&forge),
+        [
+            PullRequestAction::SetTaskResolved {
+                task_id: "7".into(),
+                resolved: true,
+            },
+            PullRequestAction::DeleteTask {
+                task_id: "7".into()
+            },
+            PullRequestAction::SetApproved { approved: false },
+        ]
+    );
+    assert!(
+        h.cx.debug_bounds("comment-actions-c1").is_some(),
+        "ana's own comment has its menu"
+    );
+}
+
+#[gpui_kit::test]
+fn the_first_task_starts_from_the_empty_box_and_an_edit_saves_in_place(cx: &mut TestAppContext) {
+    use super::pull_request::Editing;
+    use hoshi_core::PullRequestAction;
+    let mut h = harness(cx, "pr-task-edit", 0);
+    let forge = Arc::new(FakeForge::default());
+    let mut detail = detail();
+    detail.supports = hoshi_core::PullRequestSupport {
+        tasks: true,
+        edit_comments: true,
+        votes: true,
+        ..hoshi_core::PullRequestSupport::github()
+    };
+    let surface = pull_request_surface(&mut h, forge.clone());
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .logins
+            .insert(hoshi_core::ForgeKind::Github, "ana".into());
+        workspace
+            .pull_request_details
+            .insert("t".into(), Some(detail));
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+
+    click(&mut h, "no-tasks");
+    assert!(surface.read_with(&h.cx, |surface, _| surface.is_editing(&Editing::Task)));
+    assert!(
+        h.cx.debug_bounds("no-tasks").is_none(),
+        "the editor takes its place"
+    );
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.type_into(&Editing::Task, " Add a test ", window, cx)
+    });
+    redraw(&mut h.cx);
+    h.cx.simulate_keystrokes("ctrl-enter");
+    redraw(&mut h.cx);
+    assert!(!surface.read_with(&h.cx, |surface, _| surface.is_editing(&Editing::Task)));
+
+    let edit = Editing::EditComment("c1".into());
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_edit_comment("c1".into(), "Old words", window, cx);
+        surface.type_into(&edit, "New words", window, cx);
+    });
+    redraw(&mut h.cx);
+    assert!(
+        h.cx.debug_bounds("comment-actions-c1").is_none(),
+        "the menu hides while editing"
+    );
+    h.cx.simulate_keystrokes("ctrl-enter");
+    redraw(&mut h.cx);
+    assert!(!surface.read_with(&h.cx, |surface, _| surface.is_editing(&edit)));
+    assert_eq!(
+        actions(&forge),
+        [
+            PullRequestAction::CreateTask {
+                body: "Add a test".into(),
+                comment_id: None,
+            },
+            PullRequestAction::EditComment {
+                comment_id: "c1".into(),
+                body: "New words".into(),
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_switch_asked_twice_in_a_row_reaches_the_forge_once_and_holds_nothing_back(
+    cx: &mut TestAppContext,
+) {
+    use hoshi_core::PullRequestAction;
+    let mut h = harness(cx, "pr-at-once", 0);
+    let forge = Arc::new(FakeForge::default());
+    let surface = pull_request_surface(&mut h, forge.clone());
+    let resolve = |resolved| PullRequestAction::SetThreadResolved {
+        thread_id: "r1".into(),
+        resolved,
+    };
+
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.ask(resolve(true), window, cx);
+        surface.ask(resolve(true), window, cx);
+        assert!(!surface.is_pending(), "a switch holds nothing back");
+        surface.ask(resolve(false), window, cx);
+        surface.ask(resolve(true), window, cx);
+    });
+    redraw(&mut h.cx);
+    let mut asked = actions(&forge);
+    asked.sort_by_key(|action| format!("{action:?}"));
+    assert_eq!(
+        asked,
+        [resolve(false), resolve(true), resolve(true)],
+        "the engine keeps their order"
+    );
+
+    *forge.refuse.lock().unwrap() = Some("Thread is outdated".into());
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.ask(resolve(false), window, cx)
+    });
+    redraw(&mut h.cx);
+    assert_eq!(
+        surface.read_with(&h.cx, |surface, _| surface.error().map(str::to_owned)),
+        Some("Thread is outdated".into())
+    );
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.ask(resolve(false), window, cx)
+    });
+    redraw(&mut h.cx);
+    assert_eq!(
+        actions(&forge).len(),
+        4,
+        "a refused switch can be asked again"
+    );
 }

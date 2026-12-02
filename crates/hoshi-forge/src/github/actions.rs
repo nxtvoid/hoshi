@@ -38,6 +38,8 @@ pub(super) enum Call {
         query: &'static str,
         variables: Value,
     },
+    /// GitHub has no such thing, or hoshi doesn't do it there.
+    Unsupported(&'static str),
 }
 
 /// The request that carries out `action` on pull request `number`, whose GraphQL id is
@@ -110,6 +112,17 @@ pub(super) fn plan(
             },
             variables: json!({ "id": thread_id }),
         },
+        PullRequestAction::CreateTask { .. }
+        | PullRequestAction::SetTaskResolved { .. }
+        | PullRequestAction::DeleteTask { .. } => {
+            Call::Unsupported("GitHub pull requests have no tasks")
+        }
+        PullRequestAction::EditComment { .. }
+        | PullRequestAction::DeleteComment { .. }
+        | PullRequestAction::SetApproved { .. }
+        | PullRequestAction::SetChangesRequested { .. } => {
+            Call::Unsupported("hoshi can't do this on GitHub yet")
+        }
     }
 }
 
@@ -203,7 +216,7 @@ mod tests {
     fn rest(call: Call) -> (Method, String, Option<Value>) {
         match call {
             Call::Rest { method, path, body } => (method, path, body),
-            Call::Mutation { .. } => panic!("expected a REST call"),
+            Call::Mutation { .. } | Call::Unsupported(_) => panic!("expected a REST call"),
         }
     }
 

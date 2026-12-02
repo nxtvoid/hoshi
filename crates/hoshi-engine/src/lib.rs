@@ -27,6 +27,7 @@ mod project_icon;
 mod provider_cache;
 mod pull_request_cache;
 mod pull_request_tool;
+mod pull_request_turns;
 mod pull_request_watch;
 mod pull_requests;
 mod recent_folders;
@@ -191,6 +192,8 @@ pub struct Engine {
     slash_commands: Refreshing<Vec<SlashCommand>>,
     /// Held while a provider is asked for its limits, so one ask serves everyone waiting.
     usage_probes: Arc<UsageProbes>,
+    /// Hands each thread's pull request its changes one at a time, in the order asked.
+    pull_request_turns: Arc<pull_request_turns::Turns>,
     /// Held while a banked reset is spent: by provider and grant, the request id a retry of
     /// that grant reuses until the provider answers.
     reset_spend: Mutex<HashMap<(String, String), String>>,
@@ -837,6 +840,7 @@ impl Engine {
             paths: Refreshing::new(PATHS_FRESH_FOR),
             slash_commands: Refreshing::new(SLASH_COMMANDS_FRESH_FOR),
             usage_probes: Arc::default(),
+            pull_request_turns: Arc::default(),
             reset_spend: Mutex::default(),
             maintenance,
             servers: servers::Servers::new(notify_servers),
@@ -1196,38 +1200,44 @@ fn read_detail(state: Weak<Mutex<State>>, thread_id: String, version: Version) {
         let Some(shared) = state.upgrade() else {
             return;
         };
-        let target = lock(&shared).pull_request_target_of(&thread_id);
-        let result = target.and_then(|(forge, repository)| {
-            forge
-                .pull_request_detail(&repository, version.number)
-                .inspect_err(|error| {
-                    eprintln!(
-                        "hoshi: couldn't read pull request #{}: {error}",
-                        version.number
-                    );
-                })
-                .ok()
-        });
-        let mut state = lock(&shared);
-        let read = result.clone().map(|detail| (version.clone(), detail));
-        state
-            .pull_request_cache
-            .finish_detail(&thread_id, read, Instant::now());
-        if let Some(detail) = &result {
-            let cached = CachedPullRequestDetail {
+        loop {
+            let target = lock(&shared).pull_request_target_of(&thread_id);
+            let result = target.and_then(|(forge, repository)| {
+                forge
+                    .pull_request_detail(&repository, version.number)
+                    .inspect_err(|error| {
+                        eprintln!(
+                            "hoshi: couldn't read pull request #{}: {error}",
+                            version.number
+                        );
+                    })
+                    .ok()
+            });
+            let mut state = lock(&shared);
+            let read = result.clone().map(|detail| (version.clone(), detail));
+            let (shown, again) =
+                state
+                    .pull_request_cache
+                    .finish_detail(&thread_id, read, Instant::now());
+            if let Some(detail) = &result {
+                let cached = CachedPullRequestDetail {
+                    thread_id: thread_id.clone(),
+                    number: version.number,
+                    version: version.updated_at.clone(),
+                    detail: detail.clone(),
+                };
+                if let Err(error) = state.store.save_pull_request_detail(&cached) {
+                    eprintln!("hoshi: failed to save a pull request detail: {error}");
+                }
+            }
+            (state.notify)(Notification::PullRequestDetail(ThreadPullRequestDetail {
                 thread_id: thread_id.clone(),
-                number: version.number,
-                version: version.updated_at.clone(),
-                detail: detail.clone(),
-            };
-            if let Err(error) = state.store.save_pull_request_detail(&cached) {
-                eprintln!("hoshi: failed to save a pull request detail: {error}");
+                detail: result.and(shown),
+            }));
+            if !again {
+                return;
             }
         }
-        (state.notify)(Notification::PullRequestDetail(ThreadPullRequestDetail {
-            thread_id,
-            detail: result,
-        }));
     });
 }
 

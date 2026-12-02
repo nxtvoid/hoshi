@@ -158,10 +158,11 @@ fn remarks(
         }
     }
     for thread in &detail.review_threads {
+        let Some(path) = &thread.path else { continue };
         for comment in &thread.comments {
             take(
                 &comment.author,
-                Some(&thread.path),
+                Some(path),
                 comment.body.clone(),
                 &comment.url,
                 &comment.created_at,

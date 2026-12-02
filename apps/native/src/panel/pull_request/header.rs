@@ -1,6 +1,6 @@
 use super::actions::{
-    MergeBlocker, changes_requested_warning, checkout_command, merge_blocker, merge_method_label,
-    merge_question, shows_merge, state_actions,
+    MergeBlocker, Votes, changes_requested_warning, checkout_command, merge_blocker,
+    merge_method_label, merge_question, shows_merge, state_actions, votes,
 };
 use super::{PullRequestSurface, state_look};
 use crate::m;
@@ -30,7 +30,7 @@ fn icon_color(pull_request: &PullRequest, colors: &Colors) -> Hsla {
 
 impl PullRequestSurface {
     /// Asks first, then makes the change; the question opens after the menu it came from closes.
-    fn confirm_then(
+    pub(super) fn confirm_then(
         &mut self,
         request: ConfirmRequest,
         action: PullRequestAction,
@@ -62,6 +62,63 @@ impl PullRequestSurface {
             .description(merge_question(&pull_request, method, warning.as_deref()))
             .cancel_label(m::cancel());
         self.confirm_then(request, PullRequestAction::Merge { method }, window, cx);
+    }
+
+    pub(super) fn delete_comment(
+        &mut self,
+        comment_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = ConfirmRequest::new(m::delete_comment(), m::delete())
+            .description(m::delete_comment_confirm())
+            .cancel_label(m::cancel())
+            .destructive()
+            .icon(IconName::Trash);
+        self.confirm_then(
+            request,
+            PullRequestAction::DeleteComment { comment_id },
+            window,
+            cx,
+        );
+    }
+
+    /// Approve, or Approved to take the approval back.
+    fn vote_button(&self, votes: Votes, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let approved = votes.approved;
+        let button = Button::new("pr-approve")
+            .label(if approved {
+                m::approved()
+            } else {
+                m::approve()
+            })
+            .icon(IconName::Check)
+            .size(ButtonSize::Xs)
+            .variant(ButtonVariant::Outline)
+            .disabled(self.pending)
+            .when(approved, |button| button.text_color(colors.pr_open))
+            .tooltip(
+                Tooltip::new(if approved {
+                    m::remove_approval()
+                } else {
+                    m::approve_pull_request()
+                })
+                .side(Side::Bottom),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.run(
+                    PullRequestAction::SetApproved {
+                        approved: !approved,
+                    },
+                    window,
+                    cx,
+                    |_, _, _| {},
+                )
+            }));
+        div()
+            .debug_selector(|| "pr-approve".into())
+            .child(button)
+            .into_any_element()
     }
 
     fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -98,6 +155,8 @@ impl PullRequestSurface {
         let mono = cx.theme().mono_font_family.clone();
         let updated = m::pr_updated(relative_time(&pull_request.updated_at, chrono::Utc::now()));
         let checkout = checkout_command(pull_request);
+        let viewer = self.viewer(cx);
+        let vote = detail.and_then(|detail| votes(pull_request, detail, viewer.as_deref()));
         div()
             .flex_none()
             .flex()
@@ -139,10 +198,11 @@ impl PullRequestSurface {
                             .with_tooltip(m::open_in_browser()),
                     )
                     .child(div().flex_1())
+                    .children(vote.map(|vote| self.vote_button(vote, colors, cx)))
                     .when_some(detail, |row, detail| {
                         row.children(self.merge_menu(pull_request, detail, colors, cx))
                     })
-                    .child(self.more_menu(pull_request, detail, cx)),
+                    .child(self.more_menu(pull_request, detail, vote, cx)),
             )
             .child(self.title(pull_request, detail, colors, cx))
             .child(
@@ -285,7 +345,10 @@ impl PullRequestSurface {
         let warning = changes_requested_warning(detail);
         let conflicts = blocker == Some(MergeBlocker::Conflicts);
         let disabled = blocker.is_some() || self.pending;
-        let hint = blocker.map(MergeBlocker::label).or(warning.clone());
+        let hint = blocker
+            .as_ref()
+            .map(|blocker| blocker.label(&pull_request.base_branch))
+            .or(warning.clone());
         let (bg, fg, hover) = if conflicts {
             (
                 colors.destructive.opacity(0.1),
@@ -309,6 +372,8 @@ impl PullRequestSurface {
             Some(MergeBlocker::Permission) => IconName::Lock,
             Some(MergeBlocker::Draft) => IconName::GitPullRequestDraft,
             Some(MergeBlocker::Conflicts) => IconName::GitMergeConflict,
+            Some(MergeBlocker::Rule(hoshi_core::MergeBlocker::Queued)) => IconName::Clock,
+            Some(MergeBlocker::Rule(_)) => IconName::CircleX,
             None if warning.is_some() => IconName::CircleX,
             None => IconName::GitMerge,
         };
@@ -379,6 +444,7 @@ impl PullRequestSurface {
         &self,
         pull_request: &PullRequest,
         detail: Option<&PullRequestDetail>,
+        vote: Option<Votes>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
@@ -418,6 +484,34 @@ impl PullRequestSurface {
                         m::copy_checkout_command(),
                         checkout,
                     ));
+                if let Some(vote) = vote {
+                    let this = this.clone();
+                    let requested = vote.changes_requested;
+                    menu = menu.separator().item(
+                        MenuOption::new(
+                            "pr-request-changes",
+                            if requested {
+                                m::withdraw_changes_request()
+                            } else {
+                                m::request_changes()
+                            },
+                        )
+                        .disabled(pending)
+                        .on_select(move |window, cx| {
+                            this.update(cx, |this, cx| {
+                                this.run(
+                                    PullRequestAction::SetChangesRequested {
+                                        requested: !requested,
+                                    },
+                                    window,
+                                    cx,
+                                    |_, _, _| {},
+                                )
+                            })
+                            .ok();
+                        }),
+                    );
+                }
                 if actions.toggle_draft || actions.close_or_reopen {
                     menu = menu.separator();
                 }

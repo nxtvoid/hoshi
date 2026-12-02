@@ -1,6 +1,20 @@
 use crate::*;
 
 impl State {
+    /// Tells the UI what a thread's pull request detail shows now, when there is one.
+    pub(crate) fn show_pull_request_detail(
+        &self,
+        thread_id: &str,
+        detail: Option<PullRequestDetail>,
+    ) {
+        if let Some(detail) = detail {
+            (self.notify)(Notification::PullRequestDetail(ThreadPullRequestDetail {
+                thread_id: thread_id.to_owned(),
+                detail: Some(detail),
+            }));
+        }
+    }
+
     pub(crate) fn wake_sync(&self) {
         if let Some(wake) = &self.sync_wake {
             let _ = wake.send(());

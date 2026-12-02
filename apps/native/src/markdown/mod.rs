@@ -143,6 +143,20 @@ pub fn message_markdown(
     view(id, &tagged, colors, mentions, false)
 }
 
+/// A forge comment with the `@Name` of each of `people` as a chip.
+pub fn comment_markdown(
+    id: impl Into<ElementId>,
+    text: &str,
+    people: impl IntoIterator<Item = String>,
+    colors: &Colors,
+) -> TextView {
+    if !text.contains('@') {
+        return markdown(id, text.to_owned(), colors);
+    }
+    let (tagged, mentions) = mentions::tag(text, &mentions::Known::people(people));
+    view(id, &tagged, colors, mentions, false).selection_format(SelectionFormat::SourceAcrossStyles)
+}
+
 fn view(
     id: impl Into<ElementId>,
     text: &str,

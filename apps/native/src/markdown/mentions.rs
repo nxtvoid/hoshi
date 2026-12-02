@@ -26,6 +26,8 @@ pub enum MentionKind {
     Skill,
     Image,
     AttachedFile,
+    /// `@Display Name` of someone on a pull request.
+    Person,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,13 +38,15 @@ pub struct Segment {
     pub attachment: Option<MessageAttachment>,
 }
 
-/// What a message's attachments let its text mention.
+/// What a message's attachments let its text mention, or the people a forge comment can.
 #[derive(Clone, Default)]
 pub struct Known {
     pull_requests: Vec<u32>,
     skills: Vec<String>,
     images: Vec<MessageAttachment>,
     files: Vec<MessageAttachment>,
+    /// Longest first, so `@Ana Lee` wins over `@Ana`.
+    people: Vec<String>,
 }
 
 impl Known {
@@ -57,6 +61,20 @@ impl Known {
             }
         }
         known
+    }
+
+    /// Only these people, as a forge comment names them.
+    pub fn people(people: impl IntoIterator<Item = String>) -> Self {
+        let mut people: Vec<String> = people
+            .into_iter()
+            .filter(|name| !name.trim().is_empty())
+            .collect();
+        people.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        people.dedup();
+        Self {
+            people,
+            ..Self::default()
+        }
     }
 }
 
@@ -135,9 +153,39 @@ fn numbered(text: &str, at: usize, prefix: &str) -> Option<(usize, usize)> {
     Some((number, at + prefix.len() + digits + 1))
 }
 
+/// The `@Name` of each known person in `text`, in order.
+fn people(text: &str, known: &Known) -> Vec<Segment> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = text[from..].find('@') {
+        let at = from + offset;
+        from = at + 1;
+        if !starts_word(text, at) {
+            continue;
+        }
+        let end = known.people.iter().find_map(|name| {
+            let end = at + 1 + name.len();
+            (text[at + 1..].starts_with(name.as_str()) && ends_word(text, end, ".,;:!?)"))
+                .then_some(end)
+        });
+        if let Some(end) = end {
+            found.push(Segment {
+                kind: MentionKind::Person,
+                range: at..end,
+                attachment: None,
+            });
+            from = end;
+        }
+    }
+    found
+}
+
 /// The chips of `text`, in order; `leading` when `text` starts the message, where a `/command`
 /// may stand.
 pub fn segments(text: &str, known: &Known, leading: bool) -> Vec<Segment> {
+    if !known.people.is_empty() {
+        return people(text, known);
+    }
     let mut chips: Vec<Segment> = Vec::new();
     let chip = |kind, range, attachment| Segment {
         kind,
@@ -821,6 +869,23 @@ mod tests {
         assert_eq!(
             kinds(r#"open @"My Docs/a.md" now"#, false),
             [(MentionKind::File, r#"@"My Docs/a.md""#)]
+        );
+    }
+
+    #[test]
+    fn a_comment_names_only_the_people_on_its_pull_request() {
+        let known = Known::people(["Test User".to_owned(), "Test".to_owned(), String::new()]);
+        let text = "/fix @Test User, @Test and @Testing at @src/main.rs; mail a@Test";
+        let kinds: Vec<_> = segments(text, &known, true)
+            .into_iter()
+            .map(|segment| (segment.kind, &text[segment.range]))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (MentionKind::Person, "@Test User"),
+                (MentionKind::Person, "@Test"),
+            ]
         );
     }
 

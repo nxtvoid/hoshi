@@ -1,14 +1,15 @@
-use super::actions::editable;
+use super::actions::{can_comment, editable};
 use super::{
-    Editing, PullRequestSurface, card, chip, format_review_threads, label_color, markdown,
-    review_look, section_title,
+    Editing, PullRequestSurface, address_prompt, card, chip, is_viewer, label_color, markdown,
+    review_look, section_title, thread_place,
 };
 use crate::m;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 use hoshi_core::{
-    PullRequest, PullRequestAction, PullRequestDetail, ReviewState, ReviewThread, ThreadStatus,
+    PullRequest, PullRequestAction, PullRequestDetail, PullRequestTask, ReviewComment, ReviewState,
+    ReviewThread, ThreadStatus,
 };
 use hoshi_ui::prelude::*;
 
@@ -127,13 +128,55 @@ impl PullRequestSurface {
                     .into_any_element()
             })
             .collect();
-        let prompt = (!unresolved.is_empty()).then(|| {
-            m::address_comments_prompt(format_review_threads(&unresolved), pull_request.number)
-        });
+        let prompt = address_prompt(pull_request.number, &unresolved, &detail.tasks);
+        let viewer = self.viewer(cx);
+        let commenting = can_comment(pull_request);
+        let people: Vec<String> = unresolved
+            .iter()
+            .flat_map(|thread| &thread.comments)
+            .flat_map(|comment| comment.author.iter().chain(&comment.mentions).cloned())
+            .chain(viewer.clone())
+            .chain(pull_request.author.clone())
+            .chain(detail.votes().map(|vote| vote.name.clone()))
+            .collect();
         let threads: Vec<AnyElement> = unresolved
             .iter()
-            .map(|thread| self.review_thread(thread, colors, cx))
+            .map(|thread| {
+                let own = |comment: &ReviewComment| {
+                    detail.supports.edit_comments
+                        && commenting
+                        && !comment.id.is_empty()
+                        && is_viewer(comment.author.as_deref(), viewer.as_deref())
+                };
+                self.review_thread(thread, &own, viewer.as_deref(), &people, colors, cx)
+            })
             .collect();
+        let address_button = prompt.map(|prompt| {
+            Button::new("address-comments")
+                .label(m::address_comments())
+                .size(ButtonSize::Xs)
+                .disabled(working || self.sending)
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.address_comments(prompt.clone(), cx)),
+                )
+        });
+        let (thread_button, task_button) = if unresolved.is_empty() {
+            (None, address_button)
+        } else {
+            (address_button, None)
+        };
+        let tasks =
+            (detail.supports.tasks && (commenting || !detail.tasks.is_empty())).then(|| {
+                self.tasks(
+                    &detail.tasks,
+                    &detail.review_threads,
+                    viewer.as_deref(),
+                    commenting,
+                    task_button,
+                    colors,
+                    cx,
+                )
+            });
         div()
             .flex()
             .flex_col()
@@ -187,7 +230,7 @@ impl PullRequestSurface {
                         )
                     }),
             )
-            .when_some(prompt, |this, prompt| {
+            .when_some(thread_button, |this, button| {
                 this.child(
                     div()
                         .flex()
@@ -203,19 +246,12 @@ impl PullRequestSurface {
                                     colors,
                                 ))
                                 .child(div().flex_1())
-                                .child(
-                                    Button::new("address-comments")
-                                        .label(m::address_comments())
-                                        .size(ButtonSize::Xs)
-                                        .disabled(working || self.sending)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.address_comments(prompt.clone(), cx)
-                                        })),
-                                ),
+                                .child(button),
                         )
                         .children(threads),
                 )
             })
+            .children(tasks)
             .child(self.description(detail, editable, colors, cx))
             .into_any_element()
     }
@@ -270,34 +306,459 @@ impl PullRequestSurface {
             })
     }
 
+    /// The pull request's tasks, open and done, with a box to add one.
+    #[allow(clippy::too_many_arguments)]
+    fn tasks(
+        &self,
+        tasks: &[PullRequestTask],
+        threads: &[ReviewThread],
+        viewer: Option<&str>,
+        commenting: bool,
+        address: Option<Button>,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let done = tasks.iter().filter(|task| task.resolved).count();
+        let mono = cx.theme().mono_font_family.clone();
+        let pending = self.pending;
+        let changeable = commenting && !pending;
+        let place = |comment_id: &str| {
+            threads
+                .iter()
+                .find(|thread| {
+                    thread
+                        .comments
+                        .iter()
+                        .any(|comment| comment.id == comment_id)
+                })
+                .map(|thread| (thread_place(thread), thread.path.is_some()))
+        };
+        let mut ordered: Vec<&PullRequestTask> = tasks.iter().collect();
+        ordered.sort_by_key(|task| task.resolved);
+        let rows: Vec<AnyElement> = ordered
+            .into_iter()
+            .enumerate()
+            .map(|(index, task)| {
+                let id = task.id.clone();
+                let resolved = task.resolved;
+                let changeable = changeable && !id.is_empty();
+                let key = if id.is_empty() {
+                    format!("new-{index}")
+                } else {
+                    id.clone()
+                };
+                let group = SharedString::from(format!("task-row-{key}"));
+                let toggle = id.clone();
+                let check = div()
+                    .id(SharedString::from(format!("task-toggle-{key}")))
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("task-toggle-{id}")
+                    })
+                    .flex_none()
+                    .mt(px(1.))
+                    .size(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .map(|check| {
+                        if resolved {
+                            check
+                                .bg(colors.status_done)
+                                .border_color(colors.status_done)
+                                .text_color(colors.background)
+                                .child(Icon::new(IconName::Check).size_2p5())
+                        } else {
+                            check.border_color(colors.muted_foreground)
+                        }
+                    })
+                    .when(changeable, |check| {
+                        check
+                            .cursor_pointer()
+                            .hover(|check| check.border_color(colors.foreground))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let action = PullRequestAction::SetTaskResolved {
+                                    task_id: toggle.clone(),
+                                    resolved: !resolved,
+                                };
+                                this.run(action, window, cx, |_, _, _| {})
+                            }))
+                    })
+                    .with_tooltip(if resolved {
+                        m::reopen_task()
+                    } else {
+                        m::resolve_task()
+                    });
+                let place = task.comment_id.as_deref().and_then(place);
+                let meta = (task.author.is_some() || place.is_some()).then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .mt_0p5()
+                        .text_color(colors.muted_foreground)
+                        .children(task.author.clone())
+                        .when_some(place, |meta, (place, on_code)| {
+                            meta.when(task.author.is_some(), |meta| meta.child("·"))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .when(on_code, |place| place.font_family(mono.clone()))
+                                        .child(place),
+                                )
+                        })
+                });
+                let own = is_viewer(task.author.as_deref(), viewer);
+                let delete = (commenting && own && !id.is_empty()).then(|| {
+                    let action = PullRequestAction::DeleteTask {
+                        task_id: id.clone(),
+                    };
+                    let selector = format!("delete-task-{id}");
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector)
+                        .flex_none()
+                        .p_0p5()
+                        .rounded(px(4.))
+                        .opacity(0.)
+                        .group_hover(group.clone(), |button| button.opacity(1.))
+                        .text_color(colors.muted_foreground)
+                        .when(!pending, |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(|button| button.text_color(colors.foreground))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run(action.clone(), window, cx, |_, _, _| {})
+                                }))
+                        })
+                        .child(Icon::new(IconName::Trash).size_3())
+                        .with_tooltip(m::delete_task())
+                });
+                div()
+                    .group(group.clone())
+                    .flex()
+                    .items_start()
+                    .gap_2p5()
+                    .px_2p5()
+                    .py_2()
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(colors.border.opacity(0.6))
+                    })
+                    .hover(|row| row.bg(colors.muted.opacity(0.4)))
+                    .child(check)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .when(resolved, |body| {
+                                        body.text_color(colors.muted_foreground).line_through()
+                                    })
+                                    .child(task.body.clone()),
+                            )
+                            .children(meta),
+                    )
+                    .children(delete)
+                    .into_any_element()
+            })
+            .collect();
+        let adding = self.task.is_some();
+        let empty = tasks.is_empty() && !adding;
+        let bottom = if adding {
+            Some(
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .when(!tasks.is_empty(), |row| {
+                        row.border_t_1().border_color(colors.border.opacity(0.6))
+                    })
+                    .child(self.editor(Editing::Task, m::add_task(), true, colors, cx))
+                    .into_any_element(),
+            )
+        } else if commenting {
+            Some(
+                div()
+                    .id("add-task")
+                    .debug_selector(|| "add-task".into())
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(colors.border.opacity(0.6))
+                    .text_color(colors.muted_foreground)
+                    .cursor_pointer()
+                    .hover(|row| {
+                        row.text_color(colors.foreground)
+                            .bg(colors.muted.opacity(0.4))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.start_task(window, cx)))
+                    .child(Icon::new(IconName::Plus).size_3())
+                    .child(m::add_task())
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(section_title(m::pr_tasks(), colors))
+                    .when(!tasks.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_color(colors.muted_foreground)
+                                .child(m::done_of_total(done, tasks.len())),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .children(address),
+            )
+            .map(|section| {
+                if empty {
+                    section.child(self.no_tasks(colors, cx))
+                } else {
+                    section.child(
+                        card(colors)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .children(rows)
+                            .children(bottom),
+                    )
+                }
+            })
+            .into_any_element()
+    }
+
+    /// A pull request without tasks: a dashed box that starts the first one.
+    fn no_tasks(&self, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("no-tasks")
+            .debug_selector(|| "no-tasks".into())
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_dashed()
+            .border_color(colors.border)
+            .text_color(colors.muted_foreground)
+            .cursor_pointer()
+            .hover(|row| row.bg(colors.muted))
+            .on_click(cx.listener(|this, _, window, cx| this.start_task(window, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(13.))
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(colors.muted_foreground),
+            )
+            .child(div().flex_1().child(m::no_tasks()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(colors.foreground)
+                    .child(Icon::new(IconName::Plus).size_3())
+                    .child(m::add_task()),
+            )
+            .into_any_element()
+    }
+
+    /// The ⋯ on the signed-in account's own comment: edit or delete it.
+    fn comment_menu(&self, comment: &ReviewComment, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let id = comment.id.clone();
+        let body = if comment.source.is_empty() {
+            comment.body.clone()
+        } else {
+            comment.source.clone()
+        };
+        let pending = self.pending;
+        Popover::new(SharedString::from(format!("comment-menu-{id}")))
+            .align(Align::End)
+            .w(px(144.))
+            .trigger({
+                let id = id.clone();
+                move |open| {
+                    use gpui_kit::component::Selectable as _;
+                    Button::new(SharedString::from(format!("comment-actions-{id}")))
+                        .icon(IconName::Ellipsis)
+                        .size(ButtonSize::IconXs)
+                        .variant(ButtonVariant::Ghost)
+                        .selected(open)
+                        .tooltip(Tooltip::new(m::comment_actions()))
+                }
+            })
+            .menu(move |menu, _, _| {
+                let (edit, delete) = (this.clone(), this.clone());
+                let (edit_id, delete_id, body) = (id.clone(), id.clone(), body.clone());
+                menu.item(
+                    MenuOption::new("comment-edit", m::edit())
+                        .disabled(pending)
+                        .on_select(move |window, cx| {
+                            let (id, body) = (edit_id.clone(), body.clone());
+                            edit.update(cx, |this, cx| {
+                                this.start_edit_comment(id, &body, window, cx)
+                            })
+                            .ok();
+                        }),
+                )
+                .item(
+                    MenuOption::new("comment-delete", m::delete())
+                        .disabled(pending)
+                        .destructive()
+                        .on_select(move |window, cx| {
+                            let id = delete_id.clone();
+                            delete
+                                .update(cx, |this, cx| this.delete_comment(id, window, cx))
+                                .ok();
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A review thread as a conversation: who said what and when, one under the other, and
+    /// a box to answer under it.
     fn review_thread(
         &self,
         thread: &ReviewThread,
+        own: &dyn Fn(&ReviewComment) -> bool,
+        viewer: Option<&str>,
+        people: &[String],
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        let place = match thread.line {
-            Some(line) => format!("{}:{line}", thread.path),
-            None => thread.path.clone(),
-        };
+        let on_code = thread.path.is_some();
+        let place = thread_place(thread);
         let id = thread.id.clone();
+        let now = chrono::Utc::now();
+        let last = thread.comments.len().saturating_sub(1);
+        let messages = thread.comments.iter().enumerate().map(|(index, comment)| {
+            let editing = self.edits.contains_key(&comment.id);
+            let group = SharedString::from(format!("pr-comment-{}-{index}", thread.id));
+            let menu = (own(comment) && !editing).then(|| {
+                let selector = format!("comment-actions-{}", comment.id);
+                div()
+                    .debug_selector(move || selector)
+                    .opacity(0.)
+                    .group_hover(group.clone(), |menu| menu.opacity(1.))
+                    .child(self.comment_menu(comment, cx))
+            });
+            let author = comment.author.clone().unwrap_or_default();
+            let mine = is_viewer(comment.author.as_deref(), viewer);
+            let body = if editing {
+                self.editor(
+                    Editing::EditComment(comment.id.clone()),
+                    m::save(),
+                    true,
+                    colors,
+                    cx,
+                )
+            } else {
+                crate::markdown::comment_markdown(
+                    SharedString::from(format!("pr-comment-{}-{index}", thread.id)),
+                    &comment.body,
+                    people.iter().cloned(),
+                    colors,
+                )
+                .into_any_element()
+            };
+            div()
+                .group(group.clone())
+                .relative()
+                .flex()
+                .gap_2p5()
+                .when(index < last, |message| message.pb_3())
+                .when(index < last, |message| {
+                    message.child(
+                        div()
+                            .absolute()
+                            .left(px(10.5))
+                            .top(px(26.))
+                            .bottom(px(2.))
+                            .w(px(1.))
+                            .bg(colors.border),
+                    )
+                })
+                .child(avatar(&author, mine, colors))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .h_5()
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(author))
+                                .when(!comment.created_at.is_empty(), |header| {
+                                    header.child(div().text_color(colors.muted_foreground).child(
+                                        crate::sections::relative_time(&comment.created_at, now),
+                                    ))
+                                })
+                                .child(div().flex_1())
+                                .children(menu),
+                        )
+                        .child(body),
+                )
+                .into_any_element()
+        });
+        let messages: Vec<AnyElement> = messages.collect();
         let footer = if self.replies.contains_key(&id) {
             self.editor(Editing::Reply(id), m::reply(), true, colors, cx)
         } else {
             let (reply, resolve) = (id.clone(), id.clone());
             div()
                 .flex()
-                .justify_end()
-                .gap_1p5()
+                .items_center()
+                .gap_2()
                 .child(
-                    Button::new(SharedString::from(format!("reply-{id}")))
-                        .label(m::reply())
-                        .size(ButtonSize::Xs)
-                        .variant(ButtonVariant::Ghost)
+                    div()
+                        .id(SharedString::from(format!("reply-{id}")))
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("reply-{id}")
+                        })
+                        .flex_1()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.background.opacity(0.6))
+                        .text_color(colors.muted_foreground)
+                        .cursor_text()
+                        .hover(|input| input.border_color(colors.ring.opacity(0.6)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_reply(reply.clone(), window, cx)
-                        })),
+                        }))
+                        .child(m::reply_to_thread()),
                 )
                 .child(
                     Button::new(SharedString::from(format!("resolve-{id}")))
@@ -322,39 +783,55 @@ impl PullRequestSurface {
                     .py_1p5()
                     .border_b_1()
                     .border_color(colors.border.opacity(0.6))
-                    .font_family(mono)
+                    .when(on_code, |header| header.font_family(mono))
                     .text_color(colors.muted_foreground)
                     .child(place),
             )
-            .child(div().flex().flex_col().gap_2().px_2p5().py_2().children(
-                thread.comments.iter().map(|comment| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(comment.author.clone().unwrap_or_default()),
-                        )
-                        .child(markdown(
-                            &format!("pr-comment-{}", comment.url),
-                            &comment.body,
-                            colors,
-                        ))
-                }),
-            ))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
                     .px_2p5()
-                    .py_1p5()
+                    .pt_2p5()
+                    .pb_2()
+                    .children(messages),
+            )
+            .child(
+                div()
+                    .px_2p5()
+                    .py_2()
                     .border_t_1()
                     .border_color(colors.border.opacity(0.6))
                     .child(footer),
             )
             .into_any_element()
     }
+}
+
+/// A person's initials in a circle; the signed-in account's in its own color.
+fn avatar(name: &str, mine: bool, colors: &Colors) -> AnyElement {
+    let initials: String = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    let (background, foreground) = if mine {
+        (colors.primary, colors.primary_foreground)
+    } else {
+        (colors.secondary, colors.secondary_foreground)
+    };
+    div()
+        .flex_none()
+        .size(px(22.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(background)
+        .text_color(foreground)
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(initials)
+        .into_any_element()
 }
