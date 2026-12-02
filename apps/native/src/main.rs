@@ -48,7 +48,6 @@ mod state;
 mod subagent_view;
 mod subagents;
 mod task_list;
-mod task_runs;
 mod terminal;
 mod themes;
 mod thread_header;

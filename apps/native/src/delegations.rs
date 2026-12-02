@@ -6,7 +6,6 @@ use crate::details::agents::{AgentState, busy_threads, in_flight, task_state};
 use crate::m;
 use crate::state::Workspace;
 use crate::subagents::{avatar, model_label, open_arrow, status};
-use crate::task_runs::TaskOutcome;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 use hoshi_core::{ItemContent, Thread, ThreadItem, ThreadStatus};
@@ -334,7 +333,98 @@ pub fn delegation_row(item: &ThreadItem, grouped: bool, colors: &Colors, cx: &Ap
     else {
         return div().into_any_element();
     };
-    let delegation = delegation_of(input, output.as_deref(), *is_error);
+    task_card(
+        format!("delegation-{}", item.id),
+        delegation_of(input, output.as_deref(), *is_error),
+        None,
+        item,
+        grouped,
+        colors,
+        cx,
+    )
+}
+
+/// How a task ended, as its answer said when it reached the thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskOutcome {
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// What a task's answer says first, in the line hoshi puts before it:
+/// `Delegated task <id> (<title>) [<outcome>]:`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaskAnswer<'a> {
+    pub title: Option<&'a str>,
+    pub outcome: TaskOutcome,
+    /// The answer's first line, as plain text.
+    pub preview: Option<String>,
+}
+
+pub fn task_answer(text: &str) -> TaskAnswer<'_> {
+    let head = text.lines().next().unwrap_or_default();
+    let outcome = if head.ends_with("[failed]:") {
+        TaskOutcome::Failed
+    } else if head.ends_with("[stopped]:") {
+        TaskOutcome::Stopped
+    } else {
+        TaskOutcome::Completed
+    };
+    let title = head
+        .find(" (")
+        .zip(head.rfind(") ["))
+        .filter(|(open, close)| open + 2 < *close)
+        .map(|(open, close)| &head[open + 2..close]);
+    let preview = hoshi_engine::task_said(text)
+        .lines()
+        .map(plain_preview)
+        .find(|line| !line.is_empty());
+    TaskAnswer {
+        title,
+        outcome,
+        preview,
+    }
+}
+
+/// Where a delegated task's answer reached the thread, which the agent then went on from: the
+/// task's card, as the task stood then.
+pub fn task_returned_row(
+    item: &ThreadItem,
+    task: &str,
+    text: &str,
+    colors: &Colors,
+    cx: &App,
+) -> AnyElement {
+    let answer = task_answer(text);
+    let delegation = Delegation {
+        title: answer.title.unwrap_or_default().to_owned(),
+        task_id: Some(task.to_owned()),
+        error: None,
+    };
+    task_card(
+        format!("task-returned-{}", item.id),
+        delegation,
+        Some(&answer),
+        item,
+        false,
+        colors,
+        cx,
+    )
+}
+
+/// The card of the task `delegation` names, as `item` shows it: live, or as the `answer` it
+/// gave left it, without the controls of a running task.
+#[allow(clippy::too_many_arguments)]
+fn task_card(
+    selector: String,
+    delegation: Delegation,
+    answer: Option<&TaskAnswer>,
+    item: &ThreadItem,
+    grouped: bool,
+    colors: &Colors,
+    cx: &App,
+) -> AnyElement {
     let workspace = crate::markdown::workspace(cx);
     let workspace = workspace.as_ref().map(|workspace| workspace.read(cx));
     let board = workspace.map(TaskBoard::new);
@@ -342,22 +432,33 @@ pub fn delegation_row(item: &ThreadItem, grouped: bool, colors: &Colors, cx: &Ap
         .as_ref()
         .zip(delegation.task_id.as_deref())
         .and_then(|(board, id)| board.thread(id));
-    let state = match (child, &board) {
-        (Some(child), Some(board)) => Some(board.state(child)),
+    let state = match (answer, child, &board) {
+        (Some(answer), ..) => Some(match answer.outcome {
+            TaskOutcome::Completed => AgentState::Done,
+            TaskOutcome::Failed => AgentState::Failed,
+            TaskOutcome::Stopped => AgentState::Stopped,
+        }),
+        (None, Some(child), Some(board)) => Some(board.state(child)),
         _ if delegation.error.is_some() => Some(AgentState::Failed),
         _ => None,
     };
-    let planning = child
-        .zip(board.as_ref())
-        .is_some_and(|(child, board)| board.planning(child));
+    let planning = answer.is_none()
+        && child
+            .zip(board.as_ref())
+            .is_some_and(|(child, board)| board.planning(child));
     let title: SharedString = child
         .map(|child| child.title.clone())
-        .unwrap_or(delegation.title)
+        .filter(|title| !title.is_empty())
+        .or(Some(delegation.title).filter(|title| !title.is_empty()))
+        .unwrap_or_else(m::delegation_task)
         .into();
-    let preview = child
-        .zip(board.as_ref())
-        .and_then(|(child, board)| board.preview(&child.id))
-        .filter(|preview| !preview.is_empty());
+    let preview = match answer {
+        Some(answer) => answer.preview.clone(),
+        None => child
+            .zip(board.as_ref())
+            .and_then(|(child, board)| board.preview(&child.id)),
+    }
+    .filter(|preview| !preview.is_empty());
     let failed = delegation.error.is_some();
     let detail: SharedString = delegation
         .error
@@ -371,8 +472,9 @@ pub fn delegation_row(item: &ThreadItem, grouped: bool, colors: &Colors, cx: &Ap
             .or(child.model.as_deref())?;
         Some(model_label(model, child.effort, cx))
     });
-    let running = state == Some(AgentState::Running);
-    let selector = format!("delegation-{}", item.id);
+    let running = answer.is_none() && state == Some(AgentState::Running);
+    let stop_id = format!("stop-{selector}");
+    let card_id = selector.clone();
     let line = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -451,17 +553,22 @@ pub fn delegation_row(item: &ThreadItem, grouped: bool, colors: &Colors, cx: &Ap
                 .child(run)
         }))
         .children(state.filter(|_| !planning).map(|state| {
+            let ended = match answer {
+                Some(_) => Some(item.created_at.as_str()),
+                None => child.map(|child| child.updated_at.as_str()),
+            };
             status(
                 state,
                 child.map_or(item.created_at.as_str(), |child| &child.created_at),
-                child.map(|child| child.updated_at.as_str()),
+                ended,
                 colors,
             )
+            .debug_selector(move || format!("{card_id}-{state:?}"))
         }))
         .when_some(child.filter(|_| running), |card, child| {
             let id = child.id.clone();
             card.child(
-                Button::new(SharedString::from(format!("stop-task-{}", child.id)))
+                Button::new(SharedString::from(stop_id))
                     .label(m::background_task_stop())
                     .size(ButtonSize::Xs)
                     .variant(ButtonVariant::Ghost)
@@ -575,45 +682,39 @@ fn planning_tray(child: &Thread, colors: &Colors) -> AnyElement {
         .into_any_element()
 }
 
-/// The agent's reply to a task's answer, while the work on its tasks goes on.
-pub fn task_note(
-    id: &str,
-    text: impl IntoElement,
-    outcome: TaskOutcome,
-    colors: &Colors,
-) -> AnyElement {
-    let (icon, tone) = match outcome {
-        TaskOutcome::Completed => (IconName::Check, colors.status_done),
-        TaskOutcome::Failed => (IconName::TriangleAlert, colors.destructive),
-        TaskOutcome::Stopped => (IconName::CircleX, colors.muted_foreground),
-    };
-    let selector = format!("task-note-{id}");
-    div()
-        .debug_selector(move || selector)
-        .flex()
-        .items_start()
-        .gap_2()
-        .child(
-            Icon::new(icon)
-                .size_3p5()
-                .flex_none()
-                .mt_1()
-                .text_color(tone),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .text_sm()
-                .text_color(colors.muted_foreground)
-                .child(text),
-        )
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Delegation, delegation_of, plain_preview};
+    use super::{Delegation, TaskAnswer, TaskOutcome, delegation_of, plain_preview, task_answer};
+
+    #[test]
+    fn a_task_answer_tells_its_title_how_it_ended_and_what_it_said_first() {
+        assert_eq!(
+            task_answer("Delegated task a (Fix CI (again)) [completed]:\n\n**3** files\nmore"),
+            TaskAnswer {
+                title: Some("Fix CI (again)"),
+                outcome: TaskOutcome::Completed,
+                preview: Some("3 files".into()),
+            }
+        );
+        assert_eq!(
+            task_answer("Delegated task a (A) [failed]:\nNo").outcome,
+            TaskOutcome::Failed
+        );
+        assert_eq!(
+            task_answer("Delegated task a (A) [stopped]:\n").outcome,
+            TaskOutcome::Stopped
+        );
+        assert_eq!(
+            task_answer(
+                "Delegated task a (A) [failed]:\n\n\nNone of the tasks you delegated is still running."
+            )
+            .preview,
+            None,
+            "what hoshi tells the agent is not the task's"
+        );
+        assert_eq!(task_answer("Delegated task a () [completed]:").title, None);
+        assert_eq!(task_answer("Something else").title, None);
+    }
 
     #[test]
     fn a_delegation_reads_its_title_and_task_from_the_answer_before_the_input() {

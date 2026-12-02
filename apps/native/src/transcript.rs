@@ -4,7 +4,6 @@ use crate::format::format_duration;
 use crate::m;
 use crate::request_rows::{self, CallApproval, approvals_by_call};
 use crate::state::ThreadState;
-use crate::task_runs::{TaskOutcome, fold_task_runs};
 use crate::tool_calls::{is_agent, is_delegation, is_html_render, is_request, is_send_to_user};
 use crate::turn_changes::{answers_with_changes, with_card};
 use crate::turn_status;
@@ -49,10 +48,6 @@ pub enum Row {
     /// What still works for the thread once its agent rests: the tasks it delegated and the
     /// commands it left running.
     Pending,
-    /// The agent's reply to a task's answer, while the work on its tasks goes on.
-    Note(usize, TaskOutcome),
-    /// Such a reply while it is still being written, by its index in the thread's streams.
-    StreamingNote(usize, TaskOutcome),
     /// Above the history inherited from a thread, or the thread's own items: by that thread.
     ForkedFrom(String),
     /// After the turn a fork goes on from: by the fork.
@@ -75,8 +70,6 @@ impl Row {
             Self::Background => Self::Background,
             Self::Agents(indices) => Self::Agents(indices.iter().map(|index| index + by).collect()),
             Self::Pending => Self::Pending,
-            Self::Note(index, outcome) => Self::Note(index + by, *outcome),
-            Self::StreamingNote(index, outcome) => Self::StreamingNote(*index, *outcome),
             Self::ForkedFrom(_) | Self::ForkedInto(_) => self.clone(),
         }
     }
@@ -143,7 +136,7 @@ impl TranscriptView {
     pub fn new(thread: Entity<ThreadState>, working: bool, cx: &mut Context<Self>) -> Self {
         let fork_marks = crate::fork::marks(thread.read(cx), cx);
         let rows = Rc::new(crate::fork::with_dividers(
-            build_rows(thread.read(cx), working, false, false, &HashSet::new()),
+            build_rows(thread.read(cx), working, false, false),
             thread.read(cx),
             &fork_marks,
         ));
@@ -317,10 +310,9 @@ impl TranscriptView {
         if tasks == self.tasks {
             return;
         }
-        let before = self.active_tasks();
+        let before = self.task_waits();
         self.tasks = tasks;
-        let rebuild = self.active_tasks() != before;
-        if rebuild {
+        if self.task_waits() != before {
             self.rebuild(cx);
         }
         self.tick(cx);
@@ -338,14 +330,6 @@ impl TranscriptView {
 
     fn task_waits(&self) -> bool {
         self.tasks.iter().any(|(_, state)| state.is_active())
-    }
-
-    fn active_tasks(&self) -> HashSet<String> {
-        self.tasks
-            .iter()
-            .filter(|(_, state)| state.is_active())
-            .map(|(id, _)| id.clone())
-            .collect()
     }
 
     /// Keeps the clocks of the status, the background commands and the tasks going.
@@ -387,7 +371,6 @@ impl TranscriptView {
                 self.working,
                 self.background.is_some(),
                 self.task_waits(),
-                &self.active_tasks(),
             ),
             thread,
             &self.fork_marks,
@@ -458,13 +441,12 @@ impl TranscriptView {
 fn row_of(rows: &[Row], index: usize, items: &[ThreadItem]) -> Option<(usize, Option<String>)> {
     fn holds(row: &Row, index: usize) -> bool {
         match row {
-            Row::Item(item) | Row::Note(item, _) => *item == index,
+            Row::Item(item) => *item == index,
             Row::Work(indices) => indices.contains(&index),
             Row::Fold(fold) => fold.rows.iter().any(|row| holds(row, index)),
             Row::Agents(indices) => indices.contains(&index),
             Row::Streaming(_)
             | Row::ReplyBlock { .. }
-            | Row::StreamingNote(..)
             | Row::Status(_)
             | Row::Background
             | Row::Pending
@@ -578,13 +560,7 @@ fn status_anchor(rows: &[Row], items: &[ThreadItem]) -> (usize, Option<usize>) {
     (0, None)
 }
 
-fn build_rows(
-    thread: &ThreadState,
-    working: bool,
-    background: bool,
-    task_waits: bool,
-    active_tasks: &HashSet<String>,
-) -> Vec<Row> {
+fn build_rows(thread: &ThreadState, working: bool, background: bool, task_waits: bool) -> Vec<Row> {
     let items = &thread.items;
     let rows = group(items);
     let live_work = rows
@@ -597,7 +573,9 @@ fn build_rows(
             _ => false,
         })
         .cloned();
-    let live = |row: &Row| Some(row) == live_work.as_ref() || fold::stays_in_view(row, items);
+    let returned = fold::returned_tasks(items);
+    let live =
+        |row: &Row| Some(row) == live_work.as_ref() || fold::stays_in_view(row, items, &returned);
     let streams = |text: bool| {
         thread
             .streaming
@@ -612,8 +590,11 @@ fn build_rows(
     };
     let mut rows = fold::fold_turns(rows, items, working, &live);
     rows.extend(streams(true));
-    let rows = fold_task_runs(rows, items, &|task| active_tasks.contains(task));
     let mut rows = shown_rows(rows, items);
+    rows.retain(|row| match row {
+        Row::Item(index) => !fold::returned_delegation(&items[*index], &returned),
+        _ => true,
+    });
     rows.extend(streams(false));
     let mut rows = agents_together(rows, items);
     if working {
@@ -711,12 +692,14 @@ fn marks_a_run(item: &ThreadItem) -> bool {
     )
 }
 
-/// A message hoshi sent for the user, which shows as what it stands for or not at all.
+/// A message hoshi sent for the user that shows not at all.
 fn sent_for_the_user(item: &ThreadItem) -> bool {
     match &item.content {
         ItemContent::UserMessage {
-            text, task_result, ..
-        } => task_result.is_some() || crate::compaction::is_compact_command(text),
+            text,
+            task_result: None,
+            ..
+        } => crate::compaction::is_compact_command(text),
         _ => false,
     }
 }
@@ -929,39 +912,8 @@ fn render_row(row: &Row, last: bool, ctx: &WorkContext, cx: &App) -> AnyElement 
                 ))
             })
             .unwrap_or_else(|| div().into_any_element()),
-        Row::StreamingNote(streaming, outcome) => thread
-            .streaming
-            .get(*streaming)
-            .map(|streaming| {
-                crate::delegations::task_note(
-                    &streaming.item_id,
-                    markdown(&streaming.item_id, &streaming.text, ctx.colors),
-                    *outcome,
-                    ctx.colors,
-                )
-            })
-            .unwrap_or_else(|| div().into_any_element()),
         Row::Fold(fold) => render_fold(fold, ctx, cx),
         Row::Agents(indices) => render_agents(indices, ctx, cx),
-        Row::Note(index, outcome) => match thread.items.get(*index) {
-            Some(
-                item @ ThreadItem {
-                    content: ItemContent::AssistantMessage { text },
-                    ..
-                },
-            ) => with_card(
-                crate::delegations::task_note(
-                    &item.id,
-                    markdown(&item.id, text, ctx.colors),
-                    *outcome,
-                    ctx.colors,
-                ),
-                item,
-                ctx,
-                cx,
-            ),
-            _ => div().into_any_element(),
-        },
         Row::Status(_)
         | Row::Background
         | Row::Pending
@@ -1106,6 +1058,11 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
             resumed: Some(resumed),
             ..
         } => request_rows::resumed_turn(item, *resumed, colors),
+        ItemContent::UserMessage {
+            text,
+            task_result: Some(task),
+            ..
+        } => crate::delegations::task_returned_row(item, task, text, colors, cx),
         ItemContent::UserMessage {
             text,
             pull_request_update: Some(update),

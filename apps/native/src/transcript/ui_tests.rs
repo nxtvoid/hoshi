@@ -95,7 +95,9 @@ fn shows(cx: &mut VisualTestContext, selector: &'static str) -> bool {
 }
 
 #[gpui_kit::test]
-fn the_task_list_and_compaction_show_and_the_messages_hoshi_sent_do_not(cx: &mut TestAppContext) {
+fn the_task_list_compaction_and_task_answers_show_and_the_compact_command_does_not(
+    cx: &mut TestAppContext,
+) {
     let items = vec![
         user("u1", "Write the files", None),
         item(
@@ -128,6 +130,7 @@ fn the_task_list_and_compaction_show_and_the_messages_hoshi_sent_do_not(cx: &mut
     assert!(shows(&mut cx, "rewind-u1"));
     assert!(!shows(&mut cx, "rewind-c1"));
     assert!(!shows(&mut cx, "rewind-r1"));
+    assert!(shows(&mut cx, "task-returned-r1"));
 }
 
 #[gpui_kit::test]
@@ -201,9 +204,10 @@ fn a_delegated_task_alone_is_its_own_card(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_reply_to_a_task_answer_folds_as_a_note_and_the_answer_stays_hidden(cx: &mut TestAppContext) {
+fn a_task_answer_shows_the_task_s_card_between_the_runs_it_parts(cx: &mut TestAppContext) {
     let items = vec![
         user("u1", "Fix it elsewhere", None),
+        call("c0", "Read", r#"{"file_path":"build.rs"}"#, Some("fn main")),
         call(
             "d1",
             "mcp__hoshi__delegate_task",
@@ -216,20 +220,27 @@ fn a_reply_to_a_task_answer_folds_as_a_note_and_the_answer_stays_hidden(cx: &mut
             "Delegated task child (Fix CI) [failed]:\nNo luck",
             Some("child"),
         ),
-        answer("noted"),
+        call("c1", "Read", r#"{"file_path":"ci.yml"}"#, Some("jobs")),
         answer("summary"),
     ];
     let (mut cx, _) = open(cx, items, false);
-    assert!(shows(&mut cx, "fold-row-tasks:u1"));
-    assert!(!shows(&mut cx, "task-note-noted"));
+    assert!(shows(&mut cx, "fold-row-fold:u1"));
+    assert!(
+        !shows(&mut cx, "delegation-d1"),
+        "its card moved to its answer"
+    );
+    assert!(shows(&mut cx, "answer-started"));
+    assert!(shows(&mut cx, "task-returned-r1"));
+    assert!(!shows(&mut cx, "rewind-r1"));
+    assert!(shows(&mut cx, "fold-row-fold:r1"));
+    assert!(shows(&mut cx, "answer-summary"));
+
     let fold = cx
-        .debug_bounds("fold-row-tasks:u1")
-        .expect("the settled work folds");
+        .debug_bounds("fold-row-fold:u1")
+        .expect("the first run folds");
     cx.simulate_click(fold.center(), Modifiers::default());
     redraw(&mut cx);
-    assert!(shows(&mut cx, "task-note-noted"));
     assert!(shows(&mut cx, "delegation-d1"));
-    assert!(!shows(&mut cx, "rewind-r1"));
 }
 
 #[gpui_kit::test]
@@ -326,44 +337,6 @@ fn a_message_the_agent_showed_stays_out_of_the_fold(cx: &mut TestAppContext) {
     assert!(shows(&mut cx, "fold-row-fold:u1"));
     assert!(shows(&mut cx, "message-to-user-m1"));
     assert!(shows(&mut cx, "answer-a1"));
-}
-
-#[gpui_kit::test]
-fn a_reply_to_a_task_answer_reads_as_a_note_while_it_is_still_written(cx: &mut TestAppContext) {
-    let items = vec![
-        user("u1", "Fix it elsewhere", None),
-        call(
-            "d1",
-            "mcp__hoshi__delegate_task",
-            r#"{"task":"Fix the build"}"#,
-            Some(r#"{"taskId":"child","title":"Fix CI"}"#),
-        ),
-        call(
-            "d2",
-            "mcp__hoshi__delegate_task",
-            r#"{"task":"Write the docs"}"#,
-            Some(r#"{"taskId":"other","title":"Docs"}"#),
-        ),
-        user(
-            "r1",
-            "Delegated task child (Fix CI) [completed]:\nFixed",
-            Some("child"),
-        ),
-    ];
-    let (mut cx, view) = open(cx, items, true);
-    view.update(&mut cx, |view, cx| {
-        view.tasks = vec![("other".into(), crate::details::agents::AgentState::Running)];
-        view.thread.update(cx, |thread, cx| {
-            thread.streaming.push(crate::state::Streaming {
-                item_id: "s1".into(),
-                kind: hoshi_core::StreamKind::Text,
-                text: "CI is green again".into(),
-            });
-            cx.notify();
-        });
-    });
-    redraw(&mut cx);
-    assert!(shows(&mut cx, "task-note-s1"));
 }
 
 #[gpui_kit::test]

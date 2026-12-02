@@ -89,7 +89,7 @@ pub fn marks(thread: &ThreadState, cx: &App) -> ForkMarks {
 /// The first item a row shows, by its index in the thread's items.
 pub fn first_index(row: &Row) -> Option<usize> {
     match row {
-        Row::Item(index) | Row::Note(index, _) => Some(*index),
+        Row::Item(index) => Some(*index),
         Row::Work(indices) | Row::Agents(indices) => indices.first().copied(),
         Row::Fold(fold) => fold
             .rows

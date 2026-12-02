@@ -42,6 +42,7 @@ pub fn marks(rows: &[Row], items: &[ThreadItem]) -> Vec<Mark> {
                 text,
                 resumed: None,
                 pull_request_update: None,
+                task_result: None,
                 ..
             }) => marks.push(Mark {
                 row: at,

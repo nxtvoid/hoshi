@@ -834,7 +834,7 @@ impl State {
             .then(|| self.store.last_plan(thread_id).ok().flatten())
             .flatten();
         let answer = match plan {
-            Some(plan) => format!("{said}\n\nThe plan, not approved yet:\n{plan}"),
+            Some(plan) => format!("{said}\n\n{PLAN_NOT_APPROVED}\n{plan}"),
             None => said,
         };
         match answer.char_indices().nth(ANSWER_MAX_CHARS) {
@@ -973,6 +973,33 @@ const ONE_LEFT: &str =
 pub(crate) const ALL_ANSWERED: &str = "None of the tasks you delegated is still running.";
 pub(crate) const STOPPED_BY_USER: &str =
     "The user stopped this task before it answered. Don't start it again unless they ask.";
+const PLAN_NOT_APPROVED: &str = "The plan, not approved yet:";
+
+/// What a delegated task said itself in the answer hoshi handed back to its parent: without
+/// the line naming it, what hoshi tells the parent to do next or that the user stopped it.
+/// A plan the task proposed without a word before it is what it said.
+pub fn task_said(text: &str) -> &str {
+    let body = text.split_once('\n').map_or("", |(_, body)| body);
+    let body = match body.rsplit_once("\n\n") {
+        Some((said, next))
+            if [ALL_ANSWERED, ONE_LEFT, ONE_LINE]
+                .iter()
+                .any(|end| next.ends_with(end)) =>
+        {
+            said
+        }
+        _ => body,
+    };
+    let body = body.trim();
+    if body == STOPPED_BY_USER {
+        return "";
+    }
+    match body.split_once(PLAN_NOT_APPROVED) {
+        Some((said, plan)) if said.trim().is_empty() => plan.trim(),
+        Some((said, _)) => said.trim(),
+        None => body,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1149,6 +1176,45 @@ mod tests {
             pick_model(&models, "gpt")
                 .unwrap_err()
                 .contains("claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn what_a_task_said_leaves_out_what_hoshi_tells_its_parent() {
+        let handed = |said: &str, next: &str| {
+            format!("Delegated task c (Audit) [completed]:\n{said}\n\n{next}")
+        };
+        assert_eq!(
+            task_said(&handed("Three files.\n\nAll fine.", ALL_ANSWERED)),
+            "Three files.\n\nAll fine."
+        );
+        assert_eq!(task_said(&handed("", ALL_ANSWERED)), "");
+        assert_eq!(
+            task_said(&handed("", &format!("1 other task still runs. {ONE_LINE}"))),
+            ""
+        );
+        assert_eq!(
+            task_said(&handed("", &format!("{ANSWERS_AGAIN} {ONE_LEFT}"))),
+            ""
+        );
+        assert_eq!(task_said(&handed(STOPPED_BY_USER, ALL_ANSWERED)), "");
+        assert_eq!(
+            task_said(&handed(
+                &format!("\n\n{PLAN_NOT_APPROVED}\n# Move the cache"),
+                ALL_ANSWERED
+            )),
+            "# Move the cache"
+        );
+        assert_eq!(
+            task_said(&handed(
+                &format!("Here it is.\n\n{PLAN_NOT_APPROVED}\n# Move the cache"),
+                ALL_ANSWERED
+            )),
+            "Here it is."
+        );
+        assert_eq!(
+            task_said("Delegated task c (Audit) [failed]:\nNo luck"),
+            "No luck"
         );
     }
 }

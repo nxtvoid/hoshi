@@ -61,6 +61,7 @@ use background::Lingering;
 use browser::tools::Browsing;
 use checkpoint::{Checkpointer, Moment};
 use chrono::{SecondsFormat, Utc};
+pub use delegation::task_said;
 use hoshi_core::{
     BankedResetFailure, BankedResetSpend, HeldMessage, ModelChoice, ThreadHeldMessage,
 };
