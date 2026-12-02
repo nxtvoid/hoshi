@@ -7,6 +7,7 @@ pub mod blocks;
 mod file_links;
 mod images;
 mod links;
+mod model_code;
 
 pub use images::{image as message_image, show as show_image, show_source as show_image_source};
 pub mod mentions;
@@ -76,7 +77,23 @@ pub fn attach(workspace: &Entity<Workspace>, panel: &Entity<RightPanel>, cx: &mu
         };
         cx.set_global(links);
     }
+    if model_code::list(&workspace.read(cx).models) {
+        cx.refresh_windows();
+    }
+    let watch = cx.observe(workspace, |workspace, cx| {
+        if model_code::list(&workspace.read(cx).models) {
+            cx.refresh_windows();
+        }
+    });
+    cx.set_global(ModelsWatch { _watch: watch });
 }
+
+/// Lists the attached workspace's models for inline code to name, while it lives.
+struct ModelsWatch {
+    _watch: Subscription,
+}
+
+impl Global for ModelsWatch {}
 
 /// Nothing: a link whose text already is its address needs no tooltip.
 struct NoTip;
@@ -102,7 +119,8 @@ pub fn markdown(
     colors: &Colors,
 ) -> TextView {
     let text: SharedString = text.into();
-    view(id, &text, colors, Vec::new(), false).selection_format(SelectionFormat::SourceAcrossStyles)
+    view(id, &text, colors, Vec::new(), false, true)
+        .selection_format(SelectionFormat::SourceAcrossStyles)
 }
 
 /// [`markdown`] for an answer in the transcript, as wide as its column: only the blocks in view
@@ -113,7 +131,8 @@ pub fn answer_markdown(
     colors: &Colors,
 ) -> TextView {
     let text: SharedString = text.into();
-    view(id, &text, colors, Vec::new(), true).selection_format(SelectionFormat::SourceAcrossStyles)
+    view(id, &text, colors, Vec::new(), true, true)
+        .selection_format(SelectionFormat::SourceAcrossStyles)
 }
 
 /// The window's selected text as the clipboard gets it: markdown where it takes in several
@@ -140,7 +159,7 @@ pub fn message_markdown(
     colors: &Colors,
 ) -> TextView {
     let (tagged, mentions) = mentions::tag(text, &mentions::Known::of(attachments));
-    view(id, &tagged, colors, mentions, false)
+    view(id, &tagged, colors, mentions, false, false)
 }
 
 /// A forge comment with the `@Name` of each of `people` as a chip.
@@ -154,7 +173,8 @@ pub fn comment_markdown(
         return markdown(id, text.to_owned(), colors);
     }
     let (tagged, mentions) = mentions::tag(text, &mentions::Known::people(people));
-    view(id, &tagged, colors, mentions, false).selection_format(SelectionFormat::SourceAcrossStyles)
+    view(id, &tagged, colors, mentions, false, true)
+        .selection_format(SelectionFormat::SourceAcrossStyles)
 }
 
 fn view(
@@ -163,6 +183,7 @@ fn view(
     colors: &Colors,
     mentions: Vec<mentions::Mention>,
     lazy: bool,
+    models_in_code: bool,
 ) -> TextView {
     let mut extensions = MarkdownExtensions::default()
         .lazy_blocks(lazy)
@@ -171,6 +192,10 @@ fn view(
         .plugin(file_links::FileLinks);
     if !mentions.is_empty() {
         extensions = extensions.plugin(mentions::Mentions(Arc::new(mentions)));
+    }
+    if models_in_code {
+        let (plugin, revision) = model_code::plugin();
+        extensions = extensions.plugin(plugin).parser_revision(revision);
     }
     let prepared = links::prepare(text);
     let labeled = prepared.labeled.clone();

@@ -997,3 +997,90 @@ fn a_reply_drawn_a_block_at_a_time_lays_out_as_the_whole_reply(cx: &mut TestAppC
     assert!(streamed.len() > 8, "{streamed:?}");
     assert_eq!(streamed, whole);
 }
+
+#[gpui_kit::test]
+fn an_answer_shows_a_model_chip_once_the_attached_workspace_lists_the_model(
+    cx: &mut TestAppContext,
+) {
+    use crate::panel::RightPanel;
+    use crate::state::{self, Workspace};
+    use hoshi_core::{ModelInfo, ProviderModels};
+    use std::sync::Arc;
+
+    cx.executor().allow_parking();
+    let home = std::env::temp_dir().join(format!("hoshi-native-models-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let (notify, notifications) = state::channel();
+    let engine = Arc::new(hoshi_engine::Engine::open(&home, notify).unwrap());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        hoshi_ui::theme::apply(ThemeMode::Dark, cx);
+        crate::markdown::init(engine.clone(), home.clone(), cx);
+    });
+    let workspace = cx.update(|cx| cx.new(|cx| Workspace::new(engine, notifications, cx)));
+    let items = vec![
+        user("u1", "Which model?", None),
+        item(
+            "a1",
+            ItemContent::AssistantMessage {
+                text: "It ran on `claudeCode/claude-opus-5-5`.".into(),
+            },
+        ),
+    ];
+    let (window, _) = cx
+        .update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(800.), px(600.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let panel = cx.new(|cx| RightPanel::new(workspace.clone(), window, cx));
+                crate::markdown::attach(&workspace, &panel, cx);
+                let thread = cx.new(|_| ThreadState::new("t", items));
+                let transcript = cx.new(|cx| TranscriptView::new(thread, false, cx));
+                cx.new(|_| CachedShell {
+                    transcript,
+                    room: hoshi_ui::LaneRoom::default(),
+                })
+            })
+        })
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window, cx);
+    redraw(&mut cx);
+    let chip = "model-chip-claudeCode/claude-opus-5-5";
+    assert!(!shows(&mut cx, chip), "no catalog lists the model yet");
+
+    let opus = ProviderModels {
+        provider: "claudeCode".into(),
+        default_model: None,
+        models: vec![ModelInfo {
+            slug: "claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            short_name: "Opus 5.5".into(),
+            legacy: false,
+            is_new: false,
+            update_required: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            fast_mode: false,
+            ultracode: false,
+        }],
+        compacts_idle_threads: false,
+    };
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.models = vec![opus];
+        cx.notify();
+    });
+    redraw(&mut cx);
+    assert!(shows(&mut cx, chip), "the catalog arrived");
+
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.models = Vec::new();
+        cx.notify();
+    });
+    redraw(&mut cx);
+    assert!(!shows(&mut cx, chip), "the catalog no longer lists it");
+}

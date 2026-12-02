@@ -749,8 +749,15 @@ pub fn chip(mention: &Mention, at: usize, font_size: Pixels, cx: &App) -> Statef
 
 /// A model named for delegation: its provider's mark and tint, and its short name, or its
 /// slug when no catalog lists it.
-fn model_chip(provider: &str, slug: &str, at: usize, font_size: Pixels, cx: &App) -> Stateful<Div> {
+pub(super) fn model_chip(
+    provider: &str,
+    slug: &str,
+    at: usize,
+    font_size: Pixels,
+    cx: &App,
+) -> Stateful<Div> {
     let colors = cx.hoshi();
+    let selector = format!("model-chip-{provider}/{slug}");
     let tint = provider_tint(provider, colors);
     let name = super::workspace(cx)
         .and_then(|workspace| {
@@ -767,6 +774,7 @@ fn model_chip(provider: &str, slug: &str, at: usize, font_size: Pixels, cx: &App
         .unwrap_or_else(|| slug.to_owned());
     div()
         .id(("mention", at))
+        .debug_selector(move || selector)
         .flex()
         .items_center()
         .gap_1()
