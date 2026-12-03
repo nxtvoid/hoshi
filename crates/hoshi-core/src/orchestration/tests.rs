@@ -2535,6 +2535,43 @@ fn a_message_keeps_who_wrote_it_and_hoshi_writes_a_task_s_answer() {
 }
 
 #[test]
+fn what_an_agent_left_for_its_new_worktree_opens_a_turn_marked_as_its_own() {
+    let mut model = model_with_thread();
+
+    let events = run(
+        &mut model,
+        Command::WorktreeContinue {
+            thread_id: "t".into(),
+            message_id: "w1".into(),
+            text: " go on with the tests ".into(),
+        },
+    )
+    .unwrap();
+
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::ItemAdded {
+            item: ThreadItem {
+                content: ItemContent::UserMessage {
+                    text,
+                    resumed: Some(Resumption::Worktree),
+                    author: crate::MessageAuthor::Agent,
+                    rewind: None,
+                    model_switch: None,
+                    steer: false,
+                    ..
+                },
+                ..
+            },
+        } if text == "go on with the tests"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::TurnStarted { turn_id, model: None, .. } if turn_id == "w1"
+    )));
+}
+
+#[test]
 fn a_message_saved_before_authors_were_kept_reads_as_the_user_s() {
     let content: ItemContent =
         serde_json::from_value(serde_json::json!({ "kind": "userMessage", "text": "hi" })).unwrap();

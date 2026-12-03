@@ -108,6 +108,13 @@ pub enum Command {
         #[serde(default)]
         author: MessageAuthor,
     },
+    /// What the agent left with `move_to_worktree`, which opens the thread's first turn in
+    /// its new worktree.
+    WorktreeContinue {
+        thread_id: String,
+        message_id: String,
+        text: String,
+    },
     TurnInterrupt {
         thread_id: String,
     },

@@ -257,8 +257,10 @@ impl State {
     /// The messages a setup held are sent apart from its terminal, whose lock it ends under.
     pub(crate) fn run_worktree_setup(&self, launch: SetupLaunch) {
         let this = self.this.clone();
+        let thread_id = launch.thread_id.clone();
         self.setups.start(launch, move |held| {
             let this = this.clone();
+            let thread_id = thread_id.clone();
             thread::spawn(move || {
                 let Some(state) = this.upgrade() else {
                     return;
@@ -269,6 +271,7 @@ impl State {
                         eprintln!("hoshi: failed to send a message held for setup: {error}");
                     }
                 }
+                state.start_next_queued(&thread_id);
             });
         })
     }

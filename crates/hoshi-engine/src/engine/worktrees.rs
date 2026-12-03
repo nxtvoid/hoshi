@@ -208,6 +208,7 @@ impl Engine {
         for command in state.setups.stop_waiting(thread_id) {
             state.run_command(command)?;
         }
+        state.start_next_queued(thread_id);
         Ok(())
     }
 }

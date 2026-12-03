@@ -148,6 +148,70 @@ fn an_agent_moves_its_thread_to_a_new_worktree_and_goes_on_there() {
     let next = adapter.requests.lock().unwrap()[1].clone();
     assert_eq!(next.cwd, worktree);
     assert_eq!(next.prompt, "go on with the tests");
+    let items = harness.engine.transcript("t", None).unwrap().items;
+    assert!(items.iter().any(|item| matches!(
+        &item.content,
+        ItemContent::UserMessage {
+            text,
+            resumed: Some(hoshi_core::Resumption::Worktree),
+            ..
+        } if text == "go on with the tests"
+    )));
+}
+
+#[test]
+fn a_moved_thread_goes_on_after_its_setup_and_before_what_the_user_queued() {
+    let repo = git::tests::temp_repository("engine-move-setup");
+    let harness = Harness::new(
+        "move-setup",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    let marker = if cfg!(windows) {
+        "Start-Sleep -Milliseconds 500; Set-Content -Path ready.txt -Value ok"
+    } else {
+        "sleep 0.5; echo ok > ready.txt"
+    };
+    harness
+        .engine
+        .dispatch(Command::ProjectWorktreeSetupSet {
+            project_id: "p".into(),
+            setup: Some(hoshi_core::WorktreeSetup {
+                files: Vec::new(),
+                command: marker.into(),
+                wait: true,
+            }),
+        })
+        .unwrap();
+    harness.send("t", "m1", "move to a worktree");
+    harness.send("t", "m2", "queued before the move");
+    let state = Arc::downgrade(&harness.engine.state);
+    let moved =
+        worktree_handoff::move_to_worktree(&state, "t", &json!({ "prompt": "go on" })).unwrap();
+    assert_eq!(moved["setup"], "started");
+    harness.send("t", "m3", "sent during the setup");
+
+    finish(&adapter, 0, TurnOutcome::Completed);
+    wait_until(|| adapter.requests.lock().unwrap().len() == 2);
+    let worktree = harness.thread("t").worktree_path.unwrap();
+    assert!(Path::new(&worktree).join("ready.txt").is_file());
+    assert_eq!(adapter.requests.lock().unwrap()[1].prompt, "go on");
+
+    finish(&adapter, 1, TurnOutcome::Completed);
+    wait_until(|| adapter.requests.lock().unwrap().len() == 3);
+    assert_eq!(
+        adapter.requests.lock().unwrap()[2].prompt,
+        "queued before the move"
+    );
+    finish(&adapter, 2, TurnOutcome::Completed);
+    wait_until(|| adapter.requests.lock().unwrap().len() == 4);
+    assert_eq!(
+        adapter.requests.lock().unwrap()[3].prompt,
+        "sent during the setup"
+    );
 }
 
 #[test]

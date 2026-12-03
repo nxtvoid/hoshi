@@ -507,8 +507,11 @@ pub fn start_queued_turn(
         Some(ItemContent::UserMessage {
             task_result,
             pull_request_update,
+            resumed,
             ..
-        }) => task_result.is_none() && pull_request_update.is_none() && !compacts,
+        }) => {
+            task_result.is_none() && pull_request_update.is_none() && resumed.is_none() && !compacts
+        }
         Some(_) => false,
         None => true,
     };
