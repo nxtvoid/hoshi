@@ -74,6 +74,9 @@ impl State {
             ProviderOutput::ToolOutput { item_id, output } => {
                 (item_id, StreamKind::ToolOutput, output)
             }
+            ProviderOutput::ToolCallWriting { item_id, name } => {
+                (item_id, StreamKind::ToolCall, name)
+            }
             other => return self.record(thread_id, turn_id, other),
         };
         let shown = self.streamed.iter().any(|streamed| streamed == thread_id);
@@ -122,6 +125,7 @@ impl State {
             ProviderOutput::TextDelta { .. }
             | ProviderOutput::ReasoningDelta { .. }
             | ProviderOutput::ToolOutput { .. }
+            | ProviderOutput::ToolCallWriting { .. }
             | ProviderOutput::Reasoning { .. }
             | ProviderOutput::AssistantMessage { .. }
             | ProviderOutput::ToolCallStarted { .. }

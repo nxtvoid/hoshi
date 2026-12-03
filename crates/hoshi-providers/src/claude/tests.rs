@@ -1626,6 +1626,27 @@ fn what_a_cut_run_streamed_lands_as_items_before_the_run_ends() {
     );
 }
 
+#[test]
+fn a_call_is_told_as_the_model_begins_writing_it() {
+    let mut parser = ClaudeParser::new(None);
+    let start = |block: Value| {
+        json!({ "type": "stream_event", "api_message_id": "msg1",
+                "event": { "type": "content_block_start", "index": 0, "content_block": block } })
+        .to_string()
+    };
+    let call = start(json!({ "type": "tool_use", "id": "toolu_1",
+            "name": "mcp__hoshi__delegate_task", "input": {} }));
+    assert_eq!(
+        parser.parse_line(&call),
+        [ProviderOutput::ToolCallWriting {
+            item_id: "toolu_1".into(),
+            name: "mcp__hoshi__delegate_task".into(),
+        }]
+    );
+    let text = start(json!({ "type": "text", "text": "" }));
+    assert_eq!(parser.parse_line(&text), []);
+}
+
 fn stream_delta(message_id: &str, index: u64, delta: Value) -> Value {
     json!({ "type": "stream_event", "api_message_id": message_id,
             "event": { "type": "content_block_delta", "index": index, "delta": delta } })

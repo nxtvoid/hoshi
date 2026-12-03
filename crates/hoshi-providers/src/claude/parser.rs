@@ -500,6 +500,22 @@ impl ClaudeParser {
             Some("message_delta") => {
                 return self.context_usage(&event["usage"]).into_iter().collect();
             }
+            Some("content_block_start") => {
+                let block = &event["content_block"];
+                return match (
+                    block["type"].as_str(),
+                    block["id"].as_str(),
+                    block["name"].as_str(),
+                ) {
+                    (Some("tool_use"), Some(id), Some(name)) => {
+                        vec![ProviderOutput::ToolCallWriting {
+                            item_id: id.to_owned(),
+                            name: name.to_owned(),
+                        }]
+                    }
+                    _ => Vec::new(),
+                };
+            }
             _ => {}
         }
         if event["type"] != "content_block_delta" {

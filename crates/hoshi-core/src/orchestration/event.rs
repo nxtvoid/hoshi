@@ -236,6 +236,15 @@ pub enum StreamKind {
     Reasoning,
     /// A running tool's output so far: each delta replaces the previous one.
     ToolOutput,
+    /// A call the model is still writing: the delta is the tool's name.
+    ToolCall,
+}
+
+impl StreamKind {
+    /// Each delta is the whole of what streams, not more of it.
+    pub fn replaces(self) -> bool {
+        matches!(self, Self::ToolOutput | Self::ToolCall)
+    }
 }
 
 /// Text an assistant is still writing. Sent to the UI as it streams, never stored.
