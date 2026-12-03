@@ -416,12 +416,10 @@ pub trait RunningTurn: Send {
 
 pub(crate) fn same_folder(one: &str, other: &str) -> bool {
     let normal = |path: &str| {
-        let path = path.replace('\\', "/");
-        let path = path.trim_end_matches('/');
         if cfg!(windows) {
-            path.to_lowercase()
+            path.replace('\\', "/").trim_end_matches('/').to_lowercase()
         } else {
-            path.to_owned()
+            path.trim_end_matches('/').to_owned()
         }
     };
     normal(one) == normal(other)
