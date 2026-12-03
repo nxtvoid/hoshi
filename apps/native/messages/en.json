@@ -975,6 +975,8 @@
   "scroll_to_end": "Scroll to end",
   "reasoning_thinking": "Thinking",
   "provider_starting": "Starting {provider}",
+  "provider_starting_mcp": "Starting {provider} MCP servers",
+  "provider_resuming": "Resuming {provider} session",
   "provider_connecting": "Connecting to {provider}",
   "reasoning_thought": "Thought",
   "tool_live_command": "Running",

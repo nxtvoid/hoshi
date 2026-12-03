@@ -134,6 +134,8 @@ pub fn startup_row(phase: StartupPhase, provider: &str, colors: &Colors) -> AnyE
     let name = crate::request_rows::provider_name(provider);
     let text = match phase {
         StartupPhase::Starting => m::provider_starting(name),
+        StartupPhase::StartingMcp => m::provider_starting_mcp(name),
+        StartupPhase::Resuming => m::provider_resuming(name),
         StartupPhase::Connecting => m::provider_connecting(name),
     };
     div()

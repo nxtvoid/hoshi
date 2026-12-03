@@ -471,7 +471,13 @@ impl State {
             .retain_threads(|thread_id| self.model.thread(thread_id).is_some());
         if !freed_worktrees.is_empty() {
             let checkpoints = self.checkpoints.clone();
+            let leaving = self.leaving(&deleted_threads);
             thread::spawn(move || {
+                let folders: Vec<&str> = freed_worktrees
+                    .iter()
+                    .map(|(_, path)| path.as_str())
+                    .collect();
+                leaving.wait(&folders);
                 for (repository, path) in freed_worktrees {
                     checkpoints.settle(&path);
                     if let Err(error) = git::remove_worktree(&repository, &path) {

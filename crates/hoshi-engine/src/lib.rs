@@ -216,7 +216,7 @@ const PROVIDER_VERSION_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const UPDATE_PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const CODEX: &str = "codex";
 const IDLE_BROWSER_CHECK: Duration = Duration::from_secs(60);
-const IDLE_LINGERING_CHECK: Duration = Duration::from_secs(60);
+const IDLE_LINGERING_CHECK: Duration = Duration::from_secs(5);
 /// The folder under hoshi's home that notes the agent processes each run of hoshi runs.
 const AGENT_PROCESSES_DIR: &str = "agent-processes";
 /// The most quitting waits for the browser, which may be busy with a slow page.
@@ -246,9 +246,11 @@ struct State {
     /// Running turns by thread id.
     turns: HashMap<String, Turn>,
     keep_awake: keep_awake::KeepAwake,
-    /// Agent processes kept after their turn for the commands it left running in the
-    /// background, by thread id.
+    /// Agent processes kept after their turn, for the thread's next one and the commands it
+    /// left running in the background, by thread id.
     lingering: HashMap<String, Lingering>,
+    /// Agent processes closed and not gone yet, each with its thread's id.
+    ending: Vec<(String, Box<dyn RunningTurn>)>,
     /// How many agent processes the engine started, which numbers each one.
     processes: u64,
     /// The default provider's adapter, which also answers for the plan's limits and the CLI's
@@ -605,6 +607,9 @@ struct Turn {
     modes: thread_tools::Modes,
     /// How far its provider got, until its first output.
     startup: Option<StartupPhase>,
+    /// Its provider gave its first output: a step of starting up it tells of later is not
+    /// shown.
+    answered: bool,
 }
 
 /// What a background check for a worktree the turn created needs from the state.
@@ -658,6 +663,7 @@ impl Engine {
             turns: HashMap::new(),
             keep_awake: keep_awake::KeepAwake::system(),
             lingering: HashMap::new(),
+            ending: Vec::new(),
             processes: 0,
             adapter: None,
             adapters: Vec::new(),
@@ -887,7 +893,7 @@ fn release_worktree(
     let release = Command::ThreadWorktreeRelease {
         thread_id: thread_id.to_owned(),
     };
-    let (op, root, path, checkpoints) = {
+    let (op, root, path, checkpoints, leaving) = {
         let mut state = lock(shared);
         let (thread, root) = state.removable(thread_id)?;
         let path = thread
@@ -899,10 +905,12 @@ fn release_worktree(
         if thread.worktree_released {
             return state.decide_and_commit(release);
         }
-        state.close_lingering(thread_id);
         let op = state.begin_op(thread_id, &[&path])?;
-        (op, root, path, state.checkpoints.clone())
+        state.close_lingering(thread_id);
+        let leaving = state.leaving(&[thread_id.to_owned()]);
+        (op, root, path, state.checkpoints.clone(), leaving)
     };
+    leaving.wait(&[&path]);
     checkpoints.settle(&path);
     let removed = State::remove_clean_worktree(&root, &path, thread_id);
     let mut state = lock(shared);
@@ -1528,9 +1536,9 @@ fn start_turn(
                 owes_answer: lingering.owes_answer,
                 modes,
                 startup: None,
+                answered: false,
             };
             state.turns.insert(thread_id.to_owned(), turn);
-            state.set_startup(thread_id, Some(StartupPhase::Connecting));
             state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
@@ -1557,6 +1565,7 @@ fn start_turn(
     });
     match adapter.start_turn(request, sink) {
         Ok(running) => {
+            let startup = running.startup();
             let turn = Turn {
                 id: turn_id.to_owned(),
                 process,
@@ -1571,9 +1580,10 @@ fn start_turn(
                 owes_answer: false,
                 modes,
                 startup: None,
+                answered: false,
             };
             state.turns.insert(thread_id.to_owned(), turn);
-            state.set_startup(thread_id, Some(StartupPhase::Starting));
+            state.set_startup(thread_id, startup);
             state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
@@ -1690,8 +1700,13 @@ fn run_provider_update(
     if before.installed.is_some() && before.latest.is_some() && !before.update_available() {
         return ended(Some(before), ProviderUpdate::Idle);
     }
-    lock(state).close_lingering_of(provider);
+    let leaving = {
+        let mut state = lock(state);
+        state.close_lingering_of(provider);
+        state.leaving_all()
+    };
     adapter.end_idle_processes();
+    leaving.wait(&[]);
     let mut notified_at: Option<Instant> = None;
     let mut shown_step = None;
     let result = run_update(&updater, |progress| {

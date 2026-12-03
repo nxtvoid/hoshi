@@ -728,7 +728,11 @@ pub struct TurnRetry {
 pub enum StartupPhase {
     /// The provider's process or session is starting.
     Starting,
-    /// The provider is up and waits for the model's first answer.
+    /// The provider connects the MCP servers the turn is given.
+    StartingMcp,
+    /// The provider loads the conversation the turn goes on with.
+    Resuming,
+    /// The provider's process, just started, sent the model its first request.
     Connecting,
 }
 

@@ -72,7 +72,10 @@ impl State {
             || thread.pending_model.is_some()
             || self.snoozed(thread_id)
             || thread.parent_thread_id.is_some()
-            || self.lingering.contains_key(thread_id)
+            || self
+                .lingering
+                .get(thread_id)
+                .is_some_and(|lingering| lingering.has_work_ahead() || lingering.holds_answer)
             || self
                 .queued
                 .get(thread_id)

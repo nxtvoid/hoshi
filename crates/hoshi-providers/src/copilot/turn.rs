@@ -381,6 +381,9 @@ impl Turn {
             },
         };
         self.announce(&session_id);
+        if !reused {
+            self.send(vec![ProviderOutput::Startup { phase: None }]);
+        }
         if !reused && let Some(model) = chosen(request.model.as_deref()) {
             let _ = connection.call(
                 "session/set_model",
@@ -531,6 +534,9 @@ impl Turn {
             .as_ref()
             .map_or_else(Vec::new, |server| vec![mcp(server)]);
         if let Some(resumed) = &request.resume_session_id {
+            self.send(vec![ProviderOutput::Startup {
+                phase: Some(StartupPhase::Resuming),
+            }]);
             self.loading.store(true, Ordering::SeqCst);
             let loaded = connection.call(
                 "session/load",
@@ -541,6 +547,9 @@ impl Turn {
             if loaded.is_ok() {
                 return Ok((resumed.clone(), false));
             }
+            self.send(vec![ProviderOutput::Startup {
+                phase: Some(StartupPhase::Starting),
+            }]);
         }
         let session = connection
             .call(

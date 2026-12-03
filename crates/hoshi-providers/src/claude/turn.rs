@@ -86,6 +86,8 @@ pub(super) const FLAGS_REQUEST_ID: &str = "hoshi-flags";
 
 pub(super) const MCP_REQUEST_ID: &str = "hoshi-mcp";
 
+pub(super) const BOOT_REQUEST_ID: &str = "hoshi-boot";
+
 /// How long a turn asked to stop may take to wind down before its process is killed.
 pub(super) const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
@@ -104,7 +106,12 @@ impl RunningTurn for ClaudeTurn {
     /// Asks Claude Code to stop, which lets it record the stop in its session; kills it when it
     /// takes too long.
     fn interrupt(&self) {
-        self.queue.state().interrupted = true;
+        let mut queue = self.queue.state();
+        if !queue.turn_open {
+            return;
+        }
+        queue.interrupted = true;
+        drop(queue);
         ask_to_stop(&self.process, INTERRUPT_GRACE);
     }
 
@@ -183,7 +190,17 @@ impl RunningTurn for ClaudeTurn {
     }
 
     fn awaits_work(&self) -> bool {
-        self.queue.state().wakeup
+        self.queue.state().awaits_work
+    }
+
+    fn may_wake(&self) -> bool {
+        self.queue.state().may_wake
+    }
+
+    fn gone(&self) -> bool {
+        self.process
+            .current()
+            .is_none_or(|process| process.exited())
     }
 
     fn continue_with(&self, request: &TurnRequest) -> bool {

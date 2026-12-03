@@ -30,8 +30,8 @@ pub use copilot::CopilotAdapter;
 pub use history::SessionFolder;
 use hoshi_core::{
     AccessMode, BankedResetSpend, ContextHandoff, Effort, MessageAttachment, ProviderAccountStatus,
-    ProviderModels, ProviderOutput, RequestResponse, SlashCommand, SubagentEffort, TurnFailure,
-    UsageLimits,
+    ProviderModels, ProviderOutput, RequestResponse, SlashCommand, StartupPhase, SubagentEffort,
+    TurnFailure, UsageLimits,
 };
 use std::path::{Path, PathBuf};
 pub use updater::{UpdateFailure, UpdateProgress, Updater, run as run_update, shell_path};
@@ -242,6 +242,11 @@ pub trait ProviderAdapter: Send + Sync {
     /// Ends the processes kept between turns, which hold the files an update replaces.
     fn end_idle_processes(&self) {}
 
+    /// Ends the processes the adapter itself keeps between turns in `folder`, and waits a
+    /// moment for them to be gone: the folder is about to be removed, which a process still
+    /// working in it prevents on Windows.
+    fn leave_folder(&self, _folder: &Path) {}
+
     /// Whether the CLI is installed and signed in. Runs the CLI, so it can take a few
     /// seconds; `Unknown` when it can't tell.
     fn account_status(&self) -> ProviderAccountStatus {
@@ -328,6 +333,12 @@ pub trait ProviderAdapter: Send + Sync {
 }
 
 pub trait RunningTurn: Send {
+    /// How far the provider is as the turn starts: `None` when the turn runs in a process
+    /// already up. What comes next it reports with `ProviderOutput::Startup`.
+    fn startup(&self) -> Option<StartupPhase> {
+        Some(StartupPhase::Starting)
+    }
+
     /// Stops the turn. The sink still receives a final `TurnCompleted`.
     fn interrupt(&self);
 
@@ -363,16 +374,27 @@ pub trait RunningTurn: Send {
         None
     }
 
-    /// Whether the process stays once its turn completed, keeping the commands the turn left
-    /// running in the background.
+    /// Whether the process stays once its turn completed, for the thread's next turn and
+    /// the commands the turn left running in the background.
     fn lingers(&self) -> bool {
         false
     }
 
     /// The kept process has work ahead besides its background commands, such as a run the
-    /// agent scheduled, so it may stay quiet as long as they may.
+    /// agent scheduled or a subagent, so it may stay quiet as long as they may.
     fn awaits_work(&self) -> bool {
         false
+    }
+
+    /// Something that ended in the kept process is still to be answered by its agent, which
+    /// may go on by itself for it.
+    fn may_wake(&self) -> bool {
+        false
+    }
+
+    /// Whether the process has exited, once closed.
+    fn gone(&self) -> bool {
+        true
     }
 
     /// Runs the thread's next turn in the process a completed turn left running, reporting to
@@ -390,6 +412,17 @@ pub trait RunningTurn: Send {
     fn close(&self) {
         self.interrupt();
     }
+}
+
+pub(crate) fn same_folder(one: &str, other: &str) -> bool {
+    let normal = |path: &str| {
+        if cfg!(windows) {
+            path.replace('\\', "/").trim_end_matches('/').to_lowercase()
+        } else {
+            path.trim_end_matches('/').to_owned()
+        }
+    };
+    normal(one) == normal(other)
 }
 
 /// Truncates long tool inputs and outputs so a transcript stays light.

@@ -19,7 +19,7 @@ use base64::Engine as _;
 use hoshi_core::{
     AccessMode, ApprovalDecision, Effort, ItemContent, MessageAttachment, ModelInfo,
     ProviderAccountStatus, ProviderModels, ProviderOutput, RequestResponse, RequestStatus,
-    SlashCommand, ToolDetail, TurnFailure, TurnOutcome,
+    SlashCommand, StartupPhase, ToolDetail, TurnFailure, TurnOutcome,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -53,8 +53,11 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const STDERR_TAIL_BYTES: usize = 2_000;
 const APPROVAL_INPUT_MAX_CHARS: usize = 2_000;
 /// How long a process kept after its turn waits for its session's next one.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const IDLE_SWEEP: Duration = Duration::from_secs(30);
+/// How long a kept process ended for its folder's removal gets to be gone.
+const LEAVE_WAIT: Duration = Duration::from_secs(5);
+const LEAVE_POLL: Duration = Duration::from_millis(20);
 
 /// Copilot fails every prompt of a session with these once it lost it, until its process is
 /// replaced.
@@ -238,6 +241,10 @@ impl ProviderAdapter for CopilotAdapter {
         self.idle.end_all();
     }
 
+    fn leave_folder(&self, folder: &Path) {
+        self.idle.leave(&folder.to_string_lossy());
+    }
+
     fn signed_in_as(&self) -> Option<String> {
         self.login()
     }
@@ -309,7 +316,7 @@ impl ProviderAdapter for CopilotAdapter {
             launch,
         };
         thread::spawn(move || work.run(&request, reused));
-        Ok(Box::new(CopilotTurn { turn, live }))
+        Ok(Box::new(CopilotTurn { turn, live, reused }))
     }
 }
 
@@ -562,9 +569,15 @@ struct CopilotTurn {
     turn: Arc<Turn>,
     /// The process the turn runs in, which a kept one that failed it gives way to.
     live: Arc<Mutex<Arc<Live>>>,
+    /// The turn started in a process kept after an earlier one.
+    reused: bool,
 }
 
 impl RunningTurn for CopilotTurn {
+    fn startup(&self) -> Option<StartupPhase> {
+        (!self.reused).then_some(StartupPhase::Starting)
+    }
+
     fn interrupt(&self) {
         if self.turn.finished.load(Ordering::SeqCst) {
             return;

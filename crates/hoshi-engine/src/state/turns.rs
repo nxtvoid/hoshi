@@ -110,18 +110,19 @@ impl State {
         }));
     }
 
-    /// Moves the running turn's startup on: to connecting once its provider is up, and away
-    /// with its first output or its end.
+    /// Moves the running turn's startup on: to what its provider says of it, and away with
+    /// its first output or its end.
     fn startup_moved(&mut self, thread_id: &str, turn_id: &str, output: &ProviderOutput) {
-        let starting = self
+        let Some(turn) = self
             .turns
-            .get(thread_id)
-            .is_some_and(|turn| turn.id == turn_id && turn.startup.is_some());
-        if !starting {
+            .get_mut(thread_id)
+            .filter(|turn| turn.id == turn_id)
+        else {
             return;
-        }
+        };
         let next = match output {
-            ProviderOutput::SessionStarted { .. } => Some(StartupPhase::Connecting),
+            ProviderOutput::Startup { phase: Some(_) } if turn.answered => return,
+            ProviderOutput::Startup { phase } => *phase,
             ProviderOutput::TextDelta { .. }
             | ProviderOutput::ReasoningDelta { .. }
             | ProviderOutput::ToolOutput { .. }
@@ -136,7 +137,10 @@ impl State {
             | ProviderOutput::RequestOpened { .. }
             | ProviderOutput::TaskList { .. }
             | ProviderOutput::CompactionStarted
-            | ProviderOutput::TurnCompleted { .. } => None,
+            | ProviderOutput::TurnCompleted { .. } => {
+                turn.answered = true;
+                None
+            }
             _ => return,
         };
         self.set_startup(thread_id, next);
