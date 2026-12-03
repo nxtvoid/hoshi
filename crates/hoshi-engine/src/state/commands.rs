@@ -48,6 +48,10 @@ impl State {
                 self.restore_released_worktree(thread_id)?;
                 Ok(command)
             }
+            Command::WorktreeContinue { ref thread_id, .. } => {
+                self.restore_released_worktree(thread_id)?;
+                Ok(command)
+            }
             Command::ThreadSnooze { ref thread_id, .. } if self.holds_user_message(thread_id) => {
                 Err(CommandError::MessageQueued {
                     thread_id: thread_id.clone(),
@@ -260,8 +264,17 @@ impl State {
             }
             return Ok(());
         }
+        if let Command::WorktreeContinue { thread_id, .. } = &command
+            && let Some(held) = self.thread_ops.get_mut(thread_id)
+        {
+            held.push(command);
+            return Ok(());
+        }
         let restoring = match &command {
-            Command::MessageSend { thread_id, .. } if self.worktree_missing(thread_id) => {
+            Command::MessageSend { thread_id, .. }
+            | Command::WorktreeContinue { thread_id, .. }
+                if self.worktree_missing(thread_id) =>
+            {
                 Some(thread_id.clone())
             }
             _ => None,
@@ -509,6 +522,7 @@ impl State {
                                     attachments,
                                     task_result,
                                     pull_request_update,
+                                    resumed,
                                     author,
                                     ..
                                 },
@@ -519,7 +533,9 @@ impl State {
                         id: id.clone(),
                         text: text.clone(),
                         attachments: attachments.clone(),
-                        from_user: task_result.is_none() && pull_request_update.is_none(),
+                        from_user: task_result.is_none()
+                            && pull_request_update.is_none()
+                            && resumed.is_none(),
                         author: *author,
                         held: false,
                         to: None,

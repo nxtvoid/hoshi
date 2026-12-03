@@ -475,6 +475,8 @@ pub enum Resumption {
     RestartEndedWork,
     /// The usage limit that failed the turn reset.
     UsageLimitReset,
+    /// Its agent moved the thread to a new worktree and goes on there with what it left.
+    Worktree,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -474,6 +474,19 @@ pub fn decide(model: &ReadModel, command: Command, now: &str) -> Result<Vec<Even
             Origin::User(author),
             now,
         ),
+        Command::WorktreeContinue {
+            thread_id,
+            message_id,
+            text,
+        } => message_events(
+            model,
+            thread_id,
+            message_id,
+            text,
+            Vec::new(),
+            Origin::Worktree,
+            now,
+        ),
         Command::TurnInterrupt { thread_id } => {
             let Some(thread) = model.threads.get(&thread_id) else {
                 return Err(CommandError::ThreadNotFound { thread_id });
@@ -677,6 +690,8 @@ pub(super) enum Origin {
     /// The answer of the task child thread `0` worked on.
     TaskResult(String),
     PullRequest(PullRequestUpdate),
+    /// What the agent left to go on with in the worktree it moved the thread to.
+    Worktree,
 }
 
 pub(super) fn message_events(
@@ -740,7 +755,9 @@ pub(super) fn message_events(
     let author = match origin {
         Origin::User(author) => author,
         Origin::TaskResult(_) | Origin::PullRequest(_) => MessageAuthor::Hoshi,
+        Origin::Worktree => MessageAuthor::Agent,
     };
+    let resumed = matches!(origin, Origin::Worktree).then_some(Resumption::Worktree);
     events.push(Event::ItemAdded {
         item: ThreadItem {
             id: message_id.clone(),
@@ -759,7 +776,7 @@ pub(super) fn message_events(
                     Origin::PullRequest(update) => Some(update),
                     _ => None,
                 },
-                resumed: None,
+                resumed,
                 dropped: false,
                 model_switch,
                 author,

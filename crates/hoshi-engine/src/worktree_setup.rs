@@ -247,9 +247,12 @@ impl WorktreeSetups {
     }
 
     /// Holds a message for the agent while the thread's setup is to be waited for and
-    /// hasn't succeeded; hands it back otherwise.
+    /// hasn't succeeded; hands it back otherwise. What the agent left to go on with in its new
+    /// worktree goes before the messages sent meanwhile.
     pub fn hold(&self, command: Command) -> Option<Command> {
-        let Command::MessageSend { thread_id, .. } = &command else {
+        let (Command::MessageSend { thread_id, .. } | Command::WorktreeContinue { thread_id, .. }) =
+            &command
+        else {
             return Some(command);
         };
         let thread_id = thread_id.clone();
@@ -261,7 +264,11 @@ impl WorktreeSetups {
             if !run.launch.wait || run.status == WorktreeSetupStatus::Succeeded {
                 return Some(command);
             }
-            run.held.push(command);
+            if matches!(command, Command::WorktreeContinue { .. }) {
+                run.held.insert(0, command);
+            } else {
+                run.held.push(command);
+            }
         }
         self.send(&thread_id, true);
         None

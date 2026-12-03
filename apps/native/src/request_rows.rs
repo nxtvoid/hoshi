@@ -749,6 +749,7 @@ pub fn resumed_text(resumed: Resumption) -> String {
         Resumption::Restart => m::resumed_after_restart(),
         Resumption::RestartEndedWork => m::restart_ended_background_work(),
         Resumption::UsageLimitReset => m::resumed_after_usage_limit(),
+        Resumption::Worktree => m::continued_in_worktree(),
     }
 }
 
@@ -757,6 +758,7 @@ pub fn resumed_turn(item: &ThreadItem, resumed: Resumption, colors: &Colors) -> 
     let icon = match resumed {
         Resumption::UsageLimitReset => IconName::Clock,
         Resumption::Restart | Resumption::RestartEndedWork => IconName::RotateCcw,
+        Resumption::Worktree => IconName::GitBranch,
     };
     notice(
         format!("notice-{}", item.id),
@@ -988,6 +990,10 @@ mod tests {
         assert_eq!(
             resumed_text(Resumption::UsageLimitReset),
             "hoshi resumed this turn once the usage limit reset"
+        );
+        assert_eq!(
+            resumed_text(Resumption::Worktree),
+            "Went on in the new worktree"
         );
     }
 

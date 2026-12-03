@@ -919,6 +919,27 @@ fn a_turn_hoshi_resumed_opens_with_a_notice_and_a_recovered_provider_leaves_one(
 }
 
 #[gpui_kit::test]
+fn the_prompt_an_agent_left_for_its_new_worktree_reads_as_a_notice(cx: &mut TestAppContext) {
+    let mut continued = user("u2", "Start the server here.", None);
+    if let ItemContent::UserMessage {
+        author, resumed, ..
+    } = &mut continued.content
+    {
+        *author = hoshi_core::MessageAuthor::Agent;
+        *resumed = Some(hoshi_core::Resumption::Worktree);
+    }
+    let items = vec![
+        user("u1", "Start the server in a worktree.", None),
+        answer("a1"),
+        continued,
+        answer("a2"),
+    ];
+    let (mut cx, _) = open(cx, items, false);
+    assert!(shows(&mut cx, "notice-u2"));
+    assert!(!shows(&mut cx, "rewind-u2"));
+}
+
+#[gpui_kit::test]
 fn a_retry_shows_beside_the_status_until_it_clears(cx: &mut TestAppContext) {
     let (mut cx, view) = open(cx, vec![user("u1", "Go", None)], true);
     assert!(!shows(&mut cx, "turn-retry"));

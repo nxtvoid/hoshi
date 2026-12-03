@@ -173,12 +173,10 @@ impl State {
         if *outcome != TurnOutcome::Completed {
             return;
         }
-        let send = Command::MessageSend {
+        let send = Command::WorktreeContinue {
             thread_id: thread_id.to_owned(),
             message_id: delegation::new_id(),
             text: prompt,
-            attachments: Vec::new(),
-            author: hoshi_core::MessageAuthor::Agent,
         };
         if let Err(error) = self.run_command(send) {
             eprintln!("hoshi: failed to go on in the new worktree: {error}");

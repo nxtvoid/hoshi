@@ -1335,6 +1335,7 @@
   "resumed_after_restart": "hoshi se reinició y reanudó este turno",
   "restart_ended_background_work": "hoshi se reinició y detuvo el trabajo en segundo plano",
   "resumed_after_usage_limit": "hoshi reanudó este turno al restablecerse el límite de uso",
+  "continued_in_worktree": "Siguió en el nuevo worktree",
   "provider_recovered": "{provider} se recuperó ({progress} reintentos)",
   "mcp_server_failed": "El servidor MCP {name} no pudo iniciarse",
   "mcp_server_failed_hoshi": "El agente no tiene las herramientas de hoshi en este turno: su servidor MCP no pudo iniciarse",
