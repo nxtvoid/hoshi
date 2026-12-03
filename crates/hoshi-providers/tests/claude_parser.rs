@@ -29,6 +29,7 @@ fn a_turn_with_a_tool_call_becomes_session_tool_and_reply() {
 
     let [
         ProviderOutput::SessionStarted { session_id },
+        ProviderOutput::Startup { phase: None },
         ProviderOutput::WorkingDirectory { path: cwd },
         ProviderOutput::ToolCallWriting {
             item_id: writing_id,

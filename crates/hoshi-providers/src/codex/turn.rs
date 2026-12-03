@@ -26,10 +26,37 @@ pub(super) struct Turn {
     thread_model: Mutex<Option<String>>,
     /// What came before the thread was open and shows once it is.
     early: Mutex<Vec<(String, Value)>>,
-    /// The turn completed and the server stays for the commands it left running.
+    /// The turn completed and the server stays, for the thread's next turn and the commands
+    /// it left running.
     pub(super) lingering: AtomicBool,
     /// Until the server is shut down.
     pub(super) server: Mutex<Option<Arc<Server>>>,
+    startup: Mutex<Startup>,
+}
+
+/// What a turn that gave no output yet waits on, and the step of it last told.
+struct Startup {
+    /// The thread's earlier conversation loads.
+    resuming: bool,
+    /// The thread's MCP servers still starting, by name.
+    servers: HashSet<String>,
+    /// The thread is open.
+    open: bool,
+    told: Option<StartupPhase>,
+}
+
+impl Startup {
+    fn step(&self) -> Option<StartupPhase> {
+        if self.resuming {
+            Some(StartupPhase::Resuming)
+        } else if !self.servers.is_empty() {
+            Some(StartupPhase::StartingMcp)
+        } else if !self.open {
+            Some(StartupPhase::Starting)
+        } else {
+            None
+        }
+    }
 }
 
 /// A model call Codex retries.
@@ -61,7 +88,47 @@ impl Turn {
             early: Mutex::default(),
             lingering: AtomicBool::new(false),
             server: Mutex::default(),
+            startup: Mutex::new(Startup {
+                resuming: false,
+                servers: HashSet::new(),
+                open: false,
+                told: Some(StartupPhase::Starting),
+            }),
         }
+    }
+
+    /// Changes what the turn's startup waits on, and tells the step it is at now when that
+    /// is another one.
+    fn startup_moved(&self, change: impl FnOnce(&mut Startup)) {
+        let mut startup = lock(&self.startup);
+        change(&mut startup);
+        let step = startup.step();
+        if startup.told != step && !self.finished.load(Ordering::SeqCst) {
+            startup.told = step;
+            self.emit(vec![ProviderOutput::Startup { phase: step }]);
+        }
+    }
+
+    /// A server of the thread's started, or is done starting. Once a turn runs Codex may
+    /// answer without them, so none counts as starting then.
+    fn server_starting(&self, params: &Value) {
+        let (Some(thread), Some(name)) = (params["threadId"].as_str(), params["name"].as_str())
+        else {
+            return;
+        };
+        if self.thread_id().is_some_and(|own| own != thread) {
+            return;
+        }
+        let running = self.running().is_some();
+        self.startup_moved(|startup| {
+            if params["status"] == "starting" && !running {
+                startup.servers.insert(name.to_owned());
+            } else if running {
+                startup.servers.clear();
+            } else {
+                startup.servers.remove(name);
+            }
+        });
     }
 
     pub(super) fn emit(&self, outputs: Vec<ProviderOutput>) {
@@ -85,8 +152,9 @@ impl Turn {
         lock(&self.sink)(ProviderOutput::TurnCompleted { outcome });
     }
 
-    /// Ends the turn once it ran. A turn that completed with commands still running leaves
-    /// them in the background and keeps the server for them; otherwise the server ends.
+    /// Ends the turn once it ran. A turn that completed keeps the server for the thread's
+    /// next turn, with the commands still running left in the background; otherwise the
+    /// server ends.
     pub(super) fn end(&self, outcome: TurnOutcome) {
         let mut outputs = Vec::new();
         if outcome == TurnOutcome::Completed
@@ -95,9 +163,9 @@ impl Turn {
         {
             outputs = conversation.settle();
             conversation.take_background_change();
+            self.lingering.store(true, Ordering::SeqCst);
             let tasks = conversation.background();
             if !tasks.is_empty() {
-                self.lingering.store(true, Ordering::SeqCst);
                 outputs.push(ProviderOutput::BackgroundTasks {
                     tasks,
                     waiting: false,
@@ -106,20 +174,13 @@ impl Turn {
         }
         self.emit(outputs);
         self.finish(outcome);
-        self.shut_down_when_idle();
+        self.shut_down_unless_kept();
     }
 
-    /// Ends the server of a completed turn once nothing it kept runs.
-    pub(super) fn shut_down_when_idle(&self) {
+    /// Ends the server of a turn that ended, unless it stays for the next one.
+    pub(super) fn shut_down_unless_kept(&self) {
         let mut slot = lock(&self.server);
-        if !self.finished.load(Ordering::SeqCst) {
-            return;
-        }
-        let running = self.lingering.load(Ordering::SeqCst)
-            && lock(&self.conversation)
-                .as_ref()
-                .is_some_and(|conversation| !conversation.background().is_empty());
-        if running {
+        if !self.finished.load(Ordering::SeqCst) || self.lingering.load(Ordering::SeqCst) {
             return;
         }
         let Some(server) = slot.take() else {
@@ -181,6 +242,7 @@ impl Turn {
         self.finished.store(false, Ordering::SeqCst);
         self.lingering.store(false, Ordering::SeqCst);
         drop(slot);
+        self.startup_moved(|startup| startup.told = None);
         let (turn, request) = (self.clone(), copy(request));
         thread::spawn(move || {
             let outcome = turn.turns(&connection, &request, fast_tier);
@@ -267,6 +329,7 @@ impl Turn {
             _ if MODEL_OUTPUT.contains(&method) && self.own(params) => {
                 lock(&self.retry).take();
             }
+            "mcpServer/startupStatus/updated" => self.server_starting(params),
             _ => {}
         }
         let (outputs, ended, background) = {
@@ -303,7 +366,6 @@ impl Turn {
                 tasks,
                 waiting: false,
             });
-            self.shut_down_when_idle();
         }
         if ended && let Some(sender) = lock(&self.ended).as_ref() {
             let _ = sender.send(params["turn"].clone());
@@ -528,6 +590,10 @@ impl Turn {
             return provider_failed(error.detail());
         }
         let call = |method: &str, params| connection.call(method, params, THREAD_TIMEOUT);
+        let resumes = request.resume_session_id.is_some()
+            && request.resume_session_at.is_none()
+            && !request.fork_session;
+        self.startup_moved(|startup| startup.resuming = resumes);
         let (thread_id, thread_model) = match open_thread(&call, request, CLOSING_WAIT) {
             Ok(thread) => thread,
             Err(reason) => return TurnOutcome::Failed { reason },
@@ -537,6 +603,10 @@ impl Turn {
         self.emit(vec![ProviderOutput::SessionStarted {
             session_id: thread_id,
         }]);
+        self.startup_moved(|startup| {
+            startup.resuming = false;
+            startup.open = true;
+        });
         self.turns(connection, request, fast_tier)
     }
 
@@ -616,6 +686,7 @@ impl Turn {
                     {
                         conversation.set_turn(Some(turn.to_owned()));
                     }
+                    self.startup_moved(|startup| startup.servers.clear());
                 }
                 Err(error) => return provider_failed(error.detail()),
             }

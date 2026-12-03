@@ -32,13 +32,13 @@ use crate::version::{Version, parse_version};
 use crate::{
     CommitMessage, CommitMessageRequest, DEFERRED_TOOLS, GeneratedTitle, Installation,
     MCP_SERVER_NAME, McpServer, OutputSink, ProviderAdapter, PullRequestText,
-    PullRequestTextRequest, RunningTurn, TitleRequest, TurnAttachment, TurnRequest, truncate,
-    truncate_json,
+    PullRequestTextRequest, RunningTurn, TitleRequest, TurnAttachment, TurnRequest, same_folder,
+    truncate, truncate_json,
 };
 use hoshi_core::{
     AccessMode, BackgroundTask, BankedResetSpend, ContextUsage, Effort, ProviderAccountStatus,
-    ProviderModels, ProviderOutput, RequestResponse, SlashCommand, TurnFailure, TurnOutcome,
-    UsageLimits,
+    ProviderModels, ProviderOutput, RequestResponse, SlashCommand, StartupPhase, TurnFailure,
+    TurnOutcome, UsageLimits,
 };
 use models::{TurnModel, manifest};
 use output::LiveOutput;

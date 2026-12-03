@@ -1,26 +1,33 @@
-//! Agent processes kept between turns for the commands they left running in the background,
-//! such as a dev server, and `await_background_tasks`, by which the agent says which of its
-//! commands its turn waits for instead.
+//! Agent processes kept between turns, for the thread's next turn and the commands they left
+//! running in the background, such as a dev server, and `await_background_tasks`, by which
+//! the agent says which of its commands its turn waits for instead.
 
 use crate::thread_tools::Modes;
 use crate::{Notification, State, Turn, delegation, now};
 use hoshi_core::{
     BackgroundTask, Event, ProviderOutput, ThreadBackgroundTasks, TurnOutcome, start_woken_turn,
 };
-use hoshi_providers::RunningTurn;
+use hoshi_providers::{ProviderAdapter, RunningTurn};
 use serde_json::{Value, json};
-use std::time::{Duration, SystemTime};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const TOOL: &str = "await_background_tasks";
 const WAITING_NEXT: &str = "End your turn; it stays open until they finish.";
-/// How long a kept process may go without reporting anything,
-const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
-/// and while commands it runs in the background have not ended.
+/// How long a kept process waits for its thread's next turn,
+const IDLE_LIMIT: Duration = Duration::from_secs(2 * 60);
+/// and how long it may go without reporting anything while it has work ahead.
 const BACKGROUND_IDLE_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
 /// How long after its commands ended its agent may still wake for them.
 const WAKE_GRACE: Duration = Duration::from_secs(5);
+/// How long a process being ended gets to be gone before its folder is removed anyway.
+const EXIT_WAIT: Duration = Duration::from_secs(7);
+const EXIT_POLL: Duration = Duration::from_millis(20);
 
-/// A process whose turn completed, kept for the commands it left running.
+/// A process whose turn completed, kept for the thread's next turn and the commands it left
+/// running.
 pub(crate) struct Lingering {
     pub process: u64,
     /// The turn it was kept after.
@@ -41,6 +48,31 @@ pub(crate) struct Lingering {
     pub heard_at: SystemTime,
     /// The modes its last turn started in.
     pub modes: Modes,
+    /// Its thread may get a next turn from the user, which it waits for; not so a delegated
+    /// task that answered.
+    pub awaits_turn: bool,
+}
+
+/// What still works in folders about to be removed, which a process working in them
+/// prevents on Windows: agent processes being ended, and those the adapters keep.
+pub(crate) struct Leaving {
+    ending: Vec<Box<dyn RunningTurn>>,
+    adapters: Vec<Arc<dyn ProviderAdapter>>,
+}
+
+impl Leaving {
+    /// Returns once nothing works in `folders` any more, or a moment passed.
+    pub(crate) fn wait(&self, folders: &[&str]) {
+        for adapter in &self.adapters {
+            for folder in folders {
+                adapter.leave_folder(Path::new(folder));
+            }
+        }
+        let deadline = Instant::now() + EXIT_WAIT;
+        while self.ending.iter().any(|process| !process.gone()) && Instant::now() < deadline {
+            thread::sleep(EXIT_POLL);
+        }
+    }
 }
 
 impl Lingering {
@@ -51,17 +83,15 @@ impl Lingering {
             .is_some_and(|background| background.waiting)
     }
 
+    /// How long it may stay quiet depends on what is due in it: commands or a scheduled
+    /// run, an answer its agent may still wake for, the thread's next turn, or nothing.
     fn quiet_too_long(&self, now: SystemTime) -> bool {
-        let running = (!self.ended
-            && self
-                .background
-                .as_ref()
-                .is_some_and(|background| !background.tasks.is_empty()))
-            || self.running.awaits_work();
-        let limit = if running {
+        let limit = if self.runs_background_work() || self.running.awaits_work() {
             BACKGROUND_IDLE_LIMIT
-        } else {
+        } else if self.awaits_turn || self.running.may_wake() {
             IDLE_LIMIT
+        } else {
+            WAKE_GRACE
         };
         now.duration_since(self.heard_at).unwrap_or_default() >= limit
     }
@@ -91,6 +121,19 @@ impl Lingering {
                 .elapsed()
                 .is_ok_and(|silent| silent < WAKE_GRACE)
     }
+
+    /// Something in it is still due, besides the thread's next turn: commands that run,
+    /// what its agent scheduled or has yet to answer, or the wake for commands just ended.
+    pub fn has_work_ahead(&self) -> bool {
+        self.runs_background_work()
+            || self.running.awaits_work()
+            || self.running.may_wake()
+            || self.may_wake()
+    }
+}
+
+fn processes(ending: Vec<(String, Box<dyn RunningTurn>)>) -> Vec<Box<dyn RunningTurn>> {
+    ending.into_iter().map(|(_, process)| process).collect()
 }
 
 impl State {
@@ -125,12 +168,8 @@ impl State {
     /// Whether agents of `provider` kept between turns still have work to end or answers to
     /// give.
     pub(crate) fn keeps_agents_busy(&self, provider: &str) -> bool {
-        self.lingering_of(provider).any(|(_, lingering)| {
-            lingering.runs_background_work()
-                || lingering.may_wake()
-                || lingering.owes_answer
-                || lingering.holds_answer
-        })
+        self.lingering_of(provider)
+            .any(|(_, lingering)| lingering.has_work_ahead() || lingering.holds_answer)
     }
 
     pub(crate) fn close_lingering_of(&mut self, provider: &str) {
@@ -328,14 +367,16 @@ impl State {
                 owes_answer: false,
                 modes: lingering.modes,
                 startup: None,
+                answered: false,
             },
         );
-        self.set_startup(thread_id, Some(hoshi_core::StartupPhase::Connecting));
         self.refresh_keep_awake();
     }
 
-    /// Keeps the process of a turn that just completed while it runs commands in the
-    /// background; otherwise clears what the turn showed running.
+    /// Keeps the process of a turn that just completed, when it stays, for the thread's next
+    /// turn and the commands it runs in the background; otherwise clears what the turn showed
+    /// running. A delegated task's only stays for what is still due in it, or for the plan
+    /// it has yet to get approved.
     pub(crate) fn keep_between_turns(&mut self, thread_id: &str, turn: Turn) {
         let Turn {
             id: turn_id,
@@ -349,30 +390,27 @@ impl State {
             self.clear_background(thread_id, background.as_ref());
             return;
         }
-        let shown = self
-            .model
-            .thread(thread_id)
-            .is_some_and(|thread| !thread.archived);
-        if !shown {
-            running.close();
-            self.clear_background(thread_id, background.as_ref());
+        let thread = self.model.thread(thread_id);
+        let shown = thread.is_some_and(|thread| !thread.archived);
+        let plans = thread.is_some_and(|thread| thread.plan_mode);
+        let owes_answer = self.delegations.contains_key(thread_id);
+        let lingering = Lingering {
+            process,
+            turn_id,
+            running,
+            background,
+            owes_answer,
+            holds_answer: false,
+            ended: false,
+            heard_at: SystemTime::now(),
+            modes,
+            awaits_turn: !owes_answer || plans,
+        };
+        if !shown || (!lingering.awaits_turn && !lingering.has_work_ahead()) {
+            self.end_lingering(thread_id, lingering);
             return;
         }
-        let owes_answer = self.delegations.contains_key(thread_id);
-        self.lingering.insert(
-            thread_id.to_owned(),
-            Lingering {
-                process,
-                turn_id,
-                running,
-                background,
-                owes_answer,
-                holds_answer: false,
-                ended: false,
-                heard_at: SystemTime::now(),
-                modes,
-            },
-        );
+        self.lingering.insert(thread_id.to_owned(), lingering);
     }
 
     /// Ends the process a thread's completed turn kept, and the commands running in it.
@@ -409,9 +447,57 @@ impl State {
         })
     }
 
-    pub(crate) fn end_lingering(&self, thread_id: &str, lingering: Lingering) {
+    /// A process still exiting is kept track of until it is gone, for what must wait for
+    /// that.
+    pub(crate) fn end_lingering(&mut self, thread_id: &str, lingering: Lingering) {
         lingering.running.close();
         self.clear_background(thread_id, lingering.background.as_ref());
+        self.ending.retain(|(_, process)| !process.gone());
+        if !lingering.running.gone() {
+            self.ending.push((thread_id.to_owned(), lingering.running));
+        }
+    }
+
+    /// What must be gone before the folders of `thread_ids` are removed.
+    pub(crate) fn leaving(&mut self, thread_ids: &[String]) -> Leaving {
+        let (ending, others) = std::mem::take(&mut self.ending)
+            .into_iter()
+            .partition(|(thread_id, _)| thread_ids.contains(thread_id));
+        self.ending = others;
+        Leaving {
+            ending: processes(ending),
+            adapters: self.adapters.clone(),
+        }
+    }
+
+    /// Every agent process still exiting, as before a provider's CLI is replaced.
+    pub(crate) fn leaving_all(&mut self) -> Leaving {
+        Leaving {
+            ending: processes(std::mem::take(&mut self.ending)),
+            adapters: Vec::new(),
+        }
+    }
+
+    /// Ends the processes kept only for a next turn, `provider`'s or all: what they were
+    /// started with, such as their adapter or account, changed.
+    pub(crate) fn close_waiting_lingering(&mut self, provider: Option<&str>) {
+        let waiting: Vec<String> = self
+            .lingering
+            .iter()
+            .filter(|(thread_id, lingering)| {
+                !lingering.has_work_ahead()
+                    && !lingering.holds_answer
+                    && provider.is_none_or(|provider| {
+                        self.model
+                            .thread(thread_id)
+                            .is_some_and(|thread| thread.provider == provider)
+                    })
+            })
+            .map(|(thread_id, _)| thread_id.clone())
+            .collect();
+        for thread_id in waiting {
+            self.close_lingering(&thread_id);
+        }
     }
 
     /// Ends the processes of threads that are gone, archived or moved to another session.
@@ -453,6 +539,7 @@ impl State {
         for thread_id in quiet {
             self.close_lingering(&thread_id);
         }
+        self.ending.retain(|(_, process)| !process.gone());
     }
 
     pub(crate) fn close_all_lingering(&mut self) {

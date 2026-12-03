@@ -1023,12 +1023,15 @@ fn startup_phases(harness: &Harness) -> Vec<Option<StartupPhase>> {
 }
 
 #[test]
-fn a_turn_starts_connects_once_its_provider_is_up_and_settles_at_its_first_streamed_text() {
+fn a_turn_starts_connects_as_its_provider_says_and_settles_at_its_first_streamed_text() {
     let harness = Harness::in_memory(
         "startup",
         vec![
             ProviderOutput::SessionStarted {
                 session_id: "s1".into(),
+            },
+            ProviderOutput::Startup {
+                phase: Some(StartupPhase::Connecting),
             },
             ProviderOutput::TextDelta {
                 item_id: "a".into(),
@@ -1069,14 +1072,31 @@ fn a_tool_call_s_end_settles_the_startup_too() {
     harness.send("t", "m1", "first");
     assert_eq!(
         startup_phases(&harness),
-        [
-            Some(StartupPhase::Starting),
-            Some(StartupPhase::Connecting),
-            None
-        ]
+        [Some(StartupPhase::Starting), None]
     );
     finish(&harness.adapter, 0, TurnOutcome::Completed);
     assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+}
+
+#[test]
+fn a_provider_that_is_up_ends_the_startup_before_its_first_output() {
+    let harness = Harness::in_memory(
+        "startup-up",
+        vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s1".into(),
+            },
+            ProviderOutput::Startup { phase: None },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(harness.startups.try_recv().is_err(), "it ended once");
 }
 
 #[test]
@@ -2987,7 +3007,11 @@ fn a_task_that_wakes_for_a_command_it_left_running_answers_again() {
             process: 99,
             turn_id: "m1".into(),
             running: Box::new(KeptTurn(Arc::default())),
-            background: None,
+            background: Some(ThreadBackgroundTasks {
+                thread_id: child.clone(),
+                tasks: vec![dev_server()],
+                waiting: false,
+            }),
             owes_answer: true,
             holds_answer: false,
             ended: false,
@@ -2996,6 +3020,7 @@ fn a_task_that_wakes_for_a_command_it_left_running_answers_again() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
 
@@ -3072,6 +3097,7 @@ fn a_message_to_a_task_that_takes_in_its_agent_waking_answers_again() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
 
@@ -3146,6 +3172,7 @@ fn task_awaits_a_command(name: &str) -> (Harness, Arc<FakeAdapter>, String) {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -3258,6 +3285,7 @@ fn task_left_a_command_running(
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -3707,7 +3735,11 @@ fn cancelling_a_task_that_answered_stops_the_commands_it_left_running() {
             process: 99,
             turn_id: "m1".into(),
             running: Box::new(KeptTurn(process.clone())),
-            background: None,
+            background: Some(ThreadBackgroundTasks {
+                thread_id: child.clone(),
+                tasks: vec![dev_server()],
+                waiting: false,
+            }),
             owes_answer: true,
             holds_answer: false,
             ended: false,
@@ -3716,6 +3748,7 @@ fn cancelling_a_task_that_answered_stops_the_commands_it_left_running() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -6527,6 +6560,7 @@ struct KeptProcess {
     spawned: Mutex<usize>,
     lingers: Mutex<bool>,
     awaits_work: Mutex<bool>,
+    may_wake: Mutex<bool>,
     /// Whether a next turn may run in it.
     takes_turns: Mutex<bool>,
     continued: Mutex<Vec<String>>,
@@ -6574,6 +6608,10 @@ impl RunningTurn for KeptTurn {
 
     fn awaits_work(&self) -> bool {
         *self.0.awaits_work.lock().unwrap()
+    }
+
+    fn may_wake(&self) -> bool {
+        *self.0.may_wake.lock().unwrap()
     }
 
     fn continue_with(&self, request: &TurnRequest) -> bool {
@@ -6935,15 +6973,11 @@ fn a_command_left_running_that_ends_wakes_the_agent_in_a_turn_of_its_own() {
 }
 
 #[test]
-fn a_turn_in_a_process_still_up_starts_connecting() {
+fn a_turn_in_a_process_still_up_shows_no_startup() {
     let (harness, process) = leave_dev_server_running("kept-process-startup");
     assert_eq!(
         startup_phases(&harness),
-        [
-            Some(StartupPhase::Starting),
-            Some(StartupPhase::Connecting),
-            None
-        ]
+        [Some(StartupPhase::Starting), None]
     );
     let said = |text: &str| ProviderOutput::TextDelta {
         item_id: "a".into(),
@@ -6951,11 +6985,8 @@ fn a_turn_in_a_process_still_up_starts_connecting() {
     };
 
     harness.send("t", "m2", "and now?");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
     process.report(said("Sure"));
-    assert_eq!(
-        startup_phases(&harness),
-        [Some(StartupPhase::Connecting), None]
-    );
     process.report(ProviderOutput::TurnCompleted {
         outcome: TurnOutcome::Completed,
     });
@@ -6963,10 +6994,189 @@ fn a_turn_in_a_process_still_up_starts_connecting() {
 
     process.report(ProviderOutput::Woke);
     process.report(said("It ended"));
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(
+        harness.startups.try_recv().is_err(),
+        "it never started up again"
+    );
+}
+
+/// Thread `t`'s first turn completes with nothing left running, and its process stays.
+fn leave_process_waiting(name: &str) -> (Harness, Arc<KeptProcess>) {
+    let harness = Harness::in_memory(name, Vec::new());
+    let process = Arc::new(KeptProcess {
+        takes_turns: Mutex::new(true),
+        lingers: Mutex::new(true),
+        ..KeptProcess::default()
+    });
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    harness.send("t", "m1", "hello");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+    process.report(ProviderOutput::SessionStarted {
+        session_id: "s1".into(),
+    });
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
     assert_eq!(
         startup_phases(&harness),
-        [Some(StartupPhase::Connecting), None]
+        [Some(StartupPhase::Starting), None]
     );
+    (harness, process)
+}
+
+#[test]
+fn a_process_kept_with_nothing_running_takes_the_next_message() {
+    let (harness, process) = leave_process_waiting("kept-process-idle");
+    assert!(!lock(&harness.engine.state).keeps_agents_busy(hoshi_core::DEFAULT_PROVIDER));
+
+    harness.send("t", "m2", "and now?");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+
+    assert_eq!(*process.spawned.lock().unwrap(), 1);
+    assert_eq!(*process.continued.lock().unwrap(), ["and now?"]);
+    assert!(harness.startups.try_recv().is_err(), "it was already up");
+}
+
+#[test]
+fn a_kept_process_that_cannot_take_the_next_message_gives_way_to_a_new_one() {
+    let (harness, process) = leave_process_waiting("kept-process-misfit");
+    *process.takes_turns.lock().unwrap() = false;
+
+    harness.send("t", "m2", "and now?");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+
+    assert!(*process.closed.lock().unwrap());
+    assert_eq!(*process.spawned.lock().unwrap(), 2);
+    assert_eq!(
+        harness
+            .startups
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .phase,
+        Some(StartupPhase::Starting)
+    );
+}
+
+#[test]
+fn a_process_kept_only_for_a_next_turn_is_ended_after_two_minutes_or_when_its_adapter_changes() {
+    let (harness, process) = leave_process_waiting("kept-process-two-minutes");
+    let now = SystemTime::now();
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(60));
+    assert!(!*process.closed.lock().unwrap());
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(3 * 60));
+    assert!(*process.closed.lock().unwrap());
+
+    let (harness, process) = leave_process_waiting("kept-process-adapter");
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    assert!(*process.closed.lock().unwrap());
+
+    let (harness, process) = leave_dev_server_running("kept-process-adapter-busy");
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    assert!(!*process.closed.lock().unwrap(), "its dev server runs");
+    assert!(lock(&harness.engine.state).keeps_agents_busy(hoshi_core::DEFAULT_PROVIDER));
+}
+
+#[test]
+fn a_step_of_starting_up_told_after_the_first_output_is_not_shown() {
+    let harness = Harness::in_memory(
+        "startup-late",
+        vec![
+            ProviderOutput::CompactionStarted,
+            ProviderOutput::Startup {
+                phase: Some(StartupPhase::Connecting),
+            },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(harness.startups.try_recv().is_err(), "it ended once");
+}
+
+#[test]
+fn a_task_that_answered_keeps_its_process_only_for_what_it_left_running() {
+    let ends = |background: bool| {
+        let harness = Harness::in_memory("kept-process-task", Vec::new());
+        let process = Arc::new(KeptProcess {
+            lingers: Mutex::new(true),
+            ..KeptProcess::default()
+        });
+        harness
+            .engine
+            .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+        harness.send("t", "m1", "split the work");
+        harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+        let task = delegate(&harness, serde_json::json!({ "task": "count the files" }));
+        let child = task["taskId"].as_str().unwrap().to_owned();
+        if background {
+            process.report(ProviderOutput::BackgroundTasks {
+                tasks: vec![dev_server()],
+                waiting: false,
+            });
+        }
+        process.report(ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        });
+        harness.wait_for_turn_end();
+        let kept = lock(&harness.engine.state).lingering.contains_key(&child);
+        (kept, *process.closed.lock().unwrap())
+    };
+
+    assert_eq!(ends(false), (false, true));
+    assert_eq!(ends(true), (true, false));
+}
+
+#[test]
+fn a_task_s_kept_process_goes_moments_after_nothing_is_due_in_it() {
+    let quiet = |may_wake: bool| {
+        let harness = Harness::in_memory("kept-process-task-done", Vec::new());
+        let process = Arc::new(KeptProcess {
+            lingers: Mutex::new(true),
+            ..KeptProcess::default()
+        });
+        harness
+            .engine
+            .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+        harness.send("t", "m1", "split the work");
+        harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+        delegate(&harness, serde_json::json!({ "task": "count the files" }));
+        process.report(ProviderOutput::BackgroundTasks {
+            tasks: vec![dev_server()],
+            waiting: false,
+        });
+        process.report(ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        });
+        harness.wait_for_turn_end();
+        process.report(ProviderOutput::BackgroundTasks {
+            tasks: Vec::new(),
+            waiting: false,
+        });
+        *process.may_wake.lock().unwrap() = may_wake;
+        let now = SystemTime::now();
+        lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(10));
+        let soon = *process.closed.lock().unwrap();
+        lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(3 * 60));
+        (soon, *process.closed.lock().unwrap())
+    };
+
+    assert_eq!(quiet(false), (true, true));
+    assert_eq!(quiet(true), (false, true), "its agent may still answer");
 }
 
 #[test]
@@ -7235,7 +7445,7 @@ fn a_kept_process_that_stays_quiet_too_long_is_ended() {
 }
 
 #[test]
-fn a_kept_process_whose_commands_ended_is_ended_after_half_an_hour_quiet() {
+fn a_kept_process_with_nothing_running_is_ended_after_two_minutes_quiet() {
     let (harness, process) = leave_dev_server_running("kept-process-done");
     process.report(ProviderOutput::BackgroundTasks {
         tasks: Vec::new(),
@@ -7243,10 +7453,10 @@ fn a_kept_process_whose_commands_ended_is_ended_after_half_an_hour_quiet() {
     });
     let now = SystemTime::now();
 
-    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(20 * 60));
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(60));
     assert!(!*process.closed.lock().unwrap());
 
-    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(31 * 60));
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(3 * 60));
     assert!(*process.closed.lock().unwrap());
 }
 

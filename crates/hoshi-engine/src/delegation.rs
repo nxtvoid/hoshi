@@ -713,7 +713,7 @@ impl State {
             && (self
                 .lingering
                 .get(thread_id)
-                .is_some_and(|lingering| lingering.owes_answer)
+                .is_some_and(|lingering| lingering.owes_answer && lingering.has_work_ahead())
                 || self.model.threads().any(|task| {
                     task.parent_thread_id.as_deref() == Some(thread_id) && self.in_flight(&task.id)
                 }))
@@ -766,7 +766,10 @@ impl State {
         if let Err(error) = self.commit(&events, &now) {
             eprintln!("hoshi: failed to record a cancelled task: {error}");
         }
-        let kept = self.lingering.contains_key(child);
+        let kept = self
+            .lingering
+            .get(child)
+            .is_some_and(|lingering| lingering.has_work_ahead() || lingering.holds_answer);
         self.close_lingering(child);
         let running = match self.turns.get(child) {
             Some(turn) => {

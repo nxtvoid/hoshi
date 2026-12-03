@@ -1,5 +1,6 @@
 use crate::{
-    BackgroundTask, ContextUsage, ItemContent, Task, ToolDetail, TurnOutcome, UsageLimits,
+    BackgroundTask, ContextUsage, ItemContent, StartupPhase, Task, ToolDetail, TurnOutcome,
+    UsageLimits,
 };
 
 /// What a provider adapter reports while it runs a turn, in provider-neutral terms.
@@ -7,6 +8,11 @@ use crate::{
 pub enum ProviderOutput {
     SessionStarted {
         session_id: String,
+    },
+    /// How far the provider got before the turn's first output, where it tells: `None` once
+    /// it is up and only the model's answer is awaited.
+    Startup {
+        phase: Option<StartupPhase>,
     },
     /// Streaming text for an assistant message that is still being written.
     TextDelta {

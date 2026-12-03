@@ -50,12 +50,7 @@ impl Startup {
             state.media = media;
             message
         };
-        // Over stdin rather than argv, which keeps the token out of the process list. The CLI
-        // connects before it reads the message, so the first turn has the tools.
-        let input = match &self.mcp {
-            Some(server) => format!("{}\n{message}", mcp_servers(server)),
-            None => message,
-        };
+        let input = first_input(self.mcp.as_ref(), message);
         let mut parser = ClaudeParser {
             requests: self.requests.clone(),
             live_output: self.live_output.clone(),
@@ -64,6 +59,7 @@ impl Startup {
         };
         let (milestones, heard) = mpsc::channel();
         let (mut booted, mut registered) = (false, self.mcp.is_none());
+        let mut registering = false;
         let (ending, in_turn) = (self.queue.clone(), self.queue.clone());
         let process = spawn_turn(
             rebuilt(&self.command),
@@ -83,7 +79,18 @@ impl Startup {
                         let _ = milestones.send(Milestone::Registered);
                     }
                 }
-                let outputs = parser.parse_line(line);
+                let mut outputs = Vec::new();
+                if registering == registered {
+                    registering = !registered;
+                    outputs.push(ProviderOutput::Startup {
+                        phase: if registering {
+                            Some(StartupPhase::StartingMcp)
+                        } else {
+                            parser.startup()
+                        },
+                    });
+                }
+                outputs.extend(parser.parse_line(line));
                 for reply in parser.take_replies() {
                     stdin.write_line(&reply);
                 }
@@ -150,6 +157,22 @@ impl Startup {
         self.sink.time_out(detail);
         self.process.interrupt();
     }
+}
+
+/// What a new process reads first. hoshi's server goes over stdin rather than argv, which
+/// keeps the token out of the process list, and the CLI connects it before it reads the
+/// message, so the first turn has the tools. A request answered at once comes before it: its
+/// answer tells the CLI runs, apart from the wait for the server.
+pub(super) fn first_input(mcp: Option<&McpServer>, message: String) -> String {
+    let Some(server) = mcp else {
+        return message;
+    };
+    let booted = json!({
+        "type": "control_request",
+        "request_id": BOOT_REQUEST_ID,
+        "request": { "subtype": "get_settings" },
+    });
+    format!("{booted}\n{}\n{message}", mcp_servers(server))
 }
 
 /// The same command again: a `Command` spawns once per call, but only its parts can be

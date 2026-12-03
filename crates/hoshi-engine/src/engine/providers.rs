@@ -45,6 +45,7 @@ impl Engine {
             }
             state.adapter = adapter;
             state.adapters = adapters;
+            state.close_waiting_lingering(None);
             for provider in gone {
                 state.forget_provider(provider);
             }
@@ -212,6 +213,7 @@ impl Engine {
                 Ok(()) => {
                     state.keep_codex_account(account, ProviderAccountStatus::Ready);
                     state.set_sign_in(CODEX, ProviderSignIn::Succeeded);
+                    state.close_waiting_lingering(Some(CODEX));
                 }
                 Err(reason) => state.set_sign_in(CODEX, ProviderSignIn::Failed { reason }),
             }
@@ -238,6 +240,7 @@ impl Engine {
         let mut state = lock(&self.state);
         state.keep_codex_account(None, ProviderAccountStatus::SignedOut);
         state.set_sign_in(CODEX, ProviderSignIn::Idle);
+        state.close_waiting_lingering(Some(CODEX));
         Ok(())
     }
 

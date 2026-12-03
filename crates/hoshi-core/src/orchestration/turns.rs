@@ -121,6 +121,7 @@ pub fn retry_settled(
         output,
         ProviderOutput::Retrying { .. }
             | ProviderOutput::SessionStarted { .. }
+            | ProviderOutput::Startup { .. }
             | ProviderOutput::WorkingDirectory { .. }
             | ProviderOutput::UsageLimits(_)
             | ProviderOutput::BackgroundTasks { .. }
@@ -229,6 +230,7 @@ fn record_turn_output(
         | ProviderOutput::BackgroundTasks { .. }
         | ProviderOutput::ConversationCursor { .. }
         | ProviderOutput::ContextHandoffDelivered { .. }
+        | ProviderOutput::Startup { .. }
         | ProviderOutput::Woke
         | ProviderOutput::ProcessEnded => Vec::new(),
         ProviderOutput::Retrying {
