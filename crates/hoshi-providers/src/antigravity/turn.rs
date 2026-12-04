@@ -1,5 +1,7 @@
 use super::catalog::{config_option, offers};
-use super::protocol::{instructions_meta, normalize, with_file_changes};
+use super::protocol::{
+    antigravity_instructions, instructions_meta, normalize, runs_hoshi_tool, with_file_changes,
+};
 use super::{HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, SETTING_TIMEOUT, failure, initialize_params, lock};
 use crate::acp::{Translator, normalize_tool};
 use crate::jsonrpc::{Connection, Incoming, RpcError};
@@ -56,11 +58,13 @@ pub(super) struct Turn {
     cancelled: AtomicBool,
     permissions: Mutex<HashMap<String, Permission>>,
     access: AccessMode,
+    /// The MCP servers every session of the turn reaches.
+    mcp_servers: Vec<Value>,
     connection: Mutex<Option<Connection>>,
 }
 
 impl Turn {
-    pub(super) fn new(sink: OutputSink, access: AccessMode) -> Self {
+    pub(super) fn new(sink: OutputSink, access: AccessMode, mcp_servers: Vec<Value>) -> Self {
         Self {
             sink: Mutex::new(sink),
             translator: Mutex::default(),
@@ -70,6 +74,7 @@ impl Turn {
             cancelled: AtomicBool::new(false),
             permissions: Mutex::default(),
             access,
+            mcp_servers,
             connection: Mutex::default(),
         }
     }
@@ -158,7 +163,9 @@ impl Turn {
             .collect();
         let call = normalize(&params["toolCall"]).unwrap_or_else(|| params["toolCall"].clone());
         let permission = Permission { id, options };
-        if allowed(self.access, call["kind"].as_str().unwrap_or_default()) {
+        if runs_hoshi_tool(&params["toolCall"])
+            || allowed(self.access, call["kind"].as_str().unwrap_or_default())
+        {
             self.answer(&permission, "allow_once");
             return;
         }
@@ -273,11 +280,12 @@ impl Turn {
         let instructions = request
             .instructions
             .as_deref()
-            .filter(|_| fresh && !capabilities.system_prompt);
+            .filter(|_| fresh && !capabilities.system_prompt)
+            .map(antigravity_instructions);
         let prompt = prompt_blocks(
             &request.prompt,
             &request.attachments,
-            instructions,
+            instructions.as_deref(),
             capabilities,
         );
         let answer = connection
@@ -315,7 +323,7 @@ impl Turn {
             self.resuming.store(true, Ordering::SeqCst);
             let answer = connection.call(
                 "session/resume",
-                json!({ "sessionId": resumed, "cwd": request.cwd, "mcpServers": [] }),
+                json!({ "sessionId": resumed, "cwd": request.cwd, "mcpServers": self.mcp_servers }),
                 RESUME_TIMEOUT,
             );
             self.resuming.store(false, Ordering::SeqCst);
@@ -323,13 +331,13 @@ impl Turn {
                 return Ok((resumed.clone(), session, false));
             }
         }
-        let mut params = json!({ "cwd": request.cwd, "mcpServers": [] });
+        let mut params = json!({ "cwd": request.cwd, "mcpServers": self.mcp_servers });
         if let Some(instructions) = request
             .instructions
             .as_deref()
             .filter(|_| capabilities.system_prompt)
         {
-            params["_meta"] = instructions_meta(instructions);
+            params["_meta"] = instructions_meta(&antigravity_instructions(instructions));
         }
         let session = connection.call("session/new", params, HANDSHAKE_TIMEOUT)?;
         match session["sessionId"].as_str() {

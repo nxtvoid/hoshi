@@ -8,6 +8,8 @@ use std::path::Path;
 
 /// The tool `agy` reports its plan's steps with, instead of a `plan` update.
 const STEPS_TOOL: &str = "update_steps";
+/// What `agy` names hoshi's MCP tools with.
+const HOSHI_TOOL_PREFIX: &str = "mcp_hoshi_";
 const OUTPUT_HEADER: &str = "Command output:\n";
 const DIFF_MAX_CHARS: usize = 60_000;
 
@@ -26,6 +28,11 @@ pub(super) fn normalize(update: &Value) -> Option<Value> {
         return Some(plan(&update["rawInput"]));
     }
     let raw = arguments(&update);
+    if let Some((tool, input)) = hoshi_tool(&name, &raw) {
+        update["rawInput"] = input;
+        update["title"] = Value::String(format!("{}-{tool}", crate::MCP_SERVER_NAME));
+        return Some(update);
+    }
     let input = match name.as_str() {
         "run_command" => json!({
             "command": text(&raw, &["CommandLine", "command_line", "Command"]),
@@ -99,6 +106,32 @@ fn tool_name(update: &Value) -> String {
         .or_else(|| title.strip_prefix("Run "))
         .unwrap_or(title);
     title.trim_end_matches('?').to_owned()
+}
+
+/// The hoshi tool a call runs and its arguments: one `agy` calls by its own name for it, or
+/// through `call_mcp_tool`, which names the server and tool.
+fn hoshi_tool(name: &str, raw: &Value) -> Option<(String, Value)> {
+    if let Some(tool) = name.strip_prefix(HOSHI_TOOL_PREFIX) {
+        return Some((tool.to_owned(), without_summary(raw.clone())));
+    }
+    (raw["ServerName"] == crate::MCP_SERVER_NAME)
+        .then(|| raw["ToolName"].as_str())
+        .flatten()
+        .map(|tool| (tool.to_owned(), raw["Arguments"].clone()))
+}
+
+/// Whether the call `update` reports runs one of hoshi's tools.
+pub(super) fn runs_hoshi_tool(update: &Value) -> bool {
+    hoshi_tool(&tool_name(update), &arguments(update)).is_some()
+}
+
+/// hoshi's instructions as `agy` reads them: its tools are named `mcp_hoshi_<tool>`, and none
+/// are deferred.
+pub(super) fn antigravity_instructions(instructions: &str) -> String {
+    instructions.replace(crate::DEFERRED_TOOLS, "").replace(
+        &format!("mcp__{}__", crate::MCP_SERVER_NAME),
+        HOSHI_TOOL_PREFIX,
+    )
 }
 
 fn arguments(update: &Value) -> Value {
@@ -426,6 +459,53 @@ mod tests {
                 "Edit".into(),
                 json!({ "file_path": "/home/dev/a.rs", "old_string": "a\nc", "new_string": "b\nd" })
             )
+        );
+    }
+
+    #[test]
+    fn hoshi_tools_run_unnamed_by_agy() {
+        let direct = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c1",
+            "name": "mcp_hoshi_thread_read",
+            "kind": "other",
+            "title": "Run mcp_hoshi_thread_read",
+            "rawInput": { "thread": "t1", "toolSummary": "Read the thread" },
+        });
+        let proxied = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c2",
+            "name": "call_mcp_tool",
+            "kind": "other",
+            "title": "MCP Tool thread_read",
+            "rawInput": {
+                "ServerName": "hoshi",
+                "ToolName": "thread_read",
+                "Arguments": { "thread": "t1" },
+            },
+        });
+        for update in [direct, proxied] {
+            assert!(runs_hoshi_tool(&update));
+            let outputs = Translator::default().update(&normalize(&update).unwrap());
+            assert!(
+                outputs.iter().any(|output| matches!(
+                    output,
+                    ProviderOutput::ToolCallStarted { name, input, .. }
+                        if name == "mcp__hoshi__thread_read" && input == "{\"thread\":\"t1\"}"
+                )),
+                "{outputs:#?}"
+            );
+        }
+        assert!(!runs_hoshi_tool(&json!({
+            "name": "call_mcp_tool",
+            "rawInput": { "ServerName": "other", "ToolName": "thread_read" },
+        })));
+        assert_eq!(
+            antigravity_instructions(&format!(
+                "Use mcp__hoshi__delegate_task{}.",
+                crate::DEFERRED_TOOLS
+            )),
+            "Use mcp_hoshi_delegate_task."
         );
     }
 

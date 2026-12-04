@@ -1,9 +1,10 @@
 //! Runs the real Antigravity CLI (`agy`) on a profile already signed in with Google, named by
 //! `HOSHI_ANTIGRAVITY_PROFILE`: `cargo test -p hoshi-providers --test antigravity_live --
-//! --ignored --nocapture --test-threads=1`. Spends requests.
+//! --ignored --nocapture --test-threads=1`. Spends requests. The MCP test also needs the hoshi
+//! program, built, in `HOSHI_PROGRAM`.
 
 use hoshi_core::{AccessMode, ProviderAccountStatus, ProviderOutput, SubagentEffort, TurnOutcome};
-use hoshi_providers::{AntigravityAdapter, ProviderAdapter, TurnRequest};
+use hoshi_providers::{AntigravityAdapter, McpServer, ProviderAdapter, TurnRequest};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -197,4 +198,87 @@ fn an_edit_applies_on_its_own_and_a_command_waits_for_approval() {
             .iter()
             .any(|output| matches!(output, ProviderOutput::RequestOpened { .. }))
     );
+}
+
+/// A stand-in for hoshi's MCP server with one tool, `thread_list`; what it was asked to call.
+fn mcp_server() -> (McpServer, mpsc::Receiver<String>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", server.server_addr());
+    let (called, calls) = mpsc::channel();
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            let mut body = String::new();
+            request.as_reader().read_to_string(&mut body).unwrap();
+            let message: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let Some(id) = message.get("id").cloned() else {
+                let _ = request.respond(tiny_http::Response::empty(202));
+                continue;
+            };
+            let result = match message["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "hoshi", "version": "0" },
+                }),
+                Some("tools/list") => serde_json::json!({ "tools": [{
+                    "name": "thread_list",
+                    "description": "Lists the user's hoshi threads.",
+                    "inputSchema": { "type": "object", "properties": {} },
+                }] }),
+                Some("tools/call") => {
+                    let _ =
+                        called.send(message["params"]["name"].as_str().unwrap_or("").to_owned());
+                    serde_json::json!({ "content": [{
+                        "type": "text",
+                        "text": "{\"threads\":[{\"id\":\"acme-thread-42\"}]}",
+                    }] })
+                }
+                _ => serde_json::json!({}),
+            };
+            let answer = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            let _ = request.respond(tiny_http::Response::from_string(answer.to_string()));
+        }
+    });
+    let server = McpServer {
+        url,
+        authorization: "Bearer live-test".into(),
+    };
+    (server, calls)
+}
+
+#[test]
+#[ignore = "runs agy, signed in, and the hoshi program"]
+fn hoshis_tools_reach_the_agent_and_run_unasked() {
+    let program = std::env::var_os("HOSHI_PROGRAM")
+        .map(PathBuf::from)
+        .expect("HOSHI_PROGRAM names the built hoshi program");
+    let adapter = adapter().with_mcp_bridge(program);
+    let (server, calls) = mcp_server();
+    let cwd = workspace("mcp");
+    let outputs = run(
+        &adapter,
+        TurnRequest {
+            mcp: Some(server),
+            access_mode: AccessMode::Ask,
+            instructions: Some("hoshi's tools are mcp__hoshi__<tool>.".into()),
+            ..request(
+                &cwd,
+                "Call mcp__hoshi__thread_list, then reply with the id of the first thread only.",
+                None,
+            )
+        },
+    );
+    println!("{outputs:#?}");
+    assert!(completed(&outputs));
+    assert_eq!(calls.try_recv().as_deref(), Ok("thread_list"));
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::ToolCallStarted { name, .. } if name == "mcp__hoshi__thread_list"
+    )));
+    assert!(
+        !outputs
+            .iter()
+            .any(|output| matches!(output, ProviderOutput::RequestOpened { .. }))
+    );
+    assert!(answer(&outputs).contains("acme-thread-42"));
 }

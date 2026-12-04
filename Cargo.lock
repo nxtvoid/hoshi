@@ -3694,6 +3694,7 @@ dependencies = [
  "sha2 0.10.9",
  "sysinfo 0.40.1",
  "tar",
+ "tiny_http",
  "ureq",
  "uuid",
  "windows-registry 0.6.1",

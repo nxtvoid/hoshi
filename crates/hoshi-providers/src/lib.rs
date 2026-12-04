@@ -10,6 +10,7 @@ mod codex;
 mod copilot;
 mod history;
 mod jsonrpc;
+pub mod mcp_bridge;
 mod packages;
 mod process;
 mod titles;

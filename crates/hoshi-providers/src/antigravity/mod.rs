@@ -41,6 +41,8 @@ pub struct AntigravityAdapter {
     /// Empty means `agy` on the PATH.
     binary_path: Option<String>,
     profile: Profile,
+    /// The program that serves hoshi's MCP server over stdio, which is how `agy` reaches it.
+    mcp_bridge: Option<PathBuf>,
     models: Mutex<Option<ProviderModels>>,
     /// `None` until asked; then `Some(None)` when the CLI can't be run.
     version: Mutex<Option<Option<Version>>>,
@@ -52,9 +54,16 @@ impl AntigravityAdapter {
         Self {
             binary_path: binary_path.filter(|path| !path.trim().is_empty()),
             profile: Profile::new(profile_dir),
+            mcp_bridge: None,
             models: Mutex::default(),
             version: Mutex::default(),
         }
+    }
+
+    /// Gives the agent hoshi's tools through `program`, run as [`crate::mcp_bridge`].
+    pub fn with_mcp_bridge(mut self, program: PathBuf) -> Self {
+        self.mcp_bridge = Some(program);
+        self
     }
 
     fn binary(&self) -> Option<PathBuf> {
@@ -221,7 +230,14 @@ impl ProviderAdapter for AntigravityAdapter {
             .envs(request.environment.iter().cloned());
         let mut agent = Agent::spawn(command)?;
         let stderr = agent.stderr();
-        let turn = Arc::new(Turn::new(sink, request.access_mode));
+        let mcp_servers: Vec<Value> = request
+            .mcp
+            .as_ref()
+            .zip(self.mcp_bridge.as_deref())
+            .map(|(server, program)| crate::mcp_bridge::stdio_server(program, server))
+            .into_iter()
+            .collect();
+        let turn = Arc::new(Turn::new(sink, request.access_mode, mcp_servers));
         let (reader, ended) = (turn.clone(), turn.clone());
         let connection = agent.connect(
             move |incoming| reader.receive(incoming),

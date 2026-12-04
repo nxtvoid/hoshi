@@ -69,10 +69,14 @@ fn configure(engine: &Engine, settings: &AppSettings, home: &Path) {
 pub fn antigravity_adapter(settings: &AppSettings, home: &Path) -> Option<Arc<AntigravityAdapter>> {
     let antigravity = &settings.providers.antigravity;
     (antigravity.added && antigravity.enabled).then(|| {
-        Arc::new(AntigravityAdapter::new(
+        let adapter = AntigravityAdapter::new(
             antigravity.binary_path.clone(),
             home::antigravity_profile(home),
-        ))
+        );
+        Arc::new(match std::env::current_exe() {
+            Ok(program) => adapter.with_mcp_bridge(program),
+            Err(_) => adapter,
+        })
     })
 }
 

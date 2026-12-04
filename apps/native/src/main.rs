@@ -755,6 +755,9 @@ fn main() {
     ) {
         std::process::exit(code);
     }
+    if let Some(code) = hoshi_providers::mcp_bridge::serve() {
+        std::process::exit(code);
+    }
     let home = home::resolve().expect("hoshi needs a home folder");
     #[cfg(windows)]
     app_user_model::register(&home);
