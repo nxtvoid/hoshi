@@ -413,7 +413,7 @@ impl SettingsView {
             .child(self.status_row(id, cx));
         let version = match self.version_row(id, cx) {
             Some(row) => Some(row),
-            None if id == CODEX => self.install_row(cx),
+            None if id == CODEX || id == ANTIGRAVITY => self.install_row(id, cx),
             None => None,
         };
         if let Some(row) = version {
@@ -433,44 +433,49 @@ impl SettingsView {
         split
     }
 
-    /// Codex's Install button, while hoshi finds no Codex to run and can install one.
-    fn install_row(&mut self, cx: &mut Context<Self>) -> Option<SettingsRow> {
-        if !self.provider_enabled(CODEX, cx) {
+    /// The Install button of a provider hoshi can install, while it finds none to run.
+    fn install_row(&mut self, id: &'static str, cx: &mut Context<Self>) -> Option<SettingsRow> {
+        if !self.provider_enabled(id, cx) {
             return None;
         }
         let colors = cx.hoshi().clone();
         let workspace = self.workspace.read(cx);
-        let version = workspace.providers.versions.get(CODEX)?.clone();
+        let version = workspace.providers.versions.get(id)?.clone();
         if version.installed.is_some() || version.update_command.is_none() {
             return None;
         }
         let turns_running = provider::turns_running(workspace);
         let updating = provider::any_running(workspace);
         let running = matches!(version.update, ProviderUpdate::Running { .. });
-        let button = if running {
-            Button::new("codex-installing")
-                .loading(true)
-                .label(m::codex_installing())
-                .variant(ButtonVariant::Outline)
-                .size(ButtonSize::Sm)
-                .disabled(true)
-        } else {
-            Button::new("codex-install")
-                .label(m::codex_install())
-                .size(ButtonSize::Sm)
-                .disabled(turns_running || updating)
-                .when(turns_running, |this| {
-                    this.tooltip(m::provider_update_busy())
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    provider::start_update_of(&this.workspace, CODEX, cx)
-                }))
-        };
+        let button =
+            if running {
+                Button::new(SharedString::from(format!("{id}-installing")))
+                    .loading(true)
+                    .label(m::codex_installing())
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .disabled(true)
+            } else {
+                Button::new(SharedString::from(format!("{id}-install")))
+                    .label(m::codex_install())
+                    .size(ButtonSize::Sm)
+                    .disabled(turns_running || updating)
+                    .when(turns_running, |this| {
+                        this.tooltip(m::provider_update_busy())
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        provider::start_update_of(&this.workspace, id, cx)
+                    }))
+            };
         let mono = cx.theme().mono_font_family.clone();
-        let status = update_status(CODEX, &version, &colors, mono);
+        let status = update_status(id, &version, &colors, mono);
         Some(
             SettingsRow::new(m::provider_version())
-                .description(m::codex_not_installed_description())
+                .description(if id == ANTIGRAVITY {
+                    m::antigravity_not_installed_description()
+                } else {
+                    m::codex_not_installed_description()
+                })
                 .control(button)
                 .children(status.map(|status| div().mt_3().child(status))),
         )

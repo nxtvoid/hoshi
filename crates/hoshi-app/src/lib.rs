@@ -8,8 +8,8 @@ pub mod theme_import;
 use hoshi_core::AppSettings;
 use hoshi_engine::{Engine, Notify};
 use hoshi_providers::{
-    AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CodexInstall, CodexSetup, CopilotAdapter,
-    ManagedCodex, ProviderAdapter,
+    AntigravityAdapter, AntigravityInstall, ClaudeCodeAdapter, CodexAdapter, CodexInstall,
+    CodexSetup, CopilotAdapter, ManagedCodex, ProviderAdapter,
 };
 use hoshi_store::StoreError;
 use std::path::{Path, PathBuf};
@@ -72,7 +72,8 @@ pub fn antigravity_adapter(settings: &AppSettings, home: &Path) -> Option<Arc<An
         let adapter = AntigravityAdapter::new(
             antigravity.binary_path.clone(),
             home::antigravity_profile(home),
-        );
+        )
+        .with_install(AntigravityInstall::new(home));
         Arc::new(match std::env::current_exe() {
             Ok(program) => adapter.with_mcp_bridge(program),
             Err(_) => adapter,

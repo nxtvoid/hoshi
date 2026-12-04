@@ -3,6 +3,7 @@
 //! resumed, and ends it once the turn completes.
 
 mod catalog;
+mod install;
 mod login;
 mod outcome;
 mod profile;
@@ -10,11 +11,12 @@ mod protocol;
 mod scratch;
 mod turn;
 
+pub use install::AntigravityInstall;
 pub use login::AntigravitySignIn;
 
 use crate::jsonrpc::{Connection, Incoming, RpcError};
 use crate::process::kill_tree;
-use crate::updater::find_program;
+use crate::updater::{Updater, find_program};
 use crate::version::{Version, parse_version};
 use crate::{
     CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, ProviderAdapter,
@@ -51,6 +53,8 @@ pub struct AntigravityAdapter {
     profile: Profile,
     /// The program that serves hoshi's MCP server over stdio, which is how `agy` reaches it.
     mcp_bridge: Option<PathBuf>,
+    /// hoshi's own install of `agy`, used when the settings name none.
+    install: Option<AntigravityInstall>,
     models: Mutex<Option<ProviderModels>>,
     /// `None` until asked; then `Some(None)` when the CLI can't be run.
     version: Mutex<Option<Option<Version>>>,
@@ -63,6 +67,7 @@ impl AntigravityAdapter {
             binary_path: binary_path.filter(|path| !path.trim().is_empty()),
             profile: Profile::new(profile_dir),
             mcp_bridge: None,
+            install: None,
             models: Mutex::default(),
             version: Mutex::default(),
         }
@@ -74,8 +79,22 @@ impl AntigravityAdapter {
         self
     }
 
+    /// Installs and updates `agy` into `install` when the settings name no `agy` of their own.
+    pub fn with_install(mut self, install: AntigravityInstall) -> Self {
+        self.install = Some(install);
+        self
+    }
+
+    /// The `agy` the settings name, else hoshi's install, else the one on the `PATH`.
     fn binary(&self) -> Option<PathBuf> {
-        find_program(self.binary_path.as_deref().unwrap_or("agy"), true)
+        if let Some(path) = &self.binary_path {
+            return find_program(path, true);
+        }
+        self.managed_binary().or_else(|| find_program("agy", true))
+    }
+
+    fn managed_binary(&self) -> Option<PathBuf> {
+        self.install.as_ref()?.binary()
     }
 
     fn version(&self) -> Option<Version> {
@@ -162,10 +181,18 @@ impl ProviderAdapter for AntigravityAdapter {
         let installed = self
             .version()
             .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"));
+        let managed = self.binary_path.is_none()
+            && (self.managed_binary().is_some() || self.binary().is_none());
+        let updater = self
+            .install
+            .clone()
+            .filter(|_| managed && AntigravityInstall::supported())
+            .map(Updater::ManagedAntigravity);
+        let latest = updater.as_ref().and_then(|_| install::latest_version());
         Some(Installation {
             installed,
-            latest: None,
-            updater: None,
+            latest,
+            updater,
         })
     }
 

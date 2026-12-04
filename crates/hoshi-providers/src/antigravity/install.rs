@@ -1,0 +1,453 @@
+//! `agy` from Google's releases, installed into hoshi's home: each release in its own folder
+//! under `tools/antigravity`, the one in use named by `active.json`. It never updates itself:
+//! hoshi installs the next release beside it.
+
+use crate::release::{download, failure, get_json, hex, rename_with_retries, unique, write_failed};
+use crate::updater::UpdateFailure;
+use flate2::read::GzDecoder;
+use hoshi_core::{ProviderUpdateFailure, UpdateStep};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const MANIFESTS: &str =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
+const DOWNLOADS: &str = "https://storage.googleapis.com/antigravity-public/antigravity-cli/";
+const ACTIVE_FILE: &str = "active.json";
+const COMPLETE_FILE: &str = ".install-complete.json";
+const STAGING_PREFIX: &str = ".install-";
+const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A platform Google builds `agy` for, as its manifests and downloads name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Platform {
+    /// The manifest's name: `windows_amd64`.
+    target: &'static str,
+    /// The download's folder: `windows-x64`.
+    folder: &'static str,
+    /// The download's file: `cli_windows_x64.exe`.
+    file: &'static str,
+}
+
+impl Platform {
+    fn archived(&self) -> bool {
+        self.file.ends_with(".tar.gz")
+    }
+
+    fn executable(&self) -> &'static str {
+        if self.archived() {
+            "antigravity"
+        } else {
+            "agy.exe"
+        }
+    }
+}
+
+const PLATFORMS: [(&str, &str, Platform); 6] = [
+    platform(
+        "windows",
+        "x86_64",
+        "windows_amd64",
+        "windows-x64",
+        "cli_windows_x64.exe",
+    ),
+    platform(
+        "windows",
+        "aarch64",
+        "windows_arm64",
+        "windows-arm",
+        "cli_windows_arm64.exe",
+    ),
+    platform(
+        "linux",
+        "x86_64",
+        "linux_amd64",
+        "linux-x64",
+        "cli_linux_x64.tar.gz",
+    ),
+    platform(
+        "linux",
+        "aarch64",
+        "linux_arm64",
+        "linux-arm",
+        "cli_linux_arm64.tar.gz",
+    ),
+    platform(
+        "macos",
+        "x86_64",
+        "darwin_amd64",
+        "darwin-x64",
+        "cli_mac_x64.tar.gz",
+    ),
+    platform(
+        "macos",
+        "aarch64",
+        "darwin_arm64",
+        "darwin-arm",
+        "cli_mac_arm64.tar.gz",
+    ),
+];
+
+const fn platform(
+    os: &'static str,
+    arch: &'static str,
+    target: &'static str,
+    folder: &'static str,
+    file: &'static str,
+) -> (&'static str, &'static str, Platform) {
+    (
+        os,
+        arch,
+        Platform {
+            target,
+            folder,
+            file,
+        },
+    )
+}
+
+fn current_platform() -> Option<Platform> {
+    PLATFORMS
+        .iter()
+        .find(|(os, arch, _)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
+        .map(|(_, _, platform)| *platform)
+}
+
+/// A release the manifest names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Release {
+    version: String,
+    url: String,
+    sha512: Vec<u8>,
+}
+
+/// `1.2.3` and nothing else: it names a folder.
+fn is_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The release a manifest names, when its download is Google's own file for `platform`.
+fn release_of(manifest: &Value, platform: &Platform) -> Option<Release> {
+    let version = manifest["version"]
+        .as_str()
+        .filter(|version| is_version(version))?;
+    let url = manifest["url"].as_str()?;
+    let build = url.strip_prefix(&format!("{DOWNLOADS}{version}-"))?;
+    let (build, path) = build.split_once('/')?;
+    let expected = format!("{}/{}", platform.folder, platform.file);
+    if build.is_empty() || !build.chars().all(|c| c.is_ascii_digit()) || path != expected {
+        return None;
+    }
+    let sha512 = manifest["sha512"].as_str()?;
+    if sha512.len() != 128 {
+        return None;
+    }
+    let sha512 = (0..sha512.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&sha512[at..at + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    Some(Release {
+        version: version.to_owned(),
+        url: url.to_owned(),
+        sha512,
+    })
+}
+
+fn latest_release(platform: &Platform) -> Option<Release> {
+    release_of(
+        &get_json(&format!("{MANIFESTS}/{}.json", platform.target))?,
+        platform,
+    )
+}
+
+/// The latest release of `agy` for this system; reaches the network.
+pub(super) fn latest_version() -> Option<String> {
+    Some(latest_release(&current_platform()?)?.version)
+}
+
+/// hoshi's own installs of `agy`, under `<hoshi home>/tools/antigravity`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityInstall {
+    dir: PathBuf,
+}
+
+impl AntigravityInstall {
+    pub fn new(hoshi_home: &Path) -> Self {
+        Self {
+            dir: hoshi_home.join("tools").join("antigravity"),
+        }
+    }
+
+    /// Whether Google builds `agy` for this system.
+    pub(super) fn supported() -> bool {
+        current_platform().is_some()
+    }
+
+    /// The executable of the release in use; `None` until one was installed.
+    pub fn binary(&self) -> Option<PathBuf> {
+        let platform = current_platform()?;
+        let version = self.active()?;
+        let dir = self.dir.join(&version);
+        dir.join(COMPLETE_FILE).is_file().then_some(())?;
+        let binary = dir.join(platform.executable());
+        binary.is_file().then_some(binary)
+    }
+
+    fn active(&self) -> Option<String> {
+        let text = fs::read_to_string(self.dir.join(ACTIVE_FILE)).ok()?;
+        let active: Value = serde_json::from_str(&text).ok()?;
+        let version = active["version"].as_str()?;
+        is_version(version).then(|| version.to_owned())
+    }
+
+    /// Installs the latest release unless it is the one in use, and switches to it once it is
+    /// whole and starts. Returns the version now in use. Reaches the network.
+    pub fn install(&self, mut step: impl FnMut(UpdateStep)) -> Result<String, UpdateFailure> {
+        let platform =
+            current_platform().ok_or_else(|| failure(ProviderUpdateFailure::Unsupported))?;
+        step(UpdateStep::Downloading { percent: None });
+        let release = latest_release(&platform)
+            .ok_or_else(|| failure(ProviderUpdateFailure::DownloadFailed))?;
+        fs::create_dir_all(&self.dir).map_err(write_failed)?;
+        self.sweep_staging();
+        let destination = self.dir.join(&release.version);
+        if destination.exists() {
+            if completed(&destination, &release) {
+                step(UpdateStep::Verifying);
+                if verify(&destination.join(platform.executable()), &release.version) {
+                    return self.activate(&release.version).map(|()| release.version);
+                }
+            }
+            remove_release(&destination).map_err(write_failed)?;
+        }
+        let staging = self.dir.join(format!("{STAGING_PREFIX}{}", unique()));
+        fs::create_dir(&staging).map_err(write_failed)?;
+        let staged = stage(&platform, &release, &staging, &destination, &mut step);
+        let _ = fs::remove_dir_all(&staging);
+        staged?;
+        self.activate(&release.version)?;
+        Ok(release.version)
+    }
+
+    /// Points `active.json` at `version` in one rename, then drops the releases no longer in
+    /// use, as far as nothing holds them.
+    fn activate(&self, version: &str) -> Result<(), UpdateFailure> {
+        let pointer = self.dir.join(format!(".active-{}.json", unique()));
+        fs::write(&pointer, json!({ "version": version }).to_string()).map_err(write_failed)?;
+        if let Err(error) = rename_with_retries(&pointer, &self.dir.join(ACTIVE_FILE)) {
+            let _ = fs::remove_file(&pointer);
+            return Err(write_failed(error));
+        }
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_version(&name) && name != version {
+                    let _ = remove_release(&entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sweep_staging(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_PREFIX)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+fn stage(
+    platform: &Platform,
+    release: &Release,
+    staging: &Path,
+    destination: &Path,
+    step: &mut impl FnMut(UpdateStep),
+) -> Result<(), UpdateFailure> {
+    let runtime = staging.join("runtime");
+    fs::create_dir(&runtime).map_err(write_failed)?;
+    let executable = runtime.join(platform.executable());
+    if platform.archived() {
+        let archive = staging.join("download.tar.gz");
+        download(&release.url, &release.sha512, &archive, step)?;
+        step(UpdateStep::Extracting);
+        extract(&archive, platform.executable(), &executable)?;
+    } else {
+        download(&release.url, &release.sha512, &executable, step)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .map_err(write_failed)?;
+    }
+    step(UpdateStep::Verifying);
+    if !verify(&executable, &release.version) {
+        return Err(failure(ProviderUpdateFailure::VerifyFailed));
+    }
+    let record = json!({ "version": release.version, "sha512": hex(&release.sha512) });
+    fs::write(runtime.join(COMPLETE_FILE), record.to_string()).map_err(write_failed)?;
+    rename_with_retries(&runtime, destination).map_err(write_failed)
+}
+
+/// Writes the archive's one entry, the executable named `name`, to `to`.
+fn extract(archive: &Path, name: &str, to: &Path) -> Result<(), UpdateFailure> {
+    let unpack_failed = || failure(ProviderUpdateFailure::VerifyFailed);
+    let file = fs::File::open(archive).map_err(write_failed)?;
+    let mut entries = tar::Archive::new(GzDecoder::new(file));
+    let mut entries = entries.entries().map_err(|_| unpack_failed())?;
+    let mut entry = entries
+        .next()
+        .ok_or_else(unpack_failed)?
+        .map_err(|_| unpack_failed())?;
+    let path = entry.path().map_err(|_| unpack_failed())?;
+    if path != Path::new(name) || !entry.header().entry_type().is_file() {
+        return Err(unpack_failed());
+    }
+    let mut output = fs::File::create(to).map_err(write_failed)?;
+    let copied = io::copy(
+        &mut (&mut entry).take(MAX_EXECUTABLE_BYTES + 1),
+        &mut output,
+    )
+    .map_err(write_failed)?;
+    if copied == 0 || copied > MAX_EXECUTABLE_BYTES || entries.next().is_some() {
+        return Err(unpack_failed());
+    }
+    Ok(())
+}
+
+/// Whether `binary` runs and says it is `version`.
+fn verify(binary: &Path, version: &str) -> bool {
+    let mut command = Command::new(binary);
+    command
+        .arg("--version")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    crate::process::hide_console(&mut command);
+    command.output().is_ok_and(|output| {
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .any(|word| word.trim_start_matches('v') == version)
+    })
+}
+
+fn completed(dir: &Path, release: &Release) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join(COMPLETE_FILE)) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&text).is_ok_and(|record| {
+        record["version"] == release.version.as_str()
+            && record["sha512"] == hex(&release.sha512).as_str()
+    })
+}
+
+/// Removes the completion record first, so a release only partly removed is never taken
+/// for whole.
+fn remove_release(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join(COMPLETE_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::remove_dir_all(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn windows() -> Platform {
+        PLATFORMS[0].2
+    }
+
+    fn manifest(url: &str) -> Value {
+        json!({ "version": "1.5.23", "url": url, "sha512": "ab".repeat(64) })
+    }
+
+    #[test]
+    fn only_googles_own_file_for_this_system_is_a_release() {
+        let url = format!("{DOWNLOADS}1.5.23-4790387785728000/windows-x64/cli_windows_x64.exe");
+        assert_eq!(
+            release_of(&manifest(&url), &windows()),
+            Some(Release {
+                version: "1.5.23".into(),
+                url: url.clone(),
+                sha512: vec![0xab; 64],
+            })
+        );
+        for other in [
+            format!("{DOWNLOADS}1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz"),
+            format!("{DOWNLOADS}1.5.22-4790387785728000/windows-x64/cli_windows_x64.exe"),
+            "https://example.com/1.5.23-1/windows-x64/cli_windows_x64.exe".to_owned(),
+            format!("{DOWNLOADS}1.5.23-12/../windows-x64/cli_windows_x64.exe"),
+        ] {
+            assert_eq!(release_of(&manifest(&other), &windows()), None, "{other}");
+        }
+        let mut short = manifest(&url);
+        short["sha512"] = json!("abc");
+        assert_eq!(release_of(&short, &windows()), None);
+    }
+
+    #[test]
+    fn an_archive_gives_up_only_its_one_executable() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-extract-{}", unique()));
+        fs::create_dir_all(&dir).unwrap();
+        let pack = |entries: &[(&str, &[u8])]| {
+            let archive = dir.join("cli.tar.gz");
+            let file = fs::File::create(&archive).unwrap();
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                file,
+                flate2::Compression::fast(),
+            ));
+            for (name, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder.append_data(&mut header, name, *data).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+            archive
+        };
+        let to = dir.join("antigravity");
+        let archive = pack(&[("antigravity", b"binary")]);
+        extract(&archive, "antigravity", &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"binary");
+        let archive = pack(&[("antigravity", b"binary"), ("extra", b"x")]);
+        assert!(extract(&archive, "antigravity", &to).is_err());
+        let archive = pack(&[("other", b"binary")]);
+        assert!(extract(&archive, "antigravity", &to).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_release_in_use_is_the_whole_one_active_names() {
+        let home = std::env::temp_dir().join(format!("hoshi-agy-install-{}", unique()));
+        let install = AntigravityInstall::new(&home);
+        assert_eq!(install.binary(), None);
+        let platform = current_platform().unwrap();
+        let release = install.dir.join("1.5.23");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join(platform.executable()), b"").unwrap();
+        install.activate("1.5.23").unwrap();
+        assert_eq!(install.binary(), None, "not whole yet");
+        fs::write(release.join(COMPLETE_FILE), "{}").unwrap();
+        assert_eq!(install.binary(), Some(release.join(platform.executable())));
+        let _ = fs::remove_dir_all(home);
+    }
+}

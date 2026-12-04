@@ -4,7 +4,9 @@
 //! program, built, in `HOSHI_PROGRAM`.
 
 use hoshi_core::{AccessMode, ProviderAccountStatus, ProviderOutput, SubagentEffort, TurnOutcome};
-use hoshi_providers::{AntigravityAdapter, McpServer, ProviderAdapter, TitleRequest, TurnRequest};
+use hoshi_providers::{
+    AntigravityAdapter, AntigravityInstall, McpServer, ProviderAdapter, TitleRequest, TurnRequest,
+};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -303,4 +305,22 @@ fn a_title_is_written_without_tools_and_leaves_no_conversation() {
     println!("{title:?} in {:?}", started.elapsed());
     assert!(title.is_some_and(|title| !title.title.is_empty()));
     assert_eq!(count(), before);
+}
+
+#[test]
+#[ignore = "downloads agy"]
+fn hoshi_installs_agy_and_runs_it() {
+    let home = std::env::temp_dir().join("hoshi-agy-live-install");
+    let _ = std::fs::remove_dir_all(&home);
+    let install = AntigravityInstall::new(&home);
+    let mut steps = Vec::new();
+    let version = install.install(|step| steps.push(step)).expect("installed");
+    println!("{version}: {} steps", steps.len());
+    let adapter = AntigravityAdapter::new(None, home.join("profile")).with_install(install.clone());
+    let installation = adapter.installation().unwrap();
+    assert_eq!(installation.installed.as_deref(), Some(version.as_str()));
+    assert_eq!(installation.latest.as_deref(), Some(version.as_str()));
+    assert!(installation.updater.is_some());
+    assert_eq!(install.install(|_| ()).as_deref(), Ok(version.as_str()));
+    let _ = std::fs::remove_dir_all(home);
 }

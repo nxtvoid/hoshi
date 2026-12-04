@@ -13,12 +13,13 @@ mod jsonrpc;
 pub mod mcp_bridge;
 mod packages;
 mod process;
+mod release;
 mod titles;
 mod updater;
 mod version;
 mod writing;
 
-pub use antigravity::{AntigravityAdapter, AntigravitySignIn};
+pub use antigravity::{AntigravityAdapter, AntigravityInstall, AntigravitySignIn};
 pub use claude::{ClaudeCodeAdapter, ClaudeParser};
 pub use codex::CodexAdapter;
 pub use codex::install::{

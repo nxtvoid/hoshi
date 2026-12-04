@@ -1,5 +1,6 @@
 //! Runs a CLI's updater and finds programs the way the system would.
 
+use crate::antigravity::AntigravityInstall;
 use crate::codex::install::CodexInstall;
 use crate::process::{hide_console, kill_tree};
 use hoshi_core::{ProviderUpdateFailure, UpdateStep};
@@ -30,6 +31,8 @@ pub enum Updater {
     },
     /// hoshi downloads the release into its own folder.
     Managed(CodexInstall),
+    /// hoshi downloads `agy` into its own folder.
+    ManagedAntigravity(AntigravityInstall),
 }
 
 impl Updater {
@@ -46,6 +49,7 @@ impl Updater {
         let (program, args) = match self {
             Self::Command { program, args, .. } => (program, args),
             Self::Managed(install) => return install.package().to_owned(),
+            Self::ManagedAntigravity(_) => return "agy".to_owned(),
         };
         let program = program
             .file_stem()
@@ -84,6 +88,9 @@ pub fn run(
             progress(UpdateProgress::Line(line))
         }),
         Updater::Managed(install) => install
+            .install(|step| progress(UpdateProgress::Step(step)))
+            .map(|_| ()),
+        Updater::ManagedAntigravity(install) => install
             .install(|step| progress(UpdateProgress::Step(step)))
             .map(|_| ()),
     }
