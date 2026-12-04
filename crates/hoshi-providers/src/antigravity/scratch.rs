@@ -1,0 +1,182 @@
+//! Sessions hoshi opens for itself, never shown as a thread: to read what the account offers,
+//! and to write a title, commit message or pull request without tools.
+
+use super::catalog::offers;
+use super::{
+    Agent, AntigravityAdapter, HANDSHAKE_TIMEOUT, SETTING_TIMEOUT, initialize_params, lock,
+};
+use crate::jsonrpc::{Connection, Incoming};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MAX_OUTPUT_CHARS: usize = 128_000;
+const PREAMBLE: &str = "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.\nReturn only the requested JSON object.";
+
+/// What the agent did while it wrote: the text it streamed, and whether it reached for more.
+#[derive(Default)]
+struct Writing {
+    text: Mutex<String>,
+    refused: AtomicBool,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl Writing {
+    fn receive(&self, incoming: Incoming) {
+        match incoming {
+            Incoming::Notification { method, params } if method == "session/update" => {
+                let update = &params["update"];
+                if update["sessionUpdate"] != "agent_message_chunk" {
+                    return;
+                }
+                let Some(chunk) = update["content"]["text"].as_str() else {
+                    return;
+                };
+                let mut text = lock(&self.text);
+                if text.len() + chunk.len() > MAX_OUTPUT_CHARS {
+                    self.refused.store(true, Ordering::SeqCst);
+                } else {
+                    text.push_str(chunk);
+                }
+            }
+            Incoming::Notification { .. } => {}
+            Incoming::Request { id, method, .. } => {
+                self.refused.store(true, Ordering::SeqCst);
+                let connection = lock(&self.connection).clone();
+                if let Some(connection) = connection {
+                    if method == "session/request_permission" {
+                        connection.reply(&id, json!({ "outcome": { "outcome": "cancelled" } }));
+                    } else {
+                        connection.reply_error(&id, -32601, "not supported while writing");
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AntigravityAdapter {
+    /// Opens a session in a folder of its own and runs `work` on it, then ends the session and
+    /// removes its folder and conversation.
+    fn scratch<T>(
+        &self,
+        incoming: impl FnMut(Incoming) + Send + 'static,
+        work: impl FnOnce(&Connection, &str, &Value) -> Option<T>,
+    ) -> Option<T> {
+        let binary = self.runnable().ok()?;
+        self.profile.prepare().ok()?;
+        let cwd = std::env::temp_dir().join(format!("hoshi-agy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).ok()?;
+        let mut command = self.profile.command(&binary);
+        command.current_dir(&cwd);
+        let opened = Agent::spawn(command).ok().map(|mut agent| {
+            let connection = agent.connect(incoming, || {});
+            (agent, connection)
+        });
+        let mut session_id = None;
+        let result = opened.as_ref().and_then(|(_, connection)| {
+            connection
+                .call("initialize", initialize_params(), HANDSHAKE_TIMEOUT)
+                .ok()?;
+            let session = connection
+                .call(
+                    "session/new",
+                    json!({ "cwd": cwd, "mcpServers": [] }),
+                    HANDSHAKE_TIMEOUT,
+                )
+                .ok()?;
+            session_id = Some(session["sessionId"].as_str()?.to_owned());
+            work(connection, session_id.as_deref()?, &session)
+        });
+        if let Some((agent, connection)) = opened {
+            connection.close();
+            agent.kill();
+        }
+        if let Some(session_id) = session_id {
+            for file in self.profile.conversation_files(&session_id) {
+                let _ = std::fs::remove_file(&file).or_else(|_| std::fs::remove_dir_all(&file));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&cwd);
+        result
+    }
+
+    /// What a new session offers: its models, thinking levels and modes.
+    pub(super) fn probe(&self) -> Option<Value> {
+        self.scratch(|_| {}, |_, _, session| Some(session.clone()))
+    }
+
+    /// The agent's answer to `prompt`, written with no tool and no question; `None` when it
+    /// reached for one, ran out of time or wrote nothing.
+    pub(super) fn write(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        timeout: Duration,
+    ) -> Option<String> {
+        let writing = Arc::new(Writing::default());
+        let reader = writing.clone();
+        let text = self.scratch(
+            move |incoming| reader.receive(incoming),
+            |connection, session_id, session| {
+                *lock(&writing.connection) = Some(connection.clone());
+                let mut options = vec![("mode", "default")];
+                if let Some(model) = model.filter(|model| offers(session, "model", model)) {
+                    options.push(("model", model));
+                }
+                for (option, value) in options {
+                    let _ = connection.call(
+                        "session/set_config_option",
+                        json!({ "sessionId": session_id, "configId": option, "value": value }),
+                        SETTING_TIMEOUT,
+                    );
+                }
+                let prompt = format!("{PREAMBLE}\n\n{prompt}");
+                let answer = connection
+                    .request(
+                        "session/prompt",
+                        json!({
+                            "sessionId": session_id,
+                            "prompt": [{ "type": "text", "text": prompt }],
+                        }),
+                    )
+                    .recv_timeout(timeout);
+                let ended = matches!(&answer, Ok(Ok(result)) if result["stopReason"] == "end_turn");
+                if !ended {
+                    connection.notify("session/cancel", json!({ "sessionId": session_id }));
+                }
+                let text = lock(&writing.text).trim().to_owned();
+                (ended && !writing.refused.load(Ordering::SeqCst) && !text.is_empty())
+                    .then_some(text)
+            },
+        );
+        *lock(&writing.connection) = None;
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_question_or_a_tool_ends_the_writing() {
+        let writing = Writing::default();
+        writing.receive(Incoming::Notification {
+            method: "session/update".into(),
+            params: json!({ "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "{\"title\":" },
+            } }),
+        });
+        assert!(!writing.refused.load(Ordering::SeqCst));
+        assert_eq!(*lock(&writing.text), "{\"title\":");
+        writing.receive(Incoming::Request {
+            id: json!(1),
+            method: "session/request_permission".into(),
+            params: json!({}),
+        });
+        assert!(writing.refused.load(Ordering::SeqCst));
+    }
+}

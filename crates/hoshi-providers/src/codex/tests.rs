@@ -148,8 +148,9 @@ fn one_shot_answers_are_read_from_their_json() {
         })
     );
     assert_eq!(parse_title("error: not signed in"), None);
-    let commit = structured("```json\n{\"subject\":\"fix: keep the login\",\"body\":\"\"}\n```")
-        .and_then(|output| writing::parse_commit(&output));
+    let commit =
+        titles::structured("```json\n{\"subject\":\"fix: keep the login\",\"body\":\"\"}\n```")
+            .and_then(|output| writing::parse_commit(&output));
     assert_eq!(
         commit.map(|commit| commit.subject),
         Some("fix: keep the login".into())

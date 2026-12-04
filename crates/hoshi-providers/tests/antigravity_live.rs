@@ -4,7 +4,7 @@
 //! program, built, in `HOSHI_PROGRAM`.
 
 use hoshi_core::{AccessMode, ProviderAccountStatus, ProviderOutput, SubagentEffort, TurnOutcome};
-use hoshi_providers::{AntigravityAdapter, McpServer, ProviderAdapter, TurnRequest};
+use hoshi_providers::{AntigravityAdapter, McpServer, ProviderAdapter, TitleRequest, TurnRequest};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -281,4 +281,26 @@ fn hoshis_tools_reach_the_agent_and_run_unasked() {
             .any(|output| matches!(output, ProviderOutput::RequestOpened { .. }))
     );
     assert!(answer(&outputs).contains("acme-thread-42"));
+}
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn a_title_is_written_without_tools_and_leaves_no_conversation() {
+    let adapter = adapter();
+    let conversations = PathBuf::from(std::env::var_os("HOSHI_ANTIGRAVITY_PROFILE").unwrap())
+        .join("antigravity-acp")
+        .join("conversations");
+    let count = || std::fs::read_dir(&conversations).map_or(0, |entries| entries.count());
+    let before = count();
+    let started = std::time::Instant::now();
+    let title = adapter.generate_title(&TitleRequest {
+        context: "The login page crashes on Safari when the password has an emoji.".into(),
+        previous_title: None,
+        images: Vec::new(),
+        model: None,
+        instructions: String::new(),
+    });
+    println!("{title:?} in {:?}", started.elapsed());
+    assert!(title.is_some_and(|title| !title.title.is_empty()));
+    assert_eq!(count(), before);
 }

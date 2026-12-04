@@ -426,7 +426,7 @@ impl ProviderAdapter for CodexAdapter {
             writing::commit_prompt(request)
         );
         let output = self.exec(&prompt, None, WRITING_TIMEOUT)?;
-        writing::parse_commit(&structured(&output)?)
+        writing::parse_commit(&titles::structured(&output)?)
     }
 
     fn write_pull_request(&self, request: &PullRequestTextRequest) -> Option<PullRequestText> {
@@ -435,7 +435,7 @@ impl ProviderAdapter for CodexAdapter {
             writing::pull_request_prompt(request)
         );
         let output = self.exec(&prompt, None, WRITING_TIMEOUT)?;
-        writing::parse_pull_request(&structured(&output)?)
+        writing::parse_pull_request(&titles::structured(&output)?)
     }
 
     fn start_turn(
@@ -542,17 +542,8 @@ fn skills(connection: &Connection, cwd: &Path) -> Option<Vec<Value>> {
     )
 }
 
-/// The first JSON object a one-shot answer holds.
-fn json_object(output: &str) -> Option<Value> {
-    let start = output.find('{')?;
-    let end = output.rfind('}')?;
-    serde_json::from_str(output.get(start..=end)?)
-        .ok()
-        .filter(Value::is_object)
-}
-
 fn parse_title(output: &str) -> Option<GeneratedTitle> {
-    let answer = json_object(output)?;
+    let answer = titles::json_object(output)?;
     let title = answer["title"].as_str()?.trim();
     let title = title
         .trim_end_matches(['.', '!', '?', ':'])
@@ -561,11 +552,6 @@ fn parse_title(output: &str) -> Option<GeneratedTitle> {
         title: title.to_owned(),
         needs_refinement: answer["needsRefinement"] == true,
     })
-}
-
-/// A one-shot answer as the result the writing helpers read.
-fn structured(output: &str) -> Option<String> {
-    Some(json!({ "is_error": false, "structured_output": json_object(output)? }).to_string())
 }
 
 /// Runs `command` with `input` on its stdin, as `codex exec -` reads a prompt: a prompt on

@@ -6,6 +6,7 @@ mod catalog;
 mod login;
 mod profile;
 mod protocol;
+mod scratch;
 mod turn;
 
 pub use login::AntigravitySignIn;
@@ -14,7 +15,11 @@ use crate::jsonrpc::{Connection, Incoming, RpcError};
 use crate::process::kill_tree;
 use crate::updater::find_program;
 use crate::version::{Version, parse_version};
-use crate::{Installation, OutputSink, ProviderAdapter, RunningTurn, TurnRequest};
+use crate::{
+    CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, ProviderAdapter,
+    PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest, TurnRequest, titles,
+    writing,
+};
 use hoshi_core::{ProviderAccountStatus, ProviderModels, ProviderSignInFailure, TurnFailure};
 use profile::Profile;
 use serde_json::{Value, json};
@@ -35,6 +40,8 @@ const RESUME_TIMEOUT: Duration = Duration::from_secs(120);
 const SETTING_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a cancelled turn may take to stop before its process is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
+const TITLE_TIMEOUT: Duration = Duration::from_secs(90);
+const WRITING_TIMEOUT: Duration = Duration::from_secs(180);
 const STDERR_TAIL_BYTES: usize = 2_000;
 
 pub struct AntigravityAdapter {
@@ -99,41 +106,6 @@ impl AntigravityAdapter {
             }),
             _ => Ok(binary),
         }
-    }
-
-    /// Opens a session in `cwd` only to read what it offers, then ends it and removes its
-    /// conversation.
-    fn probe(&self) -> Option<Value> {
-        let binary = self.runnable().ok()?;
-        self.profile.prepare().ok()?;
-        let cwd = std::env::temp_dir();
-        let mut command = self.profile.command(&binary);
-        command.current_dir(&cwd);
-        let mut agent = Agent::spawn(command).ok()?;
-        let connection = agent.connect(|_| {}, || {});
-        let session = (|| {
-            connection
-                .call("initialize", initialize_params(), HANDSHAKE_TIMEOUT)
-                .ok()?;
-            connection
-                .call(
-                    "session/new",
-                    json!({ "cwd": cwd, "mcpServers": [] }),
-                    HANDSHAKE_TIMEOUT,
-                )
-                .ok()
-        })();
-        connection.close();
-        agent.kill();
-        if let Some(session_id) = session
-            .as_ref()
-            .and_then(|session| session["sessionId"].as_str())
-        {
-            for file in self.profile.conversation_files(session_id) {
-                let _ = std::fs::remove_file(&file).or_else(|_| std::fs::remove_dir_all(&file));
-            }
-        }
-        session
     }
 
     /// Starts signing in with Google; the user then opens [`AntigravitySignIn::url`] and
@@ -210,6 +182,29 @@ impl ProviderAdapter for AntigravityAdapter {
         } else {
             ProviderAccountStatus::SignedOut
         }
+    }
+
+    fn generate_title(&self, request: &TitleRequest) -> Option<GeneratedTitle> {
+        let output = self.write(
+            &titles::prompt(request),
+            request.model.as_deref(),
+            TITLE_TIMEOUT,
+        )?;
+        titles::parse(&titles::structured(&output)?)
+    }
+
+    fn write_commit_message(&self, request: &CommitMessageRequest) -> Option<CommitMessage> {
+        let output = self.write(&writing::commit_prompt(request), None, WRITING_TIMEOUT)?;
+        writing::parse_commit(&titles::structured(&output)?)
+    }
+
+    fn write_pull_request(&self, request: &PullRequestTextRequest) -> Option<PullRequestText> {
+        let output = self.write(
+            &writing::pull_request_prompt(request),
+            None,
+            WRITING_TIMEOUT,
+        )?;
+        writing::parse_pull_request(&titles::structured(&output)?)
     }
 
     fn start_turn(

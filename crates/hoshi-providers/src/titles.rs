@@ -124,6 +124,23 @@ pub(crate) fn answer(output: &str) -> Option<Value> {
     }
 }
 
+/// The JSON object a one-shot answer holds, around whatever else the model wrote.
+pub(crate) fn json_object(output: &str) -> Option<Value> {
+    let start = output.find('{')?;
+    let end = output.rfind('}')?;
+    serde_json::from_str(output.get(start..=end)?)
+        .ok()
+        .filter(Value::is_object)
+}
+
+/// A one-shot answer as the result [`parse`] and the writing helpers read.
+pub(crate) fn structured(output: &str) -> Option<String> {
+    Some(
+        serde_json::json!({ "is_error": false, "structured_output": json_object(output)? })
+            .to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
