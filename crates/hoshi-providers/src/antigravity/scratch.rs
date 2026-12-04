@@ -6,12 +6,16 @@ use super::{
     Agent, AntigravityAdapter, HANDSHAKE_TIMEOUT, SETTING_TIMEOUT, initialize_params, lock,
 };
 use crate::jsonrpc::{Connection, Incoming};
+use hoshi_core::SlashCommand;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_OUTPUT_CHARS: usize = 128_000;
+/// How long a session is given to list its commands once it is open.
+const COMMANDS_SETTLE: Duration = Duration::from_millis(1_500);
 const PREAMBLE: &str = "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.\nReturn only the requested JSON object.";
 
 /// What the agent did while it wrote: the text it streamed, and whether it reached for more.
@@ -57,17 +61,23 @@ impl Writing {
 }
 
 impl AntigravityAdapter {
-    /// Opens a session in a folder of its own and runs `work` on it, then ends the session and
-    /// removes its folder and conversation.
+    /// Opens a session in `cwd`, else in a folder of its own, and runs `work` on it, then ends
+    /// the session and removes its conversation and the folder it made.
     fn scratch<T>(
         &self,
+        cwd: Option<&Path>,
         incoming: impl FnMut(Incoming) + Send + 'static,
         work: impl FnOnce(&Connection, &str, &Value) -> Option<T>,
     ) -> Option<T> {
         let binary = self.runnable().ok()?;
         self.profile.prepare().ok()?;
-        let cwd = std::env::temp_dir().join(format!("hoshi-agy-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&cwd).ok()?;
+        let own = cwd
+            .is_none()
+            .then(|| std::env::temp_dir().join(format!("hoshi-agy-{}", uuid::Uuid::new_v4())));
+        if let Some(own) = &own {
+            std::fs::create_dir_all(own).ok()?;
+        }
+        let cwd: PathBuf = cwd.map_or_else(|| own.clone().unwrap_or_default(), Path::to_path_buf);
         let mut command = self.profile.command(&binary);
         command.current_dir(&cwd);
         let opened = Agent::spawn(command).ok().map(|mut agent| {
@@ -98,13 +108,36 @@ impl AntigravityAdapter {
                 let _ = std::fs::remove_file(&file).or_else(|_| std::fs::remove_dir_all(&file));
             }
         }
-        let _ = std::fs::remove_dir_all(&cwd);
+        if let Some(own) = own {
+            let _ = std::fs::remove_dir_all(own);
+        }
         result
     }
 
     /// What a new session offers: its models, thinking levels and modes.
     pub(super) fn probe(&self) -> Option<Value> {
-        self.scratch(|_| {}, |_, _, session| Some(session.clone()))
+        self.scratch(None, |_| {}, |_, _, session| Some(session.clone()))
+    }
+
+    /// The commands a session in `cwd` lists, its workspace's own among them.
+    pub(super) fn commands(&self, cwd: &Path) -> Option<Vec<SlashCommand>> {
+        let listed = Arc::new(Mutex::new(None));
+        let reader = listed.clone();
+        self.scratch(
+            Some(cwd),
+            move |incoming| {
+                if let Incoming::Notification { method, params } = incoming
+                    && method == "session/update"
+                    && params["update"]["sessionUpdate"] == "available_commands_update"
+                {
+                    *lock(&reader) = Some(super::catalog::commands(&params["update"]));
+                }
+            },
+            |_, _, _| {
+                std::thread::sleep(COMMANDS_SETTLE);
+                lock(&listed).take()
+            },
+        )
     }
 
     /// The agent's answer to `prompt`, written with no tool and no question; `None` when it
@@ -118,6 +151,7 @@ impl AntigravityAdapter {
         let writing = Arc::new(Writing::default());
         let reader = writing.clone();
         let text = self.scratch(
+            None,
             move |incoming| reader.receive(incoming),
             |connection, session_id, session| {
                 *lock(&writing.connection) = Some(connection.clone());

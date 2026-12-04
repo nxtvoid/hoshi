@@ -477,3 +477,21 @@ fn a_plan_waits_for_approval_and_then_is_carried_out() {
         "planned ok"
     );
 }
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn the_commands_a_workspace_offers_are_listed_and_it_is_left_as_it_was() {
+    let adapter = adapter();
+    let cwd = workspace("commands");
+    std::fs::write(PathBuf::from(&cwd).join("keep.txt"), "kept").unwrap();
+    let commands = adapter
+        .slash_commands(std::path::Path::new(&cwd))
+        .expect("agy lists its commands");
+    println!("{commands:#?}");
+    assert!(commands.iter().any(|command| command.name == "plan"));
+    let left: Vec<_> = std::fs::read_dir(&cwd)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["keep.txt"]);
+}

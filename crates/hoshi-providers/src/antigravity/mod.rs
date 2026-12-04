@@ -24,10 +24,12 @@ use crate::{
     PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest, TurnRequest, titles,
     writing,
 };
-use hoshi_core::{ProviderAccountStatus, ProviderModels, ProviderSignInFailure, TurnFailure};
+use hoshi_core::{
+    ProviderAccountStatus, ProviderModels, ProviderSignInFailure, SlashCommand, TurnFailure,
+};
 use profile::Profile;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -213,6 +215,13 @@ impl ProviderAdapter for AntigravityAdapter {
         } else {
             ProviderAccountStatus::SignedOut
         }
+    }
+
+    fn slash_commands(&self, cwd: &Path) -> Option<Vec<SlashCommand>> {
+        if !self.profile.signed_in() {
+            return None;
+        }
+        self.commands(cwd)
     }
 
     fn generate_title(&self, request: &TitleRequest) -> Option<GeneratedTitle> {

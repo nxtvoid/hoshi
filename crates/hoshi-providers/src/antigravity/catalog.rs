@@ -2,7 +2,7 @@
 //! thinking levels in the ids of `models.availableModels`, as `gemini-4-neon-high`.
 
 use super::PROVIDER;
-use hoshi_core::{Effort, ModelInfo, ProviderModels};
+use hoshi_core::{Effort, ModelInfo, ProviderModels, SlashCommand};
 use serde_json::Value;
 
 /// The catalog a new session's answer gives.
@@ -93,6 +93,37 @@ pub(super) fn effort(value: &str) -> Option<Effort> {
         "max" => Some(Effort::Max),
         _ => None,
     }
+}
+
+/// The commands an `available_commands_update` lists, each name once.
+pub(super) fn commands(update: &Value) -> Vec<SlashCommand> {
+    let mut seen = std::collections::HashSet::new();
+    update["availableCommands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|command| {
+            let name = command["name"].as_str()?.trim();
+            if name.is_empty() || !seen.insert(name.to_owned()) {
+                return None;
+            }
+            Some(SlashCommand {
+                name: name.to_owned(),
+                description: command["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                argument_hint: command["input"]["hint"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|hint| !hint.is_empty())
+                    .map(str::to_owned),
+                aliases: Vec::new(),
+                custom: false,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -186,5 +217,37 @@ mod tests {
     fn a_session_offers_only_the_modes_it_lists() {
         assert!(offers(&session(), "mode", "plan"));
         assert!(!offers(&session(), "mode", "auto"));
+    }
+
+    #[test]
+    fn commands_are_listed_once_each_with_their_hint() {
+        let commands = commands(&json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [
+                { "name": "goal", "description": " Set a goal ", "input": { "hint": "what to reach" } },
+                { "name": "compact", "description": "Compact the conversation", "input": { "hint": " " } },
+                { "name": "goal", "description": "Again" },
+                { "name": " ", "description": "Nameless" },
+            ],
+        }));
+        assert_eq!(
+            commands,
+            [
+                SlashCommand {
+                    name: "goal".into(),
+                    description: "Set a goal".into(),
+                    argument_hint: Some("what to reach".into()),
+                    aliases: Vec::new(),
+                    custom: false,
+                },
+                SlashCommand {
+                    name: "compact".into(),
+                    description: "Compact the conversation".into(),
+                    argument_hint: None,
+                    aliases: Vec::new(),
+                    custom: false,
+                },
+            ]
+        );
     }
 }
