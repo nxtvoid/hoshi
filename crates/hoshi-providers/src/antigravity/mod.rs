@@ -4,6 +4,7 @@
 
 mod catalog;
 mod login;
+mod outcome;
 mod profile;
 mod protocol;
 mod scratch;
@@ -232,7 +233,12 @@ impl ProviderAdapter for AntigravityAdapter {
             .map(|(server, program)| crate::mcp_bridge::stdio_server(program, server))
             .into_iter()
             .collect();
-        let turn = Arc::new(Turn::new(sink, request.access_mode, mcp_servers));
+        let turn = Arc::new(Turn::new(
+            sink,
+            request.access_mode,
+            mcp_servers,
+            self.profile.clone(),
+        ));
         let (reader, ended) = (turn.clone(), turn.clone());
         let connection = agent.connect(
             move |incoming| reader.receive(incoming),

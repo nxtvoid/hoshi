@@ -3688,6 +3688,7 @@ dependencies = [
  "dunce",
  "flate2",
  "hoshi-core",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

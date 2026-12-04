@@ -54,6 +54,20 @@ impl Profile {
             .any(|name| self.data_dir().join(name).is_file())
     }
 
+    /// The database a conversation's steps are in; `None` for an id that names no file of
+    /// its own.
+    pub(super) fn conversation_database(&self, session_id: &str) -> Option<PathBuf> {
+        let plain = !session_id.is_empty()
+            && session_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        plain.then(|| {
+            self.data_dir()
+                .join("conversations")
+                .join(format!("{session_id}.db"))
+        })
+    }
+
     /// Where a conversation's files are, for a session id `agy` gave.
     pub(super) fn conversation_files(&self, session_id: &str) -> Vec<PathBuf> {
         let conversations = self.data_dir().join("conversations");

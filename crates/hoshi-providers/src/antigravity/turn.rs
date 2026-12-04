@@ -1,4 +1,6 @@
 use super::catalog::{config_option, offers};
+use super::outcome::{SessionLog, failure as ended_on};
+use super::profile::Profile;
 use super::protocol::{
     antigravity_instructions, instructions_meta, normalize, runs_hoshi_tool, with_file_changes,
 };
@@ -60,11 +62,17 @@ pub(super) struct Turn {
     access: AccessMode,
     /// The MCP servers every session of the turn reaches.
     mcp_servers: Vec<Value>,
+    profile: Profile,
     connection: Mutex<Option<Connection>>,
 }
 
 impl Turn {
-    pub(super) fn new(sink: OutputSink, access: AccessMode, mcp_servers: Vec<Value>) -> Self {
+    pub(super) fn new(
+        sink: OutputSink,
+        access: AccessMode,
+        mcp_servers: Vec<Value>,
+        profile: Profile,
+    ) -> Self {
         Self {
             sink: Mutex::new(sink),
             translator: Mutex::default(),
@@ -75,6 +83,7 @@ impl Turn {
             permissions: Mutex::default(),
             access,
             mcp_servers,
+            profile,
             connection: Mutex::default(),
         }
     }
@@ -288,6 +297,10 @@ impl Turn {
             instructions.as_deref(),
             capabilities,
         );
+        let log = self
+            .profile
+            .conversation_database(&session_id)
+            .and_then(SessionLog::before_prompt);
         let answer = connection
             .request(
                 "session/prompt",
@@ -299,14 +312,17 @@ impl Turn {
             return TurnOutcome::Interrupted;
         }
         match answer {
-            Ok(result) => match result["stopReason"].as_str() {
-                Some("cancelled") => TurnOutcome::Interrupted,
-                Some("refusal") => failed(TurnFailure::UsageLimited {
-                    detail: "Antigravity refused the prompt".into(),
-                    resets_at: None,
-                }),
-                _ => TurnOutcome::Completed,
-            },
+            Ok(result) => {
+                let stop_reason = result["stopReason"].as_str().unwrap_or_default();
+                if stop_reason == "cancelled" {
+                    return TurnOutcome::Interrupted;
+                }
+                let error = log.and_then(|log| log.error());
+                match ended_on(stop_reason, error.as_deref(), chrono::Utc::now()) {
+                    Some(reason) => failed(reason),
+                    None => TurnOutcome::Completed,
+                }
+            }
             Err(error) => failed(failure(&error)),
         }
     }
