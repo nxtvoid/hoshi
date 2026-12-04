@@ -17,12 +17,16 @@ use hoshi_core::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, SystemTime};
 
 const APPROVAL_INPUT_MAX_CHARS: usize = 2_000;
 /// The largest text file a prompt carries whole; a larger one goes as a link to it.
 const EMBEDDED_TEXT_MAX_BYTES: u64 = 1024 * 1024;
+const IMPLEMENT_PLAN: &str = "The plan is approved. Implement it now.";
+/// A plan written this long before its prompt was sent is still that prompt's.
+const PLAN_CLOCK_SLACK: Duration = Duration::from_secs(1);
 
 /// A permission the agent waits for.
 struct Permission {
@@ -66,6 +70,8 @@ pub(super) struct Turn {
     profile: Profile,
     /// The subagents the session started, once it is open.
     children: Mutex<Option<Children>>,
+    /// The plan proposal the turn waits on, and where its answer goes.
+    plan_answer: Mutex<Option<(String, mpsc::Sender<RequestResponse>)>>,
     connection: Mutex<Option<Connection>>,
 }
 
@@ -88,6 +94,7 @@ impl Turn {
             mcp_servers,
             profile,
             children: Mutex::default(),
+            plan_answer: Mutex::default(),
             connection: Mutex::default(),
         }
     }
@@ -286,6 +293,14 @@ impl Turn {
     }
 
     pub(super) fn respond(&self, request_id: &str, response: &RequestResponse) {
+        let mut plan = lock(&self.plan_answer);
+        if plan.as_ref().is_some_and(|(id, _)| id == request_id) {
+            if let Some((_, answer)) = plan.take() {
+                let _ = answer.send(response.clone());
+            }
+            return;
+        }
+        drop(plan);
         let Some(permission) = lock(&self.permissions).remove(request_id) else {
             return;
         };
@@ -306,6 +321,7 @@ impl Turn {
 
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        lock(&self.plan_answer).take();
         let Some(connection) = self.connection() else {
             return;
         };
@@ -357,15 +373,61 @@ impl Turn {
             .as_deref()
             .filter(|_| fresh && !capabilities.system_prompt)
             .map(antigravity_instructions);
-        let prompt = prompt_blocks(
+        let mut prompt = prompt_blocks(
             &request.prompt,
             &request.attachments,
             instructions.as_deref(),
             capabilities,
         );
+        let mut planning = request.plan_mode;
+        let mut proposals = 0;
+        loop {
+            let sent = SystemTime::now();
+            let outcome = self.prompt(connection, &session_id, prompt);
+            if outcome != TurnOutcome::Completed || !planning {
+                return outcome;
+            }
+            let Some(plan) = self.profile.plan(&session_id, sent - PLAN_CLOCK_SLACK) else {
+                return outcome;
+            };
+            proposals += 1;
+            let Some(response) = self.propose(format!("plan-{session_id}-{proposals}"), plan)
+            else {
+                return if self.cancelled.load(Ordering::SeqCst) {
+                    TurnOutcome::Interrupted
+                } else {
+                    outcome
+                };
+            };
+            let RequestResponse::Decision { decision, feedback } = response else {
+                return outcome;
+            };
+            let next = match (decision, feedback.filter(|text| !text.trim().is_empty())) {
+                (decision, _) if decision.accepts() => {
+                    planning = false;
+                    let mode = working_mode(request.access_mode);
+                    if offers(&session, "mode", mode) {
+                        let _ = connection.call(
+                            "session/set_config_option",
+                            json!({ "sessionId": session_id, "configId": "mode", "value": mode }),
+                            SETTING_TIMEOUT,
+                        );
+                    }
+                    IMPLEMENT_PLAN.to_owned()
+                }
+                (ApprovalDecision::Decline, Some(feedback)) => feedback,
+                _ => return outcome,
+            };
+            prompt = vec![json!({ "type": "text", "text": next })];
+        }
+    }
+
+    /// Sends one prompt and tells how it ended.
+    fn prompt(&self, connection: &Connection, session_id: &str, prompt: Vec<Value>) -> TurnOutcome {
+        let failed = |reason: TurnFailure| TurnOutcome::Failed { reason };
         let log = self
             .profile
-            .conversation_database(&session_id)
+            .conversation_database(session_id)
             .and_then(SessionLog::before_prompt);
         let answer = connection
             .request(
@@ -391,6 +453,32 @@ impl Turn {
             }
             Err(error) => failed(failure(&error)),
         }
+    }
+
+    /// Shows the plan the agent wrote and waits for the user's answer; `None` when the turn
+    /// was stopped meanwhile.
+    fn propose(&self, request_id: String, plan: String) -> Option<RequestResponse> {
+        let (sender, answers) = mpsc::channel();
+        {
+            let mut slot = lock(&self.plan_answer);
+            if self.cancelled.load(Ordering::SeqCst) {
+                return None;
+            }
+            *slot = Some((request_id.clone(), sender));
+        }
+        let mut outputs = Vec::new();
+        lock(&self.translator).flush(&mut outputs);
+        outputs.push(ProviderOutput::RequestOpened {
+            request_id,
+            content: ItemContent::ProposedPlan {
+                plan,
+                status: RequestStatus::Pending,
+                decision: None,
+                feedback: None,
+            },
+        });
+        self.emit(outputs);
+        answers.recv().ok()
     }
 
     /// The thread's earlier session resumed, else a new one: its id, what `agy` answered and
@@ -442,6 +530,15 @@ fn allowed(access: AccessMode, kind: &str) -> bool {
     }
 }
 
+/// The mode `agy` works in for an access mode, out of plan mode.
+fn working_mode(access: AccessMode) -> &'static str {
+    match access {
+        AccessMode::Auto => "auto",
+        AccessMode::AcceptEdits => "accept-edits",
+        AccessMode::Ask | AccessMode::FullAccess => "default",
+    }
+}
+
 /// The session's config options the turn sets, with their values: its model, thinking level
 /// and mode. A session that offers none of them keeps its own.
 fn settings(request: &TurnRequest, session: &Value) -> Vec<(&'static str, String)> {
@@ -463,11 +560,7 @@ fn settings(request: &TurnRequest, session: &Value) -> Vec<(&'static str, String
     let mode = if request.plan_mode {
         "plan"
     } else {
-        match request.access_mode {
-            AccessMode::Auto => "auto",
-            AccessMode::AcceptEdits => "accept-edits",
-            AccessMode::Ask | AccessMode::FullAccess => "default",
-        }
+        working_mode(request.access_mode)
     };
     let mode = if offers(session, "mode", mode) {
         mode

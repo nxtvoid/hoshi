@@ -73,6 +73,22 @@ impl Profile {
         self.data_dir().join("brain")
     }
 
+    /// The plan the session wrote in plan mode since `since`, as Markdown.
+    pub(super) fn plan(&self, session_id: &str, since: std::time::SystemTime) -> Option<String> {
+        self.conversation_database(session_id)?;
+        let file = self
+            .brain_dir()
+            .join(session_id)
+            .join("implementation_plan.md");
+        let written = std::fs::metadata(&file).ok()?.modified().ok()?;
+        if written < since {
+            return None;
+        }
+        std::fs::read_to_string(file)
+            .ok()
+            .filter(|plan| !plan.trim().is_empty())
+    }
+
     /// Where a conversation's files are, for a session id `agy` gave.
     pub(super) fn conversation_files(&self, session_id: &str) -> Vec<PathBuf> {
         let conversations = self.data_dir().join("conversations");
@@ -168,6 +184,35 @@ mod tests {
             "{\"auth\":{\"type\":\"oauth-personal\"}}\n"
         );
         assert!(!profile.signed_in());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_plan_counts_only_when_written_since_its_prompt() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-plan-{}", std::process::id()));
+        let profile = Profile::new(dir.clone());
+        let session = profile.brain_dir().join("session-1");
+        std::fs::create_dir_all(&session).unwrap();
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        assert_eq!(profile.plan("session-1", before), None);
+        std::fs::write(
+            session.join("implementation_plan.md"),
+            "# Plan
+
+1. Edit",
+        )
+        .unwrap();
+        assert_eq!(
+            profile.plan("session-1", before).as_deref(),
+            Some(
+                "# Plan
+
+1. Edit"
+            )
+        );
+        let after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(profile.plan("session-1", after), None);
+        assert_eq!(profile.plan("../session-1", before), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

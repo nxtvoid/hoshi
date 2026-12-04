@@ -417,3 +417,63 @@ fn a_subagents_command_asks_for_approval_like_the_agents_own() {
             ))
     )));
 }
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn a_plan_waits_for_approval_and_then_is_carried_out() {
+    let adapter = adapter();
+    let cwd = workspace("plan");
+    let mut planned = request(
+        &cwd,
+        "Plan how to create a file named plan.txt containing exactly the line: planned ok. Keep the plan to two steps.",
+        None,
+    );
+    planned.plan_mode = true;
+    let (sender, receiver) = mpsc::channel();
+    let turn = adapter
+        .start_turn(
+            planned,
+            Box::new(move |output| sender.send(output).unwrap()),
+        )
+        .unwrap();
+    let mut outputs = Vec::new();
+    while let Ok(output) = receiver.recv_timeout(Duration::from_secs(300)) {
+        if let ProviderOutput::RequestOpened {
+            request_id,
+            content,
+        } = &output
+        {
+            if matches!(content, hoshi_core::ItemContent::ProposedPlan { .. }) {
+                assert!(
+                    !std::path::Path::new(&cwd).join("plan.txt").exists(),
+                    "nothing is done before the plan is approved"
+                );
+            }
+            turn.respond(
+                request_id,
+                &hoshi_core::RequestResponse::Decision {
+                    decision: hoshi_core::ApprovalDecision::Accept,
+                    feedback: None,
+                },
+            );
+        }
+        let done = matches!(output, ProviderOutput::TurnCompleted { .. });
+        outputs.push(output);
+        if done {
+            break;
+        }
+    }
+    println!("{outputs:#?}");
+    assert!(completed(&outputs));
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::RequestOpened { content: hoshi_core::ItemContent::ProposedPlan { plan, .. }, .. }
+            if plan.contains("plan.txt")
+    )));
+    assert_eq!(
+        std::fs::read_to_string(PathBuf::from(&cwd).join("plan.txt"))
+            .unwrap()
+            .trim(),
+        "planned ok"
+    );
+}
