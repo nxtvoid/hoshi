@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45 * 60);
-/// Codex's releases are about 200 MB packed.
+/// Above the largest release a provider downloads; Codex's are about 200 MB packed.
 const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub(crate) fn get_json(url: &str) -> Option<Value> {

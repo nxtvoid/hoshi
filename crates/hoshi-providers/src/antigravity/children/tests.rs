@@ -209,3 +209,29 @@ fn a_launch_that_failed_waits_for_no_child() {
     assert!(!children.holds("call-1"));
     assert!(children.finish().is_empty());
 }
+
+#[test]
+fn a_child_whose_last_answer_failed_is_done() {
+    let brain = Brain::new("errored");
+    let mut children = brain.children();
+    children.launched("call-1");
+    brain.started("child-1", PARENT, "call-1");
+    brain.step(
+        "child-1",
+        json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "status": "ERROR",
+            "content": "The model is overloaded.",
+        }),
+    );
+    let outputs = children.poll();
+    assert_eq!(
+        outputs.last(),
+        Some(&ProviderOutput::ToolCallCompleted {
+            item_id: "call-1".into(),
+            output: "The model is overloaded.".into(),
+            is_error: false,
+            detail: None,
+        })
+    );
+    assert!(children.is_idle());
+}

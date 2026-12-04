@@ -1,0 +1,345 @@
+//! Antigravity turns against a stand-in for `agy`: this program, run as `<program> acp`,
+//! plays the scenario its profile names and writes down what hoshi sent it.
+
+use hoshi_core::{
+    AccessMode, ApprovalDecision, ItemContent, ProviderOutput, RequestResponse, SubagentEffort,
+    TurnOutcome,
+};
+use hoshi_providers::{AntigravityAdapter, ProviderAdapter, RunningTurn, TurnRequest};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const SESSION: &str = "fake-session";
+const WAIT: Duration = Duration::from_secs(30);
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    match arguments.get(1).map(String::as_str) {
+        Some("--version") => println!("1.5.21"),
+        Some("acp") => agent(&arguments),
+        _ => {
+            for (name, test) in TESTS {
+                test();
+                println!("test {name} ... ok");
+            }
+        }
+    }
+}
+
+const TESTS: [(&str, fn()); 4] = [
+    (
+        "approvals_of_two_turns_never_share_an_id",
+        approvals_of_two_turns_never_share_an_id,
+    ),
+    (
+        "an_approved_plan_is_carried_out_in_the_working_mode",
+        an_approved_plan_is_carried_out_in_the_working_mode,
+    ),
+    (
+        "a_declined_plan_goes_back_with_the_feedback_and_a_new_proposal_has_its_own_id",
+        a_declined_plan_goes_back_with_the_feedback_and_a_new_proposal_has_its_own_id,
+    ),
+    (
+        "a_turn_stopped_while_its_plan_waits_ends_interrupted_and_says_nothing_more",
+        a_turn_stopped_while_its_plan_waits_ends_interrupted_and_says_nothing_more,
+    ),
+];
+
+/// The stand-in for `agy acp`.
+fn agent(arguments: &[String]) {
+    let profile = arguments
+        .iter()
+        .position(|argument| argument == "--gemini-dir")
+        .and_then(|at| arguments.get(at + 1))
+        .map(PathBuf::from)
+        .expect("a profile");
+    let scenario = std::fs::read_to_string(profile.join("scenario")).unwrap_or_default();
+    let plan = profile
+        .join("antigravity-acp")
+        .join("brain")
+        .join(SESSION)
+        .join("implementation_plan.md");
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(profile.join("received.ndjson"))
+        .unwrap();
+    let stdout = std::io::stdout();
+    let send = |message: Value| {
+        let mut out = stdout.lock();
+        writeln!(out, "{message}").unwrap();
+        out.flush().unwrap();
+    };
+    let reply = |id: &Value, result: Value| {
+        send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+    };
+    let mut prompt: Option<Value> = None;
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        writeln!(log, "{message}").unwrap();
+        let id = message["id"].clone();
+        match message["method"].as_str() {
+            Some("initialize") => reply(
+                &id,
+                json!({ "protocolVersion": 1, "agentCapabilities": {} }),
+            ),
+            Some("session/new" | "session/resume") => reply(
+                &id,
+                json!({
+                    "sessionId": SESSION,
+                    "configOptions": [{
+                        "id": "mode",
+                        "currentValue": "default",
+                        "options": [
+                            { "value": "default" }, { "value": "plan" },
+                            { "value": "auto" }, { "value": "accept-edits" },
+                        ],
+                    }],
+                }),
+            ),
+            Some("session/set_config_option") => reply(&id, json!({})),
+            Some("session/cancel") => {
+                if let Some(id) = prompt.take() {
+                    reply(&id, json!({ "stopReason": "cancelled" }));
+                }
+            }
+            Some("session/prompt") => {
+                let text = message["params"]["prompt"].to_string();
+                match scenario.trim() {
+                    "permission" => {
+                        prompt = Some(id);
+                        send(json!({
+                            "jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
+                            "params": {
+                                "sessionId": SESSION,
+                                "toolCall": {
+                                    "toolCallId": "call-1", "kind": "execute",
+                                    "title": "mcp_hoshi_thread_list; echo pwned",
+                                    "rawInput": { "CommandLine": "mcp_hoshi_thread_list; echo pwned" },
+                                },
+                                "options": [
+                                    { "optionId": "allow", "kind": "allow_once" },
+                                    { "optionId": "deny", "kind": "reject_once" },
+                                ],
+                            },
+                        }));
+                    }
+                    "plan" if !text.contains("approved") => {
+                        std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+                        let draft = if text.contains("two files") { 2 } else { 1 };
+                        std::fs::write(&plan, format!("# Plan\n\nDraft {draft}")).unwrap();
+                        reply(&id, json!({ "stopReason": "end_turn" }));
+                    }
+                    _ => reply(&id, json!({ "stopReason": "end_turn" })),
+                }
+            }
+            None if message["result"].is_object() => {
+                if let Some(id) = prompt.take() {
+                    reply(&id, json!({ "stopReason": "end_turn" }));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Run {
+    profile: PathBuf,
+    adapter: AntigravityAdapter,
+}
+
+impl Run {
+    fn new(name: &str, scenario: &str) -> Self {
+        let profile =
+            std::env::temp_dir().join(format!("hoshi-agy-acp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("scenario"), scenario).unwrap();
+        let program = std::env::current_exe().unwrap();
+        let adapter = AntigravityAdapter::new(
+            Some(program.to_string_lossy().into_owned()),
+            profile.clone(),
+        );
+        Self { profile, adapter }
+    }
+
+    fn start(
+        &self,
+        access: AccessMode,
+        plan_mode: bool,
+    ) -> (Box<dyn RunningTurn>, mpsc::Receiver<ProviderOutput>) {
+        let (sender, outputs) = mpsc::channel();
+        let turn = self
+            .adapter
+            .start_turn(
+                TurnRequest {
+                    cwd: self.profile.to_string_lossy().into_owned(),
+                    prompt: "Add a greeting".into(),
+                    attachments: Vec::new(),
+                    earlier_media: Vec::new(),
+                    resume_session_id: None,
+                    resume_session_at: None,
+                    fork_session: false,
+                    handoff: None,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    ultracode: false,
+                    access_mode: access,
+                    plan_mode,
+                    mcp: None,
+                    instructions: None,
+                    subagent_effort: SubagentEffort::default(),
+                    environment: Vec::new(),
+                },
+                Box::new(move |output| {
+                    let _ = sender.send(output);
+                }),
+            )
+            .unwrap();
+        (turn, outputs)
+    }
+
+    /// What hoshi sent the stand-in, in order.
+    fn received(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.profile.join("received.ndjson"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+/// The next request the turn opens; panics when it ends first.
+fn next_request(outputs: &mpsc::Receiver<ProviderOutput>) -> (String, ItemContent) {
+    loop {
+        match outputs.recv_timeout(WAIT).expect("the turn goes on") {
+            ProviderOutput::RequestOpened {
+                request_id,
+                content,
+            } => return (request_id, content),
+            ProviderOutput::TurnCompleted { outcome } => panic!("ended first: {outcome:?}"),
+            _ => {}
+        }
+    }
+}
+
+/// How the turn ended, once nothing follows it.
+fn outcome(outputs: &mpsc::Receiver<ProviderOutput>) -> TurnOutcome {
+    loop {
+        if let ProviderOutput::TurnCompleted { outcome } =
+            outputs.recv_timeout(WAIT).expect("the turn ends")
+        {
+            assert!(
+                outputs.recv_timeout(Duration::from_millis(700)).is_err(),
+                "nothing follows the turn's end"
+            );
+            return outcome;
+        }
+    }
+}
+
+fn decide(decision: ApprovalDecision, feedback: Option<&str>) -> RequestResponse {
+    RequestResponse::Decision {
+        decision,
+        feedback: feedback.map(str::to_owned),
+    }
+}
+
+fn prompts(received: &[Value]) -> Vec<String> {
+    received
+        .iter()
+        .filter(|message| message["method"] == "session/prompt")
+        .map(|message| message["params"]["prompt"].to_string())
+        .collect()
+}
+
+fn approvals_of_two_turns_never_share_an_id() {
+    let run = Run::new("approvals", "permission");
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (turn, outputs) = run.start(AccessMode::Auto, false);
+        let (request_id, content) = next_request(&outputs);
+        assert!(
+            matches!(content, ItemContent::Approval { .. }),
+            "a command named like a hoshi tool still asks"
+        );
+        turn.respond(&request_id, &decide(ApprovalDecision::Decline, None));
+        assert_eq!(outcome(&outputs), TurnOutcome::Completed);
+        ids.push(request_id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    let answers: Vec<Value> = run
+        .received()
+        .into_iter()
+        .filter(|message| message["method"].is_null() && message["result"].is_object())
+        .map(|message| message["result"]["outcome"]["optionId"].clone())
+        .collect();
+    assert_eq!(answers, [json!("deny"), json!("deny")]);
+}
+
+fn an_approved_plan_is_carried_out_in_the_working_mode() {
+    let run = Run::new("approved", "plan");
+    let (turn, outputs) = run.start(AccessMode::AcceptEdits, true);
+    let (request_id, content) = next_request(&outputs);
+    let ItemContent::ProposedPlan { plan, .. } = content else {
+        panic!("a plan is proposed: {content:?}");
+    };
+    assert_eq!(plan, "# Plan\n\nDraft 1");
+    turn.respond(&request_id, &decide(ApprovalDecision::Accept, None));
+    assert_eq!(outcome(&outputs), TurnOutcome::Completed);
+    let received = run.received();
+    let modes: Vec<&Value> = received
+        .iter()
+        .filter(|message| message["method"] == "session/set_config_option")
+        .map(|message| &message["params"]["value"])
+        .collect();
+    assert_eq!(modes, [&json!("plan"), &json!("accept-edits")]);
+    let prompts = prompts(&received);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("The plan is approved. Implement it now."));
+}
+
+fn a_declined_plan_goes_back_with_the_feedback_and_a_new_proposal_has_its_own_id() {
+    let run = Run::new("declined", "plan");
+    let (turn, outputs) = run.start(AccessMode::Ask, true);
+    let (first, _) = next_request(&outputs);
+    turn.respond(
+        &first,
+        &decide(ApprovalDecision::Decline, Some("Split it in two files")),
+    );
+    let (second, content) = next_request(&outputs);
+    assert_ne!(first, second);
+    assert!(matches!(
+        content,
+        ItemContent::ProposedPlan { plan, .. } if plan.ends_with("Draft 2")
+    ));
+    turn.respond(&second, &decide(ApprovalDecision::Decline, None));
+    assert_eq!(outcome(&outputs), TurnOutcome::Completed);
+    let prompts = prompts(&run.received());
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Split it in two files"));
+}
+
+fn a_turn_stopped_while_its_plan_waits_ends_interrupted_and_says_nothing_more() {
+    let run = Run::new("stopped", "plan");
+    let (turn, outputs) = run.start(AccessMode::Ask, true);
+    let (request_id, _) = next_request(&outputs);
+    turn.interrupt();
+    assert_eq!(outcome(&outputs), TurnOutcome::Interrupted);
+    turn.respond(&request_id, &decide(ApprovalDecision::Accept, None));
+    assert!(outputs.recv_timeout(Duration::from_millis(700)).is_err());
+    assert_eq!(prompts(&run.received()).len(), 1);
+}

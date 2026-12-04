@@ -306,7 +306,8 @@ impl Engine {
             state.antigravity_sign_in = None;
             match result {
                 Ok(()) => {
-                    if state.adapter_for(ANTIGRAVITY).is_some() {
+                    if let Some(adapter) = state.adapter_for(ANTIGRAVITY) {
+                        adapter.forget_version();
                         state
                             .provider_accounts
                             .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::Ready);
@@ -347,7 +348,8 @@ impl Engine {
             .ok_or(ProviderSignInFailure::NotInstalled)?;
         adapter.sign_out()?;
         let mut state = lock(&self.state);
-        if state.adapter_for(ANTIGRAVITY).is_some() {
+        if let Some(adapter) = state.adapter_for(ANTIGRAVITY) {
+            adapter.forget_version();
             state
                 .provider_accounts
                 .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::SignedOut);

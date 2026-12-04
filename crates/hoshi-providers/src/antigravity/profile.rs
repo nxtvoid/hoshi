@@ -91,6 +91,9 @@ impl Profile {
 
     /// Where a conversation's files are, for a session id `agy` gave.
     pub(super) fn conversation_files(&self, session_id: &str) -> Vec<PathBuf> {
+        if self.conversation_database(session_id).is_none() {
+            return Vec::new();
+        }
         let conversations = self.data_dir().join("conversations");
         let mut files: Vec<PathBuf> = ["db", "db-wal", "db-shm", "db-journal", "meta"]
             .iter()

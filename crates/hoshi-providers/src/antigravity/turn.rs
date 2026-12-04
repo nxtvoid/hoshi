@@ -73,6 +73,8 @@ pub(super) struct Turn {
     /// The plan proposal the turn waits on, and where its answer goes.
     plan_answer: Mutex<Option<(String, mpsc::Sender<RequestResponse>)>>,
     connection: Mutex<Option<Connection>>,
+    /// Sets this turn's request ids apart from those of the thread's other turns.
+    nonce: String,
 }
 
 impl Turn {
@@ -96,6 +98,7 @@ impl Turn {
             children: Mutex::default(),
             plan_answer: Mutex::default(),
             connection: Mutex::default(),
+            nonce: uuid::Uuid::new_v4().simple().to_string(),
         }
     }
 
@@ -108,10 +111,13 @@ impl Turn {
     }
 
     fn emit(&self, outputs: Vec<ProviderOutput>) {
-        if outputs.is_empty() || self.is_finished() {
+        if outputs.is_empty() {
             return;
         }
         let mut sink = lock(&self.sink);
+        if self.is_finished() {
+            return;
+        }
         for output in outputs {
             sink(output);
         }
@@ -123,11 +129,14 @@ impl Turn {
         lock(&self.translator).flush(&mut outputs);
         let children = lock(&self.children).as_mut().map(Children::finish);
         outputs.extend(children.into_iter().flatten());
-        self.emit(outputs);
+        let mut sink = lock(&self.sink);
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
-        lock(&self.sink)(ProviderOutput::TurnCompleted { outcome });
+        for output in outputs {
+            sink(output);
+        }
+        sink(ProviderOutput::TurnCompleted { outcome });
     }
 
     pub(super) fn process_ended(&self, stderr: String) {
@@ -237,6 +246,10 @@ impl Turn {
             .collect();
         let call = normalize(&params["toolCall"]).unwrap_or_else(|| params["toolCall"].clone());
         let permission = Permission { id, options };
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.answer(&permission, "cancel");
+            return;
+        }
         if runs_hoshi_tool(&params["toolCall"])
             || allowed(self.access, call["kind"].as_str().unwrap_or_default())
         {
@@ -251,7 +264,7 @@ impl Turn {
             .as_deref()
             .and_then(|tool| lock(&self.translator).tool(tool).cloned())
             .map_or_else(|| normalize_tool(&call), |tool| (tool.name, tool.input));
-        let request_id = format!("permission-{}", permission.id);
+        let request_id = format!("permission-{}-{}", self.nonce, permission.id);
         let content = ItemContent::Approval {
             tool_call_id,
             tool_name,
@@ -391,7 +404,7 @@ impl Turn {
                 return outcome;
             };
             proposals += 1;
-            let Some(response) = self.propose(format!("plan-{session_id}-{proposals}"), plan)
+            let Some(response) = self.propose(format!("plan-{}-{proposals}", self.nonce), plan)
             else {
                 return if self.cancelled.load(Ordering::SeqCst) {
                     TurnOutcome::Interrupted

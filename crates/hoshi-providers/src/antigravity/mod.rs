@@ -399,6 +399,18 @@ impl Agent {
             kill_tree(self.pid, &self.child);
         }
     }
+
+    /// Waits up to `timeout` for the process to be gone; whether it is.
+    fn wait_exit(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.exited.load(Ordering::SeqCst) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
 }
 
 struct AntigravityTurn {

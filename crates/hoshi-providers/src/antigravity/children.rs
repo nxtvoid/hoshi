@@ -164,7 +164,7 @@ impl Children {
 
     /// Finds the folders of children this session's open calls started.
     fn discover(&mut self) {
-        if self.children.len() >= MAX_CHILDREN {
+        if self.children.values().filter(|child| !child.done).count() >= MAX_CHILDREN {
             return;
         }
         let Ok(entries) = fs::read_dir(&self.brain) else {
@@ -359,7 +359,7 @@ fn updates(id: &str, parent: &str, index: i64, step: &Value, child: &mut Child) 
                     "rawInput": args,
                 }));
             }
-            if calls.is_empty() && step["status"] == "DONE" {
+            if calls.is_empty() {
                 child.done = true;
             }
         }

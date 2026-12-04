@@ -14,8 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_OUTPUT_CHARS: usize = 128_000;
+/// How long an ended session's process may take to let go of its files.
+const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How long a session is given to list its commands once it is open.
 const COMMANDS_SETTLE: Duration = Duration::from_millis(1_500);
+/// How long a later list may take to replace the first.
+const COMMANDS_FOLLOW: Duration = Duration::from_millis(300);
 const PREAMBLE: &str = "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.\nReturn only the requested JSON object.";
 
 /// What the agent did while it wrote: the text it streamed, and whether it reached for more.
@@ -102,6 +106,7 @@ impl AntigravityAdapter {
         if let Some((agent, connection)) = opened {
             connection.close();
             agent.kill();
+            agent.wait_exit(EXIT_WAIT);
         }
         if let Some(session_id) = session_id {
             for file in self.profile.conversation_files(&session_id) {
@@ -121,8 +126,7 @@ impl AntigravityAdapter {
 
     /// The commands a session in `cwd` lists, its workspace's own among them.
     pub(super) fn commands(&self, cwd: &Path) -> Option<Vec<SlashCommand>> {
-        let listed = Arc::new(Mutex::new(None));
-        let reader = listed.clone();
+        let (sender, listed) = std::sync::mpsc::channel();
         self.scratch(
             Some(cwd),
             move |incoming| {
@@ -130,12 +134,15 @@ impl AntigravityAdapter {
                     && method == "session/update"
                     && params["update"]["sessionUpdate"] == "available_commands_update"
                 {
-                    *lock(&reader) = Some(super::catalog::commands(&params["update"]));
+                    let _ = sender.send(super::catalog::commands(&params["update"]));
                 }
             },
             |_, _, _| {
-                std::thread::sleep(COMMANDS_SETTLE);
-                lock(&listed).take()
+                let mut commands = listed.recv_timeout(COMMANDS_SETTLE).ok()?;
+                while let Ok(later) = listed.recv_timeout(COMMANDS_FOLLOW) {
+                    commands = later;
+                }
+                Some(commands)
             },
         )
     }

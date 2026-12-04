@@ -346,7 +346,7 @@ pub struct AntigravitySettings {
     /// Listed among the providers; one not added is never run.
     pub added: bool,
     pub enabled: bool,
-    /// `None` runs `agy` on the PATH.
+    /// `None` runs the `agy` hoshi installs, else the one on the PATH.
     pub binary_path: Option<String>,
 }
 
