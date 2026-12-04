@@ -1,0 +1,416 @@
+//! Google Antigravity, driven over the Agent Client Protocol (`agy acp`) in a profile of
+//! hoshi's own. A turn starts a process with a new session, or the thread's earlier one
+//! resumed, and ends it once the turn completes.
+
+mod catalog;
+mod login;
+mod profile;
+mod protocol;
+mod turn;
+
+pub use login::AntigravitySignIn;
+
+use crate::jsonrpc::{Connection, Incoming, RpcError};
+use crate::process::kill_tree;
+use crate::updater::find_program;
+use crate::version::{Version, parse_version};
+use crate::{Installation, OutputSink, ProviderAdapter, RunningTurn, TurnRequest};
+use hoshi_core::{ProviderAccountStatus, ProviderModels, ProviderSignInFailure, TurnFailure};
+use profile::Profile;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use turn::Turn;
+
+pub(crate) const PROVIDER: &str = "antigravity";
+
+/// The first release that serves editors other than Google's own.
+const MIN_VERSION: Version = (1, 5, 1);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const RESUME_TIMEOUT: Duration = Duration::from_secs(120);
+const SETTING_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a cancelled turn may take to stop before its process is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+const STDERR_TAIL_BYTES: usize = 2_000;
+
+pub struct AntigravityAdapter {
+    /// Empty means `agy` on the PATH.
+    binary_path: Option<String>,
+    profile: Profile,
+    models: Mutex<Option<ProviderModels>>,
+    /// `None` until asked; then `Some(None)` when the CLI can't be run.
+    version: Mutex<Option<Option<Version>>>,
+}
+
+impl AntigravityAdapter {
+    /// `profile_dir` is the folder hoshi keeps Antigravity's sign-in and conversations in.
+    pub fn new(binary_path: Option<String>, profile_dir: PathBuf) -> Self {
+        Self {
+            binary_path: binary_path.filter(|path| !path.trim().is_empty()),
+            profile: Profile::new(profile_dir),
+            models: Mutex::default(),
+            version: Mutex::default(),
+        }
+    }
+
+    fn binary(&self) -> Option<PathBuf> {
+        find_program(self.binary_path.as_deref().unwrap_or("agy"), true)
+    }
+
+    fn version(&self) -> Option<Version> {
+        let mut version = lock(&self.version);
+        *version.get_or_insert_with(|| {
+            let mut command = Command::new(self.binary()?);
+            command
+                .arg("--version")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            crate::process::hide_console(&mut command);
+            let output = command.output().ok()?;
+            parse_version(String::from_utf8_lossy(&output.stdout).trim())
+        })
+    }
+
+    /// The CLI to run, when it is recent enough to serve hoshi.
+    fn runnable(&self) -> Result<PathBuf, TurnFailure> {
+        let binary = self.binary().ok_or_else(|| TurnFailure::SpawnFailed {
+            detail: "agy was not found".into(),
+        })?;
+        match self.version() {
+            Some(version) if version < MIN_VERSION => Err(TurnFailure::SpawnFailed {
+                detail: format!(
+                    "agy {}.{}.{} is too old; hoshi needs {}.{}.{} or later",
+                    version.0, version.1, version.2, MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
+                ),
+            }),
+            _ => Ok(binary),
+        }
+    }
+
+    /// Opens a session in `cwd` only to read what it offers, then ends it and removes its
+    /// conversation.
+    fn probe(&self) -> Option<Value> {
+        let binary = self.runnable().ok()?;
+        self.profile.prepare().ok()?;
+        let cwd = std::env::temp_dir();
+        let mut command = self.profile.command(&binary);
+        command.current_dir(&cwd);
+        let mut agent = Agent::spawn(command).ok()?;
+        let connection = agent.connect(|_| {}, || {});
+        let session = (|| {
+            connection
+                .call("initialize", initialize_params(), HANDSHAKE_TIMEOUT)
+                .ok()?;
+            connection
+                .call(
+                    "session/new",
+                    json!({ "cwd": cwd, "mcpServers": [] }),
+                    HANDSHAKE_TIMEOUT,
+                )
+                .ok()
+        })();
+        connection.close();
+        agent.kill();
+        if let Some(session_id) = session
+            .as_ref()
+            .and_then(|session| session["sessionId"].as_str())
+        {
+            for file in self.profile.conversation_files(session_id) {
+                let _ = std::fs::remove_file(&file).or_else(|_| std::fs::remove_dir_all(&file));
+            }
+        }
+        session
+    }
+
+    /// Starts signing in with Google; the user then opens [`AntigravitySignIn::url`] and
+    /// gives back the code the page shows.
+    pub fn start_sign_in(&self) -> Result<AntigravitySignIn, ProviderSignInFailure> {
+        let binary = self
+            .runnable()
+            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
+        self.profile
+            .prepare()
+            .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
+        let sign_in = login::start(self.profile.command(&binary))?;
+        *lock(&self.models) = None;
+        Ok(sign_in)
+    }
+
+    /// Signs the profile out of Google.
+    pub fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
+        let binary = self
+            .runnable()
+            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
+        login::sign_out(self.profile.command(&binary))?;
+        *lock(&self.models) = None;
+        Ok(())
+    }
+}
+
+impl ProviderAdapter for AntigravityAdapter {
+    fn provider(&self) -> &'static str {
+        PROVIDER
+    }
+
+    fn models(&self) -> ProviderModels {
+        if let Some(models) = lock(&self.models).clone() {
+            return models;
+        }
+        let empty = ProviderModels {
+            provider: PROVIDER.into(),
+            ..ProviderModels::default()
+        };
+        if !self.profile.signed_in() {
+            return empty;
+        }
+        let Some(session) = self.probe() else {
+            return empty;
+        };
+        let models = catalog::catalog(&session);
+        *lock(&self.models) = Some(models.clone());
+        models
+    }
+
+    fn installation(&self) -> Option<Installation> {
+        let installed = self
+            .version()
+            .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"));
+        Some(Installation {
+            installed,
+            latest: None,
+            updater: None,
+        })
+    }
+
+    fn forget_version(&self) {
+        *lock(&self.version) = None;
+        *lock(&self.models) = None;
+    }
+
+    fn account_status(&self) -> ProviderAccountStatus {
+        if self.version().is_none() {
+            return ProviderAccountStatus::NotInstalled;
+        }
+        if self.profile.signed_in() {
+            ProviderAccountStatus::Ready
+        } else {
+            ProviderAccountStatus::SignedOut
+        }
+    }
+
+    fn start_turn(
+        &self,
+        request: TurnRequest,
+        sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        let binary = self.runnable()?;
+        self.profile
+            .prepare()
+            .map_err(|error| TurnFailure::SpawnFailed {
+                detail: error.to_string(),
+            })?;
+        let request = request.with_inline_handoff();
+        let mut command = self.profile.command(&binary);
+        command
+            .current_dir(&request.cwd)
+            .envs(request.environment.iter().cloned());
+        let mut agent = Agent::spawn(command)?;
+        let stderr = agent.stderr();
+        let turn = Arc::new(Turn::new(sink, request.access_mode));
+        let (reader, ended) = (turn.clone(), turn.clone());
+        let connection = agent.connect(
+            move |incoming| reader.receive(incoming),
+            move || ended.process_ended(stderr.join().unwrap_or_default()),
+        );
+        turn.attach(connection.clone());
+        let agent = Arc::new(agent);
+        let running = turn.clone();
+        let process = agent.clone();
+        thread::spawn(move || {
+            let outcome = running.run(&connection, &request);
+            running.finish(outcome);
+            connection.close();
+            process.kill();
+        });
+        Ok(Box::new(AntigravityTurn { turn, agent }))
+    }
+}
+
+/// What hoshi tells `agy` it is and can do: nothing on the files or terminals of its own.
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+        },
+        "clientInfo": { "name": "hoshi", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+/// Why `agy` turned a request down, as hoshi tells the user.
+fn failure(error: &RpcError) -> TurnFailure {
+    let detail = error.detail();
+    let upper = detail.to_ascii_uppercase();
+    if error.code == -32000
+        || upper.contains("AUTHENTICATION REQUIRED")
+        || upper.contains("NO BROWSER IS AVAILABLE HERE")
+    {
+        return TurnFailure::AuthenticationFailed { detail };
+    }
+    if ["RESOURCE_EXHAUSTED", "QUOTA_EXHAUSTED", "429"]
+        .iter()
+        .any(|marker| upper.contains(marker))
+    {
+        return TurnFailure::UsageLimited {
+            detail,
+            resets_at: None,
+        };
+    }
+    if ["UNAVAILABLE", "OVERLOADED", "503"]
+        .iter()
+        .any(|marker| upper.contains(marker))
+    {
+        return TurnFailure::Overloaded { detail };
+    }
+    TurnFailure::ProviderError { detail }
+}
+
+/// A running `agy acp`.
+struct Agent {
+    child: Arc<Mutex<Child>>,
+    pid: u32,
+    exited: Arc<AtomicBool>,
+    noted: Option<crate::agent_processes::Noted>,
+    stderr: Option<std::process::ChildStderr>,
+    pipes: Option<(std::process::ChildStdin, std::process::ChildStdout)>,
+}
+
+impl Agent {
+    fn spawn(mut command: Command) -> Result<Self, TurnFailure> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| TurnFailure::SpawnFailed {
+            detail: error.to_string(),
+        })?;
+        let pipes = child.stdin.take().zip(child.stdout.take());
+        Ok(Self {
+            pid: child.id(),
+            noted: Some(crate::agent_processes::Noted::new(child.id())),
+            stderr: child.stderr.take(),
+            child: Arc::new(Mutex::new(child)),
+            exited: Arc::default(),
+            pipes,
+        })
+    }
+
+    fn stderr(&mut self) -> thread::JoinHandle<String> {
+        crate::jsonrpc::stderr_tail(self.stderr.take(), STDERR_TAIL_BYTES)
+    }
+
+    fn connect(
+        &mut self,
+        incoming: impl FnMut(Incoming) + Send + 'static,
+        ended: impl FnOnce() + Send + 'static,
+    ) -> Connection {
+        let (stdin, stdout) = self.pipes.take().expect("connected once");
+        let (child, exited) = (self.child.clone(), self.exited.clone());
+        let noted = self.noted.take();
+        Connection::start(stdin, stdout, incoming, move || {
+            let _ = lock(&child).wait();
+            drop(noted);
+            exited.store(true, Ordering::SeqCst);
+            ended();
+        })
+    }
+
+    fn kill(&self) {
+        if !self.exited.load(Ordering::SeqCst) {
+            kill_tree(self.pid, &self.child);
+        }
+    }
+}
+
+struct AntigravityTurn {
+    turn: Arc<Turn>,
+    agent: Arc<Agent>,
+}
+
+impl RunningTurn for AntigravityTurn {
+    fn interrupt(&self) {
+        if self.turn.is_finished() {
+            return;
+        }
+        self.turn.cancel();
+        let (turn, agent) = (self.turn.clone(), self.agent.clone());
+        thread::spawn(move || {
+            thread::sleep(CANCEL_GRACE);
+            if !turn.is_finished() {
+                agent.kill();
+            }
+        });
+    }
+
+    fn respond(&self, request_id: &str, response: &hoshi_core::RequestResponse) {
+        self.turn.respond(request_id, response);
+    }
+
+    fn close(&self) {
+        self.turn.cancel();
+        self.agent.kill();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error(code: i64, message: &str) -> RpcError {
+        RpcError {
+            code,
+            message: message.into(),
+            data: Value::Null,
+        }
+    }
+
+    #[test]
+    fn a_refused_request_tells_why() {
+        assert!(matches!(
+            failure(&error(-32000, "Authentication required")),
+            TurnFailure::AuthenticationFailed { .. }
+        ));
+        assert!(matches!(
+            failure(&error(-32603, "Error 429, Message: RESOURCE_EXHAUSTED")),
+            TurnFailure::UsageLimited { .. }
+        ));
+        assert!(matches!(
+            failure(&error(-32603, "UNAVAILABLE (code 503): try later")),
+            TurnFailure::Overloaded { .. }
+        ));
+        assert!(matches!(
+            failure(&error(-32603, "SUBSCRIPTION_REQUIRED")),
+            TurnFailure::ProviderError { .. }
+        ));
+    }
+
+    #[test]
+    fn hoshi_reads_no_file_and_runs_no_terminal_for_the_agent() {
+        let params = initialize_params();
+        assert_eq!(params["clientCapabilities"]["terminal"], false);
+        assert_eq!(params["clientCapabilities"]["fs"]["readTextFile"], false);
+        assert_eq!(params["clientInfo"]["name"], "hoshi");
+    }
+}

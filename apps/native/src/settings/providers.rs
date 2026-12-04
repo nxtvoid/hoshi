@@ -1,6 +1,6 @@
 use super::SettingsView;
 use crate::m;
-use crate::providers::{CODEX, COPILOT, KNOWN_PROVIDERS, KnownProvider, known};
+use crate::providers::{ANTIGRAVITY, CODEX, COPILOT, KNOWN_PROVIDERS, KnownProvider, known};
 use crate::providers::{chatgpt_plan_label, sign_in_failure};
 use crate::updates::provider::{self, update_status, version_summary};
 use crate::usage::limits::plan_label;
@@ -210,7 +210,7 @@ pub(super) struct CodexFields {
     pub sign_out_failed: bool,
 }
 
-fn status_text(text: String, dot: Option<Status>) -> impl IntoElement {
+pub(super) fn status_text(text: String, dot: Option<Status>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -690,6 +690,9 @@ impl SettingsView {
         if provider == CODEX {
             return self.codex_status_row(cx);
         }
+        if provider == ANTIGRAVITY {
+            return self.antigravity_status_row(cx);
+        }
         let workspace = self.workspace.read(cx);
         let settings = &self.settings(cx).providers;
         let binary = match provider {
@@ -698,6 +701,11 @@ impl SettingsView {
                 .binary_path
                 .clone()
                 .unwrap_or_else(m::copilot_binary_placeholder),
+            ANTIGRAVITY => settings
+                .antigravity
+                .binary_path
+                .clone()
+                .unwrap_or_else(m::antigravity_binary_placeholder),
             _ => settings
                 .claude_code
                 .binary_path
@@ -743,6 +751,10 @@ impl SettingsView {
                 m::copilot_binary_path_description(),
             ),
             CODEX => (&self.codex.binary_path, m::codex_binary_path_description()),
+            ANTIGRAVITY => (
+                &self.antigravity_binary_path,
+                m::antigravity_binary_path_description(),
+            ),
             _ => (&self.binary_path, m::claude_code_binary_path_description()),
         };
         SettingsRow::new(m::binary_path())
@@ -936,6 +948,8 @@ impl SettingsView {
         .detach();
     }
 }
+
+pub(super) mod antigravity;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,562 @@
+use super::catalog::{config_option, offers};
+use super::protocol::{instructions_meta, normalize, with_file_changes};
+use super::{HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, SETTING_TIMEOUT, failure, initialize_params, lock};
+use crate::acp::{Translator, normalize_tool};
+use crate::jsonrpc::{Connection, Incoming, RpcError};
+use crate::{OutputSink, TurnAttachment, TurnRequest, truncate_json};
+use base64::Engine as _;
+use hoshi_core::{
+    AccessMode, ApprovalDecision, ItemContent, MessageAttachment, ProviderOutput, RequestResponse,
+    RequestStatus, TurnFailure, TurnOutcome,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const APPROVAL_INPUT_MAX_CHARS: usize = 2_000;
+/// The largest text file a prompt carries whole; a larger one goes as a link to it.
+const EMBEDDED_TEXT_MAX_BYTES: u64 = 1024 * 1024;
+
+/// A permission the agent waits for.
+struct Permission {
+    id: Value,
+    /// Option ids by kind, such as `allow_once`.
+    options: HashMap<String, String>,
+}
+
+/// What `initialize` said the agent takes.
+#[derive(Debug, Default, Clone, Copy)]
+struct Capabilities {
+    images: bool,
+    embedded_text: bool,
+    system_prompt: bool,
+}
+
+impl Capabilities {
+    fn of(initialized: &Value) -> Self {
+        let agent = &initialized["agentCapabilities"];
+        Self {
+            images: agent["promptCapabilities"]["image"] == true,
+            embedded_text: agent["promptCapabilities"]["embeddedContext"] == true,
+            system_prompt: agent["_meta"]["antigravity"]["systemPrompt"]["append"] == true,
+        }
+    }
+}
+
+/// A turn's state, shared by the thread that runs it and the one that reads the agent.
+pub(super) struct Turn {
+    sink: Mutex<OutputSink>,
+    translator: Mutex<Translator>,
+    session_id: Mutex<Option<String>>,
+    /// While a session resumes, what the agent sends of its history is already shown.
+    resuming: AtomicBool,
+    finished: AtomicBool,
+    cancelled: AtomicBool,
+    permissions: Mutex<HashMap<String, Permission>>,
+    access: AccessMode,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl Turn {
+    pub(super) fn new(sink: OutputSink, access: AccessMode) -> Self {
+        Self {
+            sink: Mutex::new(sink),
+            translator: Mutex::default(),
+            session_id: Mutex::default(),
+            resuming: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            permissions: Mutex::default(),
+            access,
+            connection: Mutex::default(),
+        }
+    }
+
+    pub(super) fn attach(&self, connection: Connection) {
+        *lock(&self.connection) = Some(connection);
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    fn emit(&self, outputs: Vec<ProviderOutput>) {
+        if outputs.is_empty() || self.is_finished() {
+            return;
+        }
+        let mut sink = lock(&self.sink);
+        for output in outputs {
+            sink(output);
+        }
+    }
+
+    /// Ends the turn once, after what it still streamed.
+    pub(super) fn finish(&self, outcome: TurnOutcome) {
+        let mut outputs = Vec::new();
+        lock(&self.translator).flush(&mut outputs);
+        self.emit(outputs);
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        lock(&self.sink)(ProviderOutput::TurnCompleted { outcome });
+    }
+
+    pub(super) fn process_ended(&self, stderr: String) {
+        let outcome = if self.cancelled.load(Ordering::SeqCst) {
+            TurnOutcome::Interrupted
+        } else {
+            TurnOutcome::Failed {
+                reason: TurnFailure::ProcessExited { detail: stderr },
+            }
+        };
+        self.finish(outcome);
+    }
+
+    fn connection(&self) -> Option<Connection> {
+        lock(&self.connection).clone()
+    }
+
+    pub(super) fn receive(&self, incoming: Incoming) {
+        match incoming {
+            Incoming::Notification { method, params } if method == "session/update" => {
+                if self.resuming.load(Ordering::SeqCst) {
+                    return;
+                }
+                let update = &params["update"];
+                let Some(normalized) = normalize(update) else {
+                    return;
+                };
+                let mut outputs = lock(&self.translator).update(&normalized);
+                with_file_changes(update, &mut outputs);
+                self.emit(outputs);
+            }
+            Incoming::Notification { .. } => {}
+            Incoming::Request { id, method, params } if method == "session/request_permission" => {
+                self.permission(id, &params);
+            }
+            Incoming::Request { id, .. } => {
+                if let Some(connection) = self.connection() {
+                    connection.reply_error(&id, -32601, "not supported by this client");
+                }
+            }
+        }
+    }
+
+    fn permission(&self, id: Value, params: &Value) {
+        let options: HashMap<String, String> = params["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|option| {
+                Some((
+                    option["kind"].as_str()?.to_owned(),
+                    option["optionId"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let call = normalize(&params["toolCall"]).unwrap_or_else(|| params["toolCall"].clone());
+        let permission = Permission { id, options };
+        if allowed(self.access, call["kind"].as_str().unwrap_or_default()) {
+            self.answer(&permission, "allow_once");
+            return;
+        }
+        let tool_call_id = call["toolCallId"].as_str().map(str::to_owned);
+        let (tool_name, input) = tool_call_id
+            .as_deref()
+            .and_then(|tool| lock(&self.translator).tool(tool).cloned())
+            .map_or_else(|| normalize_tool(&call), |tool| (tool.name, tool.input));
+        let request_id = format!("permission-{}", permission.id);
+        let content = ItemContent::Approval {
+            tool_call_id,
+            tool_name,
+            input: truncate_json(&input, APPROVAL_INPUT_MAX_CHARS),
+            reason: None,
+            can_accept_for_session: permission.options.contains_key("allow_always"),
+            status: RequestStatus::Pending,
+            decision: None,
+            feedback: None,
+        };
+        lock(&self.permissions).insert(request_id.clone(), permission);
+        self.emit(vec![ProviderOutput::RequestOpened {
+            request_id,
+            content,
+        }]);
+    }
+
+    /// Picks the option of `kind`; the agent's reject when it offered none of that kind, and
+    /// a cancel when it offered no reject either.
+    fn answer(&self, permission: &Permission, kind: &str) {
+        let Some(connection) = self.connection() else {
+            return;
+        };
+        let option = permission.options.get(kind).or_else(|| {
+            (kind == "allow_always")
+                .then(|| permission.options.get("allow_once"))
+                .flatten()
+        });
+        let outcome = match option {
+            Some(option) => json!({ "outcome": "selected", "optionId": option }),
+            None => match permission.options.get("reject_once") {
+                Some(reject) if kind.starts_with("reject") => {
+                    json!({ "outcome": "selected", "optionId": reject })
+                }
+                _ => json!({ "outcome": "cancelled" }),
+            },
+        };
+        connection.reply(&permission.id, json!({ "outcome": outcome }));
+    }
+
+    pub(super) fn respond(&self, request_id: &str, response: &RequestResponse) {
+        let Some(permission) = lock(&self.permissions).remove(request_id) else {
+            return;
+        };
+        let decision = match response {
+            RequestResponse::Decision { decision, .. } => *decision,
+            _ => ApprovalDecision::Decline,
+        };
+        let kind = match decision {
+            ApprovalDecision::Accept => "allow_once",
+            ApprovalDecision::AcceptForSession => "allow_always",
+            ApprovalDecision::Decline | ApprovalDecision::Cancel => "reject_once",
+        };
+        self.answer(&permission, kind);
+        if decision == ApprovalDecision::Cancel {
+            self.cancel();
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let Some(connection) = self.connection() else {
+            return;
+        };
+        for (_, permission) in lock(&self.permissions).drain() {
+            connection.reply(
+                &permission.id,
+                json!({ "outcome": { "outcome": "cancelled" } }),
+            );
+        }
+        if let Some(session_id) = lock(&self.session_id).clone() {
+            connection.notify("session/cancel", json!({ "sessionId": session_id }));
+        }
+    }
+
+    /// Opens the session, sets what the turn asks of it and sends the prompt.
+    pub(super) fn run(&self, connection: &Connection, request: &TurnRequest) -> TurnOutcome {
+        let failed = |reason: TurnFailure| TurnOutcome::Failed { reason };
+        let initialized =
+            match connection.call("initialize", initialize_params(), HANDSHAKE_TIMEOUT) {
+                Ok(initialized) => initialized,
+                Err(error) => return failed(failure(&error)),
+            };
+        let capabilities = Capabilities::of(&initialized);
+        let (session_id, session, fresh) = match self.open(connection, request, capabilities) {
+            Ok(opened) => opened,
+            Err(error) => return failed(failure(&error)),
+        };
+        *lock(&self.session_id) = Some(session_id.clone());
+        self.emit(vec![ProviderOutput::SessionStarted {
+            session_id: session_id.clone(),
+        }]);
+        for (option, value) in settings(request, &session) {
+            let _ = connection.call(
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": option, "value": value }),
+                SETTING_TIMEOUT,
+            );
+        }
+        if self.cancelled.load(Ordering::SeqCst) {
+            return TurnOutcome::Interrupted;
+        }
+        let instructions = request
+            .instructions
+            .as_deref()
+            .filter(|_| fresh && !capabilities.system_prompt);
+        let prompt = prompt_blocks(
+            &request.prompt,
+            &request.attachments,
+            instructions,
+            capabilities,
+        );
+        let answer = connection
+            .request(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": prompt }),
+            )
+            .recv()
+            .unwrap_or_else(|_| Err(RpcError::gone()));
+        if self.cancelled.load(Ordering::SeqCst) {
+            return TurnOutcome::Interrupted;
+        }
+        match answer {
+            Ok(result) => match result["stopReason"].as_str() {
+                Some("cancelled") => TurnOutcome::Interrupted,
+                Some("refusal") => failed(TurnFailure::UsageLimited {
+                    detail: "Antigravity refused the prompt".into(),
+                    resets_at: None,
+                }),
+                _ => TurnOutcome::Completed,
+            },
+            Err(error) => failed(failure(&error)),
+        }
+    }
+
+    /// The thread's earlier session resumed, else a new one: its id, what `agy` answered and
+    /// whether it is new.
+    fn open(
+        &self,
+        connection: &Connection,
+        request: &TurnRequest,
+        capabilities: Capabilities,
+    ) -> Result<(String, Value, bool), RpcError> {
+        if let Some(resumed) = &request.resume_session_id {
+            self.resuming.store(true, Ordering::SeqCst);
+            let answer = connection.call(
+                "session/resume",
+                json!({ "sessionId": resumed, "cwd": request.cwd, "mcpServers": [] }),
+                RESUME_TIMEOUT,
+            );
+            self.resuming.store(false, Ordering::SeqCst);
+            if let Ok(session) = answer {
+                return Ok((resumed.clone(), session, false));
+            }
+        }
+        let mut params = json!({ "cwd": request.cwd, "mcpServers": [] });
+        if let Some(instructions) = request
+            .instructions
+            .as_deref()
+            .filter(|_| capabilities.system_prompt)
+        {
+            params["_meta"] = instructions_meta(instructions);
+        }
+        let session = connection.call("session/new", params, HANDSHAKE_TIMEOUT)?;
+        match session["sessionId"].as_str() {
+            Some(id) => Ok((id.to_owned(), session.clone(), true)),
+            None => Err(RpcError {
+                code: -32603,
+                message: "the agent started no session".into(),
+                data: Value::Null,
+            }),
+        }
+    }
+}
+
+/// Whether hoshi answers a permission for a call of `kind` itself, as the access mode allows.
+fn allowed(access: AccessMode, kind: &str) -> bool {
+    match access {
+        AccessMode::FullAccess => true,
+        AccessMode::AcceptEdits => matches!(kind, "read" | "edit"),
+        AccessMode::Auto | AccessMode::Ask => kind == "read",
+    }
+}
+
+/// The session's config options the turn sets, with their values: its model, thinking level
+/// and mode. A session that offers none of them keeps its own.
+fn settings(request: &TurnRequest, session: &Value) -> Vec<(&'static str, String)> {
+    let mut settings = Vec::new();
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .filter(|model| offers(session, "model", model))
+    {
+        settings.push(("model", model.to_owned()));
+    }
+    if let Some(effort) = request
+        .effort
+        .map(|effort| effort.as_str())
+        .filter(|effort| offers(session, "thought_level", effort))
+    {
+        settings.push(("thought_level", effort.to_owned()));
+    }
+    let mode = if request.plan_mode {
+        "plan"
+    } else {
+        match request.access_mode {
+            AccessMode::Auto => "auto",
+            AccessMode::AcceptEdits => "accept-edits",
+            AccessMode::Ask | AccessMode::FullAccess => "default",
+        }
+    };
+    let mode = if offers(session, "mode", mode) {
+        mode
+    } else {
+        "default"
+    };
+    if config_option(session, "mode").is_some() {
+        settings.push(("mode", mode.to_owned()));
+    }
+    settings
+}
+
+/// The prompt's content blocks: hoshi's instructions when the agent can't take them in its
+/// system prompt, the text, then its images and files.
+fn prompt_blocks(
+    prompt: &str,
+    attachments: &[TurnAttachment],
+    instructions: Option<&str>,
+    capabilities: Capabilities,
+) -> Vec<Value> {
+    let text = match instructions {
+        Some(instructions) => {
+            format!("<hoshi-instructions>\n{instructions}\n</hoshi-instructions>\n\n{prompt}")
+        }
+        None => prompt.to_owned(),
+    };
+    let mut blocks = vec![json!({ "type": "text", "text": text })];
+    for attachment in attachments {
+        let Some(path) = &attachment.path else {
+            continue;
+        };
+        match &attachment.attachment {
+            MessageAttachment::Image {
+                mime_type, name, ..
+            } => match std::fs::read(path).ok().filter(|_| capabilities.images) {
+                Some(bytes) => blocks.push(json!({
+                    "type": "image",
+                    "mimeType": mime_type,
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                })),
+                None => blocks.push(resource_link(path, name)),
+            },
+            MessageAttachment::File {
+                name, mime_type, ..
+            } => {
+                let (path, mime_type) = match &attachment.extracted_text {
+                    Some(text) => (text.as_path(), "text/plain"),
+                    None => (path.as_path(), mime_type.as_str()),
+                };
+                let text = capabilities
+                    .embedded_text
+                    .then(|| embeddable_text(path))
+                    .flatten();
+                blocks.push(match text {
+                    Some(text) => json!({
+                        "type": "resource",
+                        "resource": { "uri": file_uri(path), "mimeType": mime_type, "text": text },
+                    }),
+                    None => resource_link(path, name),
+                });
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// The file's text, when it is small enough to carry whole and reads as text.
+fn embeddable_text(path: &Path) -> Option<String> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > EMBEDDED_TEXT_MAX_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
+    (!text.contains('\0')).then_some(text)
+}
+
+fn file_uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
+fn resource_link(path: &Path, name: &str) -> Value {
+    json!({ "type": "resource_link", "uri": file_uri(path), "name": name })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> Value {
+        json!({
+            "configOptions": [
+                { "id": "model", "options": [{ "value": "gemini-4-neon" }] },
+                { "id": "thought_level", "options": [{ "value": "low" }, { "value": "high" }] },
+                { "id": "mode", "options": [
+                    { "value": "default" }, { "value": "accept-edits" }, { "value": "plan" },
+                ] },
+            ],
+        })
+    }
+
+    fn request() -> TurnRequest {
+        TurnRequest {
+            cwd: "/home/dev/project".into(),
+            prompt: "hi".into(),
+            attachments: Vec::new(),
+            earlier_media: Vec::new(),
+            resume_session_id: None,
+            resume_session_at: None,
+            fork_session: false,
+            handoff: None,
+            model: Some("gemini-4-neon".into()),
+            effort: Some(hoshi_core::Effort::High),
+            fast_mode: false,
+            ultracode: false,
+            access_mode: AccessMode::AcceptEdits,
+            plan_mode: false,
+            mcp: None,
+            instructions: None,
+            subagent_effort: hoshi_core::SubagentEffort::default(),
+            environment: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_turn_sets_its_model_thinking_and_mode_where_the_session_offers_them() {
+        let set = |request: TurnRequest| settings(&request, &session());
+        assert_eq!(
+            set(request()),
+            [
+                ("model", "gemini-4-neon".to_owned()),
+                ("thought_level", "high".to_owned()),
+                ("mode", "accept-edits".to_owned()),
+            ]
+        );
+        assert_eq!(
+            set(TurnRequest {
+                model: Some("gone-model".into()),
+                effort: Some(hoshi_core::Effort::Max),
+                access_mode: AccessMode::Auto,
+                ..request()
+            }),
+            [("mode", "default".to_owned())]
+        );
+        assert_eq!(
+            set(TurnRequest {
+                plan_mode: true,
+                ..request()
+            })
+            .last(),
+            Some(&("mode", "plan".to_owned()))
+        );
+    }
+
+    #[test]
+    fn hoshi_answers_only_what_the_access_mode_allows() {
+        assert!(allowed(AccessMode::FullAccess, "execute"));
+        assert!(allowed(AccessMode::AcceptEdits, "edit"));
+        assert!(!allowed(AccessMode::AcceptEdits, "execute"));
+        assert!(!allowed(AccessMode::Auto, "edit"));
+        assert!(allowed(AccessMode::Ask, "read"));
+        assert!(!allowed(AccessMode::Ask, "edit"));
+    }
+
+    #[test]
+    fn instructions_lead_the_prompt_only_when_the_system_prompt_cant_take_them() {
+        let blocks = prompt_blocks("hi", &[], Some("Be brief."), Capabilities::default());
+        assert_eq!(
+            blocks[0]["text"],
+            "<hoshi-instructions>\nBe brief.\n</hoshi-instructions>\n\nhi"
+        );
+        assert_eq!(
+            instructions_meta("Be brief."),
+            json!({ "antigravity": { "systemPrompt": { "append": "Be brief." } } })
+        );
+    }
+}

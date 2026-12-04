@@ -89,9 +89,9 @@ use hoshi_forge::{
 };
 pub use hoshi_providers::MCP_SERVER_NAME;
 use hoshi_providers::{
-    CodexSetup, Installation, ProviderAdapter, RunningTurn, TitleRequest, TurnAttachment,
-    TurnRequest, UpdateProgress, Updater, codex_account, codex_sign_out, run_update,
-    start_codex_sign_in,
+    AntigravityAdapter, AntigravitySignIn, CodexSetup, Installation, ProviderAdapter, RunningTurn,
+    TitleRequest, TurnAttachment, TurnRequest, UpdateProgress, Updater, codex_account,
+    codex_sign_out, run_update, start_codex_sign_in,
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
@@ -207,6 +207,7 @@ const PROVIDER_VERSION_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const PROVIDER_VERSION_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const UPDATE_PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const CODEX: &str = "codex";
+const ANTIGRAVITY: &str = "antigravity";
 const IDLE_BROWSER_CHECK: Duration = Duration::from_secs(60);
 const IDLE_LINGERING_CHECK: Duration = Duration::from_secs(60);
 /// The folder under hoshi's home that notes the agent processes each run of hoshi runs.
@@ -306,6 +307,10 @@ struct State {
     codex_account: Option<CodexAccount>,
     /// Stops the Codex sign-in that waits for the user.
     codex_sign_in: Option<Arc<AtomicBool>>,
+    /// Signs Antigravity in and out; `None` while it isn't enabled.
+    antigravity: Option<Arc<AntigravityAdapter>>,
+    /// The Antigravity sign-in that waits for the user's code, and what stops it.
+    antigravity_sign_in: Option<(AntigravitySignIn, Arc<AtomicBool>)>,
     /// Where each thread's agent last moved its session, until git confirmed it.
     session_moves: HashMap<String, String>,
     /// What each thread its agent moved to a worktree goes on with there, once its turn ends.
@@ -680,6 +685,8 @@ impl Engine {
             provider_logins: HashMap::new(),
             codex_account: None,
             codex_sign_in: None,
+            antigravity: None,
+            antigravity_sign_in: None,
             session_moves: HashMap::new(),
             continuations: HashMap::new(),
             queued: HashMap::new(),

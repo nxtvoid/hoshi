@@ -8,8 +8,8 @@ pub mod theme_import;
 use hoshi_core::AppSettings;
 use hoshi_engine::{Engine, Notify};
 use hoshi_providers::{
-    ClaudeCodeAdapter, CodexAdapter, CodexInstall, CodexSetup, CopilotAdapter, ManagedCodex,
-    ProviderAdapter,
+    AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CodexInstall, CodexSetup, CopilotAdapter,
+    ManagedCodex, ProviderAdapter,
 };
 use hoshi_store::StoreError;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,7 @@ pub fn apply_settings(
         if before.claude_code != after.claude_code
             || before.copilot != after.copilot
             || before.codex != after.codex
+            || before.antigravity != after.antigravity
         {
             engine.set_adapters(adapters_for(settings, home));
         }
@@ -61,6 +62,18 @@ fn configure(engine: &Engine, settings: &AppSettings, home: &Path) {
     engine.set_delete_merged_worktrees(settings.general.delete_merged_worktrees);
     engine.set_keep_awake(settings.general.keep_awake_while_agents_work);
     engine.set_codex(codex_setup(settings, home));
+    engine.set_antigravity(antigravity_adapter(settings, home));
+}
+
+/// Antigravity on its own profile in `home`, while the settings add and enable it.
+pub fn antigravity_adapter(settings: &AppSettings, home: &Path) -> Option<Arc<AntigravityAdapter>> {
+    let antigravity = &settings.providers.antigravity;
+    (antigravity.added && antigravity.enabled).then(|| {
+        Arc::new(AntigravityAdapter::new(
+            antigravity.binary_path.clone(),
+            home::antigravity_profile(home),
+        ))
+    })
 }
 
 /// Where Codex is found and keeps its sign-in, while the settings add and enable it. hoshi's
@@ -115,6 +128,9 @@ pub fn adapters_for(settings: &AppSettings, home: &Path) -> Vec<Arc<dyn Provider
             Box::new(|binary, codex_home| Arc::new(CodexAdapter::new(binary, codex_home))),
         )));
     }
+    if let Some(antigravity) = antigravity_adapter(settings, home) {
+        adapters.push(antigravity);
+    }
     adapters
 }
 
@@ -144,7 +160,11 @@ mod tests {
         assert_eq!(providers(&settings), ["claudeCode", "copilot", "codex"]);
 
         settings.providers.copilot.added = false;
+        settings.providers.antigravity.added = true;
+        settings.providers.antigravity.enabled = true;
+        assert_eq!(providers(&settings), ["claudeCode", "codex", "antigravity"]);
 
+        settings.providers.antigravity.added = false;
         settings.providers.codex.enabled = false;
         assert_eq!(providers(&settings), ["claudeCode"]);
 

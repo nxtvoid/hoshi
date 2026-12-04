@@ -134,6 +134,8 @@ pub mod brand {
     pub const COPILOT: &str = "brand/copilot.svg";
     /// Tabler's OpenAI mark (MIT), for Codex.
     pub const CODEX: &str = "brand/codex.svg";
+    /// An arch, for Antigravity.
+    pub const ANTIGRAVITY: &str = "brand/antigravity.svg";
     pub const BITBUCKET: &str = "brand/bitbucket.svg";
     /// Lucide's star, filled: a favorite.
     pub const STAR_FILLED: &str = "brand/star-filled.svg";
@@ -171,7 +173,7 @@ const EDITOR_MARKS: [(&str, &[u8]); 14] = [
     editor_mark!("rustrover"),
 ];
 
-const BRAND: [(&str, &[u8]); 7] = [
+const BRAND: [(&str, &[u8]); 8] = [
     (
         brand::WORDMARK,
         include_bytes!("../assets/brand/wordmark.svg"),
@@ -183,6 +185,10 @@ const BRAND: [(&str, &[u8]); 7] = [
         include_bytes!("../assets/brand/copilot.svg"),
     ),
     (brand::CODEX, include_bytes!("../assets/brand/codex.svg")),
+    (
+        brand::ANTIGRAVITY,
+        include_bytes!("../assets/brand/antigravity.svg"),
+    ),
     (
         brand::BITBUCKET,
         include_bytes!("../assets/brand/bitbucket.svg"),

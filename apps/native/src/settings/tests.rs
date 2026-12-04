@@ -294,3 +294,47 @@ fn every_font_option_spans_the_list(cx: &mut TestAppContext) {
         assert_eq!(option.size.width, list.size.width, "{selector}");
     }
 }
+
+#[gpui_kit::test]
+fn antigravity_signs_in_with_the_code_its_page_shows(cx: &mut TestAppContext) {
+    use hoshi_core::{ProviderAccountStatus, ProviderSignIn};
+    let mut h = harness(cx, Section::Providers);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let antigravity = &mut workspace.settings.providers.antigravity;
+        (antigravity.added, antigravity.enabled) = (true, true);
+        workspace
+            .providers
+            .accounts
+            .insert("antigravity".into(), ProviderAccountStatus::SignedOut);
+        cx.notify();
+    });
+    h.view
+        .update(&mut h.cx, |view, cx| view.show_provider("antigravity", cx));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_some());
+    assert!(h.cx.debug_bounds("antigravity-sign-in-confirm").is_none());
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".into(),
+            ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/o/oauth2/auth?state=s".into(),
+            },
+        );
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-sign-in-confirm").is_some());
+    assert!(h.cx.debug_bounds("antigravity-sign-in-cancel").is_some());
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.remove("antigravity");
+        workspace
+            .providers
+            .accounts
+            .insert("antigravity".into(), ProviderAccountStatus::Ready);
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-sign-out").is_some());
+}

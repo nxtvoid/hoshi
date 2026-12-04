@@ -134,10 +134,11 @@ fn write(path: &Path, settings: &AppSettings) -> io::Result<()> {
 mod tests {
     use super::*;
     use hoshi_core::{
-        AccessMode, BrowserSettings, ClaudeCodeSettings, CodexSettings, CopilotSettings, Effort,
-        FavoriteModel, GeneralSettings, IdleCompaction, Language, LinkTarget, NewThreadModel,
-        NewThreadSettings, NewThreadWorkspace, PageColorScheme, PageSize, ProviderSettings,
-        SearchEngine, SnoozeDay, SnoozePreset, StartupView, SubagentEffort, ThreadTitleSettings,
+        AccessMode, AntigravitySettings, BrowserSettings, ClaudeCodeSettings, CodexSettings,
+        CopilotSettings, Effort, FavoriteModel, GeneralSettings, IdleCompaction, Language,
+        LinkTarget, NewThreadModel, NewThreadSettings, NewThreadWorkspace, PageColorScheme,
+        PageSize, ProviderSettings, SearchEngine, SnoozeDay, SnoozePreset, StartupView,
+        SubagentEffort, ThreadTitleSettings,
     };
     use std::path::PathBuf;
 
@@ -278,6 +279,11 @@ mod tests {
                     enabled: false,
                     binary_path: Some("C:\\tools\\codex.exe".into()),
                     home: Some("D:\\codex-home".into()),
+                },
+                antigravity: AntigravitySettings {
+                    added: true,
+                    enabled: true,
+                    binary_path: Some("C:\\tools\\agy.exe".into()),
                 },
                 health_check_interval_secs: 60,
                 idle_compaction: IdleCompaction::BeforeCacheExpires,

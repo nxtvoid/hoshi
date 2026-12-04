@@ -8,6 +8,7 @@ use hoshi_ui::prelude::Colors;
 
 pub const COPILOT: &str = "copilot";
 pub const CODEX: &str = "codex";
+pub const ANTIGRAVITY: &str = "antigravity";
 
 /// Where a provider's plan limits show.
 #[derive(Clone, Copy)]
@@ -32,7 +33,7 @@ pub struct KnownProvider {
     pub usage: UsageReport,
 }
 
-pub static KNOWN_PROVIDERS: [KnownProvider; 3] = [
+pub static KNOWN_PROVIDERS: [KnownProvider; 4] = [
     KnownProvider {
         id: DEFAULT_PROVIDER,
         name: m::claude_code,
@@ -71,6 +72,21 @@ pub static KNOWN_PROVIDERS: [KnownProvider; 3] = [
             (&mut codex.added, &mut codex.enabled)
         },
         usage: UsageReport::Limits,
+    },
+    KnownProvider {
+        id: ANTIGRAVITY,
+        name: m::antigravity,
+        mark: brand::ANTIGRAVITY,
+        tint: |colors| colors.provider_antigravity,
+        switches: |settings| (settings.antigravity.added, settings.antigravity.enabled),
+        switches_mut: |settings| {
+            let antigravity = &mut settings.antigravity;
+            (&mut antigravity.added, &mut antigravity.enabled)
+        },
+        usage: UsageReport::Elsewhere {
+            label: m::usage_view_on_google,
+            url: "https://antigravity.google/docs/plans",
+        },
     },
 ];
 

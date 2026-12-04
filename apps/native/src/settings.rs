@@ -33,7 +33,9 @@ pub struct SettingsView {
     projects_folder: Entity<InputState>,
     binary_path: Entity<InputState>,
     copilot_binary_path: Entity<InputState>,
+    antigravity_binary_path: Entity<InputState>,
     codex: providers::CodexFields,
+    antigravity: providers::antigravity::AntigravityFields,
     model_picker: threads::ModelPicker,
     custom_search_url: Entity<InputState>,
     title_instructions: Entity<TextareaState>,
@@ -82,6 +84,21 @@ impl SettingsView {
                     settings
                         .providers
                         .claude_code
+                        .binary_path
+                        .clone()
+                        .unwrap_or_default(),
+                )
+        });
+        let antigravity_code = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(m::antigravity_sign_in_code_placeholder())
+        });
+        let antigravity_binary_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(m::antigravity_binary_placeholder())
+                .default_value(
+                    settings
+                        .providers
+                        .antigravity
                         .binary_path
                         .clone()
                         .unwrap_or_default(),
@@ -169,6 +186,23 @@ impl SettingsView {
                     });
                 }
             }),
+            cx.subscribe_in(
+                &antigravity_binary_path,
+                window,
+                |this, field, event, _, cx| {
+                    if commits(event) {
+                        let value = optional(&field.read(cx).value());
+                        this.change(cx, |settings| {
+                            settings.providers.antigravity.binary_path = value
+                        });
+                    }
+                },
+            ),
+            cx.subscribe_in(&antigravity_code, window, |this, _, event, _, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_antigravity_code(cx);
+                }
+            }),
             cx.subscribe_in(&codex_binary_path, window, |this, field, event, _, cx| {
                 if commits(event) {
                     let value = optional(&field.read(cx).value());
@@ -225,9 +259,17 @@ impl SettingsView {
             projects_folder,
             binary_path,
             copilot_binary_path,
+            antigravity_binary_path,
             codex: providers::CodexFields {
                 binary_path: codex_binary_path,
                 home: codex_home,
+                signing_out: false,
+                sign_out_failed: false,
+            },
+            antigravity: providers::antigravity::AntigravityFields {
+                code: antigravity_code,
+                submitting: false,
+                code_rejected: false,
                 signing_out: false,
                 sign_out_failed: false,
             },

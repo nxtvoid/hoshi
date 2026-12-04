@@ -3,6 +3,7 @@
 
 mod acp;
 pub mod agent_processes;
+mod antigravity;
 mod attachments;
 mod claude;
 mod codex;
@@ -16,6 +17,7 @@ mod updater;
 mod version;
 mod writing;
 
+pub use antigravity::{AntigravityAdapter, AntigravitySignIn};
 pub use claude::{ClaudeCodeAdapter, ClaudeParser};
 pub use codex::CodexAdapter;
 pub use codex::install::{

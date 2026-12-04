@@ -241,6 +241,121 @@ impl Engine {
         Ok(())
     }
 
+    /// What signs Antigravity in and out; `None` while it isn't enabled.
+    pub fn set_antigravity(&self, adapter: Option<Arc<AntigravityAdapter>>) {
+        let mut state = lock(&self.state);
+        if adapter.is_none() {
+            if let Some((_, cancel)) = state.antigravity_sign_in.take() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            state.provider_sign_ins.remove(ANTIGRAVITY);
+        }
+        state.antigravity = adapter;
+    }
+
+    /// Starts signing Antigravity in with Google and returns the page the user signs in on,
+    /// for their browser. The page then shows a code, which
+    /// [`Engine::submit_antigravity_code`] hands on; how the sign-in ends arrives as
+    /// `Notification::Providers`. Runs the CLI.
+    pub fn sign_in_antigravity(&self) -> Result<String, ProviderSignInFailure> {
+        let adapter = {
+            let mut state = lock(&self.state);
+            let adapter = state
+                .antigravity
+                .clone()
+                .ok_or(ProviderSignInFailure::NotInstalled)?;
+            if let Some((_, cancel)) = state.antigravity_sign_in.take() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Starting);
+            adapter
+        };
+        let sign_in = match adapter.start_sign_in() {
+            Ok(sign_in) => sign_in,
+            Err(reason) => {
+                lock(&self.state).set_sign_in(
+                    ANTIGRAVITY,
+                    ProviderSignIn::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                return Err(reason);
+            }
+        };
+        let url = sign_in.url().to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = lock(&self.state);
+            state.antigravity_sign_in = Some((sign_in.clone(), cancel.clone()));
+            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Waiting { url: url.clone() });
+        }
+        let state = Arc::downgrade(&self.state);
+        thread::spawn(move || {
+            let result = sign_in.wait(&cancel);
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut state = lock(&state);
+            let current = state
+                .antigravity_sign_in
+                .as_ref()
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, &cancel));
+            if !current {
+                return;
+            }
+            state.antigravity_sign_in = None;
+            match result {
+                Ok(()) => {
+                    if state.adapter_for(ANTIGRAVITY).is_some() {
+                        state
+                            .provider_accounts
+                            .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::Ready);
+                    }
+                    state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Succeeded);
+                }
+                Err(reason) => state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Failed { reason }),
+            }
+        });
+        Ok(url)
+    }
+
+    /// Hands the Antigravity sign-in that waits the code its page showed, or that page's
+    /// address. Fails when it is neither, or when no sign-in waits.
+    pub fn submit_antigravity_code(&self, code: &str) -> Result<(), ProviderSignInFailure> {
+        let sign_in = lock(&self.state)
+            .antigravity_sign_in
+            .as_ref()
+            .map(|(sign_in, _)| sign_in.clone())
+            .ok_or(ProviderSignInFailure::Ended)?;
+        sign_in.submit(code)
+    }
+
+    /// Stops the Antigravity sign-in that waits for the user.
+    pub fn cancel_antigravity_sign_in(&self) {
+        let mut state = lock(&self.state);
+        if let Some((_, cancel)) = state.antigravity_sign_in.take() {
+            cancel.store(true, Ordering::SeqCst);
+            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
+        }
+    }
+
+    /// Signs Antigravity out through `agy` itself. Runs the CLI.
+    pub fn sign_out_antigravity(&self) -> Result<(), ProviderSignInFailure> {
+        let adapter = lock(&self.state)
+            .antigravity
+            .clone()
+            .ok_or(ProviderSignInFailure::NotInstalled)?;
+        adapter.sign_out()?;
+        let mut state = lock(&self.state);
+        if state.adapter_for(ANTIGRAVITY).is_some() {
+            state
+                .provider_accounts
+                .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::SignedOut);
+        }
+        state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
+        Ok(())
+    }
+
     /// Updates the default provider's CLI in the background; its progress arrives as
     /// `Notification::ProviderVersion`.
     pub fn update_provider(&self) {

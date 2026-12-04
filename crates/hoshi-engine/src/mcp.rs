@@ -228,7 +228,7 @@ fn tools() -> Value {
                     "properties": {
                         "prompt": { "type": "string", "description": "Its first message: everything its agent needs, as it doesn't see this conversation." },
                         "title": { "type": "string" },
-                        "provider": { "type": "string", "enum": ["claudeCode", "codex", "copilot"], "description": "This thread's when omitted." },
+                        "provider": { "type": "string", "enum": ["claudeCode", "codex", "copilot", "antigravity"], "description": "This thread's when omitted." },
                         "model": { "type": "string", "description": "By slug or name; this thread's when omitted." },
                         "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
                         "plan": { "type": "boolean", "description": "Start in plan mode." },
@@ -257,7 +257,7 @@ fn tools() -> Value {
                     },
                     "provider": {
                         "type": "string",
-                        "enum": ["claudeCode", "codex", "copilot"],
+                        "enum": ["claudeCode", "codex", "copilot", "antigravity"],
                         "description": "The child's provider; this thread's when omitted. Set only when the user asks for one.",
                     },
                     "model": { "type": "string", "description": "The child's model among its provider's, by slug or name; this thread's when omitted, or that provider's default. Set only when the user or your instructions ask for one." },
@@ -414,7 +414,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "threadId": { "type": "string" },
-                    "provider": { "type": "string", "enum": ["claudeCode", "codex", "copilot"] },
+                    "provider": { "type": "string", "enum": ["claudeCode", "codex", "copilot", "antigravity"] },
                     "model": { "type": "string", "description": "By slug or name." },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
                 },

@@ -1,0 +1,154 @@
+//! hoshi's own Antigravity profile: the folder `agy` keeps its sign-in, settings and
+//! conversations in, apart from the user's `~/.gemini`.
+
+use crate::process::hide_console;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// What `agy` reads from the environment that would sign it in as someone else, point it at
+/// another profile or change how it runs. Compared without case, as Windows does.
+const REMOVED_ENVIRONMENT: [&str; 18] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "BROWSER",
+    "PYTHONUNBUFFERED",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+];
+
+/// Where `agy` keeps its data, beneath the profile.
+const APP_DATA_DIR: &str = "antigravity-acp";
+const SIGN_IN_METHOD: &str = "oauth-personal";
+const SIGN_IN_FILES: [&str; 2] = ["antigravity-oauth-token", "acp_token.json"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Profile {
+    dir: PathBuf,
+}
+
+impl Profile {
+    pub(super) fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.join(APP_DATA_DIR)
+    }
+
+    /// Whether `agy` holds a Google sign-in here, under the name its release keeps it.
+    pub(super) fn signed_in(&self) -> bool {
+        SIGN_IN_FILES
+            .iter()
+            .any(|name| self.data_dir().join(name).is_file())
+    }
+
+    /// Where a conversation's files are, for a session id `agy` gave.
+    pub(super) fn conversation_files(&self, session_id: &str) -> Vec<PathBuf> {
+        let conversations = self.data_dir().join("conversations");
+        let mut files: Vec<PathBuf> = ["db", "db-wal", "db-shm", "db-journal", "meta"]
+            .iter()
+            .map(|extension| conversations.join(format!("{session_id}.{extension}")))
+            .collect();
+        files.push(self.data_dir().join("brain").join(session_id));
+        files.push(
+            self.data_dir()
+                .join("annotations")
+                .join(format!("{session_id}.pbtxt")),
+        );
+        files
+    }
+
+    /// Makes the profile's folders and the settings that pick the Google sign-in.
+    pub(super) fn prepare(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.data_dir())?;
+        let settings = self.data_dir().join("settings.json");
+        let wanted = format!("{{\"auth\":{{\"type\":\"{SIGN_IN_METHOD}\"}}}}\n");
+        if std::fs::read_to_string(&settings).ok().as_deref() != Some(wanted.as_str()) {
+            std::fs::write(settings, wanted)?;
+        }
+        Ok(())
+    }
+
+    /// `agy acp` on this profile, with an environment of its own: nothing that signs it in
+    /// otherwise, no update of itself, and a sign-in kept in the profile's files instead of
+    /// the system keyring all profiles share, which `agy` skips over SSH only.
+    pub(super) fn command(&self, binary: &Path) -> Command {
+        let mut command = Command::new(binary);
+        command
+            .args(["acp", "--gemini-dir"])
+            .arg(&self.dir)
+            .args(["--app-data-dir", APP_DATA_DIR])
+            .env_clear()
+            .envs(environment(std::env::vars_os()))
+            .env("GEMINI_HOME", &self.dir)
+            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("PYTHONUNBUFFERED", "1");
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
+        }
+        crate::updater::with_search_path(&mut command);
+        hide_console(&mut command);
+        command
+    }
+}
+
+/// `inherited` without what [`REMOVED_ENVIRONMENT`] names.
+fn environment(
+    inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    inherited
+        .filter(|(key, _)| {
+            let key = key.to_string_lossy().to_ascii_uppercase();
+            !REMOVED_ENVIRONMENT.contains(&key.as_str())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_agent_never_inherits_another_sign_in_or_profile() {
+        let inherited = [
+            ("PATH", "/usr/bin"),
+            ("gemini_api_key", "secret"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/home/dev/adc.json"),
+            ("GEMINI_HOME", "/home/dev/.gemini"),
+            ("HOME", "/home/dev"),
+        ]
+        .map(|(key, value)| (key.into(), value.into()));
+        let kept: Vec<String> = environment(inherited.into_iter())
+            .into_iter()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept, ["PATH", "HOME"]);
+    }
+
+    #[test]
+    fn the_profile_picks_the_google_sign_in() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-profile-{}", std::process::id()));
+        let profile = Profile::new(dir.clone());
+        profile.prepare().unwrap();
+        let settings = std::fs::read_to_string(dir.join(APP_DATA_DIR).join("settings.json"));
+        assert_eq!(
+            settings.unwrap(),
+            "{\"auth\":{\"type\":\"oauth-personal\"}}\n"
+        );
+        assert!(!profile.signed_in());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

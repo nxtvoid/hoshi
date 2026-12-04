@@ -162,6 +162,7 @@ pub(crate) fn provider_mark(provider: &str) -> &'static str {
     match provider {
         "copilot" => brand::COPILOT,
         "codex" => brand::CODEX,
+        "antigravity" => brand::ANTIGRAVITY,
         _ => brand::CLAUDE,
     }
 }
@@ -170,6 +171,7 @@ pub(crate) fn provider_tint(provider: &str, colors: &Colors) -> Hsla {
     match provider {
         "copilot" => colors.provider_copilot,
         "codex" => colors.provider_codex,
+        "antigravity" => colors.provider_antigravity,
         _ => colors.provider_claude,
     }
 }

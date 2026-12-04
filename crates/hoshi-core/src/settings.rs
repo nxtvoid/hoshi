@@ -257,6 +257,7 @@ pub struct ProviderSettings {
     #[serde(default = "copilot_before_its_key")]
     pub copilot: CopilotSettings,
     pub codex: CodexSettings,
+    pub antigravity: AntigravitySettings,
     /// How often, in seconds, the providers' status, versions and models refresh in the
     /// background; 0 never.
     pub health_check_interval_secs: u32,
@@ -285,6 +286,7 @@ impl Default for ProviderSettings {
             claude_code: ClaudeCodeSettings::default(),
             copilot: CopilotSettings::default(),
             codex: CodexSettings::default(),
+            antigravity: AntigravitySettings::default(),
             health_check_interval_secs: 300,
             idle_compaction: IdleCompaction::default(),
         }
@@ -335,6 +337,16 @@ pub struct CopilotSettings {
     /// Listed among the providers; one not added is never run.
     pub added: bool,
     pub enabled: bool,
+    pub binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AntigravitySettings {
+    /// Listed among the providers; one not added is never run.
+    pub added: bool,
+    pub enabled: bool,
+    /// `None` runs `agy` on the PATH.
     pub binary_path: Option<String>,
 }
 

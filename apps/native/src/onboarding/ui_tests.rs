@@ -308,6 +308,7 @@ fn ready_agents_come_first(cx: &mut TestAppContext) {
             ("copilot", AgentState::Ready),
             ("codex", AgentState::SignedOut),
             ("claudeCode", AgentState::NotInstalled),
+            ("antigravity", AgentState::Off),
         ]
     );
     assert!(h.cx.debug_bounds("onboarding-needs-agent").is_none());

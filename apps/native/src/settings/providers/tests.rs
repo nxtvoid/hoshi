@@ -1,5 +1,6 @@
 use super::{
-    CODEX, COPILOT, addable, after_removal, codex_status_detail, listed, status_detail, status_line,
+    ANTIGRAVITY, CODEX, COPILOT, addable, after_removal, codex_status_detail, listed,
+    status_detail, status_line,
 };
 use hoshi_core::{
     ChatGptPlan, CodexAccount, DEFAULT_PROVIDER, ProviderAccount, ProviderAccountStatus,
@@ -21,20 +22,27 @@ fn ids(providers: Vec<&'static super::KnownProvider>) -> Vec<&'static str> {
 #[test]
 fn the_menu_offers_only_providers_not_added() {
     let mut settings = ProviderSettings::default();
-    assert_eq!(ids(addable(&settings)), [COPILOT]);
+    assert_eq!(ids(addable(&settings)), [COPILOT, ANTIGRAVITY]);
     assert_eq!(ids(listed(&settings)), [DEFAULT_PROVIDER, CODEX]);
 
     settings.copilot.added = true;
-    assert!(addable(&settings).is_empty());
+    assert_eq!(ids(addable(&settings)), [ANTIGRAVITY]);
     assert_eq!(ids(listed(&settings)), [DEFAULT_PROVIDER, COPILOT, CODEX]);
 
     settings.claude_code.added = false;
-    assert_eq!(ids(addable(&settings)), [DEFAULT_PROVIDER]);
+    assert_eq!(ids(addable(&settings)), [DEFAULT_PROVIDER, ANTIGRAVITY]);
     assert_eq!(ids(listed(&settings)), [COPILOT, CODEX]);
+
+    settings.antigravity.added = true;
+    assert_eq!(ids(listed(&settings)), [COPILOT, CODEX, ANTIGRAVITY]);
 
     settings.copilot.added = false;
     settings.codex.added = false;
-    assert_eq!(ids(addable(&settings)), [DEFAULT_PROVIDER, COPILOT, CODEX]);
+    settings.antigravity.added = false;
+    assert_eq!(
+        ids(addable(&settings)),
+        [DEFAULT_PROVIDER, COPILOT, CODEX, ANTIGRAVITY]
+    );
     assert!(listed(&settings).is_empty());
 }
 
