@@ -292,8 +292,12 @@ fn a_title_is_written_without_tools_and_leaves_no_conversation() {
     let conversations = PathBuf::from(std::env::var_os("HOSHI_ANTIGRAVITY_PROFILE").unwrap())
         .join("antigravity-acp")
         .join("conversations");
-    let count = || std::fs::read_dir(&conversations).map_or(0, |entries| entries.count());
-    let before = count();
+    let names = || -> std::collections::HashSet<std::ffi::OsString> {
+        std::fs::read_dir(&conversations)
+            .map(|entries| entries.flatten().map(|entry| entry.file_name()).collect())
+            .unwrap_or_default()
+    };
+    let before = names();
     let started = std::time::Instant::now();
     let title = adapter.generate_title(&TitleRequest {
         context: "The login page crashes on Safari when the password has an emoji.".into(),
@@ -304,7 +308,8 @@ fn a_title_is_written_without_tools_and_leaves_no_conversation() {
     });
     println!("{title:?} in {:?}", started.elapsed());
     assert!(title.is_some_and(|title| !title.title.is_empty()));
-    assert_eq!(count(), before);
+    let left: Vec<_> = names().difference(&before).cloned().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
@@ -323,4 +328,92 @@ fn hoshi_installs_agy_and_runs_it() {
     assert!(installation.updater.is_some());
     assert_eq!(install.install(|_| ()).as_deref(), Ok(version.as_str()));
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn a_subagents_work_shows_under_the_call_that_started_it() {
+    let adapter = adapter();
+    let cwd = workspace("subagent");
+    std::fs::write(
+        PathBuf::from(&cwd).join("notes.txt"),
+        "probe ok
+",
+    )
+    .unwrap();
+    let outputs = run(
+        &adapter,
+        TurnRequest {
+            access_mode: AccessMode::FullAccess,
+            ..request(
+                &cwd,
+                "Use your subagent tool to launch one subagent that reads notes.txt and reports its content back to you. Wait for its report, then reply with the content only.",
+                None,
+            )
+        },
+    );
+    println!("{outputs:#?}");
+    assert!(completed(&outputs));
+    let call = outputs
+        .iter()
+        .find_map(|output| match output {
+            ProviderOutput::ToolCallStarted { item_id, name, .. } if name == "Task" => {
+                Some(item_id.clone())
+            }
+            _ => None,
+        })
+        .expect("a Task call");
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::Subagent { tool_use_id, output }
+            if *tool_use_id == call && matches!(**output, ProviderOutput::ToolCallStarted { .. })
+    )));
+    let ended = outputs.iter().position(|output| {
+        matches!(
+            output,
+            ProviderOutput::ToolCallCompleted { item_id, output, .. }
+                if *item_id == call && output.contains("probe ok")
+        )
+    });
+    let worked = outputs.iter().rposition(|output| {
+        matches!(
+            output,
+            ProviderOutput::Subagent { tool_use_id, .. } if *tool_use_id == call
+        )
+    });
+    assert!(ended.is_some_and(|ended| worked.is_some_and(|worked| worked < ended)));
+    assert!(answer(&outputs).contains("probe ok"));
+}
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn a_subagents_command_asks_for_approval_like_the_agents_own() {
+    let adapter = adapter();
+    let cwd = workspace("subagent-ask");
+    let outputs = run(
+        &adapter,
+        TurnRequest {
+            access_mode: AccessMode::Ask,
+            ..request(
+                &cwd,
+                "Use your subagent tool to launch one subagent that runs the shell command `echo hoshi` and reports what it printed. Wait for its report, then reply with it.",
+                None,
+            )
+        },
+    );
+    println!("{outputs:#?}");
+    assert!(completed(&outputs));
+    assert!(
+        outputs
+            .iter()
+            .any(|output| matches!(output, ProviderOutput::RequestOpened { .. }))
+    );
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::ToolCallCompleted { item_id, .. }
+            if outputs.iter().any(|started| matches!(
+                started,
+                ProviderOutput::ToolCallStarted { item_id: id, name, .. } if id == item_id && name == "Task"
+            ))
+    )));
 }

@@ -52,7 +52,12 @@ pub(super) fn normalize(update: &Value) -> Option<Value> {
                 "new_str": new,
             })
         }
-        "view_file" | "view_file_outline" | "client_view_file" => json!({
+        "invoke_subagent" => json!({
+            "agent_type": text(&raw, &["TypeName", "Type"]).unwrap_or_else(|| "subagent".into()),
+            "description": text(&raw, &["Role", "Name"]),
+            "prompt": text(&raw, &["Prompt"]).unwrap_or_default(),
+        }),
+        "view_file" | "view_file_outline" | "client_view_file" | "read_file" => json!({
             "path": text(&raw, &["AbsolutePath", "Path", "File", "FilePath"])
                 .or_else(|| location(&update)),
         }),

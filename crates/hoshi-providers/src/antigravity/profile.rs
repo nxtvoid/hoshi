@@ -68,6 +68,11 @@ impl Profile {
         })
     }
 
+    /// Where each conversation keeps its transcript and the messages it receives.
+    pub(super) fn brain_dir(&self) -> PathBuf {
+        self.data_dir().join("brain")
+    }
+
     /// Where a conversation's files are, for a session id `agy` gave.
     pub(super) fn conversation_files(&self, session_id: &str) -> Vec<PathBuf> {
         let conversations = self.data_dir().join("conversations");

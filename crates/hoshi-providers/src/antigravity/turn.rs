@@ -1,4 +1,5 @@
 use super::catalog::{config_option, offers};
+use super::children::{Children, LAUNCH_TOOL};
 use super::outcome::{SessionLog, failure as ended_on};
 use super::profile::Profile;
 use super::protocol::{
@@ -63,6 +64,8 @@ pub(super) struct Turn {
     /// The MCP servers every session of the turn reaches.
     mcp_servers: Vec<Value>,
     profile: Profile,
+    /// The subagents the session started, once it is open.
+    children: Mutex<Option<Children>>,
     connection: Mutex<Option<Connection>>,
 }
 
@@ -84,6 +87,7 @@ impl Turn {
             access,
             mcp_servers,
             profile,
+            children: Mutex::default(),
             connection: Mutex::default(),
         }
     }
@@ -106,10 +110,12 @@ impl Turn {
         }
     }
 
-    /// Ends the turn once, after what it still streamed.
+    /// Ends the turn once, after what it and its subagents still streamed.
     pub(super) fn finish(&self, outcome: TurnOutcome) {
         let mut outputs = Vec::new();
         lock(&self.translator).flush(&mut outputs);
+        let children = lock(&self.children).as_mut().map(Children::finish);
+        outputs.extend(children.into_iter().flatten());
         self.emit(outputs);
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
@@ -139,6 +145,9 @@ impl Turn {
                     return;
                 }
                 let update = &params["update"];
+                if self.is_childs(update) || self.held_by_child(update) {
+                    return;
+                }
                 let Some(normalized) = normalize(update) else {
                     return;
                 };
@@ -156,6 +165,55 @@ impl Turn {
                 }
             }
         }
+    }
+
+    /// Whether `update` tells of a subagent's own call, which `agy` names `<child>:<call>`:
+    /// the subagent's transcript shows it, under the call that started it.
+    fn is_childs(&self, update: &Value) -> bool {
+        let Some((owner, _)) = update["toolCallId"]
+            .as_str()
+            .and_then(|id| id.split_once(':'))
+        else {
+            return false;
+        };
+        lock(&self.session_id)
+            .as_deref()
+            .is_some_and(|session| owner != session)
+    }
+
+    /// Notes a subagent's launch; whether `update` is the end `agy` reports for it at once,
+    /// which waits for the subagent's own.
+    fn held_by_child(&self, update: &Value) -> bool {
+        if update["name"] != LAUNCH_TOOL {
+            return false;
+        }
+        let Some(call) = update["toolCallId"].as_str() else {
+            return false;
+        };
+        let mut children = lock(&self.children);
+        let Some(children) = children.as_mut() else {
+            return false;
+        };
+        match update["status"].as_str() {
+            Some("completed") => children.holds(call),
+            Some("failed") => {
+                children.failed(call);
+                false
+            }
+            _ => {
+                children.launched(call);
+                false
+            }
+        }
+    }
+
+    /// Reports what the subagents at work did since the last look.
+    pub(super) fn poll_children(&self) {
+        let outputs = match lock(&self.children).as_mut() {
+            Some(children) if !children.is_idle() => children.poll(),
+            _ => return,
+        };
+        self.emit(outputs);
     }
 
     fn permission(&self, id: Value, params: &Value) {
@@ -178,7 +236,10 @@ impl Turn {
             self.answer(&permission, "allow_once");
             return;
         }
-        let tool_call_id = call["toolCallId"].as_str().map(str::to_owned);
+        let tool_call_id = call["toolCallId"]
+            .as_str()
+            .filter(|_| !self.is_childs(&call))
+            .map(str::to_owned);
         let (tool_name, input) = tool_call_id
             .as_deref()
             .and_then(|tool| lock(&self.translator).tool(tool).cloned())
@@ -273,6 +334,11 @@ impl Turn {
             Err(error) => return failed(failure(&error)),
         };
         *lock(&self.session_id) = Some(session_id.clone());
+        *lock(&self.children) = Some(Children::new(
+            self.profile.brain_dir(),
+            session_id.clone(),
+            std::time::SystemTime::now(),
+        ));
         self.emit(vec![ProviderOutput::SessionStarted {
             session_id: session_id.clone(),
         }]);
@@ -559,6 +625,21 @@ mod tests {
             .last(),
             Some(&("mode", "plan".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_subagents_own_calls_stay_out_of_the_agents() {
+        let turn = Turn::new(
+            Box::new(|_| {}),
+            AccessMode::Ask,
+            Vec::new(),
+            Profile::new("/home/dev/.hoshi/providers/antigravity".into()),
+        );
+        *lock(&turn.session_id) = Some("parent".into());
+        let call = |id: &str| json!({ "sessionUpdate": "tool_call", "toolCallId": id });
+        assert!(turn.is_childs(&call("child-7:call_1")));
+        assert!(!turn.is_childs(&call("call_1")));
+        assert!(!turn.is_childs(&call("parent:call_1")));
     }
 
     #[test]

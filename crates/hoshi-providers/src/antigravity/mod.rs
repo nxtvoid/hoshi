@@ -3,6 +3,7 @@
 //! resumed, and ends it once the turn completes.
 
 mod catalog;
+mod children;
 mod install;
 mod login;
 mod outcome;
@@ -45,6 +46,8 @@ const SETTING_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const TITLE_TIMEOUT: Duration = Duration::from_secs(90);
 const WRITING_TIMEOUT: Duration = Duration::from_secs(180);
+/// How often the files of the subagents at work are read.
+const CHILDREN_POLL: Duration = Duration::from_millis(500);
 const STDERR_TAIL_BYTES: usize = 2_000;
 
 pub struct AntigravityAdapter {
@@ -275,6 +278,13 @@ impl ProviderAdapter for AntigravityAdapter {
         let agent = Arc::new(agent);
         let running = turn.clone();
         let process = agent.clone();
+        let watched = turn.clone();
+        thread::spawn(move || {
+            while !watched.is_finished() {
+                thread::sleep(CHILDREN_POLL);
+                watched.poll_children();
+            }
+        });
         thread::spawn(move || {
             let outcome = running.run(&connection, &request);
             running.finish(outcome);
