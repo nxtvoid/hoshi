@@ -9,6 +9,7 @@ mod login;
 mod outcome;
 mod profile;
 mod protocol;
+mod questions;
 mod scratch;
 mod turn;
 
@@ -311,6 +312,7 @@ fn initialize_params() -> Value {
         "clientCapabilities": {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
+            "elicitation": { "form": {} },
         },
         "clientInfo": { "name": "hoshi", "version": env!("CARGO_PKG_VERSION") },
     })

@@ -495,3 +495,53 @@ fn the_commands_a_workspace_offers_are_listed_and_it_is_left_as_it_was() {
         .collect();
     assert_eq!(left, ["keep.txt"]);
 }
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn agys_question_is_asked_and_its_answer_reaches_the_agent() {
+    let adapter = adapter();
+    let cwd = workspace("question");
+    let (sender, receiver) = mpsc::channel();
+    let turn = adapter
+        .start_turn(
+            request(
+                &cwd,
+                "Ask me with your ask_question tool which color I prefer, choices Red, Green or Blue. Then reply with only the color I chose.",
+                None,
+            ),
+            Box::new(move |output| sender.send(output).unwrap()),
+        )
+        .unwrap();
+    let mut outputs = Vec::new();
+    while let Ok(output) = receiver.recv_timeout(Duration::from_secs(300)) {
+        if let ProviderOutput::RequestOpened {
+            request_id,
+            content,
+        } = &output
+        {
+            let response = match content {
+                hoshi_core::ItemContent::Questions { .. } => hoshi_core::RequestResponse::Answers {
+                    answers: vec!["Green".into()],
+                },
+                _ => hoshi_core::RequestResponse::Decision {
+                    decision: hoshi_core::ApprovalDecision::Decline,
+                    feedback: None,
+                },
+            };
+            turn.respond(request_id, &response);
+        }
+        let done = matches!(output, ProviderOutput::TurnCompleted { .. });
+        outputs.push(output);
+        if done {
+            break;
+        }
+    }
+    println!("{outputs:#?}");
+    assert!(completed(&outputs));
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::RequestOpened { content: hoshi_core::ItemContent::Questions { questions, .. }, .. }
+            if questions[0].options.iter().any(|option| option.label == "Green")
+    )));
+    assert!(answer(&outputs).contains("Green"));
+}

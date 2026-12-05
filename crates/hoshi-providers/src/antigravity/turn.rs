@@ -5,6 +5,7 @@ use super::profile::Profile;
 use super::protocol::{
     antigravity_instructions, instructions_meta, normalize, runs_hoshi_tool, with_file_changes,
 };
+use super::questions::{self, ASK_TOOL, Form};
 use super::{HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, SETTING_TIMEOUT, failure, initialize_params, lock};
 use crate::acp::{Translator, normalize_tool};
 use crate::jsonrpc::{Connection, Incoming, RpcError};
@@ -27,6 +28,18 @@ const EMBEDDED_TEXT_MAX_BYTES: u64 = 1024 * 1024;
 const IMPLEMENT_PLAN: &str = "The plan is approved. Implement it now.";
 /// A plan written this long before its prompt was sent is still that prompt's.
 const PLAN_CLOCK_SLACK: Duration = Duration::from_secs(1);
+
+/// A request the agent waits on the user for.
+enum Pending {
+    Approval(Permission),
+    /// A question asked as a permission, with the option id each label picks.
+    Choice(Permission, Vec<(String, String)>),
+    /// An `elicitation/create` form.
+    Form {
+        id: Value,
+        form: Form,
+    },
+}
 
 /// A permission the agent waits for.
 struct Permission {
@@ -63,7 +76,7 @@ pub(super) struct Turn {
     resuming: AtomicBool,
     finished: AtomicBool,
     cancelled: AtomicBool,
-    permissions: Mutex<HashMap<String, Permission>>,
+    requests: Mutex<HashMap<String, Pending>>,
     access: AccessMode,
     /// The MCP servers every session of the turn reaches.
     mcp_servers: Vec<Value>,
@@ -91,7 +104,7 @@ impl Turn {
             resuming: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
-            permissions: Mutex::default(),
+            requests: Mutex::default(),
             access,
             mcp_servers,
             profile,
@@ -161,7 +174,10 @@ impl Turn {
                     return;
                 }
                 let update = &params["update"];
-                if self.is_childs(update) || self.held_by_child(update) {
+                if update["name"] == ASK_TOOL
+                    || self.is_childs(update)
+                    || self.held_by_child(update)
+                {
                     return;
                 }
                 let Some(normalized) = normalize(update) else {
@@ -174,6 +190,9 @@ impl Turn {
             Incoming::Notification { .. } => {}
             Incoming::Request { id, method, params } if method == "session/request_permission" => {
                 self.permission(id, &params);
+            }
+            Incoming::Request { id, method, params } if method == "elicitation/create" => {
+                self.elicitation(id, &params);
             }
             Incoming::Request { id, .. } => {
                 if let Some(connection) = self.connection() {
@@ -250,6 +269,16 @@ impl Turn {
             self.answer(&permission, "cancel");
             return;
         }
+        if questions::is_choice(params) {
+            let Some((question, picks)) = questions::choice(params) else {
+                self.answer(&permission, "cancel");
+                return;
+            };
+            let request_id = format!("question-{}-{}", self.nonce, permission.id);
+            lock(&self.requests).insert(request_id.clone(), Pending::Choice(permission, picks));
+            self.ask(request_id, vec![question]);
+            return;
+        }
         if runs_hoshi_tool(&params["toolCall"])
             || allowed(self.access, call["kind"].as_str().unwrap_or_default())
         {
@@ -275,11 +304,43 @@ impl Turn {
             decision: None,
             feedback: None,
         };
-        lock(&self.permissions).insert(request_id.clone(), permission);
+        lock(&self.requests).insert(request_id.clone(), Pending::Approval(permission));
         self.emit(vec![ProviderOutput::RequestOpened {
             request_id,
             content,
         }]);
+    }
+
+    /// Asks the user the agent's form, or turns it down when hoshi can't ask it.
+    fn elicitation(&self, id: Value, params: &Value) {
+        let Some(connection) = self.connection() else {
+            return;
+        };
+        if self.cancelled.load(Ordering::SeqCst) {
+            connection.reply(&id, json!({ "action": "cancel" }));
+            return;
+        }
+        let Some((asked, form)) = questions::form(params) else {
+            connection.reply(&id, json!({ "action": "decline" }));
+            return;
+        };
+        let request_id = format!("form-{}-{id}", self.nonce);
+        lock(&self.requests).insert(request_id.clone(), Pending::Form { id, form });
+        self.ask(request_id, asked);
+    }
+
+    fn ask(&self, request_id: String, asked: Vec<hoshi_core::Question>) {
+        let mut outputs = Vec::new();
+        lock(&self.translator).flush(&mut outputs);
+        outputs.push(ProviderOutput::RequestOpened {
+            request_id,
+            content: ItemContent::Questions {
+                questions: asked,
+                status: RequestStatus::Pending,
+                answers: None,
+            },
+        });
+        self.emit(outputs);
     }
 
     /// Picks the option of `kind`; the agent's reject when it offered none of that kind, and
@@ -314,20 +375,62 @@ impl Turn {
             return;
         }
         drop(plan);
-        let Some(permission) = lock(&self.permissions).remove(request_id) else {
+        let Some(pending) = lock(&self.requests).remove(request_id) else {
             return;
         };
-        let decision = match response {
-            RequestResponse::Decision { decision, .. } => *decision,
-            _ => ApprovalDecision::Decline,
-        };
-        let kind = match decision {
-            ApprovalDecision::Accept => "allow_once",
-            ApprovalDecision::AcceptForSession => "allow_always",
-            ApprovalDecision::Decline | ApprovalDecision::Cancel => "reject_once",
-        };
-        self.answer(&permission, kind);
-        if decision == ApprovalDecision::Cancel {
+        let cancels = matches!(
+            response,
+            RequestResponse::Decision {
+                decision: ApprovalDecision::Cancel,
+                ..
+            }
+        );
+        match pending {
+            Pending::Approval(permission) => {
+                let decision = match response {
+                    RequestResponse::Decision { decision, .. } => *decision,
+                    _ => ApprovalDecision::Decline,
+                };
+                let kind = match decision {
+                    ApprovalDecision::Accept => "allow_once",
+                    ApprovalDecision::AcceptForSession => "allow_always",
+                    ApprovalDecision::Decline | ApprovalDecision::Cancel => "reject_once",
+                };
+                self.answer(&permission, kind);
+            }
+            Pending::Choice(permission, picks) => {
+                let picked = match response {
+                    RequestResponse::Answers { answers } => answers
+                        .first()
+                        .and_then(|answer| questions::picked(&picks, answer)),
+                    _ => None,
+                };
+                if let Some(connection) = self.connection() {
+                    let outcome = match picked {
+                        Some(option) => json!({ "outcome": "selected", "optionId": option }),
+                        None => json!({ "outcome": "cancelled" }),
+                    };
+                    connection.reply(&permission.id, json!({ "outcome": outcome }));
+                }
+            }
+            Pending::Form { id, form } => {
+                let reply = match response {
+                    RequestResponse::Answers { answers } => match form.content(answers) {
+                        Some(content) => json!({ "action": "accept", "content": content }),
+                        None => json!({ "action": "cancel" }),
+                    },
+                    RequestResponse::Decision {
+                        decision: ApprovalDecision::Decline,
+                        ..
+                    } => json!({ "action": "decline" }),
+                    _ => json!({ "action": "cancel" }),
+                };
+                if let Some(connection) = self.connection() {
+                    connection.reply(&id, reply);
+                }
+            }
+        }
+        if cancels {
             self.cancel();
         }
     }
@@ -338,11 +441,14 @@ impl Turn {
         let Some(connection) = self.connection() else {
             return;
         };
-        for (_, permission) in lock(&self.permissions).drain() {
-            connection.reply(
-                &permission.id,
-                json!({ "outcome": { "outcome": "cancelled" } }),
-            );
+        for (_, pending) in lock(&self.requests).drain() {
+            match pending {
+                Pending::Approval(permission) | Pending::Choice(permission, _) => connection.reply(
+                    &permission.id,
+                    json!({ "outcome": { "outcome": "cancelled" } }),
+                ),
+                Pending::Form { id, .. } => connection.reply(&id, json!({ "action": "cancel" })),
+            }
         }
         if let Some(session_id) = lock(&self.session_id).clone() {
             connection.notify("session/cancel", json!({ "sessionId": session_id }));

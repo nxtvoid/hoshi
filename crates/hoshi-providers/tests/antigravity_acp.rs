@@ -29,7 +29,11 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 4] = [
+const TESTS: [(&str, fn()); 5] = [
+    (
+        "agys_questions_are_asked_and_answered_with_the_users_own_words",
+        agys_questions_are_asked_and_answered_with_the_users_own_words,
+    ),
     (
         "approvals_of_two_turns_never_share_an_id",
         approvals_of_two_turns_never_share_an_id,
@@ -127,6 +131,33 @@ fn agent(arguments: &[String]) {
                                     { "optionId": "allow", "kind": "allow_once" },
                                     { "optionId": "deny", "kind": "reject_once" },
                                 ],
+                            },
+                        }));
+                    }
+                    "question" => {
+                        prompt = Some(id);
+                        send(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": SESSION, "update": {
+                                "sessionUpdate": "tool_call", "toolCallId": "call-ask",
+                                "name": "ask_question", "kind": "other",
+                                "title": "Run ask_question", "status": "in_progress",
+                            } },
+                        }));
+                        send(json!({
+                            "jsonrpc": "2.0", "id": 7, "method": "elicitation/create",
+                            "params": {
+                                "sessionId": SESSION, "toolCallId": "call-ask", "mode": "form",
+                                "message": "The agent has 1 questions.",
+                                "requestedSchema": { "type": "object", "properties": {
+                                    "q1": { "type": "array", "title": "Which sizes?", "items": {
+                                        "anyOf": [
+                                            { "const": "1", "title": "Small" },
+                                            { "const": "2", "title": "Large" },
+                                        ],
+                                    } },
+                                    "q1_other": { "type": "string", "title": "Other" },
+                                } },
                             },
                         }));
                     }
@@ -342,4 +373,46 @@ fn a_turn_stopped_while_its_plan_waits_ends_interrupted_and_says_nothing_more() 
     turn.respond(&request_id, &decide(ApprovalDecision::Accept, None));
     assert!(outputs.recv_timeout(Duration::from_millis(700)).is_err());
     assert_eq!(prompts(&run.received()).len(), 1);
+}
+
+fn agys_questions_are_asked_and_answered_with_the_users_own_words() {
+    let run = Run::new("question", "question");
+    let (turn, outputs) = run.start(AccessMode::FullAccess, false);
+    let mut seen = Vec::new();
+    let (request_id, content) = loop {
+        match outputs.recv_timeout(WAIT).expect("the turn goes on") {
+            ProviderOutput::RequestOpened {
+                request_id,
+                content,
+            } => break (request_id, content),
+            output => seen.push(output),
+        }
+    };
+    assert!(
+        !seen
+            .iter()
+            .any(|output| matches!(output, ProviderOutput::ToolCallStarted { .. })),
+        "the question shows as a question, not a tool: {seen:?}"
+    );
+    let ItemContent::Questions { questions, .. } = content else {
+        panic!("a question: {content:?}");
+    };
+    assert_eq!(questions[0].question, "Which sizes?");
+    assert!(questions[0].multi_select);
+    turn.respond(
+        &request_id,
+        &RequestResponse::Answers {
+            answers: vec!["Large, and a medium one".into()],
+        },
+    );
+    assert_eq!(outcome(&outputs), TurnOutcome::Completed);
+    let answer = run
+        .received()
+        .into_iter()
+        .find(|message| message["id"] == 7)
+        .expect("the form was answered");
+    assert_eq!(
+        answer["result"],
+        json!({ "action": "accept", "content": { "q1": ["2"], "q1_other": "and a medium one" } })
+    );
 }
