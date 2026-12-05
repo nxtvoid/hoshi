@@ -7,6 +7,8 @@ use std::path::Path;
 
 /// The tool `agy` reports its plan's steps with, instead of a `plan` update.
 const STEPS_TOOL: &str = "update_steps";
+/// The tool `agy` runs its swarm of workers with.
+const SWARM_TOOL: &str = "swarm";
 /// What `agy` names hoshi's MCP tools with.
 const HOSHI_TOOL_PREFIX: &str = "mcp_hoshi_";
 const OUTPUT_HEADER: &str = "Command output:\n";
@@ -54,6 +56,11 @@ pub(super) fn normalize(update: &Value) -> Option<Value> {
             "agent_type": text(&raw, &["TypeName", "Type"]).unwrap_or_else(|| "subagent".into()),
             "description": text(&raw, &["Role", "Name"]),
             "prompt": text(&raw, &["Prompt"]).unwrap_or_default(),
+        }),
+        SWARM_TOOL if adds_workers(&raw) => json!({
+            "agent_type": "worker",
+            "description": text(&raw, &["name"]).map(|name| name.trim_start_matches('@').to_owned()),
+            "prompt": text(&raw, &["brief"]).unwrap_or_else(|| briefs(&raw)),
         }),
         "view_file" | "view_file_outline" | "client_view_file" | "read_file" => json!({
             "path": text(&raw, &["AbsolutePath", "Path", "File", "FilePath"])
@@ -121,6 +128,33 @@ fn hoshi_tool(name: &str, raw: &Value) -> Option<(String, Value)> {
         .then(|| raw["ToolName"].as_str())
         .flatten()
         .map(|tool| (tool.to_owned(), raw["Arguments"].clone()))
+}
+
+/// Whether the call `update` reports starts children that work in conversations of their own:
+/// a subagent, or workers `agy` adds to its swarm.
+pub(super) fn starts_children(update: &Value) -> bool {
+    match update["name"].as_str() {
+        Some(super::children::LAUNCH_TOOL) => true,
+        Some(SWARM_TOOL) => adds_workers(&arguments(update)),
+        _ => false,
+    }
+}
+
+fn adds_workers(raw: &Value) -> bool {
+    raw["action"]
+        .as_str()
+        .is_some_and(|action| action.trim().eq_ignore_ascii_case("add"))
+}
+
+/// The tasks of workers added together, one after another.
+fn briefs(raw: &Value) -> String {
+    raw["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| task.as_str().or_else(|| task["brief"].as_str()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Whether the call `update` reports runs one of hoshi's tools, by the name `agy` gives it.
@@ -412,6 +446,34 @@ mod tests {
                 "Edit".into(),
                 json!({ "file_path": "/home/dev/a.rs", "old_string": "a\nc", "new_string": "b\nd" })
             )
+        );
+    }
+
+    #[test]
+    fn a_worker_added_to_the_swarm_reads_as_a_subagent() {
+        let swarm = |action: &str| {
+            json!({
+                "sessionUpdate": "tool_call", "toolCallId": "call_5", "name": "swarm",
+                "kind": "other", "title": "Run swarm", "status": "in_progress",
+                "rawInput": { "action": action, "name": "@writer-a", "brief": "Write a.txt" },
+            })
+        };
+        let added = swarm("add");
+        assert!(starts_children(&added));
+        assert_eq!(
+            crate::acp::normalize_tool(&normalize(&added).unwrap()),
+            (
+                "Task".into(),
+                json!({
+                    "subagent_type": "worker", "description": "writer-a", "prompt": "Write a.txt",
+                })
+            )
+        );
+        let status = swarm("status");
+        assert!(!starts_children(&status));
+        assert_ne!(
+            crate::acp::normalize_tool(&normalize(&status).unwrap()).0,
+            "Task"
         );
     }
 

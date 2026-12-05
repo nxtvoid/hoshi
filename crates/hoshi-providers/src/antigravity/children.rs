@@ -1,7 +1,9 @@
 //! The subagents `agy` starts. Its `invoke_subagent` call ends at once over ACP and the child
 //! works on in a conversation of its own, which only its files tell of: the message that
 //! started it names the call, and its transcript holds its steps. This reads them while the
-//! turn runs and reports them under the call, which ends once the child does.
+//! turn runs and reports them under the call, which ends once the child does. Workers `agy`
+//! adds to its swarm are children too: one has done its task once it reported on the swarm's
+//! board and waits there.
 
 use super::protocol::normalize;
 use crate::acp::Translator;
@@ -19,6 +21,10 @@ const HIDDEN: (String, String, Value) = (String::new(), String::new(), Value::Nu
 /// The tool `agy` starts a subagent with.
 pub(super) const LAUNCH_TOOL: &str = "invoke_subagent";
 const REPORT_TOOL: &str = "send_message";
+/// What a swarm worker reports on the swarm's board with.
+const BOARD_POST_TOOL: &str = "post_message";
+/// What a swarm worker idles with once its task is done, until the board has news for it.
+const BOARD_WAIT_TOOL: &str = "swarm_wait";
 /// A folder made this long before the turn began can still be one of its children's.
 const CLOCK_SLACK: Duration = Duration::from_secs(5);
 const STEP_TEXT_MAX_CHARS: usize = 20_000;
@@ -334,14 +340,22 @@ fn updates(id: &str, parent: &str, index: i64, step: &Value, child: &mut Child) 
                     child.report = Some(text.trim().to_owned());
                 }
             }
+            let mut idles = false;
             for (at, call) in calls.iter().enumerate() {
                 let name = call["name"].as_str().unwrap_or("tool");
                 let args = &call["args"];
-                if name == REPORT_TOOL
-                    && args["Recipient"] == parent
-                    && let Some(message) = args["Message"].as_str()
-                {
+                let report = match name {
+                    REPORT_TOOL if args["Recipient"] == parent => args["Message"].as_str(),
+                    BOARD_POST_TOOL => args["text"].as_str(),
+                    _ => None,
+                };
+                if let Some(message) = report {
                     child.report = Some(message.trim().to_owned());
+                    child.waiting.push_back(HIDDEN);
+                    continue;
+                }
+                if name == BOARD_WAIT_TOOL {
+                    idles = true;
                     child.waiting.push_back(HIDDEN);
                     continue;
                 }
@@ -359,7 +373,7 @@ fn updates(id: &str, parent: &str, index: i64, step: &Value, child: &mut Child) 
                     "rawInput": args,
                 }));
             }
-            if calls.is_empty() {
+            if calls.is_empty() || (idles && child.report.is_some()) {
                 child.done = true;
             }
         }

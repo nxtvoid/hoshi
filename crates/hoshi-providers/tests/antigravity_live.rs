@@ -669,3 +669,52 @@ fn a_daemon_keeps_agy_running_between_turns_and_its_end_wakes_it() {
     assert!(!turn.lingers());
     turn.close();
 }
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn a_swarm_workers_work_shows_under_the_call_that_added_it() {
+    let adapter = adapter();
+    let cwd = workspace("swarm");
+    let outputs = run(
+        &adapter,
+        TurnRequest {
+            access_mode: AccessMode::FullAccess,
+            ..request(
+                &cwd,
+                "Use your swarm tool to add one swarm worker named writer that writes a.txt containing A and reports back on the swarm board. Wait for its report on the board, then reply DONE.",
+                None,
+            )
+        },
+    );
+    println!("{outputs:#?}");
+    assert!(completed(&outputs));
+    let call = outputs
+        .iter()
+        .find_map(|output| match output {
+            ProviderOutput::ToolCallStarted { item_id, name, .. } if name == "Task" => {
+                Some(item_id.clone())
+            }
+            _ => None,
+        })
+        .expect("a Task call");
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::Subagent { tool_use_id, output }
+            if *tool_use_id == call && matches!(**output, ProviderOutput::ToolCallStarted { .. })
+    )));
+    assert!(outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::ToolCallCompleted { item_id, output, .. }
+            if *item_id == call && !output.is_empty()
+    )));
+    assert!(!outputs.iter().any(|output| matches!(
+        output,
+        ProviderOutput::ToolCallStopped { item_id } if *item_id == call
+    )));
+    assert_eq!(
+        std::fs::read_to_string(PathBuf::from(&cwd).join("a.txt"))
+            .unwrap()
+            .trim(),
+        "A"
+    );
+}

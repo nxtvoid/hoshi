@@ -1,5 +1,5 @@
 use super::catalog::{config_option, offers};
-use super::children::{Children, LAUNCH_TOOL};
+use super::children::Children;
 use super::daemons::Daemons;
 use super::edits::Edits;
 use super::outcome::{SessionLog, failure as ended_on};
@@ -419,7 +419,7 @@ impl Turn {
     /// Notes a subagent's launch; whether `update` is the end `agy` reports for it at once,
     /// which waits for the subagent's own.
     fn held_by_child(&self, update: &Value) -> bool {
-        if update["name"] != LAUNCH_TOOL {
+        if !super::protocol::starts_children(update) {
             return false;
         }
         let Some(call) = update["toolCallId"].as_str() else {

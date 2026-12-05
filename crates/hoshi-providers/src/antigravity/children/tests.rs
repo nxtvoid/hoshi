@@ -235,3 +235,53 @@ fn a_child_whose_last_answer_failed_is_done() {
     );
     assert!(children.is_idle());
 }
+
+#[test]
+fn a_swarm_worker_is_done_once_it_reported_on_the_board_and_waits() {
+    let brain = Brain::new("worker");
+    let mut children = brain.children();
+    children.launched("call-1");
+    brain.started("worker-1", PARENT, "call-1");
+    brain.step(
+        "worker-1",
+        json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [{ "name": "swarm_wait", "args": { "since": 0 } }],
+        }),
+    );
+    brain.step(
+        "worker-1",
+        json!({ "step_index": 2, "type": "GENERIC", "status": "DONE", "content": "No news." }),
+    );
+    assert!(!children.poll().iter().any(|output| matches!(
+        output,
+        ProviderOutput::ToolCallCompleted { item_id, .. } if item_id == "call-1"
+    )));
+    brain.step(
+        "worker-1",
+        json!({
+            "step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE",
+            "tool_calls": [
+                { "name": "post_message", "args": { "text": "@coordinator [done] Wrote b.txt" } },
+                { "name": "swarm_wait", "args": { "since": 2 } },
+            ],
+        }),
+    );
+    let outputs = children.poll();
+    assert!(
+        !inner(&outputs)
+            .iter()
+            .any(|output| matches!(output, ProviderOutput::ToolCallStarted { .. })),
+        "the board's report and wait are no steps of their own: {outputs:?}"
+    );
+    assert_eq!(
+        outputs.last(),
+        Some(&ProviderOutput::ToolCallCompleted {
+            item_id: "call-1".into(),
+            output: "@coordinator [done] Wrote b.txt".into(),
+            is_error: false,
+            detail: None,
+        })
+    );
+    assert!(children.is_idle());
+}
