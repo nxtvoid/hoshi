@@ -34,11 +34,13 @@ pub use copilot::CopilotAdapter;
 pub use history::SessionFolder;
 use hoshi_core::{
     AccessMode, BankedResetSpend, ContextHandoff, Effort, MessageAttachment, ProviderAccountStatus,
-    ProviderModels, ProviderOutput, RequestResponse, SlashCommand, SubagentEffort, TurnFailure,
-    UsageLimits,
+    ProviderCopy, ProviderModels, ProviderOutput, ProviderUpdateFailure, RequestResponse,
+    SlashCommand, SubagentEffort, TurnFailure, UsageLimits,
 };
 use std::path::{Path, PathBuf};
-pub use updater::{UpdateFailure, UpdateProgress, Updater, run as run_update, shell_path};
+pub use updater::{
+    UpdateFailure, UpdateOptions, UpdateProgress, Updater, run as run_update, shell_path,
+};
 
 #[derive(Clone)]
 pub struct TurnRequest {
@@ -187,6 +189,8 @@ pub struct Installation {
     pub latest: Option<String>,
     /// `None` when hoshi can't update it, as with a CLI a system package manager installed.
     pub updater: Option<Updater>,
+    /// Whose copy runs, for a provider hoshi installs itself.
+    pub copy: Option<ProviderCopy>,
 }
 
 impl Installation {
@@ -225,6 +229,12 @@ pub trait ProviderAdapter: Send + Sync {
     /// Whether [`ProviderAdapter::usage_limits`] can read the plan's limits at all.
     fn reports_usage_limits(&self) -> bool {
         false
+    }
+
+    /// Removes the copy of the CLI hoshi installed; the user's own stays. Stop its processes
+    /// first.
+    fn remove_installation(&self) -> Result<(), UpdateFailure> {
+        Err(crate::release::failure(ProviderUpdateFailure::Unsupported))
     }
 
     /// Spends the banked reset of grant `grant_id`, which [`UsageLimits`] named. Retrying with

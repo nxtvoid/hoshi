@@ -125,6 +125,7 @@ impl State {
             latest: installation.latest.clone(),
             update_available: installation.update_available(),
             update_command: installation.updater.as_ref().map(Updater::display),
+            copy: installation.copy,
             update,
         };
         self.provider_versions.insert(provider.to_owned(), version);

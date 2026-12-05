@@ -61,7 +61,8 @@ pub use provider_account::{
     ProviderSignIn, ProviderSignInFailure,
 };
 pub use provider_update::{
-    ProviderUpdate, ProviderUpdateFailure, ProviderVersion, ProviderVersionUpdate, UpdateStep,
+    ProviderCopy, ProviderUpdate, ProviderUpdateFailure, ProviderVersion, ProviderVersionUpdate,
+    UpdateStep,
 };
 pub use pull_request::{
     ChecksState, ForgeAccount, ForgeKind, MergeMethod, Mergeability, PullRequest,

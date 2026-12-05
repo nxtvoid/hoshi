@@ -22,7 +22,7 @@ pub use login::AntigravitySignIn;
 
 use crate::jsonrpc::{Connection, Incoming, RpcError};
 use crate::process::kill_tree;
-use crate::updater::{Updater, find_program};
+use crate::updater::{UpdateFailure, Updater, find_program};
 use crate::version::{Version, parse_version};
 use crate::{
     CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, ProviderAdapter,
@@ -30,8 +30,8 @@ use crate::{
     writing,
 };
 use hoshi_core::{
-    AntigravitySignInMethod, ProviderAccountStatus, ProviderModels, ProviderSignInFailure,
-    SlashCommand, TurnFailure, UsageLimits,
+    AntigravitySignInMethod, ProviderAccountStatus, ProviderCopy, ProviderModels,
+    ProviderSignInFailure, ProviderUpdateFailure, SlashCommand, TurnFailure, UsageLimits,
 };
 use profile::{Access, Profile};
 use serde_json::{Value, json};
@@ -265,11 +265,30 @@ impl ProviderAdapter for AntigravityAdapter {
             .filter(|_| self.binary_path.is_none() && AntigravityInstall::supported())
             .map(Updater::ManagedAntigravity);
         let latest = updater.as_ref().and_then(|_| install::latest_version());
+        let copy = updater.as_ref().and(installed.as_ref()).map(|_| {
+            if self.managed_binary().is_some() {
+                ProviderCopy::Hoshi
+            } else {
+                ProviderCopy::Path
+            }
+        });
         Some(Installation {
             installed,
             latest,
             updater,
+            copy,
         })
+    }
+
+    fn remove_installation(&self) -> Result<(), UpdateFailure> {
+        let install = self
+            .install
+            .as_ref()
+            .filter(|_| self.binary_path.is_none())
+            .ok_or_else(|| crate::release::failure(ProviderUpdateFailure::Unsupported))?;
+        let removed = install.remove();
+        self.forget_version();
+        removed
     }
 
     fn reports_usage_limits(&self) -> bool {

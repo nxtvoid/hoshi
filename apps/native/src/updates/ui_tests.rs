@@ -88,6 +88,7 @@ fn set_version_of(h: &mut Harness, provider: &str, update: ProviderUpdate, updat
                 latest: Some("2.1.0".into()),
                 update_available,
                 update_command: Some("claude update".into()),
+                copy: None,
                 update,
             },
         );

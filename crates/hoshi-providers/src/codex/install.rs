@@ -21,6 +21,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -222,13 +223,22 @@ impl CodexInstall {
 
     /// Installs npm's latest release unless it is the one in use, and switches to it once it
     /// is whole and starts. Returns the version now in use. Reaches the network.
-    pub fn install(&self, mut step: impl FnMut(UpdateStep)) -> Result<String, UpdateFailure> {
+    pub fn install(&self, step: impl FnMut(UpdateStep)) -> Result<String, UpdateFailure> {
+        self.install_with(&AtomicBool::new(false), step)
+    }
+
+    /// [`CodexInstall::install`], stopping its download once `cancel` is set.
+    pub fn install_with(
+        &self,
+        cancel: &AtomicBool,
+        mut step: impl FnMut(UpdateStep),
+    ) -> Result<String, UpdateFailure> {
         let platform =
             current_platform().ok_or_else(|| failure(ProviderUpdateFailure::Unsupported))?;
         step(UpdateStep::Downloading { percent: None });
         let release = latest_release(&platform)
             .ok_or_else(|| failure(ProviderUpdateFailure::DownloadFailed))?;
-        self.install_release(&platform, &release, &mut step)?;
+        self.install_release(&platform, &release, cancel, &mut step)?;
         Ok(release.version)
     }
 
@@ -236,6 +246,7 @@ impl CodexInstall {
         &self,
         platform: &Platform,
         release: &Release,
+        cancel: &AtomicBool,
         step: &mut impl FnMut(UpdateStep),
     ) -> Result<(), UpdateFailure> {
         fs::create_dir_all(&self.dir).map_err(write_failed)?;
@@ -252,7 +263,7 @@ impl CodexInstall {
         }
         let staging = self.dir.join(format!("{STAGING_PREFIX}{}", unique()));
         fs::create_dir(&staging).map_err(write_failed)?;
-        let result = self.stage(platform, release, &staging, &destination, step);
+        let result = self.stage(platform, release, &staging, &destination, cancel, step);
         let _ = fs::remove_dir_all(&staging);
         result?;
         self.activate(&release.version)
@@ -264,10 +275,11 @@ impl CodexInstall {
         release: &Release,
         staging: &Path,
         destination: &Path,
+        cancel: &AtomicBool,
         step: &mut impl FnMut(UpdateStep),
     ) -> Result<(), UpdateFailure> {
         let archive = staging.join("download.tgz");
-        download(&release.tarball, &release.sha512, &archive, step)?;
+        download(&release.tarball, &release.sha512, &archive, cancel, step)?;
         step(UpdateStep::Extracting);
         let runtime = staging.join("runtime");
         fs::create_dir(&runtime).map_err(write_failed)?;
@@ -725,6 +737,7 @@ impl ProviderAdapter for ManagedCodex {
             installed,
             latest,
             updater,
+            copy: None,
         })
     }
 

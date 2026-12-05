@@ -90,8 +90,8 @@ use hoshi_forge::{
 pub use hoshi_providers::MCP_SERVER_NAME;
 use hoshi_providers::{
     AntigravityAdapter, AntigravitySignIn, CodexSetup, Installation, ProviderAdapter, RunningTurn,
-    TitleRequest, TurnAttachment, TurnRequest, UpdateProgress, Updater, codex_account,
-    codex_sign_out, run_update, start_codex_sign_in,
+    TitleRequest, TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater,
+    codex_account, codex_sign_out, run_update, start_codex_sign_in,
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
@@ -342,6 +342,8 @@ struct State {
     /// The providers whose CLI is being updated or waits to be; their turns wait in `parked`
     /// under the provider's id.
     updating: HashSet<String>,
+    /// How the installs hoshi runs itself go, by provider, so they can be cancelled.
+    update_options: HashMap<String, Arc<UpdateOptions>>,
     /// Threads git works on outside the lock, with the messages sent to them meanwhile.
     thread_ops: HashMap<String, Vec<Command>>,
     checkpoints: Arc<Checkpointer>,
@@ -700,6 +702,7 @@ impl Engine {
             folder_ops: HashSet::new(),
             parked: HashMap::new(),
             updating: HashSet::new(),
+            update_options: HashMap::new(),
             thread_ops: HashMap::new(),
             checkpoints: Arc::new(Checkpointer::new()),
             secrets_dir: data_dir.join("secrets"),
@@ -1617,10 +1620,25 @@ struct UpdateEnd {
     account: Option<ProviderAccountStatus>,
 }
 
+/// What is done to a provider's CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upkeep {
+    Update,
+    /// Installs hoshi's copy again, or over the user's.
+    Reinstall,
+    /// Removes hoshi's copy.
+    Remove,
+}
+
+#[cfg(test)]
+fn update_provider(state: &Mutex<State>, maintenance: &Mutex<()>, provider: &str) {
+    keep_provider(state, maintenance, provider, Upkeep::Update);
+}
+
 /// Updates a provider [`State::begin_update`] marked, then lets its turns start again. The mark
 /// goes before the end is told, so whoever reads the models then reads the updated CLI's.
-fn update_provider(state: &Mutex<State>, maintenance: &Mutex<()>, provider: &str) {
-    let end = run_provider_update(state, maintenance, provider);
+fn keep_provider(state: &Mutex<State>, maintenance: &Mutex<()>, provider: &str, upkeep: Upkeep) {
+    let end = run_provider_update(state, maintenance, provider, upkeep);
     let mut state = lock(state);
     state.updating.remove(provider);
     if let Some(end) = end {
@@ -1643,6 +1661,7 @@ fn run_provider_update(
     state: &Mutex<State>,
     maintenance: &Mutex<()>,
     provider: &str,
+    upkeep: Upkeep,
 ) -> Option<UpdateEnd> {
     let _updating = maintenance
         .lock()
@@ -1673,14 +1692,61 @@ fn run_provider_update(
     let Some(updater) = before.updater.clone() else {
         return ended(Some(before), failed(ProviderUpdateFailure::Unsupported));
     };
-    if before.installed.is_some() && before.latest.is_some() && !before.update_available() {
+    if upkeep == Upkeep::Update
+        && before.installed.is_some()
+        && before.latest.is_some()
+        && !before.update_available()
+    {
         return ended(Some(before), ProviderUpdate::Idle);
     }
     lock(state).close_lingering_of(provider);
     adapter.end_idle_processes();
+    let result = if upkeep == Upkeep::Remove {
+        adapter.remove_installation()
+    } else {
+        let options = Arc::new(UpdateOptions {
+            reinstall: upkeep == Upkeep::Reinstall,
+            ..UpdateOptions::default()
+        });
+        lock(state)
+            .update_options
+            .insert(provider.to_owned(), options.clone());
+        let result = install(state, provider, &updater, &options);
+        lock(state).update_options.remove(provider);
+        result
+    };
+    adapter.forget_version();
+    let after = adapter.installation().unwrap_or(before.clone());
+    let was_missing = before.installed.is_none() && after.installed.is_some();
+    let account = (was_missing || upkeep == Upkeep::Remove).then(|| adapter.account_status());
+    let update = match result {
+        Err(failure) => ProviderUpdate::Failed {
+            reason: failure.reason,
+            output: failure.output,
+        },
+        Ok(()) if upkeep == Upkeep::Remove => ProviderUpdate::Idle,
+        Ok(()) if after.update_available() || after.installed.is_none() => {
+            ProviderUpdate::Unchanged
+        }
+        Ok(()) => ProviderUpdate::Succeeded,
+    };
+    Some(UpdateEnd {
+        installation: Some(after),
+        update,
+        account,
+    })
+}
+
+/// Runs `updater`, telling how it goes as the provider's update.
+fn install(
+    state: &Mutex<State>,
+    provider: &str,
+    updater: &Updater,
+    options: &UpdateOptions,
+) -> Result<(), hoshi_providers::UpdateFailure> {
     let mut notified_at: Option<Instant> = None;
     let mut shown_step = None;
-    let result = run_update(&updater, |progress| {
+    run_update(updater, options, |progress| {
         let (line, step) = match progress {
             UpdateProgress::Line(line) => (Some(line), None),
             UpdateProgress::Step(step) => (None, Some(step)),
@@ -1694,25 +1760,6 @@ fn run_provider_update(
             shown_step = step.or(shown_step);
             lock(state).set_provider_update(provider, ProviderUpdate::Running { line, step });
         }
-    });
-    adapter.forget_version();
-    let after = adapter.installation().unwrap_or(before.clone());
-    let was_missing = before.installed.is_none() && after.installed.is_some();
-    let account = was_missing.then(|| adapter.account_status());
-    let update = match result {
-        Err(failure) => ProviderUpdate::Failed {
-            reason: failure.reason,
-            output: failure.output,
-        },
-        Ok(()) if after.update_available() || after.installed.is_none() => {
-            ProviderUpdate::Unchanged
-        }
-        Ok(()) => ProviderUpdate::Succeeded,
-    };
-    Some(UpdateEnd {
-        installation: Some(after),
-        update,
-        account,
     })
 }
 

@@ -3,7 +3,7 @@
 //! hoshi installs the next release beside it.
 
 use crate::release::{download, failure, get_json, hex, rename_with_retries, unique, write_failed};
-use crate::updater::UpdateFailure;
+use crate::updater::{UpdateFailure, UpdateOptions};
 use flate2::read::GzDecoder;
 use hoshi_core::{ProviderUpdateFailure, UpdateStep};
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 
 const MANIFESTS: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
@@ -208,7 +209,17 @@ impl AntigravityInstall {
 
     /// Installs the latest release unless it is the one in use, and switches to it once it is
     /// whole and starts. Returns the version now in use. Reaches the network.
-    pub fn install(&self, mut step: impl FnMut(UpdateStep)) -> Result<String, UpdateFailure> {
+    pub fn install(&self, step: impl FnMut(UpdateStep)) -> Result<String, UpdateFailure> {
+        self.install_with(&UpdateOptions::default(), step)
+    }
+
+    /// [`AntigravityInstall::install`], downloading the release in use again to repair it
+    /// when `options` reinstall, and stopping the download once they cancel.
+    pub fn install_with(
+        &self,
+        options: &UpdateOptions,
+        mut step: impl FnMut(UpdateStep),
+    ) -> Result<String, UpdateFailure> {
         let platform =
             current_platform().ok_or_else(|| failure(ProviderUpdateFailure::Unsupported))?;
         step(UpdateStep::Downloading { percent: None });
@@ -218,7 +229,7 @@ impl AntigravityInstall {
         self.sweep_staging();
         let destination = self.dir.join(&release.version);
         if destination.exists() {
-            if completed(&destination, &release) {
+            if !options.reinstall && completed(&destination, &release) {
                 step(UpdateStep::Verifying);
                 if verify(&destination.join(platform.executable()), &release.version) {
                     return self.activate(&release.version).map(|()| release.version);
@@ -228,11 +239,33 @@ impl AntigravityInstall {
         }
         let staging = self.dir.join(format!("{STAGING_PREFIX}{}", unique()));
         fs::create_dir(&staging).map_err(write_failed)?;
-        let staged = stage(&platform, &release, &staging, &destination, &mut step);
+        let staged = stage(
+            &platform,
+            &release,
+            &staging,
+            &destination,
+            &options.cancel,
+            &mut step,
+        );
         let _ = fs::remove_dir_all(&staging);
         staged?;
         self.activate(&release.version)?;
         Ok(release.version)
+    }
+
+    /// Removes every release hoshi installed, the pointer to the one in use first, so what a
+    /// failure leaves behind is never taken for an install.
+    pub fn remove(&self) -> Result<(), UpdateFailure> {
+        match fs::remove_file(self.dir.join(ACTIVE_FILE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(write_failed(error)),
+        }
+        match fs::remove_dir_all(&self.dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(write_failed(error)),
+        }
     }
 
     /// Points `active.json` at `version` in one rename, then drops the releases no longer in
@@ -276,6 +309,7 @@ fn stage(
     release: &Release,
     staging: &Path,
     destination: &Path,
+    cancel: &AtomicBool,
     step: &mut impl FnMut(UpdateStep),
 ) -> Result<(), UpdateFailure> {
     let runtime = staging.join("runtime");
@@ -283,11 +317,11 @@ fn stage(
     let executable = runtime.join(platform.executable());
     if platform.archived() {
         let archive = staging.join("download.tar.gz");
-        download(&release.url, &release.sha512, &archive, step)?;
+        download(&release.url, &release.sha512, &archive, cancel, step)?;
         step(UpdateStep::Extracting);
         extract(&archive, platform.executable(), &executable)?;
     } else {
-        download(&release.url, &release.sha512, &executable, step)?;
+        download(&release.url, &release.sha512, &executable, cancel, step)?;
     }
     #[cfg(unix)]
     {
@@ -448,6 +482,25 @@ mod tests {
         assert_eq!(install.binary(), None, "not whole yet");
         fs::write(release.join(COMPLETE_FILE), "{}").unwrap();
         assert_eq!(install.binary(), Some(release.join(platform.executable())));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn removing_drops_every_release_and_is_done_once_gone() {
+        let home = std::env::temp_dir().join(format!("hoshi-agy-remove-{}", unique()));
+        let install = AntigravityInstall::new(&home);
+        let platform = current_platform().unwrap();
+        let release = install.dir.join("1.5.23");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join(platform.executable()), b"").unwrap();
+        fs::write(release.join(COMPLETE_FILE), "{}").unwrap();
+        install.activate("1.5.23").unwrap();
+        assert!(install.binary().is_some());
+
+        install.remove().unwrap();
+        assert_eq!(install.binary(), None);
+        assert!(!install.dir.exists());
+        install.remove().unwrap();
         let _ = fs::remove_dir_all(home);
     }
 }

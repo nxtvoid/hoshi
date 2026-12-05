@@ -8,6 +8,7 @@ use sha2::{Digest, Sha512};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -73,6 +74,7 @@ pub(crate) fn download(
     url: &str,
     sha512: &[u8],
     archive: &Path,
+    cancel: &AtomicBool,
     step: &mut impl FnMut(UpdateStep),
 ) -> Result<(), UpdateFailure> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -93,6 +95,9 @@ pub(crate) fn download(
     let mut buffer = vec![0u8; 256 * 1024];
     let (mut downloaded, mut shown) = (0u64, None);
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(failure(ProviderUpdateFailure::Cancelled));
+        }
         let read = match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -118,4 +123,34 @@ pub(crate) fn download(
 fn percent(done: u64, total: Option<u64>) -> Option<u8> {
     let total = total.filter(|total| *total > 0)?;
     Some((done.min(total) * 100 / total) as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_download_stops_before_writing_the_release() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let _ = request.respond(tiny_http::Response::from_data(b"release".to_vec()));
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("hoshi-download-{}", unique()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("release");
+        let sha512 = Sha512::digest(b"release").to_vec();
+        let url = format!("http://127.0.0.1:{port}/release");
+
+        let cancelled = download(&url, &sha512, &file, &AtomicBool::new(true), &mut |_| {});
+        assert_eq!(
+            cancelled.unwrap_err().reason,
+            ProviderUpdateFailure::Cancelled
+        );
+        download(&url, &sha512, &file, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"release");
+        let _ = fs::remove_dir_all(dir);
+    }
 }

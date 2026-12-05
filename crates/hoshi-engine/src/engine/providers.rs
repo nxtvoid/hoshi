@@ -408,6 +408,31 @@ impl Engine {
     /// Updates provider `provider`'s CLI in the background; its progress arrives as
     /// `Notification::ProviderVersion`.
     pub fn update_provider_of(&self, provider: &str) {
+        self.keep_provider(provider, Upkeep::Update);
+    }
+
+    /// Installs hoshi's copy of provider `provider`'s CLI again to repair it, or over the
+    /// user's own, in the background.
+    pub fn reinstall_provider_of(&self, provider: &str) {
+        self.keep_provider(provider, Upkeep::Reinstall);
+    }
+
+    /// Removes hoshi's copy of provider `provider`'s CLI in the background; the user's own,
+    /// if any, runs from then on.
+    pub fn remove_provider_copy_of(&self, provider: &str) {
+        self.keep_provider(provider, Upkeep::Remove);
+    }
+
+    /// Stops the download of an install hoshi runs itself, which then fails as cancelled.
+    pub fn cancel_provider_update_of(&self, provider: &str) {
+        if let Some(options) = lock(&self.state).update_options.get(provider) {
+            options
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn keep_provider(&self, provider: &str, upkeep: Upkeep) {
         if !lock(&self.state).begin_update(provider) {
             return;
         }
@@ -416,7 +441,7 @@ impl Engine {
         let provider = provider.to_owned();
         thread::spawn(move || {
             if let Some(state) = state.upgrade() {
-                update_provider(&state, &maintenance, &provider);
+                keep_provider(&state, &maintenance, &provider, upkeep);
             }
         });
     }

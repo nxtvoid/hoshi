@@ -363,6 +363,7 @@ impl ProviderAdapter for CodexAdapter {
             latest: installed.as_ref().and_then(|_| install::latest_version()),
             installed,
             updater: None,
+            copy: None,
         })
     }
 

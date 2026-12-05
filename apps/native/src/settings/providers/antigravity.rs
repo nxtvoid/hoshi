@@ -2,7 +2,7 @@
 //! project it needs, signing in with Google, where the page shows a code to paste back, and
 //! signing out.
 
-use super::{status_detail, status_text};
+use super::{status_detail, status_text, tagged};
 use crate::m;
 use crate::providers::ANTIGRAVITY;
 use crate::settings::SettingsView;
@@ -48,13 +48,6 @@ pub fn sign_in_failure(reason: &ProviderSignInFailure) -> String {
         ProviderSignInFailure::Ended => m::antigravity_sign_in_ended(),
         other => crate::providers::sign_in_failure(other),
     }
-}
-
-fn tagged(selector: &'static str, control: impl IntoElement) -> AnyElement {
-    div()
-        .debug_selector(move || selector.into())
-        .child(control)
-        .into_any_element()
 }
 
 fn method_label(method: AntigravitySignInMethod) -> String {

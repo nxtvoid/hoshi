@@ -21,7 +21,19 @@ pub struct ProviderVersion {
     /// What updating runs, as typed in a terminal. `None` when hoshi can't update it, as
     /// with a CLI a system package manager installed.
     pub update_command: Option<String>,
+    /// Whose copy of the CLI runs, for a provider hoshi can install; `None` otherwise.
+    pub copy: Option<ProviderCopy>,
     pub update: ProviderUpdate,
+}
+
+/// Whose copy of a CLI hoshi installs runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderCopy {
+    /// The one hoshi installed, which it can install again or remove.
+    Hoshi,
+    /// The one on the user's PATH, which hoshi never touches.
+    Path,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -72,6 +84,8 @@ pub enum ProviderUpdateFailure {
     VerifyFailed,
     /// The release couldn't be written to disk.
     WriteFailed,
+    /// The user stopped the install.
+    Cancelled,
 }
 
 /// Where an install hoshi runs itself is.

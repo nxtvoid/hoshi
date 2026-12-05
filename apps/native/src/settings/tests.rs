@@ -382,3 +382,62 @@ fn antigravity_asks_for_what_its_sign_in_method_needs(cx: &mut TestAppContext) {
     );
     assert!(h.cx.debug_bounds("antigravity-sign-in").is_some());
 }
+
+#[gpui_kit::test]
+fn hoshis_copy_can_be_installed_again_or_removed_but_never_the_users(cx: &mut TestAppContext) {
+    use hoshi_core::{
+        ProviderAccountStatus, ProviderCopy, ProviderUpdate, ProviderVersion, UpdateStep,
+    };
+    let mut h = harness(cx, Section::Providers);
+    let version = |h: &mut Harness, copy, update_available, update| {
+        h.workspace.update(&mut h.cx, |workspace, cx| {
+            let antigravity = &mut workspace.settings.providers.antigravity;
+            (antigravity.added, antigravity.enabled) = (true, true);
+            workspace
+                .providers
+                .accounts
+                .insert("antigravity".into(), ProviderAccountStatus::Ready);
+            workspace.providers.versions.insert(
+                "antigravity".into(),
+                ProviderVersion {
+                    installed: Some("1.5.25".into()),
+                    latest: Some("1.5.26".into()),
+                    update_available,
+                    update_command: Some("agy".into()),
+                    copy: Some(copy),
+                    update,
+                },
+            );
+            cx.notify();
+        });
+        h.cx.run_until_parked();
+        for _ in 0..3 {
+            h.cx.update(|window, cx| window.draw(cx).clear(cx));
+            h.cx.run_until_parked();
+        }
+    };
+    h.view
+        .update(&mut h.cx, |view, cx| view.show_provider("antigravity", cx));
+    let shown = |h: &mut Harness, id| h.cx.debug_bounds(id).is_some();
+
+    version(&mut h, ProviderCopy::Hoshi, false, ProviderUpdate::Idle);
+    assert!(shown(&mut h, "provider-reinstall"));
+    assert!(shown(&mut h, "provider-remove-copy"));
+
+    version(&mut h, ProviderCopy::Hoshi, true, ProviderUpdate::Idle);
+    assert!(shown(&mut h, "provider-update"));
+    assert!(!shown(&mut h, "provider-reinstall"));
+    assert!(shown(&mut h, "provider-remove-copy"));
+
+    version(&mut h, ProviderCopy::Path, false, ProviderUpdate::Idle);
+    assert!(shown(&mut h, "provider-reinstall"), "installs hoshi's copy");
+    assert!(!shown(&mut h, "provider-remove-copy"));
+
+    let downloading = ProviderUpdate::Running {
+        line: None,
+        step: Some(UpdateStep::Downloading { percent: Some(40) }),
+    };
+    version(&mut h, ProviderCopy::Hoshi, true, downloading);
+    assert!(shown(&mut h, "provider-install-cancel"));
+    assert!(!shown(&mut h, "provider-remove-copy"));
+}

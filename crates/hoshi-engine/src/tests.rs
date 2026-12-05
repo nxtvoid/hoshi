@@ -2,7 +2,7 @@ use super::*;
 use crate::thread_tools::Modes;
 use hoshi_core::{
     AccessMode, ApprovalDecision, BackgroundTask, Effort, GitAction, GitActionRequest,
-    RequestResponse, RequestStatus, ThreadStatus, ToolDetail,
+    ProviderCopy, RequestResponse, RequestStatus, ThreadStatus, ToolDetail,
 };
 use hoshi_providers::OutputSink;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -298,6 +298,7 @@ impl ProviderAdapter for OutdatedAdapter {
                 program: program.into(),
                 args,
             }),
+            copy: None,
         })
     }
 
@@ -347,6 +348,99 @@ fn an_outdated_cli_is_updated_and_checked_again() {
     assert_eq!(finished.update, ProviderUpdate::Succeeded);
     assert_eq!(finished.installed.as_deref(), Some("1.1.0"));
     assert!(!finished.update_available);
+}
+
+/// hoshi's own copy of an up-to-date CLI, leaving a file named after what was done to it.
+struct CopyAdapter {
+    dir: PathBuf,
+}
+
+impl ProviderAdapter for CopyAdapter {
+    fn provider(&self) -> &'static str {
+        DEFAULT_PROVIDER
+    }
+
+    fn models(&self) -> hoshi_core::ProviderModels {
+        hoshi_core::ProviderModels::default()
+    }
+
+    fn account_status(&self) -> ProviderAccountStatus {
+        if self.dir.join("removed").is_file() {
+            ProviderAccountStatus::NotInstalled
+        } else {
+            ProviderAccountStatus::Ready
+        }
+    }
+
+    fn installation(&self) -> Option<Installation> {
+        let removed = self.dir.join("removed").is_file();
+        let marker = self.dir.join("reinstalled");
+        let marker = marker.display();
+        let (program, args) = if cfg!(windows) {
+            ("cmd", vec!["/C".to_owned(), format!("echo done> {marker}")])
+        } else {
+            (
+                "sh",
+                vec!["-c".to_owned(), format!("echo done > '{marker}'")],
+            )
+        };
+        Some(Installation {
+            installed: (!removed).then(|| "1.1.0".into()),
+            latest: Some("1.1.0".into()),
+            updater: Some(Updater::Command {
+                env: Vec::new(),
+                program: program.into(),
+                args,
+            }),
+            copy: (!removed).then_some(ProviderCopy::Hoshi),
+        })
+    }
+
+    fn remove_installation(&self) -> Result<(), hoshi_providers::UpdateFailure> {
+        std::fs::write(self.dir.join("removed"), "").unwrap();
+        Ok(())
+    }
+
+    fn start_turn(
+        &self,
+        _request: TurnRequest,
+        _sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        Err(TurnFailure::ProviderDisabled)
+    }
+}
+
+#[test]
+fn hoshis_copy_is_installed_again_or_removed_on_request() {
+    let (notify, updates) = version_updates();
+    let dir = scratch_dir("provider-copy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine = Engine::from_store(Store::open_in_memory().unwrap(), &dir, notify).unwrap();
+    engine.set_adapter(Some(Arc::new(CopyAdapter { dir: dir.clone() })));
+    let ended = || {
+        updates
+            .iter()
+            .filter_map(|update| update.version)
+            .find(|version| !matches!(version.update, ProviderUpdate::Running { .. }))
+            .unwrap()
+    };
+    let checked = engine.check_provider_version().unwrap();
+    assert_eq!(checked.copy, Some(ProviderCopy::Hoshi));
+    assert!(!checked.update_available);
+
+    updates.try_iter().for_each(drop);
+    engine.reinstall_provider_of(DEFAULT_PROVIDER);
+    assert_eq!(ended().update, ProviderUpdate::Succeeded);
+    assert!(
+        dir.join("reinstalled").is_file(),
+        "it ran though up to date"
+    );
+
+    updates.try_iter().for_each(drop);
+    engine.remove_provider_copy_of(DEFAULT_PROVIDER);
+    let removed = ended();
+    assert_eq!(removed.update, ProviderUpdate::Idle);
+    assert_eq!((removed.installed, removed.copy), (None, None));
 }
 
 /// Runs `work` on an engine whose update waits for a check to end.
@@ -482,6 +576,7 @@ impl ProviderAdapter for InstalledAdapter {
             installed: Some(self.version.into()),
             latest: None,
             updater: None,
+            copy: None,
         })
     }
 

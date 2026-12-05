@@ -12,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hoshi_core::{
     CodexAccount, DEFAULT_PROVIDER, IdleCompaction, ProviderAccount, ProviderAccountStatus,
-    ProviderSettings, ProviderSignIn, ProviderUpdate, ProviderVersion, SubagentEffort,
+    ProviderCopy, ProviderSettings, ProviderSignIn, ProviderUpdate, ProviderVersion,
+    SubagentEffort,
 };
 use hoshi_ui::prelude::*;
 
@@ -451,12 +452,8 @@ impl SettingsView {
         let running = matches!(version.update, ProviderUpdate::Running { .. });
         let button =
             if running {
-                Button::new(SharedString::from(format!("{id}-installing")))
-                    .loading(true)
-                    .label(m::codex_installing())
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Sm)
-                    .disabled(true)
+                self.running_controls(id, &version, m::codex_installing(), cx)
+                    .into_any_element()
             } else {
                 Button::new(SharedString::from(format!("{id}-install")))
                     .label(m::codex_install())
@@ -468,6 +465,7 @@ impl SettingsView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         provider::start_update_of(&this.workspace, id, cx)
                     }))
+                    .into_any_element()
             };
         let mono = cx.theme().mono_font_family.clone();
         let status = update_status(id, &version, &colors, mono);
@@ -885,33 +883,107 @@ impl SettingsView {
             .clone()
             .filter(|_| !running && version.update_available && version.update_command.is_some());
 
+        let busy = |button: Button| {
+            button
+                .disabled(turns_running || updating)
+                .when(turns_running, |this| {
+                    this.tooltip(m::provider_update_busy())
+                })
+        };
         let control = if running {
             Some(
-                Button::new("provider-updating")
-                    .loading(true)
-                    .label(m::provider_update_running())
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Sm)
-                    .disabled(true),
+                self.running_controls(provider, &version, m::provider_update_running(), cx)
+                    .into_any_element(),
             )
         } else {
-            update_to.map(|latest| {
-                Button::new("provider-update")
-                    .label(m::provider_update_to(latest))
+            let main = if let Some(latest) = update_to {
+                Some(tagged(
+                    "provider-update",
+                    busy(Button::new("provider-update").label(m::provider_update_to(latest)))
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            provider::start_update_of(&this.workspace, provider, cx)
+                        })),
+                ))
+            } else {
+                let label = match version.copy {
+                    Some(ProviderCopy::Hoshi) => Some(m::provider_reinstall()),
+                    Some(ProviderCopy::Path) if version.update_command.is_some() => {
+                        Some(m::provider_install_copy())
+                    }
+                    _ => None,
+                };
+                label.map(|label| {
+                    tagged(
+                        "provider-reinstall",
+                        busy(Button::new("provider-reinstall").label(label))
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                provider::start_reinstall_of(&this.workspace, provider, cx)
+                            })),
+                    )
+                })
+            };
+            let remove = (version.copy == Some(ProviderCopy::Hoshi)).then(|| {
+                let workspace = self.workspace.clone();
+                let name = known(provider)
+                    .map(|known| (known.name)())
+                    .unwrap_or_default();
+                Button::new("provider-remove-copy")
+                    .icon(IconName::Trash)
+                    .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
+                    .text_color(colors.muted_foreground)
                     .disabled(turns_running || updating)
-                    .when(turns_running, |this| {
-                        this.tooltip(m::provider_update_busy())
+                    .tooltip(if turns_running {
+                        m::provider_update_busy()
+                    } else {
+                        m::provider_remove_copy()
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        provider::start_update_of(&this.workspace, provider, cx)
-                    }))
+                    .on_click(move |_, window, cx| {
+                        let request = ConfirmRequest::new(
+                            m::provider_remove_copy_title(&name),
+                            m::provider_remove_copy_confirm(),
+                        )
+                        .description(m::provider_remove_copy_description())
+                        .cancel_label(m::cancel())
+                        .destructive()
+                        .icon(IconName::Trash);
+                        let confirmed = DialogLayer::confirm(request, window, cx);
+                        let workspace = workspace.clone();
+                        window
+                            .spawn(cx, async move |cx| {
+                                if confirmed.await {
+                                    cx.update(|_, cx| {
+                                        provider::start_remove_copy_of(&workspace, provider, cx)
+                                    })
+                                    .ok();
+                                }
+                            })
+                            .detach();
+                    })
+            });
+            (main.is_some() || remove.is_some()).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(remove.map(|remove| tagged("provider-remove-copy", remove)))
+                    .children(main)
+                    .into_any_element()
             })
         };
 
         let mono = cx.theme().mono_font_family.clone();
         let status = update_status(provider, &version, &colors, mono);
-        let row = SettingsRow::new(m::provider_version()).description(version_summary(&version));
+        let summary = version_summary(&version);
+        let description = match version.copy {
+            Some(ProviderCopy::Hoshi) => format!("{summary} · {}", m::provider_copy_hoshi()),
+            Some(ProviderCopy::Path) => format!("{summary} · {}", m::provider_copy_path()),
+            None => summary,
+        };
+        let row = SettingsRow::new(m::provider_version()).description(description);
         Some(
             match control {
                 Some(control) => row.control(control),
@@ -919,6 +991,44 @@ impl SettingsView {
             }
             .children(status.map(|status| div().mt_3().child(status))),
         )
+    }
+
+    /// The spinning button of an update under way, with Cancel while hoshi downloads it.
+    fn running_controls(
+        &self,
+        provider: &'static str,
+        version: &ProviderVersion,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let downloading = matches!(
+            version.update,
+            ProviderUpdate::Running { step: Some(_), .. }
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(downloading, |this| {
+                this.debug_selector(|| "provider-install-cancel".into())
+                    .child(
+                        Button::new(SharedString::from(format!("{provider}-install-cancel")))
+                            .label(m::cancel())
+                            .variant(ButtonVariant::Ghost)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                provider::cancel_update_of(&this.workspace, provider, cx)
+                            })),
+                    )
+            })
+            .child(
+                Button::new(SharedString::from(format!("{provider}-updating")))
+                    .loading(true)
+                    .label(label)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .disabled(true),
+            )
     }
 
     /// Checks the providers once, when they never were.
@@ -957,6 +1067,13 @@ impl SettingsView {
 }
 
 pub(super) mod antigravity;
+
+fn tagged(selector: &'static str, control: impl IntoElement) -> AnyElement {
+    div()
+        .debug_selector(move || selector.into())
+        .child(control)
+        .into_any_element()
+}
 
 #[cfg(test)]
 mod tests;

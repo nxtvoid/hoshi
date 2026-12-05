@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -78,9 +79,19 @@ pub struct UpdateFailure {
     pub output: Option<String>,
 }
 
+/// How an updater runs.
+#[derive(Debug, Default)]
+pub struct UpdateOptions {
+    /// Downloads the release again even when it is the one in use, to repair it.
+    pub reinstall: bool,
+    /// Stops a download hoshi runs once set.
+    pub cancel: AtomicBool,
+}
+
 /// Runs `updater` to its end, handing what it reports to `progress`.
 pub fn run(
     updater: &Updater,
+    options: &UpdateOptions,
     mut progress: impl FnMut(UpdateProgress),
 ) -> Result<(), UpdateFailure> {
     match updater {
@@ -88,10 +99,10 @@ pub fn run(
             progress(UpdateProgress::Line(line))
         }),
         Updater::Managed(install) => install
-            .install(|step| progress(UpdateProgress::Step(step)))
+            .install_with(&options.cancel, |step| progress(UpdateProgress::Step(step)))
             .map(|_| ()),
         Updater::ManagedAntigravity(install) => install
-            .install(|step| progress(UpdateProgress::Step(step)))
+            .install_with(options, |step| progress(UpdateProgress::Step(step)))
             .map(|_| ()),
     }
 }
@@ -489,7 +500,7 @@ mod tests {
         };
         let mut seen = Vec::new();
 
-        let failure = run(&updater, |progress| {
+        let failure = run(&updater, &UpdateOptions::default(), |progress| {
             if let UpdateProgress::Line(line) = progress {
                 seen.push(line);
             }
@@ -631,7 +642,9 @@ mod tests {
         };
 
         assert_eq!(
-            run(&updater, |_| {}).unwrap_err().reason,
+            run(&updater, &UpdateOptions::default(), |_| {})
+                .unwrap_err()
+                .reason,
             ProviderUpdateFailure::SpawnFailed
         );
     }
