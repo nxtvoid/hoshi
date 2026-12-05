@@ -16,7 +16,7 @@ use hoshi_core::{
     RequestStatus, TurnFailure, TurnOutcome,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -44,6 +44,16 @@ enum Pending {
         id: Value,
         form: Form,
     },
+}
+
+/// Messages the user sent the turn while its prompt ran, each a prompt of its own: `agy`
+/// answers the one before with `end_turn` and goes on under it.
+#[derive(Default)]
+struct Steering {
+    /// Whether a prompt runs that more can join.
+    open: bool,
+    prompts: VecDeque<mpsc::Receiver<Result<Value, RpcError>>>,
+    capabilities: Capabilities,
 }
 
 /// A permission the agent waits for.
@@ -95,6 +105,7 @@ pub(super) struct Turn {
     nonce: String,
     /// When `agy` last sent anything.
     heard: Mutex<Instant>,
+    steering: Mutex<Steering>,
 }
 
 impl Turn {
@@ -120,6 +131,7 @@ impl Turn {
             connection: Mutex::default(),
             nonce: uuid::Uuid::new_v4().simple().to_string(),
             heard: Mutex::new(Instant::now()),
+            steering: Mutex::default(),
         }
     }
 
@@ -473,6 +485,7 @@ impl Turn {
                 Err(error) => return failed(failure(&error)),
             };
         let capabilities = Capabilities::of(&initialized);
+        lock(&self.steering).capabilities = capabilities;
         let (session_id, session, fresh) = match self.open(connection, request, capabilities) {
             Ok(opened) => opened,
             Err(error) => return failed(failure(&error)),
@@ -558,15 +571,31 @@ impl Turn {
             .conversation_database(session_id)
             .and_then(SessionLog::before_prompt);
         *lock(&self.heard) = Instant::now();
-        let answers = connection.request(
+        let mut answers = connection.request(
             "session/prompt",
             json!({ "sessionId": session_id, "prompt": prompt }),
         );
+        lock(&self.steering).open = true;
         let answer = loop {
             match answers.recv_timeout(SILENCE_CHECK) {
-                Ok(answer) => break answer,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(RpcError::gone()),
+                Ok(answer) => {
+                    let mut steering = lock(&self.steering);
+                    let ended = answer
+                        .as_ref()
+                        .is_ok_and(|result| result["stopReason"] == "end_turn");
+                    if ended && let Some(next) = steering.prompts.pop_front() {
+                        answers = next;
+                        continue;
+                    }
+                    steering.open = false;
+                    break answer;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    lock(&self.steering).open = false;
+                    break Err(RpcError::gone());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) if self.silent() => {
+                    lock(&self.steering).open = false;
                     return if log.as_ref().is_some_and(SessionLog::replied) {
                         TurnOutcome::Completed
                     } else {
@@ -595,6 +624,28 @@ impl Turn {
             }
             Err(error) => failed(failure(&error)),
         }
+    }
+
+    /// Sends the user's message to the prompt at work; `false` when none runs.
+    pub(super) fn steer(&self, prompt: &str, attachments: &[TurnAttachment]) -> bool {
+        if self.is_finished() || self.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        let session_id = lock(&self.session_id).clone();
+        let (Some(connection), Some(session_id)) = (self.connection(), session_id) else {
+            return false;
+        };
+        let mut steering = lock(&self.steering);
+        if !steering.open {
+            return false;
+        }
+        let blocks = prompt_blocks(prompt, attachments, None, steering.capabilities);
+        let answers = connection.request(
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": blocks }),
+        );
+        steering.prompts.push_back(answers);
+        true
     }
 
     /// Whether `agy` has said nothing for long while nothing is at work and nobody is asked.

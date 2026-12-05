@@ -439,6 +439,16 @@ impl RunningTurn for AntigravityTurn {
         self.turn.respond(request_id, response);
     }
 
+    fn steer(
+        &self,
+        _message_id: &str,
+        prompt: &str,
+        attachments: &[crate::TurnAttachment],
+        _at_once: bool,
+    ) -> bool {
+        self.turn.steer(prompt, attachments)
+    }
+
     fn close(&self) {
         self.turn.cancel();
         self.agent.kill();

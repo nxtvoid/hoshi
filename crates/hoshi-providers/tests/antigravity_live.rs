@@ -545,3 +545,42 @@ fn agys_question_is_asked_and_its_answer_reaches_the_agent() {
     )));
     assert!(answer(&outputs).contains("Green"));
 }
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn a_message_sent_while_agy_works_joins_the_turn() {
+    let adapter = adapter();
+    let cwd = workspace("steer");
+    let (sender, receiver) = mpsc::channel();
+    let turn = adapter
+        .start_turn(
+            request(
+                &cwd,
+                "Write a file count.txt with the numbers 1 to 5, one per line, using five separate edits, one number per edit. Then say done.",
+                None,
+            ),
+            Box::new(move |output| sender.send(output).unwrap()),
+        )
+        .unwrap();
+    let mut outputs = Vec::new();
+    let mut steered = false;
+    while let Ok(output) = receiver.recv_timeout(Duration::from_secs(300)) {
+        if !steered && matches!(output, ProviderOutput::ToolCallStarted { .. }) {
+            steered = turn.steer(
+                "m-2",
+                "Also, at the very end of your reply, write the word BANANA.",
+                &[],
+                true,
+            );
+            assert!(steered);
+        }
+        let done = matches!(output, ProviderOutput::TurnCompleted { .. });
+        outputs.push(output);
+        if done {
+            break;
+        }
+    }
+    println!("{outputs:#?}");
+    assert!(completed(&outputs));
+    assert!(answer(&outputs).contains("BANANA"));
+}

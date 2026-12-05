@@ -29,7 +29,11 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 5] = [
+const TESTS: [(&str, fn()); 6] = [
+    (
+        "a_message_sent_while_agy_works_joins_its_turn",
+        a_message_sent_while_agy_works_joins_its_turn,
+    ),
     (
         "agys_questions_are_asked_and_answered_with_the_users_own_words",
         agys_questions_are_asked_and_answered_with_the_users_own_words,
@@ -133,6 +137,28 @@ fn agent(arguments: &[String]) {
                                 ],
                             },
                         }));
+                    }
+                    "steer" => {
+                        let chunk = |text: &str| {
+                            json!({
+                                "jsonrpc": "2.0", "method": "session/update",
+                                "params": { "sessionId": SESSION, "update": {
+                                    "sessionUpdate": "agent_message_chunk", "messageId": text,
+                                    "content": { "type": "text", "text": text },
+                                } },
+                            })
+                        };
+                        match prompt.take() {
+                            None => {
+                                prompt = Some(id);
+                                send(chunk("working"));
+                            }
+                            Some(first) => {
+                                reply(&first, json!({ "stopReason": "end_turn" }));
+                                send(chunk("steered"));
+                                reply(&id, json!({ "stopReason": "end_turn" }));
+                            }
+                        }
                     }
                     "question" => {
                         prompt = Some(id);
@@ -415,4 +441,31 @@ fn agys_questions_are_asked_and_answered_with_the_users_own_words() {
         answer["result"],
         json!({ "action": "accept", "content": { "q1": ["2"], "q1_other": "and a medium one" } })
     );
+}
+
+fn a_message_sent_while_agy_works_joins_its_turn() {
+    let run = Run::new("steer", "steer");
+    let (turn, outputs) = run.start(AccessMode::Ask, false);
+    loop {
+        match outputs.recv_timeout(WAIT).expect("the turn goes on") {
+            ProviderOutput::TextDelta { delta, .. } if delta == "working" => break,
+            ProviderOutput::TurnCompleted { outcome } => panic!("ended first: {outcome:?}"),
+            _ => {}
+        }
+    }
+    assert!(turn.steer("m-2", "Also add a farewell", &[], true));
+    let mut said = Vec::new();
+    let ended = loop {
+        match outputs.recv_timeout(WAIT).expect("the turn ends") {
+            ProviderOutput::AssistantMessage { text, .. } => said.push(text),
+            ProviderOutput::TurnCompleted { outcome } => break outcome,
+            _ => {}
+        }
+    };
+    assert_eq!(ended, TurnOutcome::Completed);
+    assert_eq!(said, ["working", "steered"]);
+    assert!(!turn.steer("m-3", "Too late", &[], true));
+    let prompts = prompts(&run.received());
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("Also add a farewell"));
 }
