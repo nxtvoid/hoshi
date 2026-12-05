@@ -668,7 +668,12 @@ fn thinks(rows: &[Row], items: &[ThreadItem]) -> bool {
                 )
             })
         }
-        Some(Row::Streaming(_) | Row::ReplyBlock { .. } | Row::Agents(_)) => false,
+        Some(Row::Item(at)) => !items.get(*at).is_some_and(work::active_entry),
+        Some(Row::Agents(indices)) => !indices
+            .iter()
+            .filter_map(|at| items.get(*at))
+            .any(work::active_entry),
+        Some(Row::Streaming(_) | Row::ReplyBlock { .. }) => false,
         _ => true,
     }
 }

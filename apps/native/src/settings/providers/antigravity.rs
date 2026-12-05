@@ -134,6 +134,9 @@ impl SettingsView {
             .description(method_description(method))
             .on_select(move |_, cx| {
                 this.update(cx, |this, cx| {
+                    if method != current {
+                        this.cancel_antigravity_sign_in(cx);
+                    }
                     this.change(cx, |settings| {
                         settings.providers.antigravity.sign_in = method
                     });
@@ -252,7 +255,14 @@ impl SettingsView {
         let (text, dot) = enabled
             .then(|| method_status(&settings, status, self.antigravity.key_saved))
             .flatten()
-            .unwrap_or_else(|| status_detail(ANTIGRAVITY, enabled, status, None, None, &binary));
+            .unwrap_or_else(|| match status {
+                Some(ProviderAccountStatus::NotInstalled)
+                    if enabled && settings.binary_path.is_none() =>
+                {
+                    (m::provider_status_not_installed(), Some(Status::Waiting))
+                }
+                _ => status_detail(ANTIGRAVITY, enabled, status, None, None, &binary),
+            });
         let row = SettingsRow::new(m::provider_status()).description(status_text(text, dot));
         let method = settings.sign_in;
         let signs_in = match method {
@@ -529,7 +539,7 @@ impl SettingsView {
         .detach();
     }
 
-    fn cancel_antigravity_sign_in(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::settings) fn cancel_antigravity_sign_in(&mut self, cx: &mut Context<Self>) {
         self.antigravity.submitting = false;
         let engine = self.workspace.read(cx).engine.clone();
         cx.background_spawn(async move { engine.cancel_antigravity_sign_in() })

@@ -244,6 +244,9 @@ impl SettingsView {
                 |this, field, event, _, cx| {
                     if commits(event) {
                         let value = optional(&field.read(cx).value());
+                        if this.settings(cx).providers.antigravity.gcp_project != value {
+                            this.cancel_antigravity_sign_in(cx);
+                        }
                         this.change(cx, |settings| {
                             settings.providers.antigravity.gcp_project = value
                         });
@@ -256,6 +259,9 @@ impl SettingsView {
                 |this, field, event, _, cx| {
                     if commits(event) {
                         let value = optional(&field.read(cx).value());
+                        if this.settings(cx).providers.antigravity.gcp_location != value {
+                            this.cancel_antigravity_sign_in(cx);
+                        }
                         this.change(cx, |settings| {
                             settings.providers.antigravity.gcp_location = value
                         });

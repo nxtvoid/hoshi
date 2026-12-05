@@ -217,6 +217,16 @@ fn codex_lists_as_signed_in_or_not_installed() {
     );
     assert_eq!(
         status_line(
+            ANTIGRAVITY,
+            true,
+            Some(ProviderAccountStatus::NotInstalled),
+            None
+        ),
+        ("Not installed".to_owned(), Some(Status::Waiting)),
+        "hoshi can install it"
+    );
+    assert_eq!(
+        status_line(
             CODEX,
             true,
             Some(ProviderAccountStatus::SignedOut),

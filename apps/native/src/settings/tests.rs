@@ -440,4 +440,14 @@ fn hoshis_copy_can_be_installed_again_or_removed_but_never_the_users(cx: &mut Te
     version(&mut h, ProviderCopy::Hoshi, true, downloading);
     assert!(shown(&mut h, "provider-install-cancel"));
     assert!(!shown(&mut h, "provider-remove-copy"));
+
+    let verifying = ProviderUpdate::Running {
+        line: None,
+        step: Some(UpdateStep::Verifying),
+    };
+    version(&mut h, ProviderCopy::Hoshi, true, verifying);
+    assert!(
+        !shown(&mut h, "provider-install-cancel"),
+        "only a download stops"
+    );
 }

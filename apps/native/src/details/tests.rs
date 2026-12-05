@@ -1223,6 +1223,37 @@ fn a_new_thread_in_a_project_shows_the_card_without_a_thread(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn limits_show_only_while_the_provider_reports_them_for_how_it_signs_in(cx: &mut TestAppContext) {
+    use hoshi_core::AntigravitySignInMethod;
+    let mut h = harness(cx, "details-limits-method", 1200.);
+    let workspace = draft_workspace(&mut h);
+    workspace.update(&mut h.cx, |workspace, cx| {
+        let antigravity = &mut workspace.settings.providers.antigravity;
+        antigravity.added = true;
+        antigravity.enabled = true;
+        let limits = workspace.providers.usage_limits[crate::providers::CODEX].clone();
+        workspace
+            .providers
+            .usage_limits
+            .insert(crate::providers::ANTIGRAVITY.to_owned(), limits);
+        workspace.choices.model.provider = crate::providers::ANTIGRAVITY.to_owned();
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    assert!(h.cx.debug_bounds("details-usage-0").is_some());
+
+    workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.settings.providers.antigravity.sign_in = AntigravitySignInMethod::GeminiApiKey;
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    assert!(
+        h.cx.debug_bounds("details-usage-0").is_none(),
+        "an API key's limits are on Google's page"
+    );
+}
+
+#[gpui_kit::test]
 fn a_new_threads_card_goes_with_its_project(cx: &mut TestAppContext) {
     let mut h = harness(cx, "details-draft-removed", 1200.);
     let workspace = draft_workspace(&mut h);

@@ -12,7 +12,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hoshi_app::app_update::InstallerFormat;
-use hoshi_core::{AppRelease, ProviderUpdate, ProviderVersion};
+use hoshi_core::{AppRelease, ProviderUpdate, ProviderUpdateFailure, ProviderVersion};
 use hoshi_ui::assets::brand;
 use hoshi_ui::prelude::*;
 use model::{
@@ -724,7 +724,9 @@ impl UpdatesButton {
         let turns_running = provider::turns_running(self.workspace.read(cx));
         let running = matches!(version.update, ProviderUpdate::Running { .. });
         let summary = match (&version.installed, &version.latest) {
-            (Some(installed), Some(latest)) if running || version.update_available => {
+            (Some(installed), Some(latest))
+                if installed != latest && (running || version.update_available) =>
+            {
                 version_change(installed, latest, &colors).into_any_element()
             }
             _ => div()
@@ -749,10 +751,12 @@ impl UpdatesButton {
             .clone()
             .filter(|_| version.update_available && !running)
             .map(|command| {
-                let retry = matches!(
-                    version.update,
-                    ProviderUpdate::Failed { .. } | ProviderUpdate::Unchanged
-                );
+                let retry = match &version.update {
+                    ProviderUpdate::Failed { reason, .. } => {
+                        *reason != ProviderUpdateFailure::Cancelled
+                    }
+                    update => *update == ProviderUpdate::Unchanged,
+                };
                 let button = Button::new(SharedString::from(format!("provider-update-{id}")))
                     .label(if retry {
                         m::provider_update_retry()

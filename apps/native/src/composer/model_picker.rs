@@ -139,12 +139,12 @@ pub(crate) fn listing(
 }
 
 pub(super) fn provider_label(provider: &str) -> String {
-    match provider {
-        "claude" | "claudeCode" => m::claude_code(),
-        "copilot" => m::copilot(),
-        "codex" => m::codex(),
-        other => other.to_owned(),
-    }
+    let id = if provider == "claude" {
+        hoshi_core::DEFAULT_PROVIDER
+    } else {
+        provider
+    };
+    crate::providers::known(id).map_or_else(|| provider.to_owned(), |known| (known.name)())
 }
 
 /// The picker's trigger names a model by its short catalog name, else its slug, else its

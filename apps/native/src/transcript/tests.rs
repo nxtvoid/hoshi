@@ -959,7 +959,31 @@ fn the_agent_thinks_while_nothing_of_its_own_is_live() {
         "after a message it goes on"
     );
     assert!(
-        !thinks(vec![started, approval], true),
+        !thinks(vec![started.clone(), approval], true),
         "it waits for the user"
     );
+    let agent = |id: &str, done: bool| {
+        let mut call = call(id, "Agent", r#"{"description":"Look around"}"#, None);
+        if let ItemContent::ToolCall { output, .. } = &mut call.content
+            && !done
+        {
+            *output = None;
+        }
+        call
+    };
+    assert!(
+        !thinks(vec![started.clone(), agent("c1", false)], true),
+        "a subagent at work is the live line"
+    );
+    assert!(
+        thinks(
+            vec![started.clone(), agent("c1", true), agent("c2", true)],
+            true
+        ),
+        "subagents that ended leave it to think"
+    );
+    assert!(!thinks(
+        vec![started, agent("c1", true), agent("c2", false)],
+        true
+    ));
 }

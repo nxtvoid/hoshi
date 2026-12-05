@@ -13,7 +13,7 @@ use gpui_kit::*;
 use hoshi_core::{
     CodexAccount, DEFAULT_PROVIDER, IdleCompaction, ProviderAccount, ProviderAccountStatus,
     ProviderCopy, ProviderSettings, ProviderSignIn, ProviderUpdate, ProviderVersion,
-    SubagentEffort,
+    SubagentEffort, UpdateStep,
 };
 use hoshi_ui::prelude::*;
 
@@ -83,8 +83,8 @@ pub(super) fn status_line(
     let status = match account {
         None => m::provider_status_checking(),
         Some(ProviderAccountStatus::Ready) => m::provider_status_signed_in(),
-        Some(ProviderAccountStatus::NotInstalled) if provider == CODEX => {
-            return (m::codex_not_installed(), Some(Status::Waiting));
+        Some(ProviderAccountStatus::NotInstalled) if matches!(provider, CODEX | ANTIGRAVITY) => {
+            return (m::provider_status_not_installed(), Some(Status::Waiting));
         }
         Some(ProviderAccountStatus::NotInstalled) => {
             return (m::provider_status_not_found(), Some(Status::Error));
@@ -192,7 +192,7 @@ pub(super) fn codex_status_detail(
                 m::provider_status_not_found_detail(binary),
                 Some(Status::Error),
             ),
-            None => (m::codex_not_installed(), Some(Status::Waiting)),
+            None => (m::provider_status_not_installed(), Some(Status::Waiting)),
         },
         Some(ProviderAccountStatus::SignedOut) => {
             (m::provider_status_signed_out(), Some(Status::Waiting))
@@ -1003,23 +1003,26 @@ impl SettingsView {
     ) -> Div {
         let downloading = matches!(
             version.update,
-            ProviderUpdate::Running { step: Some(_), .. }
+            ProviderUpdate::Running {
+                step: Some(UpdateStep::Downloading { .. }),
+                ..
+            }
         );
         div()
             .flex()
             .items_center()
             .gap_1()
             .when(downloading, |this| {
-                this.debug_selector(|| "provider-install-cancel".into())
-                    .child(
-                        Button::new(SharedString::from(format!("{provider}-install-cancel")))
-                            .label(m::cancel())
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Sm)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                provider::cancel_update_of(&this.workspace, provider, cx)
-                            })),
-                    )
+                this.child(tagged(
+                    "provider-install-cancel",
+                    Button::new(SharedString::from(format!("{provider}-install-cancel")))
+                        .label(m::cancel())
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            provider::cancel_update_of(&this.workspace, provider, cx)
+                        })),
+                ))
             })
             .child(
                 Button::new(SharedString::from(format!("{provider}-updating")))

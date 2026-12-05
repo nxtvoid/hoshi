@@ -149,7 +149,6 @@ pub fn model_mention_source(provider: &str, slug: &str) -> String {
 }
 
 const PREFIX: &str = "model:";
-const PROVIDERS: [&str; 3] = ["claudeCode", "codex", "copilot"];
 
 /// A `model:<provider>/<model>` written in text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,9 +192,7 @@ pub fn written_model_at(text: &str, at: usize) -> Option<WrittenModel> {
         .find(|char: char| !(char.is_ascii_alphanumeric() || char == '_' || char == '-'))
         .unwrap_or(rest.len());
     let provider = &rest[..provider_length];
-    if !PROVIDERS.contains(&provider) {
-        return None;
-    }
+    crate::providers::known(provider)?;
     let slug = rest[provider_length..].strip_prefix('/')?;
     let slug_length = slug
         .find(|char: char| !(char.is_ascii_alphanumeric() || "._:/()[]-".contains(char)))
@@ -393,6 +390,14 @@ mod tests {
         assert_eq!(written_model_at("supermodel:codex/b", 5), None);
         assert_eq!(written_model_at("model:/b", 0), None);
         assert_eq!(written_model_at("model:codex/.", 0), None);
+    }
+
+    #[test]
+    fn every_provider_hoshi_runs_makes_a_written_model() {
+        for provider in ["claudeCode", "codex", "copilot", "antigravity"] {
+            let text = format!("model:{provider}/some-model");
+            assert!(written_model_at(&text, 0).is_some(), "{text}");
+        }
     }
 
     #[test]

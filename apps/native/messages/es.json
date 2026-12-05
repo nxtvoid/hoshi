@@ -968,7 +968,7 @@
   "codex_home": "CODEX_HOME",
   "codex_home_description": "Donde Codex guarda su configuración y su sesión. Déjala vacía para usar la predeterminada.",
   "codex_home_placeholder": "~/.codex",
-  "codex_not_installed": "No instalado",
+  "provider_status_not_installed": "No instalado",
   "codex_not_installed_description": "hoshi puede descargar Codex desde npm y mantenerlo al día",
   "codex_install": "Instalar",
   "codex_installing": "Instalando…",
