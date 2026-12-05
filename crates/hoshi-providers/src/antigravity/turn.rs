@@ -181,18 +181,23 @@ impl Turn {
         self.lingering.load(Ordering::SeqCst)
     }
 
-    /// Ends the turn: a completed one that leaves daemons running keeps the process for them,
-    /// and their calls end as their commands go on in the background.
+    /// Ends the turn: a completed one keeps the process for the thread's next turn and the
+    /// daemons it left running, whose calls end as their commands go on in the background.
     pub(super) fn end(&self, outcome: TurnOutcome) {
         let stays = outcome == TurnOutcome::Completed && !self.cancelled.load(Ordering::SeqCst);
-        let mut daemons = lock(&self.daemons);
-        let settled = if stays { daemons.settle() } else { None };
-        let ids = daemons.ids();
-        drop(daemons);
-        let Some(report) = settled else {
+        if !stays {
             self.lingering.store(false, Ordering::SeqCst);
             self.finish(outcome);
             self.shut_down();
+            return;
+        }
+        let mut daemons = lock(&self.daemons);
+        let settled = daemons.settle();
+        let ids = daemons.ids();
+        drop(daemons);
+        let Some(report) = settled else {
+            self.lingering.store(true, Ordering::SeqCst);
+            self.finish(outcome);
             return;
         };
         let mut outputs = Vec::new();

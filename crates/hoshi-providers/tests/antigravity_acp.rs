@@ -29,7 +29,11 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 8] = [
+const TESTS: [(&str, fn()); 9] = [
+    (
+        "a_completed_turn_keeps_agy_for_the_threads_next_one",
+        a_completed_turn_keeps_agy_for_the_threads_next_one,
+    ),
     (
         "a_daemon_keeps_agy_running_and_its_end_wakes_it",
         a_daemon_keeps_agy_running_and_its_end_wakes_it,
@@ -379,6 +383,27 @@ fn prompts(received: &[Value]) -> Vec<String> {
         .collect()
 }
 
+fn a_completed_turn_keeps_agy_for_the_threads_next_one() {
+    let run = Run::new("kept", "permission");
+    let (turn, outputs) = run.start(AccessMode::Auto, false);
+    let (request_id, _) = next_request(&outputs);
+    turn.respond(&request_id, &decide(ApprovalDecision::Decline, None));
+    assert_eq!(outcome(&outputs), TurnOutcome::Completed);
+    assert!(turn.lingers());
+
+    assert!(turn.continue_with(&run.request(AccessMode::Auto, false)));
+    let (request_id, _) = next_request(&outputs);
+    turn.respond(&request_id, &decide(ApprovalDecision::Decline, None));
+    assert_eq!(outcome(&outputs), TurnOutcome::Completed);
+    let received = run.received();
+    let initialized = received
+        .iter()
+        .filter(|message| message["method"] == "initialize")
+        .count();
+    assert_eq!((initialized, prompts(&received).len()), (1, 2));
+    turn.close();
+}
+
 fn approvals_of_two_turns_never_share_an_id() {
     let run = Run::new("approvals", "permission");
     let mut ids = Vec::new();
@@ -573,7 +598,7 @@ fn a_daemon_keeps_agy_running_and_its_end_wakes_it() {
         output,
         ProviderOutput::AssistantMessage { text, .. } if text == "The server stopped."
     )));
-    assert!(!turn.lingers());
+    assert!(turn.lingers(), "kept for the thread's next turn");
     turn.close();
 }
 
