@@ -33,6 +33,8 @@ pub(crate) struct Translator {
     tools: HashMap<String, ToolCall>,
     /// Numbers messages the agent sent without an id of their own.
     unnamed: u64,
+    /// Sets the ids it gives those messages apart from another translator's, a later turn's.
+    run: Option<String>,
 }
 
 impl Translator {
@@ -64,7 +66,10 @@ impl Translator {
                         Some(id) => id.to_owned(),
                         None => {
                             self.unnamed += 1;
-                            format!("message-{}", self.unnamed)
+                            let run = self
+                                .run
+                                .get_or_insert_with(|| uuid::Uuid::new_v4().simple().to_string());
+                            format!("message-{run}-{}", self.unnamed)
                         }
                     };
                     self.open = Some(OpenText {
@@ -346,18 +351,29 @@ mod tests {
     }
 
     #[test]
-    fn a_message_without_an_id_gets_one_of_its_own() {
-        let mut translator = Translator::default();
-        translator.update(&chunk("agent_message_chunk", None, "Error: no model"));
-        let mut outputs = Vec::new();
-        translator.flush(&mut outputs);
-        assert_eq!(
-            outputs,
-            [ProviderOutput::AssistantMessage {
-                item_id: "message-1".into(),
-                text: "Error: no model".into()
-            }]
-        );
+    fn a_message_without_an_id_gets_one_no_other_turn_shares() {
+        let said = |translator: &mut Translator, text: &str| {
+            translator.update(&chunk("agent_message_chunk", None, text));
+            let mut outputs = Vec::new();
+            translator.flush(&mut outputs);
+            match outputs.as_slice() {
+                [
+                    ProviderOutput::AssistantMessage {
+                        item_id,
+                        text: said,
+                    },
+                ] if said == text => item_id.clone(),
+                other => panic!("one message: {other:?}"),
+            }
+        };
+        let mut first = Translator::default();
+        let ids = [
+            said(&mut first, "Error: no model"),
+            said(&mut first, "Retrying"),
+            said(&mut Translator::default(), "A later turn"),
+        ];
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], ids[2]);
     }
 
     #[test]
