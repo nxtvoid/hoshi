@@ -121,6 +121,7 @@ fn shape(rows: &[Row], items: &[ThreadItem]) -> Vec<String> {
             Row::Status(_) => "status".into(),
             Row::Background => "background".into(),
             Row::Agents(_) => "agents".into(),
+            Row::Thinking => "thinking".into(),
             Row::Pending => "pending".into(),
             Row::ForkedFrom(_) | Row::ForkedInto(_) => "fork".into(),
             Row::Fold(fold) => format!(

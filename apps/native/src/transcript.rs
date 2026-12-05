@@ -13,8 +13,8 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::text::TextView;
 use gpui_kit::*;
 use hoshi_core::{
-    Command, HandoffDelivery, HandoffSource, ItemContent, StartupPhase, StreamKind,
-    ThreadBackgroundTasks, ThreadItem, TurnRetry,
+    Command, CompactionStatus, HandoffDelivery, HandoffSource, ItemContent, RequestStatus,
+    StartupPhase, StreamKind, ThreadBackgroundTasks, ThreadItem, TurnRetry,
 };
 use hoshi_ui::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -41,6 +41,9 @@ pub enum Row {
     /// How long the running turn has worked, since the item at the index, where its work
     /// will fold.
     Status(Option<usize>),
+    /// The running turn's agent thinks, with nothing of its own to show yet: at the end of the
+    /// turn, where its provider's startup shows too.
+    Thinking,
     /// The commands the running turn left going in the background.
     Background,
     /// Subagents and delegated tasks started one after another, as one card.
@@ -67,6 +70,7 @@ impl Row {
                 ..fold.clone()
             }),
             Self::Status(index) => Self::Status(index.map(|index| index + by)),
+            Self::Thinking => Self::Thinking,
             Self::Background => Self::Background,
             Self::Agents(indices) => Self::Agents(indices.iter().map(|index| index + by).collect()),
             Self::Pending => Self::Pending,
@@ -460,6 +464,7 @@ fn row_of(rows: &[Row], index: usize, items: &[ThreadItem]) -> Option<(usize, Op
             Row::Streaming(_)
             | Row::ReplyBlock { .. }
             | Row::Status(_)
+            | Row::Thinking
             | Row::Background
             | Row::Pending
             | Row::ForkedFrom(_)
@@ -547,7 +552,7 @@ fn agents_together(rows: Vec<Row>, items: &[ThreadItem]) -> Vec<Row> {
 fn live_work_row(rows: &[Row]) -> Option<usize> {
     let at = rows
         .iter()
-        .rposition(|row| !matches!(row, Row::Background | Row::Pending))?;
+        .rposition(|row| !matches!(row, Row::Thinking | Row::Background | Row::Pending))?;
     matches!(rows[at], Row::Work(_)).then_some(at)
 }
 
@@ -610,9 +615,13 @@ fn build_rows(thread: &ThreadState, working: bool, background: bool, task_waits:
     });
     rows.extend(streams(false));
     let mut rows = agents_together(rows, items);
+    let thinks = working && thinks(&rows, items);
     if working {
         let (at, since) = status_anchor(&rows, items);
         rows.insert(at, Row::Status(since));
+    }
+    if thinks {
+        rows.push(Row::Thinking);
     }
     if background && working {
         rows.push(Row::Background);
@@ -621,6 +630,47 @@ fn build_rows(thread: &ThreadState, working: bool, background: bool, task_waits:
         rows.push(Row::Pending);
     }
     reply_blocks(rows, thread)
+}
+
+/// Whether the running turn's agent works with nothing live to show: no call running or just
+/// done, no reply or thought being written, no request waiting for the user and no
+/// compaction. A call that failed leaves it thinking about what to do next.
+fn thinks(rows: &[Row], items: &[ThreadItem]) -> bool {
+    let waits = items.iter().any(|item| match &item.content {
+        ItemContent::Approval { status, .. }
+        | ItemContent::Questions { status, .. }
+        | ItemContent::SecretRequest { status, .. }
+        | ItemContent::ProposedPlan { status, .. } => *status == RequestStatus::Pending,
+        ItemContent::Compaction { status, .. } => *status == CompactionStatus::Running,
+        _ => false,
+    });
+    if waits {
+        return false;
+    }
+    match rows.last() {
+        Some(Row::Work(indices)) => {
+            let entries: Vec<&ThreadItem> =
+                indices.iter().filter_map(|at| items.get(*at)).collect();
+            let latest = entries
+                .iter()
+                .rev()
+                .find(|item| work::active_entry(item))
+                .or(entries.last());
+            latest.is_some_and(|item| {
+                matches!(
+                    &item.content,
+                    ItemContent::ToolCall {
+                        is_error: true,
+                        interrupted: false,
+                        output: Some(_),
+                        ..
+                    }
+                )
+            })
+        }
+        Some(Row::Streaming(_) | Row::ReplyBlock { .. } | Row::Agents(_)) => false,
+        _ => true,
+    }
 }
 
 /// The replies being written, each cut into its blocks when it has several.
@@ -843,17 +893,16 @@ impl Render for TranscriptView {
                                         retry.as_ref(),
                                         ctx.colors,
                                     ))
-                                    .children(
-                                        startup
-                                            .as_ref()
-                                            .filter(|_| stopping.is_none() && retry.is_none())
-                                            .map(|(phase, provider)| {
-                                                turn_status::startup_row(
-                                                    *phase, provider, ctx.colors,
-                                                )
-                                            }),
-                                    )
                                     .into_any_element(),
+                                Some(Row::Thinking) if stopping.is_none() => {
+                                    match startup.as_ref().filter(|_| retry.is_none()) {
+                                        Some((phase, provider)) => {
+                                            turn_status::startup_row(*phase, provider, ctx.colors)
+                                        }
+                                        None => turn_status::thinking_row(ctx.colors),
+                                    }
+                                }
+                                Some(Row::Thinking) => div().into_any_element(),
                                 Some(Row::Background) => match &background {
                                     Some(background) => turn_status::background_rows(
                                         background,
@@ -947,6 +996,7 @@ fn render_row(row: &Row, last: bool, ctx: &WorkContext, cx: &App) -> AnyElement 
         Row::Fold(fold) => render_fold(fold, ctx, cx),
         Row::Agents(indices) => render_agents(indices, ctx, cx),
         Row::Status(_)
+        | Row::Thinking
         | Row::Background
         | Row::Pending
         | Row::ForkedFrom(_)

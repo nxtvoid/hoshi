@@ -162,6 +162,27 @@ pub fn startup_row(phase: StartupPhase, provider: &str, colors: &Colors) -> AnyE
         .into_any_element()
 }
 
+/// At the end of the running turn while its agent thinks with nothing to show yet.
+pub fn thinking_row(colors: &Colors) -> AnyElement {
+    div()
+        .debug_selector(|| "turn-thinking".into())
+        .min_h_6()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .text_color(colors.muted_foreground)
+        .child(Icon::new(IconName::Brain).size_4().flex_none())
+        .child(
+            Shimmer::new(m::reasoning_thinking())
+                .min_w_0()
+                .truncate()
+                .text_color(colors.muted_foreground),
+        )
+        .into_any_element()
+}
+
 /// The commands the agent left running, each with how long it has run and a stop button. They
 /// spin while the turn only waits for them.
 pub fn background_rows(
