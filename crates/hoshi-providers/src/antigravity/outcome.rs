@@ -28,6 +28,14 @@ impl SessionLog {
             return Some(Self { file, start: -1 });
         }
         let start = read(&file, |database| {
+            let tables: i64 = database.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'steps'",
+                [],
+                |row| row.get(0),
+            )?;
+            if tables == 0 {
+                return Ok(-1);
+            }
             database.query_row("SELECT coalesce(max(idx), -1) FROM steps", [], |row| {
                 row.get(0)
             })
@@ -91,7 +99,9 @@ pub(super) fn failure(
     let text = error.unwrap_or_default();
     let api = api_error(text);
     let resets_at = || resets_at(text, now);
-    if stop_reason == "refusal" || text.contains("reason:QUOTA_EXHAUSTED") {
+    if stop_reason == "refusal"
+        || field(text, "reason").is_some_and(|reason| reason == "QUOTA_EXHAUSTED")
+    {
         return Some(TurnFailure::UsageLimited {
             detail: api
                 .as_ref()
@@ -143,8 +153,11 @@ fn api_error(text: &str) -> Option<ApiError> {
 }
 
 fn full_api_error(text: &str) -> Option<ApiError> {
-    let start = text.find("Error ")?;
-    let rest = &text[start + "Error ".len()..];
+    text.match_indices("Error ")
+        .find_map(|(start, _)| full_api_error_at(&text[start + "Error ".len()..]))
+}
+
+fn full_api_error_at(rest: &str) -> Option<ApiError> {
     let http_status = rest.get(..3)?.parse().ok()?;
     let rest = rest.get(3..)?.strip_prefix(", Message: ")?;
     let end = rest.find(", Status: ")?;
@@ -162,7 +175,11 @@ fn full_api_error(text: &str) -> Option<ApiError> {
 }
 
 fn short_api_error(text: &str) -> Option<ApiError> {
-    let marker = text.find(" (code ")?;
+    text.match_indices(" (code ")
+        .find_map(|(marker, _)| short_api_error_at(text, marker))
+}
+
+fn short_api_error_at(text: &str, marker: usize) -> Option<ApiError> {
     let status: String = text[..marker]
         .chars()
         .rev()
@@ -205,27 +222,50 @@ fn verification_url(text: &str) -> Option<String> {
 
 /// When the quota resets: the time Google gave, else now plus the delay it gave.
 fn resets_at(text: &str, now: DateTime<Utc>) -> Option<String> {
-    let after = |key: &str| {
-        let start = text.find(key)? + key.len();
-        let value: String = text[start..]
-            .chars()
-            .take_while(|c| !c.is_whitespace() && !c.is_control() && *c != ']')
-            .collect();
-        Some(value)
-    };
     if let Some(at) =
-        after("quotaResetTimeStamp:").and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
+        field(text, "quotaResetTimeStamp").and_then(|at| DateTime::parse_from_rfc3339(&at).ok())
     {
         return Some(
             at.with_timezone(&Utc)
                 .to_rfc3339_opts(SecondsFormat::Secs, true),
         );
     }
-    let delay = ["quotaResetDelay:", "retryDelay:", "Resets in "]
-        .iter()
-        .find_map(|key| go_duration(after(key)?.trim_end_matches('.')))?;
-    let at = now + chrono::Duration::from_std(delay).ok()?;
+    let stated = text.find("Resets in ").map(|start| {
+        text[start + "Resets in ".len()..]
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !c.is_control())
+            .collect::<String>()
+    });
+    let delay = [
+        field(text, "quotaResetDelay"),
+        field(text, "retryDelay"),
+        stated,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|delay| go_duration(delay.trim_end_matches('.')))?;
+    let at = now.checked_add_signed(chrono::Duration::from_std(delay).ok()?)?;
     Some(at.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+/// The value of `key` in `text`, written either way `agy` writes it: `key:value`, as Go prints
+/// a map, or `"key": "value"`, as in JSON.
+fn field(text: &str, key: &str) -> Option<String> {
+    text.match_indices(key).find_map(|(start, _)| {
+        let rest = &text[start + key.len()..];
+        let rest = rest.strip_prefix('"').unwrap_or(rest).trim_start();
+        let rest = rest.strip_prefix(':')?.trim_start();
+        let value: String = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.chars().take_while(|c| *c != '"').collect(),
+            None => rest
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace() && !c.is_control() && !matches!(c, ']' | ',' | '}')
+                })
+                .collect(),
+        };
+        (!value.is_empty()).then_some(value)
+    })
 }
 
 /// A duration as Go writes one, such as `1h4m42.5s`.
@@ -251,7 +291,9 @@ fn go_duration(text: &str) -> Option<Duration> {
         total += amount * unit;
         rest = &rest[unit_end..];
     }
-    (total > 0.0).then(|| Duration::from_secs_f64(total))
+    Duration::try_from_secs_f64(total)
+        .ok()
+        .filter(|duration| !duration.is_zero())
 }
 
 #[cfg(test)]
@@ -377,6 +419,65 @@ mod tests {
         );
         assert_eq!(go_duration("250ms"), Some(Duration::from_millis(250)));
         assert_eq!(go_duration("soon"), None);
+        assert_eq!(go_duration(&format!("{}h", "9".repeat(30))), None);
+    }
+
+    #[test]
+    fn a_quota_google_tells_of_in_json_resets_when_it_says() {
+        let body = |metadata: &str| {
+            format!(
+                "RESOURCE_EXHAUSTED (code 429): Quota exhausted for test model.\u{1a}HTTP 429\n\n{{\"error\":{{\"code\":429,\"details\":[{{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"metadata\":{{{metadata}}},\"reason\":\"QUOTA_EXHAUSTED\"}},{{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"42s\"}}],\"status\":\"RESOURCE_EXHAUSTED\"}}}}"
+            )
+        };
+        let limited = |resets_at: &str| {
+            Some(TurnFailure::UsageLimited {
+                detail: "Quota exhausted for test model.".into(),
+                resets_at: Some(resets_at.into()),
+            })
+        };
+        assert_eq!(
+            failure(
+                "end_turn",
+                Some(&body("\"quotaResetTimeStamp\": \"2026-12-04T11:05:00Z\"")),
+                now()
+            ),
+            limited("2026-12-04T11:05:00Z")
+        );
+        assert_eq!(
+            failure(
+                "end_turn",
+                Some(&body(
+                    "\"quotaResetDelay\":\"3600s\",\"quotaResetTimeStamp\":\"soon\""
+                )),
+                now()
+            ),
+            limited("2026-12-04T11:00:00Z")
+        );
+        assert_eq!(
+            failure("end_turn", Some(&body("")), now()),
+            limited("2026-12-04T10:00:42Z")
+        );
+    }
+
+    #[test]
+    fn a_database_without_steps_yet_still_tells_the_prompts_error() {
+        let file = std::env::temp_dir().join(format!("hoshi-agy-fresh-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let database = Connection::open(&file).unwrap();
+        database
+            .execute_batch("CREATE TABLE other (id integer);")
+            .unwrap();
+        let log = SessionLog::before_prompt(file.clone()).expect("a log before steps exist");
+        database
+            .execute_batch(
+                "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer,
+                 step_payload blob);
+                 INSERT INTO steps VALUES (0, 17, 3, CAST('Error 503, Message: busy, Status: UNAVAILABLE' AS BLOB));",
+            )
+            .unwrap();
+        assert!(log.error().is_some());
+        drop(database);
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

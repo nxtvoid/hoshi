@@ -4,8 +4,11 @@
 
 use hoshi_core::{BackgroundTask, ProviderOutput};
 use serde_json::Value;
+use std::collections::HashSet;
 
 const DESCRIPTION_MAX_CHARS: usize = 200;
+/// The tool `agy` wakes itself later with; its call stays open until then.
+const SCHEDULE_TOOL: &str = "schedule";
 
 #[derive(Debug, Default)]
 pub(super) struct Daemons {
@@ -13,6 +16,9 @@ pub(super) struct Daemons {
     running: Vec<BackgroundTask>,
     /// Whether a completed turn left them in the background, so their end is news.
     reported: bool,
+    /// The calls open that `agy` answers by itself once they end: a scheduled wake, or a
+    /// command it waits on beyond its prompt.
+    awaited: HashSet<String>,
 }
 
 impl Daemons {
@@ -22,6 +28,11 @@ impl Daemons {
             return Vec::new();
         };
         let status = update["status"].as_str();
+        if matches!(status, Some("completed" | "failed")) {
+            self.awaited.remove(id);
+        } else if is_awaited(update) {
+            self.awaited.insert(id.to_owned());
+        }
         let known = self.running.iter().position(|task| task.task_id == id);
         match (known, status) {
             (Some(at), Some("completed" | "failed")) => {
@@ -29,6 +40,7 @@ impl Daemons {
                 if !self.reported {
                     return Vec::new();
                 }
+                self.reported = !self.running.is_empty();
                 vec![
                     ProviderOutput::BackgroundTaskEnded {
                         task_id: id.to_owned(),
@@ -73,6 +85,15 @@ impl Daemons {
         Some(self.report())
     }
 
+    /// Whether `agy` has work of its own ahead, which it answers by itself once done.
+    pub(super) fn awaits(&self) -> bool {
+        !self.awaited.is_empty()
+    }
+
+    pub(super) fn runs(&self, id: &str) -> bool {
+        self.running.iter().any(|task| task.task_id == id)
+    }
+
     pub(super) fn ids(&self) -> Vec<String> {
         self.running
             .iter()
@@ -90,6 +111,15 @@ impl Daemons {
 
 fn is_daemon(update: &Value) -> bool {
     update["kind"] == "execute" && update["rawInput"]["IsDaemon"] == true
+}
+
+fn is_awaited(update: &Value) -> bool {
+    let schedule = update["name"] == SCHEDULE_TOOL
+        || matches!(
+            update["title"].as_str(),
+            Some("Run schedule" | "Running schedule")
+        );
+    schedule || (update["kind"] == "execute" && !is_daemon(update))
 }
 
 #[cfg(test)]
@@ -155,6 +185,39 @@ mod tests {
             ]
         );
         assert!(daemons.ids().is_empty());
+    }
+
+    #[test]
+    fn a_wake_agy_scheduled_or_a_command_it_waits_on_is_work_ahead() {
+        let mut daemons = Daemons::default();
+        daemons.update(&command("call-1", "in_progress", true));
+        assert!(!daemons.awaits(), "a daemon runs, but agy waits on nothing");
+        daemons.update(&json!({
+            "toolCallId": "call-2", "name": "schedule", "kind": "other",
+            "title": "Run schedule", "status": "in_progress",
+        }));
+        daemons.update(&command("call-3", "in_progress", false));
+        assert!(daemons.awaits());
+        daemons.update(&json!({ "toolCallId": "call-2", "status": "completed" }));
+        assert!(daemons.awaits());
+        daemons.update(&command("call-3", "completed", false));
+        assert!(!daemons.awaits());
+    }
+
+    #[test]
+    fn daemons_started_after_all_ended_are_news_only_once_a_turn_leaves_them() {
+        let mut daemons = Daemons::default();
+        daemons.update(&command("call-1", "in_progress", true));
+        daemons.settle();
+        assert_eq!(
+            daemons.update(&command("call-1", "completed", true)).len(),
+            2
+        );
+        assert!(
+            daemons
+                .update(&command("call-2", "in_progress", true))
+                .is_empty()
+        );
     }
 
     #[test]

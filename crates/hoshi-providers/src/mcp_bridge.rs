@@ -7,10 +7,13 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 const FLAG: &str = "--mcp-bridge";
 const URL: &str = "HOSHI_MCP_URL";
 const AUTHORIZATION: &str = "HOSHI_MCP_AUTHORIZATION";
+/// The server is on this machine; a call itself may wait on the user as long as it takes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Runs the bridge when the program was started as one, and gives the code to exit with.
 pub fn serve() -> Option<i32> {
@@ -23,6 +26,8 @@ pub fn serve() -> Option<i32> {
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .proxy(None)
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .build(),
     );
     let post = |message: &str| -> Result<Option<String>, String> {

@@ -561,6 +561,18 @@ impl RunningTurn for AntigravityTurn {
         self.turn.lingers() && !self.agent.exited.load(Ordering::SeqCst)
     }
 
+    fn awaits_work(&self) -> bool {
+        self.turn.awaits_work()
+    }
+
+    /// `agy` can't stop one of its daemons alone, and they live as long as it does: the
+    /// process ends, and the thread's next turn resumes its session in another.
+    fn stop_background_task(&self, task_id: &str) {
+        if self.turn.runs_daemon(task_id) {
+            self.close();
+        }
+    }
+
     fn continue_with(&self, request: &TurnRequest) -> bool {
         let request = request.clone().with_inline_handoff();
         let Some(connection) = self.turn.next(&request) else {

@@ -9,7 +9,7 @@ use std::process::Command;
 
 /// What `agy` reads from the environment that would sign it in as someone else, point it at
 /// another profile or change how it runs. Compared without case, as Windows does.
-const REMOVED_ENVIRONMENT: [&str; 18] = [
+const REMOVED_ENVIRONMENT: [&str; 16] = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -26,8 +26,6 @@ const REMOVED_ENVIRONMENT: [&str; 18] = [
     "AGY_CLI_DISABLE_AUTO_UPDATE",
     "BROWSER",
     "PYTHONUNBUFFERED",
-    "DISPLAY",
-    "WAYLAND_DISPLAY",
 ];
 
 /// Where `agy` keeps its data, beneath the profile.

@@ -187,6 +187,16 @@ impl Turn {
         self.lingering.load(Ordering::SeqCst)
     }
 
+    /// Whether the kept process has work of `agy`'s own ahead, such as a wake it scheduled.
+    pub(super) fn awaits_work(&self) -> bool {
+        self.is_finished() && self.lingers() && lock(&self.daemons).awaits()
+    }
+
+    /// Whether `task_id` is a daemon the kept process runs between turns.
+    pub(super) fn runs_daemon(&self, task_id: &str) -> bool {
+        self.is_finished() && self.lingers() && lock(&self.daemons).runs(task_id)
+    }
+
     /// Ends the turn: a completed one keeps the process for the thread's next turn and the
     /// daemons it left running, whose calls end as their commands go on in the background.
     pub(super) fn end(&self, outcome: TurnOutcome) {
@@ -720,13 +730,16 @@ impl Turn {
         fresh: bool,
     ) -> TurnOutcome {
         let capabilities = lock(&self.steering).capabilities;
-        for (option, value) in settings(request, session) {
-            let _ = connection.call(
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": option, "value": value }),
-                SETTING_TIMEOUT,
-            );
-        }
+        let session = configure(request, session, |option, value| {
+            connection
+                .call(
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": option, "value": value }),
+                    SETTING_TIMEOUT,
+                )
+                .ok()
+        });
+        *lock(&self.session) = session.clone();
         if self.cancelled.load(Ordering::SeqCst) {
             return TurnOutcome::Interrupted;
         }
@@ -767,7 +780,7 @@ impl Turn {
             let next = match (decision, feedback.filter(|text| !text.trim().is_empty())) {
                 (decision, _) if decision.accepts() => {
                     planning = false;
-                    if let Some(mode) = mode_offered(session, working_mode(request.access_mode)) {
+                    if let Some(mode) = mode_offered(&session, working_mode(request.access_mode)) {
                         let _ = connection.call(
                             "session/set_config_option",
                             json!({ "sessionId": session_id, "configId": "mode", "value": mode }),
@@ -1052,33 +1065,44 @@ fn working_mode(access: AccessMode) -> &'static str {
     }
 }
 
-/// The session's config options the turn sets, with their values: its model, thinking level
-/// and mode. A session that offers none of them keeps its own.
-fn settings(request: &TurnRequest, session: &Value) -> Vec<(&'static str, String)> {
-    let mut settings = Vec::new();
+/// Sets the session's model, thinking level and mode as the turn asks, where it offers them,
+/// each checked against the options the one before left, as a model has thinking levels of its
+/// own. The session's options as they end.
+fn configure(
+    request: &TurnRequest,
+    session: &Value,
+    mut set: impl FnMut(&'static str, &str) -> Option<Value>,
+) -> Value {
+    let mut session = session.clone();
+    let mut apply = |session: &mut Value, option: &'static str, value: &str| {
+        if let Some(answer) = set(option, value).filter(|answer| answer["configOptions"].is_array())
+        {
+            session["configOptions"] = answer["configOptions"].clone();
+        }
+    };
     if let Some(model) = request
         .model
         .as_deref()
-        .filter(|model| offers(session, "model", model))
+        .filter(|model| offers(&session, "model", model))
     {
-        settings.push(("model", model.to_owned()));
+        apply(&mut session, "model", model);
     }
     if let Some(effort) = request
         .effort
         .map(|effort| effort.as_str())
-        .filter(|effort| offers(session, "thought_level", effort))
+        .filter(|effort| offers(&session, "thought_level", effort))
     {
-        settings.push(("thought_level", effort.to_owned()));
+        apply(&mut session, "thought_level", effort);
     }
     let mode = if request.plan_mode {
         "plan"
     } else {
         working_mode(request.access_mode)
     };
-    if let Some(mode) = mode_offered(session, mode) {
-        settings.push(("mode", mode.to_owned()));
+    if let Some(mode) = mode_offered(&session, mode) {
+        apply(&mut session, "mode", mode);
     }
-    settings
+    session
 }
 
 /// The mode the session works in for `mode`: that one, or its default where it doesn't offer
@@ -1235,7 +1259,14 @@ mod tests {
 
     #[test]
     fn a_turn_sets_its_model_thinking_and_mode_where_the_session_offers_them() {
-        let set = |request: TurnRequest| settings(&request, &session());
+        let set = |request: TurnRequest| {
+            let mut sent = Vec::new();
+            configure(&request, &session(), |option, value| {
+                sent.push((option, value.to_owned()));
+                None
+            });
+            sent
+        };
         assert_eq!(
             set(request()),
             [
@@ -1261,6 +1292,38 @@ mod tests {
             .last(),
             Some(&("mode", "plan".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_models_own_thinking_levels_decide_the_one_set() {
+        let mut sent = Vec::new();
+        let request = TurnRequest {
+            model: Some("claude-sonnet".into()),
+            effort: Some(hoshi_core::Effort::Medium),
+            ..request()
+        };
+        let mut session = session();
+        session["configOptions"][0]["options"] = json!([{ "value": "claude-sonnet" }]);
+        let ended = configure(&request, &session, |option, value| {
+            sent.push((option, value.to_owned()));
+            (option == "model").then(|| {
+                json!({ "configOptions": [
+                    { "id": "model", "currentValue": "claude-sonnet",
+                      "options": [{ "value": "claude-sonnet" }] },
+                    { "id": "thought_level", "options": [{ "value": "medium" }] },
+                    { "id": "mode", "options": [{ "value": "default" }, { "value": "plan" }] },
+                ] })
+            })
+        });
+        assert_eq!(
+            sent,
+            [
+                ("model", "claude-sonnet".to_owned()),
+                ("thought_level", "medium".to_owned()),
+                ("mode", "default".to_owned()),
+            ]
+        );
+        assert_eq!(ended["configOptions"][0]["currentValue"], "claude-sonnet");
     }
 
     #[test]

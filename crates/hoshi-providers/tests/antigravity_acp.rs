@@ -29,7 +29,11 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 11] = [
+const TESTS: [(&str, fn()); 12] = [
+    (
+        "stopping_a_daemon_ends_the_agy_that_runs_it",
+        stopping_a_daemon_ends_the_agy_that_runs_it,
+    ),
     (
         "edits_are_allowed_by_themselves_only_inside_the_threads_folder",
         edits_are_allowed_by_themselves_only_inside_the_threads_folder,
@@ -126,7 +130,8 @@ fn agent(arguments: &[String]) {
                         "id": "mode",
                         "currentValue": "default",
                         "options": [
-                            { "value": "default" }, { "value": "plan" }, { "value": "auto" },
+                            { "value": "default" }, { "value": "plan" },
+                            { "value": "auto" }, { "value": "accept-edits" },
                         ],
                     }],
                 }),
@@ -557,11 +562,7 @@ fn an_approved_plan_is_carried_out_in_the_working_mode() {
         .filter(|message| message["method"] == "session/set_config_option")
         .map(|message| &message["params"]["value"])
         .collect();
-    assert_eq!(
-        modes,
-        [&json!("plan"), &json!("default")],
-        "agy offers no mode of its own for accepting edits"
-    );
+    assert_eq!(modes, [&json!("plan"), &json!("accept-edits")]);
     let prompts = prompts(&received);
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("The plan is approved. Implement it now."));
@@ -746,4 +747,23 @@ fn the_next_turn_runs_in_the_process_kept_for_a_daemon() {
         .count();
     assert_eq!((initialized, prompts(&received).len()), (1, 2));
     turn.close();
+}
+
+fn stopping_a_daemon_ends_the_agy_that_runs_it() {
+    let run = Run::new("stop", "server");
+    let (turn, outputs) = run.start(AccessMode::FullAccess, false);
+    until_completed(&outputs);
+    assert!(turn.lingers());
+    turn.stop_background_task("call-other");
+    assert!(turn.lingers(), "a task agy doesn't run is left alone");
+    turn.stop_background_task("call-d");
+    loop {
+        match outputs.recv_timeout(WAIT).expect("agy ends") {
+            ProviderOutput::ProcessEnded => break,
+            ProviderOutput::TurnCompleted { .. } => panic!("no turn runs"),
+            _ => {}
+        }
+    }
+    assert!(!turn.lingers());
+    assert!(turn.gone());
 }

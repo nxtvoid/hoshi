@@ -43,6 +43,8 @@ struct Inner {
 pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderSignInFailure> {
     command
         .arg("--login")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
