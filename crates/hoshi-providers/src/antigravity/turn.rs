@@ -439,27 +439,9 @@ impl Turn {
     /// Notes a subagent's launch; whether `update` is the end `agy` reports for it at once,
     /// which waits for the subagent's own.
     fn held_by_child(&self, update: &Value) -> bool {
-        if !super::protocol::starts_children(update) {
-            return false;
-        }
-        let Some(call) = update["toolCallId"].as_str() else {
-            return false;
-        };
-        let mut children = lock(&self.children);
-        let Some(children) = children.as_mut() else {
-            return false;
-        };
-        match update["status"].as_str() {
-            Some("completed") => children.holds(call),
-            Some("failed") => {
-                children.failed(call);
-                false
-            }
-            _ => {
-                children.launched(call);
-                false
-            }
-        }
+        lock(&self.children)
+            .as_mut()
+            .is_some_and(|children| children.held(update))
     }
 
     /// Reports what the subagents at work did since the last look.
@@ -883,17 +865,25 @@ impl Turn {
 
     /// Whether `agy` has said nothing for long while nothing is at work and nobody is asked.
     fn silent(&self) -> bool {
-        let waiting = !lock(&self.requests).is_empty()
-            || lock(&self.plan_answer).is_some()
-            || lock(&self.translator).working()
-            || lock(&self.children)
-                .as_ref()
-                .is_some_and(|children| !children.is_idle());
+        let open: Vec<String> = lock(&self.translator).open_tools().collect();
+        let (working, children_heard) = match lock(&self.children).as_ref() {
+            Some(children) => (
+                open.iter().any(|tool| !children.launches(tool)),
+                Some(children.heard()),
+            ),
+            None => (!open.is_empty(), None),
+        };
+        let waiting =
+            !lock(&self.requests).is_empty() || lock(&self.plan_answer).is_some() || working;
         if waiting || self.cancelled.load(Ordering::SeqCst) {
             *lock(&self.heard) = Instant::now();
             return false;
         }
-        lock(&self.heard).elapsed() >= PROMPT_SILENCE
+        let heard = *lock(&self.heard);
+        children_heard
+            .map_or(heard, |children| children.max(heard))
+            .elapsed()
+            >= PROMPT_SILENCE
     }
 
     /// Shows the plan the agent wrote and waits for the user's answer; `None` when the turn
