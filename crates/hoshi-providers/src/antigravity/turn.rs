@@ -4,7 +4,9 @@ use super::daemons::Daemons;
 use super::edits::Edits;
 use super::outcome::{SessionLog, failure as ended_on};
 use super::profile::Profile;
-use super::protocol::{antigravity_instructions, instructions_meta, normalize, runs_hoshi_tool};
+use super::protocol::{
+    antigravity_instructions, changed_paths, instructions_meta, normalize, runs_hoshi_tool,
+};
 use super::questions::{self, ASK_TOOL, Form};
 use super::{HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, SETTING_TIMEOUT, failure, initialize_params, lock};
 use crate::acp::{Translator, normalize_tool};
@@ -17,7 +19,7 @@ use hoshi_core::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -93,6 +95,9 @@ struct Launch {
 /// process kept for its daemons runs the thread's next turns with it too.
 pub(super) struct Turn {
     sink: Mutex<OutputSink>,
+    /// Orders a woken turn against the thread's next one; never held while the sink runs, which
+    /// may start that next turn.
+    lifecycle: Mutex<()>,
     translator: Mutex<Translator>,
     session_id: Mutex<Option<String>>,
     /// While a session resumes, what the agent sends of its history is already shown.
@@ -136,6 +141,7 @@ impl Turn {
     ) -> Self {
         Self {
             sink: Mutex::new(sink),
+            lifecycle: Mutex::default(),
             translator: Mutex::default(),
             session_id: Mutex::default(),
             resuming: AtomicBool::new(false),
@@ -217,19 +223,17 @@ impl Turn {
     /// Readies the kept process for the thread's next turn; the connection to run it on, or
     /// `None` when the request needs a process of its own.
     pub(super) fn next(&self, request: &TurnRequest) -> Option<Connection> {
-        let _sink = lock(&self.sink);
+        let _lifecycle = lock(&self.lifecycle);
         if !self.is_finished() || !self.lingers() || self.woke.load(Ordering::SeqCst) {
             return None;
         }
         let session_id = lock(&self.session_id).clone()?;
-        let same = request.cwd == self.launch.cwd
+        let same = crate::same_folder(&request.cwd, &self.launch.cwd)
             && request.environment == self.launch.environment
             && request.mcp == self.launch.mcp
             && !request.fork_session
-            && request
-                .resume_session_id
-                .as_deref()
-                .is_none_or(|resumed| resumed == session_id);
+            && request.resume_session_at.is_none()
+            && request.resume_session_id.as_deref() == Some(session_id.as_str());
         if !same {
             return None;
         }
@@ -273,7 +277,7 @@ impl Turn {
 
     /// `agy` answers by itself after its turn completed: a turn of its own, reported as woken.
     fn wake(&self) {
-        let mut sink = lock(&self.sink);
+        let lifecycle = lock(&self.lifecycle);
         if !self.is_finished() || !self.lingers() {
             return;
         }
@@ -281,7 +285,8 @@ impl Turn {
         self.cancelled.store(false, Ordering::SeqCst);
         self.woke.store(true, Ordering::SeqCst);
         self.finished.store(false, Ordering::SeqCst);
-        sink(ProviderOutput::Woke);
+        drop(lifecycle);
+        lock(&self.sink)(ProviderOutput::Woke);
     }
 
     /// Reports what happens to the daemons between turns.
@@ -468,7 +473,14 @@ impl Turn {
                 ))
             })
             .collect();
-        let call = normalize(&params["toolCall"]).unwrap_or_else(|| params["toolCall"].clone());
+        let call = Some(params["toolCall"].clone())
+            .filter(Value::is_object)
+            .and_then(|mut call| {
+                call["sessionUpdate"] = json!("tool_call");
+                normalize(&call)
+            })
+            .filter(|call| call["sessionUpdate"] == "tool_call")
+            .unwrap_or_else(|| params["toolCall"].clone());
         let permission = Permission { id, options };
         if self.cancelled.load(Ordering::SeqCst) {
             self.answer(&permission, "cancel");
@@ -484,12 +496,17 @@ impl Turn {
             self.ask(request_id, vec![question]);
             return;
         }
-        if runs_hoshi_tool(&params["toolCall"])
-            || allowed(
-                *lock(&self.access),
-                call["kind"].as_str().unwrap_or_default(),
-            )
-        {
+        let kind = call["kind"].as_str().unwrap_or_default();
+        let access = *lock(&self.access);
+        let hoshis = !self.mcp_servers.is_empty() && runs_hoshi_tool(&params["toolCall"]);
+        let in_folder = || {
+            changed_paths(&params["toolCall"]).is_some_and(|paths| {
+                paths
+                    .iter()
+                    .all(|path| stays_in(Path::new(&self.launch.cwd), path))
+            })
+        };
+        if hoshis || allowed(access, kind) || (edits_in_folder(access, kind) && in_folder()) {
             self.answer(&permission, "allow_once");
             return;
         }
@@ -750,8 +767,7 @@ impl Turn {
             let next = match (decision, feedback.filter(|text| !text.trim().is_empty())) {
                 (decision, _) if decision.accepts() => {
                     planning = false;
-                    let mode = working_mode(request.access_mode);
-                    if offers(session, "mode", mode) {
+                    if let Some(mode) = mode_offered(session, working_mode(request.access_mode)) {
                         let _ = connection.call(
                             "session/set_config_option",
                             json!({ "sessionId": session_id, "configId": "mode", "value": mode }),
@@ -953,11 +969,58 @@ fn answers_unasked(update: &Value) -> bool {
 }
 
 /// Whether hoshi answers a permission for a call of `kind` itself, as the access mode allows.
+/// In auto mode `agy` decides by itself and asks only of what it finds risky, which the user
+/// answers.
 fn allowed(access: AccessMode, kind: &str) -> bool {
     match access {
         AccessMode::FullAccess => true,
-        AccessMode::AcceptEdits => matches!(kind, "read" | "edit"),
-        AccessMode::Auto | AccessMode::Ask => kind == "read",
+        AccessMode::AcceptEdits | AccessMode::Ask => kind == "read",
+        AccessMode::Auto => false,
+    }
+}
+
+/// Whether hoshi allows a call of `kind` itself when every file it changes is in the thread's
+/// folder.
+fn edits_in_folder(access: AccessMode, kind: &str) -> bool {
+    access == AccessMode::AcceptEdits && kind == "edit"
+}
+
+/// Whether `path`, relative to `folder` or not, is inside it once links are followed. A path
+/// hoshi can't follow is not.
+fn stays_in(folder: &Path, path: &str) -> bool {
+    let path = Path::new(path);
+    if path.is_relative() && (path.starts_with("~") || path.to_string_lossy().contains(':')) {
+        return false;
+    }
+    let (Some(folder), Some(path)) = (real_path(folder), real_path(&folder.join(path))) else {
+        return false;
+    };
+    path.starts_with(folder)
+}
+
+/// `path` with its links followed, for one that may not exist yet: the part that exists,
+/// resolved, and the rest as written. `None` when that rest leaves through `..`.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut candidate = path;
+    loop {
+        match std::fs::canonicalize(candidate) {
+            Ok(real) => {
+                return Some(
+                    missing
+                        .iter()
+                        .rev()
+                        .fold(real, |real, part| real.join(part)),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        if std::fs::symlink_metadata(candidate).is_ok() {
+            return None;
+        }
+        missing.push(candidate.file_name()?);
+        candidate = candidate.parent()?;
     }
 }
 
@@ -1012,15 +1075,21 @@ fn settings(request: &TurnRequest, session: &Value) -> Vec<(&'static str, String
     } else {
         working_mode(request.access_mode)
     };
-    let mode = if offers(session, "mode", mode) {
-        mode
-    } else {
-        "default"
-    };
-    if config_option(session, "mode").is_some() {
+    if let Some(mode) = mode_offered(session, mode) {
         settings.push(("mode", mode.to_owned()));
     }
     settings
+}
+
+/// The mode the session works in for `mode`: that one, or its default where it doesn't offer
+/// it; `None` when it has no modes.
+fn mode_offered<'a>(session: &Value, mode: &'a str) -> Option<&'a str> {
+    config_option(session, "mode")?;
+    Some(if offers(session, "mode", mode) {
+        mode
+    } else {
+        "default"
+    })
 }
 
 /// The prompt's content blocks: hoshi's instructions when the agent can't take them in its
@@ -1212,11 +1281,32 @@ mod tests {
     #[test]
     fn hoshi_answers_only_what_the_access_mode_allows() {
         assert!(allowed(AccessMode::FullAccess, "execute"));
-        assert!(allowed(AccessMode::AcceptEdits, "edit"));
+        assert!(!allowed(AccessMode::AcceptEdits, "edit"));
+        assert!(edits_in_folder(AccessMode::AcceptEdits, "edit"));
         assert!(!allowed(AccessMode::AcceptEdits, "execute"));
         assert!(!allowed(AccessMode::Auto, "edit"));
+        assert!(
+            !allowed(AccessMode::Auto, "read"),
+            "agy asks only of what it finds risky"
+        );
         assert!(allowed(AccessMode::Ask, "read"));
         assert!(!allowed(AccessMode::Ask, "edit"));
+    }
+
+    #[test]
+    fn edits_allowed_by_themselves_stay_in_the_threads_folder() {
+        let root = std::env::temp_dir().join(format!("hoshi-agy-folder-{}", std::process::id()));
+        let folder = root.join("shop");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        let inside = folder.join("src").join("new.rs");
+        let outside = root.join("elsewhere.rs");
+        assert!(stays_in(&folder, &inside.to_string_lossy()));
+        assert!(stays_in(&folder, "src/new/deeper.rs"));
+        assert!(!stays_in(&folder, &outside.to_string_lossy()));
+        assert!(!stays_in(&folder, "../elsewhere.rs"));
+        assert!(!stays_in(&folder, "missing/../../elsewhere.rs"));
+        assert!(!stays_in(&folder, "~/.bashrc"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

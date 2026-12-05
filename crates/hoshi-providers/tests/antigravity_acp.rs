@@ -9,7 +9,7 @@ use hoshi_providers::{AntigravityAdapter, ProviderAdapter, RunningTurn, TurnRequ
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 const SESSION: &str = "fake-session";
@@ -29,10 +29,18 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 9] = [
+const TESTS: [(&str, fn()); 11] = [
+    (
+        "edits_are_allowed_by_themselves_only_inside_the_threads_folder",
+        edits_are_allowed_by_themselves_only_inside_the_threads_folder,
+    ),
     (
         "a_completed_turn_keeps_agy_for_the_threads_next_one",
         a_completed_turn_keeps_agy_for_the_threads_next_one,
+    ),
+    (
+        "a_turn_started_as_the_last_one_ends_runs_in_the_kept_agy",
+        a_turn_started_as_the_last_one_ends_runs_in_the_kept_agy,
     ),
     (
         "a_daemon_keeps_agy_running_and_its_end_wakes_it",
@@ -118,8 +126,7 @@ fn agent(arguments: &[String]) {
                         "id": "mode",
                         "currentValue": "default",
                         "options": [
-                            { "value": "default" }, { "value": "plan" },
-                            { "value": "auto" }, { "value": "accept-edits" },
+                            { "value": "default" }, { "value": "plan" }, { "value": "auto" },
                         ],
                     }],
                 }),
@@ -135,6 +142,25 @@ fn agent(arguments: &[String]) {
                 let prompts_seen = prompts_answered;
                 prompts_answered += 1;
                 match scenario.trim() {
+                    edit if edit.starts_with("edit ") => {
+                        prompt = Some(id);
+                        let path = &edit["edit ".len()..];
+                        send(json!({
+                            "jsonrpc": "2.0", "id": 1, "method": "session/request_permission",
+                            "params": {
+                                "sessionId": SESSION,
+                                "toolCall": {
+                                    "toolCallId": "call-e", "kind": "edit", "name": "write_to_file",
+                                    "title": "Write a file",
+                                    "rawInput": { "TargetFile": path, "CodeContent": "fn main() {}" },
+                                },
+                                "options": [
+                                    { "optionId": "allow", "kind": "allow_once" },
+                                    { "optionId": "deny", "kind": "reject_once" },
+                                ],
+                            },
+                        }));
+                    }
                     "permission" => {
                         prompt = Some(id);
                         send(json!({
@@ -305,6 +331,13 @@ impl Run {
         }
     }
 
+    /// The thread's next turn, on the session the first one opened.
+    fn next(&self, access: AccessMode) -> TurnRequest {
+        let mut request = self.request(access, false);
+        request.resume_session_id = Some(SESSION.into());
+        request
+    }
+
     fn start(
         &self,
         access: AccessMode,
@@ -390,8 +423,12 @@ fn a_completed_turn_keeps_agy_for_the_threads_next_one() {
     turn.respond(&request_id, &decide(ApprovalDecision::Decline, None));
     assert_eq!(outcome(&outputs), TurnOutcome::Completed);
     assert!(turn.lingers());
+    assert!(
+        !turn.continue_with(&run.request(AccessMode::Auto, false)),
+        "a turn without agy's session, as after a switch of provider, needs its own process"
+    );
 
-    assert!(turn.continue_with(&run.request(AccessMode::Auto, false)));
+    assert!(turn.continue_with(&run.next(AccessMode::Auto)));
     let (request_id, _) = next_request(&outputs);
     turn.respond(&request_id, &decide(ApprovalDecision::Decline, None));
     assert_eq!(outcome(&outputs), TurnOutcome::Completed);
@@ -402,6 +439,82 @@ fn a_completed_turn_keeps_agy_for_the_threads_next_one() {
         .count();
     assert_eq!((initialized, prompts(&received).len()), (1, 2));
     turn.close();
+}
+
+fn a_turn_started_as_the_last_one_ends_runs_in_the_kept_agy() {
+    let run = Run::new("queued", "plain");
+    let kept: Arc<Mutex<Option<Box<dyn RunningTurn>>>> = Arc::default();
+    let (sender, outputs) = mpsc::channel();
+    let (holder, next) = (kept.clone(), run.next(AccessMode::Auto));
+    let mut ended = 0;
+    let turn = run
+        .adapter
+        .start_turn(
+            run.request(AccessMode::Auto, false),
+            Box::new(move |output| {
+                if let ProviderOutput::TurnCompleted { .. } = &output {
+                    ended += 1;
+                    if ended == 1 {
+                        let started = loop {
+                            if let Some(turn) = holder.lock().unwrap().as_ref() {
+                                break turn.continue_with(&next);
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        };
+                        let _ = sender.send(Some(started));
+                    }
+                }
+                let _ = sender.send(
+                    output
+                        .eq(&ProviderOutput::TurnCompleted {
+                            outcome: TurnOutcome::Completed,
+                        })
+                        .then_some(true),
+                );
+            }),
+        )
+        .unwrap();
+    *kept.lock().unwrap() = Some(turn);
+    let ends: Vec<bool> = std::iter::from_fn(|| outputs.recv_timeout(WAIT).ok())
+        .flatten()
+        .take(3)
+        .collect();
+    assert_eq!(
+        ends,
+        [true, true, true],
+        "started from the sink, the next turn ran"
+    );
+    let received = run.received();
+    assert_eq!(prompts(&received).len(), 2);
+    if let Some(turn) = kept.lock().unwrap().take() {
+        turn.close();
+    }
+}
+
+fn edits_are_allowed_by_themselves_only_inside_the_threads_folder() {
+    let folder = std::env::temp_dir().join(format!("hoshi-agy-acp-edit-{}", std::process::id()));
+    let inside = folder.join("src").join("main.rs");
+    let outside = std::env::temp_dir().join("hoshi-agy-elsewhere.rs");
+    for (path, asks) in [(inside, false), (outside, true)] {
+        let run = Run::new("edit", &format!("edit {}", path.display()));
+        let (turn, outputs) = run.start(AccessMode::AcceptEdits, false);
+        if asks {
+            let (request_id, content) = next_request(&outputs);
+            assert!(
+                matches!(content, ItemContent::Approval { .. }),
+                "{content:?}"
+            );
+            turn.respond(&request_id, &decide(ApprovalDecision::Decline, None));
+        }
+        assert_eq!(outcome(&outputs), TurnOutcome::Completed);
+        let answer = run
+            .received()
+            .into_iter()
+            .find(|message| message["method"].is_null() && message["result"].is_object())
+            .map(|message| message["result"]["outcome"]["optionId"].clone());
+        assert_eq!(answer, Some(json!(if asks { "deny" } else { "allow" })));
+        turn.close();
+    }
 }
 
 fn approvals_of_two_turns_never_share_an_id() {
@@ -444,7 +557,11 @@ fn an_approved_plan_is_carried_out_in_the_working_mode() {
         .filter(|message| message["method"] == "session/set_config_option")
         .map(|message| &message["params"]["value"])
         .collect();
-    assert_eq!(modes, [&json!("plan"), &json!("accept-edits")]);
+    assert_eq!(
+        modes,
+        [&json!("plan"), &json!("default")],
+        "agy offers no mode of its own for accepting edits"
+    );
     let prompts = prompts(&received);
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("The plan is approved. Implement it now."));
@@ -607,14 +724,13 @@ fn the_next_turn_runs_in_the_process_kept_for_a_daemon() {
     let (turn, outputs) = run.start(AccessMode::FullAccess, false);
     until_completed(&outputs);
     assert!(turn.lingers());
-    let mut next = run.request(AccessMode::FullAccess, false);
+    let mut next = run.next(AccessMode::FullAccess);
     next.cwd = std::env::temp_dir().to_string_lossy().into_owned();
     assert!(
         !turn.continue_with(&next),
         "another folder needs a process of its own"
     );
-    let next = run.request(AccessMode::FullAccess, false);
-    assert!(turn.continue_with(&next));
+    assert!(turn.continue_with(&run.next(AccessMode::FullAccess)));
     let second = until_completed(&outputs);
     assert_eq!(
         second.last(),

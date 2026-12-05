@@ -1753,8 +1753,9 @@ fn run_provider_update(
     };
     adapter.forget_version();
     let after = adapter.installation().unwrap_or(before.clone());
-    let was_missing = before.installed.is_none() && after.installed.is_some();
-    let account = (was_missing || upkeep == Upkeep::Remove).then(|| adapter.account_status());
+    let moved =
+        before.installed.is_some() != after.installed.is_some() || before.copy != after.copy;
+    let account = (moved || upkeep == Upkeep::Remove).then(|| adapter.account_status());
     let update = match result {
         Err(failure) => ProviderUpdate::Failed {
             reason: failure.reason,

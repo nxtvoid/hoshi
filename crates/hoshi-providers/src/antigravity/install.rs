@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MANIFESTS: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
@@ -146,7 +146,7 @@ fn release_of(manifest: &Value, platform: &Platform) -> Option<Release> {
         return None;
     }
     let sha512 = manifest["sha512"].as_str()?;
-    if sha512.len() != 128 {
+    if sha512.len() != 128 || !sha512.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let sha512 = (0..sha512.len())
@@ -225,30 +225,24 @@ impl AntigravityInstall {
         step(UpdateStep::Downloading { percent: None });
         let release = latest_release(&platform)
             .ok_or_else(|| failure(ProviderUpdateFailure::DownloadFailed))?;
+        if options.cancel.load(Ordering::SeqCst) {
+            return Err(failure(ProviderUpdateFailure::Cancelled));
+        }
         fs::create_dir_all(&self.dir).map_err(write_failed)?;
         self.sweep_staging();
         let destination = self.dir.join(&release.version);
-        if destination.exists() {
-            if !options.reinstall && completed(&destination, &release) {
-                step(UpdateStep::Verifying);
-                if verify(&destination.join(platform.executable()), &release.version) {
-                    return self.activate(&release.version).map(|()| release.version);
-                }
+        if !options.reinstall && completed(&destination, &release) {
+            step(UpdateStep::Verifying);
+            if verify(&destination.join(platform.executable()), &release.version) {
+                return self.activate(&release.version).map(|()| release.version);
             }
-            remove_release(&destination).map_err(write_failed)?;
         }
         let staging = self.dir.join(format!("{STAGING_PREFIX}{}", unique()));
         fs::create_dir(&staging).map_err(write_failed)?;
-        let staged = stage(
-            &platform,
-            &release,
-            &staging,
-            &destination,
-            &options.cancel,
-            &mut step,
-        );
+        let placed = stage(&platform, &release, &staging, &options.cancel, &mut step)
+            .and_then(|runtime| replace(&runtime, &destination, &staging));
         let _ = fs::remove_dir_all(&staging);
-        staged?;
+        placed?;
         self.activate(&release.version)?;
         Ok(release.version)
     }
@@ -304,14 +298,14 @@ impl AntigravityInstall {
     }
 }
 
+/// Downloads, unpacks and checks `release` in `staging`; the folder it is whole in.
 fn stage(
     platform: &Platform,
     release: &Release,
     staging: &Path,
-    destination: &Path,
     cancel: &AtomicBool,
     step: &mut impl FnMut(UpdateStep),
-) -> Result<(), UpdateFailure> {
+) -> Result<PathBuf, UpdateFailure> {
     let runtime = staging.join("runtime");
     fs::create_dir(&runtime).map_err(write_failed)?;
     let executable = runtime.join(platform.executable());
@@ -335,7 +329,23 @@ fn stage(
     }
     let record = json!({ "version": release.version, "sha512": hex(&release.sha512) });
     fs::write(runtime.join(COMPLETE_FILE), record.to_string()).map_err(write_failed)?;
-    rename_with_retries(&runtime, destination).map_err(write_failed)
+    Ok(runtime)
+}
+
+/// Puts the release staged in `runtime` at `destination`, the one there until then set aside
+/// in `staging` and put back when the new one can't take its place.
+fn replace(runtime: &Path, destination: &Path, staging: &Path) -> Result<(), UpdateFailure> {
+    let displaced = staging.join("displaced");
+    let held = destination.exists();
+    if held {
+        rename_with_retries(destination, &displaced).map_err(write_failed)?;
+    }
+    rename_with_retries(runtime, destination).map_err(|error| {
+        if held {
+            let _ = rename_with_retries(&displaced, destination);
+        }
+        write_failed(error)
+    })
 }
 
 /// Writes the archive's one entry, the executable named `name`, to `to`.
@@ -435,6 +445,33 @@ mod tests {
         let mut short = manifest(&url);
         short["sha512"] = json!("abc");
         assert_eq!(release_of(&short, &windows()), None);
+        for digest in [
+            format!("a{}b", "é".repeat(63)),
+            format!("+a{}", "b".repeat(126)),
+        ] {
+            let mut odd = manifest(&url);
+            odd["sha512"] = json!(digest);
+            assert_eq!(release_of(&odd, &windows()), None, "{digest}");
+        }
+    }
+
+    #[test]
+    fn a_release_that_cant_take_the_place_of_the_one_in_use_leaves_it_there() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-replace-{}", unique()));
+        let (destination, staging) = (dir.join("1.5.23"), dir.join(".install-1"));
+        fs::create_dir_all(&destination).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(destination.join("agy"), b"old").unwrap();
+
+        assert!(replace(&staging.join("missing"), &destination, &staging).is_err());
+        assert_eq!(fs::read(destination.join("agy")).unwrap(), b"old");
+
+        let runtime = staging.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::write(runtime.join("agy"), b"new").unwrap();
+        replace(&runtime, &destination, &staging).unwrap();
+        assert_eq!(fs::read(destination.join("agy")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

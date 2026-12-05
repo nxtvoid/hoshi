@@ -11,6 +11,18 @@ const STEPS_TOOL: &str = "update_steps";
 const SWARM_TOOL: &str = "swarm";
 /// What `agy` names hoshi's MCP tools with.
 const HOSHI_TOOL_PREFIX: &str = "mcp_hoshi_";
+/// The tool `agy` calls an MCP server's tool through, naming the server and tool.
+const MCP_CALL_TOOL: &str = "call_mcp_tool";
+/// The arguments of `agy`'s file tools that name the file they change.
+const PATH_KEYS: [&str; 7] = [
+    "TargetFile",
+    "Path",
+    "AbsolutePath",
+    "FilePath",
+    "path",
+    "file_path",
+    "filePath",
+];
 const OUTPUT_HEADER: &str = "Command output:\n";
 
 /// `update` as the translator reads it; `None` for an update hoshi doesn't show.
@@ -124,7 +136,7 @@ fn hoshi_tool(name: &str, raw: &Value) -> Option<(String, Value)> {
     if let Some(tool) = name.strip_prefix(HOSHI_TOOL_PREFIX) {
         return Some((tool.to_owned(), without_summary(raw.clone())));
     }
-    (raw["ServerName"] == crate::MCP_SERVER_NAME)
+    (name == MCP_CALL_TOOL && raw["ServerName"] == crate::MCP_SERVER_NAME)
         .then(|| raw["ToolName"].as_str())
         .flatten()
         .map(|tool| (tool.to_owned(), raw["Arguments"].clone()))
@@ -176,6 +188,39 @@ pub(super) fn antigravity_instructions(instructions: &str) -> String {
         &format!("mcp__{}__", crate::MCP_SERVER_NAME),
         HOSHI_TOOL_PREFIX,
     )
+}
+
+/// Every file the call `call` changes, as `agy` names them; `None` when a part of it names
+/// none hoshi can read.
+pub(super) fn changed_paths(call: &Value) -> Option<Vec<String>> {
+    let mut named = Vec::new();
+    match &call["locations"] {
+        Value::Array(locations) => named.extend(locations.iter().map(|at| at["path"].clone())),
+        Value::Null => {}
+        _ => return None,
+    }
+    if let Value::Array(content) = &call["content"] {
+        let diffs = content.iter().filter(|entry| entry["type"] == "diff");
+        named.extend(diffs.map(|entry| entry["path"].clone()));
+    }
+    let raw = arguments(call);
+    named.extend(
+        PATH_KEYS
+            .iter()
+            .map(|key| raw[*key].clone())
+            .filter(|path| !path.is_null()),
+    );
+    if named.is_empty() {
+        return None;
+    }
+    named
+        .iter()
+        .map(|path| {
+            path.as_str()
+                .filter(|path| !path.trim().is_empty())
+                .map(native_path)
+        })
+        .collect()
 }
 
 fn arguments(update: &Value) -> Value {
@@ -549,5 +594,34 @@ mod tests {
         assert!(!runs_hoshi_tool(&json!({
             "name": "mcp_hoshi_thread_list", "kind": "execute",
         })));
+        assert!(!runs_hoshi_tool(&json!({
+            "name": "browser_open", "kind": "other",
+            "rawInput": { "ServerName": "hoshi", "ToolName": "thread_list", "Url": "https://example.com" },
+        })));
+    }
+
+    #[test]
+    fn an_edit_names_every_file_it_changes_or_none() {
+        assert_eq!(
+            changed_paths(&json!({
+                "locations": [{ "path": "/C:/dev/shop/a.rs" }],
+                "rawInput": { "TargetFile": "/C:/dev/shop/b.rs" },
+            })),
+            Some(vec![
+                "C:/dev/shop/a.rs".to_owned(),
+                "C:/dev/shop/b.rs".to_owned()
+            ])
+        );
+        assert_eq!(
+            changed_paths(&json!({ "rawInput": { "Instruction": "Fix it" } })),
+            None
+        );
+        assert_eq!(
+            changed_paths(&json!({
+                "locations": [{ "line": 3 }],
+                "rawInput": { "TargetFile": "src/a.rs" },
+            })),
+            None
+        );
     }
 }

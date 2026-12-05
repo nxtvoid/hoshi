@@ -316,6 +316,7 @@ impl Engine {
                             .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::Ready);
                     }
                     state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Succeeded);
+                    state.close_waiting_lingering(Some(ANTIGRAVITY));
                 }
                 Err(reason) => state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Failed { reason }),
             }
@@ -350,6 +351,7 @@ impl Engine {
             Some(key) => secrets::write(SecretKey::AntigravityApiKey, key)?,
             None => secrets::delete(SecretKey::AntigravityApiKey)?,
         }
+        lock(&self.state).close_waiting_lingering(Some(ANTIGRAVITY));
         self.check_provider_account(ANTIGRAVITY);
         Ok(())
     }
@@ -399,6 +401,7 @@ impl Engine {
                 .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::SignedOut);
         }
         state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
+        state.close_waiting_lingering(Some(ANTIGRAVITY));
         Ok(())
     }
 

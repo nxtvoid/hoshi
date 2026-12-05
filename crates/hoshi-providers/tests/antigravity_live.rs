@@ -54,7 +54,9 @@ fn run(adapter: &AntigravityAdapter, request: TurnRequest) -> Vec<ProviderOutput
     let turn = adapter
         .start_turn(
             request,
-            Box::new(move |output| sender.send(output).unwrap()),
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
         )
         .unwrap();
     let mut outputs = Vec::new();
@@ -74,6 +76,7 @@ fn run(adapter: &AntigravityAdapter, request: TurnRequest) -> Vec<ProviderOutput
             break;
         }
     }
+    turn.close();
     outputs
 }
 
@@ -433,7 +436,9 @@ fn a_plan_waits_for_approval_and_then_is_carried_out() {
     let turn = adapter
         .start_turn(
             planned,
-            Box::new(move |output| sender.send(output).unwrap()),
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
         )
         .unwrap();
     let mut outputs = Vec::new();
@@ -463,6 +468,7 @@ fn a_plan_waits_for_approval_and_then_is_carried_out() {
             break;
         }
     }
+    turn.close();
     println!("{outputs:#?}");
     assert!(completed(&outputs));
     assert!(outputs.iter().any(|output| matches!(
@@ -531,7 +537,9 @@ fn agys_question_is_asked_and_its_answer_reaches_the_agent() {
                 "Ask me with your ask_question tool which color I prefer, choices Red, Green or Blue. Then reply with only the color I chose.",
                 None,
             ),
-            Box::new(move |output| sender.send(output).unwrap()),
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
         )
         .unwrap();
     let mut outputs = Vec::new();
@@ -558,6 +566,7 @@ fn agys_question_is_asked_and_its_answer_reaches_the_agent() {
             break;
         }
     }
+    turn.close();
     println!("{outputs:#?}");
     assert!(completed(&outputs));
     assert!(outputs.iter().any(|output| matches!(
@@ -581,7 +590,9 @@ fn a_message_sent_while_agy_works_joins_the_turn() {
                 "Write a file count.txt with the numbers 1 to 5, one per line, using five separate edits, one number per edit. Then say done.",
                 None,
             ),
-            Box::new(move |output| sender.send(output).unwrap()),
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
         )
         .unwrap();
     let mut outputs = Vec::new();
@@ -602,6 +613,7 @@ fn a_message_sent_while_agy_works_joins_the_turn() {
             break;
         }
     }
+    turn.close();
     println!("{outputs:#?}");
     assert!(completed(&outputs));
     assert!(answer(&outputs).contains("BANANA"));
@@ -615,14 +627,23 @@ fn a_daemon_keeps_agy_running_between_turns_and_its_end_wakes_it() {
     let (sender, receiver) = mpsc::channel();
     let mut first = request(
         &cwd,
-        "Start the command `ping -n 40 127.0.0.1` as a background daemon (IsDaemon true) and do not wait for it. Reply STARTED right after starting it. When it finishes later, reply PING FINISHED.",
+        &format!(
+            "Start the command `{}` as a background daemon (IsDaemon true) and do not wait for it. Reply STARTED right after starting it. When it finishes later, reply PING FINISHED.",
+            if cfg!(windows) {
+                "ping -n 40 127.0.0.1"
+            } else {
+                "sleep 35"
+            }
+        ),
         None,
     );
     first.access_mode = AccessMode::FullAccess;
     let turn = adapter
         .start_turn(
             first.clone(),
-            Box::new(move |output| sender.send(output).unwrap()),
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
         )
         .unwrap();
     let until_completed = || {
@@ -666,7 +687,7 @@ fn a_daemon_keeps_agy_running_between_turns_and_its_end_wakes_it() {
             .any(|output| matches!(output, ProviderOutput::Woke))
     );
     assert!(completed(&woken));
-    assert!(!turn.lingers());
+    assert!(turn.lingers(), "kept for the thread's next turn");
     turn.close();
 }
 
