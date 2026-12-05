@@ -706,11 +706,6 @@ impl SettingsView {
                 .binary_path
                 .clone()
                 .unwrap_or_else(m::copilot_binary_placeholder),
-            ANTIGRAVITY => settings
-                .antigravity
-                .binary_path
-                .clone()
-                .unwrap_or_else(m::antigravity_binary_placeholder),
             _ => settings
                 .claude_code
                 .binary_path

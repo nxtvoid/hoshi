@@ -310,6 +310,29 @@ pub fn short_window_label(window: &UsageWindow) -> String {
     }
 }
 
+/// The short names of `windows`, naming the span too where a model has more than one.
+pub fn short_window_labels(windows: &[UsageWindow]) -> Vec<String> {
+    windows
+        .iter()
+        .map(|window| {
+            let alone = windows
+                .iter()
+                .filter(|other| other.model == window.model)
+                .count()
+                == 1;
+            match (&window.model, window.kind) {
+                (Some(model), UsageWindowKind::Session) if !alone => {
+                    m::usage_session_model_short(model)
+                }
+                (Some(model), UsageWindowKind::Weekly) if !alone => {
+                    m::usage_weekly_model_short(model)
+                }
+                _ => short_window_label(window),
+            }
+        })
+        .collect()
+}
+
 /// When a window resets, in a few characters: the time left within a day, else the weekday
 /// within a week, else the date.
 pub fn reset_short<Tz: TimeZone>(window: &UsageWindow, now: &DateTime<Tz>) -> Option<String>

@@ -127,7 +127,7 @@ fn extra_row(
         })
         .child(
             div()
-                .w(px(144.))
+                .w(px(216.))
                 .flex_none()
                 .truncate()
                 .text_sm()
@@ -844,7 +844,7 @@ impl UsageView {
             .hover(move |style| style.bg(hover_bg))
             .child(
                 div()
-                    .w(px(144.))
+                    .w(px(216.))
                     .flex_none()
                     .truncate()
                     .text_sm()
@@ -1285,7 +1285,7 @@ fn skeleton(provider: &'static str, colors: &Colors) -> Stateful<Div> {
                         .flex()
                         .items_center()
                         .h_5()
-                        .w(px(144.))
+                        .w(px(216.))
                         .flex_none()
                         .child(bar(px(64.))),
                 )

@@ -106,16 +106,14 @@ impl SettingsView {
         let antigravity_api_key =
             cx.new(|cx| locale::input(m::antigravity_api_key_placeholder, window, cx).masked(true));
         let antigravity_gcp_project = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("my-project-id")
-                .default_value(
-                    settings
-                        .providers
-                        .antigravity
-                        .gcp_project
-                        .clone()
-                        .unwrap_or_default(),
-                )
+            locale::input(m::antigravity_gcp_project_placeholder, window, cx).default_value(
+                settings
+                    .providers
+                    .antigravity
+                    .gcp_project
+                    .clone()
+                    .unwrap_or_default(),
+            )
         });
         let antigravity_gcp_location = cx.new(|cx| {
             InputState::new(window, cx)
@@ -238,9 +236,9 @@ impl SettingsView {
             cx.subscribe_in(
                 &antigravity_api_key,
                 window,
-                |this, _, event, window, cx| match event {
+                |this, _, event, _, cx| match event {
                     InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => this.save_antigravity_api_key(window, cx),
+                    InputEvent::PressEnter { .. } => this.save_antigravity_api_key(cx),
                     _ => {}
                 },
             ),
@@ -344,7 +342,9 @@ impl SettingsView {
                 gcp_location: antigravity_gcp_location,
                 key_saved: None,
                 saving_key: false,
-                key_failed: false,
+                key_error: None,
+                key_op: 0,
+                starting_sign_in: false,
                 submitting: false,
                 code_rejected: false,
                 signing_out: false,
