@@ -14,6 +14,7 @@ mod protocol;
 mod questions;
 mod scratch;
 mod turn;
+mod usage;
 mod user_config;
 
 pub use install::AntigravityInstall;
@@ -30,7 +31,7 @@ use crate::{
 };
 use hoshi_core::{
     AntigravitySignInMethod, ProviderAccountStatus, ProviderModels, ProviderSignInFailure,
-    SlashCommand, TurnFailure,
+    SlashCommand, TurnFailure, UsageLimits,
 };
 use profile::{Access, Profile};
 use serde_json::{Value, json};
@@ -224,6 +225,7 @@ impl AntigravityAdapter {
             .runnable()
             .map_err(|_| ProviderSignInFailure::NotInstalled)?;
         login::sign_out(self.command(&binary))?;
+        self.profile.forget_usage_sign_in();
         *lock(&self.models) = None;
         Ok(())
     }
@@ -270,6 +272,24 @@ impl ProviderAdapter for AntigravityAdapter {
             latest,
             updater,
         })
+    }
+
+    fn reports_usage_limits(&self) -> bool {
+        self.profile.access().method.uses_google_sign_in()
+    }
+
+    fn usage_limits(&self) -> Option<UsageLimits> {
+        if !self.reports_usage_limits() || !self.profile.signed_in() {
+            return None;
+        }
+        let binary = self.runnable().ok()?;
+        if self
+            .version()
+            .is_some_and(|version| version < usage::MIN_VERSION)
+        {
+            return None;
+        }
+        usage::read(self.profile.usage_command(&binary)?)
     }
 
     fn forget_version(&self) {

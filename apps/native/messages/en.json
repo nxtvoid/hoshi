@@ -1413,6 +1413,7 @@
   "provider_plan_enterprise": "Enterprise",
   "usage_session": "Session",
   "usage_weekly": "Weekly",
+  "usage_session_model": "Session · {model}",
   "usage_weekly_model": "Weekly · {model}",
   "usage_detail_left": "Left",
   "usage_detail_resets": "Resets",

@@ -33,6 +33,8 @@ const REMOVED_ENVIRONMENT: [&str; 18] = [
 /// Where `agy` keeps its data, beneath the profile.
 const APP_DATA_DIR: &str = "antigravity-acp";
 const SIGN_IN_FILES: [&str; 2] = ["antigravity-oauth-token", "acp_token.json"];
+/// The home `agy usage` runs in, beneath the profile: it reads the sign-in from there.
+const USAGE_HOME: &str = "usage-home";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Profile {
@@ -119,6 +121,43 @@ impl Profile {
 
     fn data_dir(&self) -> PathBuf {
         self.dir.join(APP_DATA_DIR)
+    }
+
+    fn usage_sign_in(&self) -> PathBuf {
+        self.dir
+            .join(USAGE_HOME)
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join(SIGN_IN_FILES[0])
+    }
+
+    /// `agy usage --json` on a copy of the profile's Google sign-in, made each time so it reads
+    /// the account signed in now. `None` without a sign-in to copy.
+    pub(super) fn usage_command(&self, binary: &Path) -> Option<Command> {
+        let copy = self.usage_sign_in();
+        std::fs::create_dir_all(copy.parent()?).ok()?;
+        std::fs::copy(self.data_dir().join(SIGN_IN_FILES[0]), &copy).ok()?;
+        let home = self.dir.join(USAGE_HOME);
+        let mut command = Command::new(binary);
+        command
+            .args(["usage", "--json"])
+            .current_dir(&home)
+            .env_clear()
+            .envs(environment(std::env::vars_os()))
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
+        }
+        hide_console(&mut command);
+        Some(command)
+    }
+
+    /// Removes the copy of the sign-in `agy usage` read, as signing out does.
+    pub(super) fn forget_usage_sign_in(&self) {
+        let _ = std::fs::remove_file(self.usage_sign_in());
     }
 
     /// Whether `agy` holds a Google sign-in here, under the name its release keeps it.
@@ -316,6 +355,33 @@ mod tests {
             env(AntigravitySignInMethod::AgentPlatform),
             ["GOOGLE_API_KEY"]
         );
+    }
+
+    #[test]
+    fn usage_reads_a_copy_of_the_sign_in_in_a_home_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-usage-{}", std::process::id()));
+        let profile = Profile::new(dir.clone());
+        assert!(profile.usage_command(Path::new("agy")).is_none());
+        std::fs::create_dir_all(dir.join(APP_DATA_DIR)).unwrap();
+        std::fs::write(dir.join(APP_DATA_DIR).join(SIGN_IN_FILES[0]), "token").unwrap();
+        let command = profile.usage_command(Path::new("agy")).unwrap();
+        let home = dir.join(USAGE_HOME);
+        assert_eq!(command.get_current_dir(), Some(home.as_path()));
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_owned())
+        };
+        assert_eq!(env("HOME"), Some(home.clone().into_os_string()));
+        assert_eq!(
+            std::fs::read_to_string(profile.usage_sign_in()).unwrap(),
+            "token"
+        );
+        profile.forget_usage_sign_in();
+        assert!(!profile.usage_sign_in().exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

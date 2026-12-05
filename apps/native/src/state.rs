@@ -85,7 +85,7 @@ fn limits_to_refresh(
     }
     crate::providers::KNOWN_PROVIDERS
         .iter()
-        .filter(|provider| matches!(provider.usage, crate::providers::UsageReport::Limits))
+        .filter(|provider| provider.reports_limits(&settings.providers))
         .filter(|provider| provider.enabled(&settings.providers))
         .filter(|provider| {
             accounts.get(provider.id) == Some(&hoshi_core::ProviderAccountStatus::Ready)

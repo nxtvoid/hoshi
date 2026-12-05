@@ -253,6 +253,8 @@ fn a_models_own_window_goes_by_the_model_alone_where_room_is_short() {
     assert_eq!(short_window_label(&model), "Fable");
     let session = window(UsageWindowKind::Session, None, None);
     assert_eq!(short_window_label(&session), "Session");
+    let group = window(UsageWindowKind::Session, Some("Gemini"), None);
+    assert_eq!(short_window_label(&group), "Gemini");
 }
 
 #[test]
@@ -283,6 +285,10 @@ fn windows_are_named_by_kind_and_model() {
     assert_eq!(
         window_label(&window(UsageWindowKind::Weekly, Some("Fable"), None)),
         "Weekly · Fable"
+    );
+    assert_eq!(
+        window_label(&window(UsageWindowKind::Session, Some("Gemini"), None)),
+        "Session · Gemini"
     );
     let month = UsageWindow {
         window_minutes: 30 * 24 * 60,
