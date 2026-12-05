@@ -12,6 +12,7 @@ mod protocol;
 mod questions;
 mod scratch;
 mod turn;
+mod user_config;
 
 pub use install::AntigravityInstall;
 pub use login::AntigravitySignIn;

@@ -108,13 +108,17 @@ impl Profile {
         files
     }
 
-    /// Makes the profile's folders and the settings that pick the Google sign-in.
+    /// Makes the profile's folders and the settings that pick the Google sign-in, and brings
+    /// in the user's own skills and rules.
     pub(super) fn prepare(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.data_dir())?;
         let settings = self.data_dir().join("settings.json");
         let wanted = format!("{{\"auth\":{{\"type\":\"{SIGN_IN_METHOD}\"}}}}\n");
         if std::fs::read_to_string(&settings).ok().as_deref() != Some(wanted.as_str()) {
             std::fs::write(settings, wanted)?;
+        }
+        if let Some(home) = std::env::home_dir() {
+            super::user_config::bring_in(&self.dir, &home.join(".gemini"));
         }
         Ok(())
     }

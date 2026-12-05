@@ -484,16 +484,38 @@ fn the_commands_a_workspace_offers_are_listed_and_it_is_left_as_it_was() {
     let adapter = adapter();
     let cwd = workspace("commands");
     std::fs::write(PathBuf::from(&cwd).join("keep.txt"), "kept").unwrap();
+    let skill = PathBuf::from(&cwd)
+        .join(".agents")
+        .join("skills")
+        .join("greet-politely");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---
+name: greet-politely
+description: Greets the user politely.
+---
+
+Say hello.
+",
+    )
+    .unwrap();
     let commands = adapter
         .slash_commands(std::path::Path::new(&cwd))
         .expect("agy lists its commands");
     println!("{commands:#?}");
     assert!(commands.iter().any(|command| command.name == "plan"));
-    let left: Vec<_> = std::fs::read_dir(&cwd)
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.name == "greet-politely")
+    );
+    let mut left: Vec<_> = std::fs::read_dir(&cwd)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
-    assert_eq!(left, ["keep.txt"]);
+    left.sort();
+    assert_eq!(left, [".agents", "keep.txt"]);
 }
 
 #[test]
