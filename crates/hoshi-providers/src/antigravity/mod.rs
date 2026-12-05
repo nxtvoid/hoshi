@@ -20,6 +20,7 @@ mod user_config;
 pub use install::AntigravityInstall;
 pub use login::AntigravitySignIn;
 
+use crate::agent_processes::{self, Identity};
 use crate::jsonrpc::{Connection, Incoming, RpcError};
 use crate::process::kill_tree;
 use crate::updater::{UpdateFailure, Updater, find_program};
@@ -403,10 +404,10 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 }
 
-/// Reports what the turn's subagents do until it ends.
+/// Reports what the subagents of the process's turns do, for as long as it runs.
 fn watch_children(turn: Arc<Turn>) {
     thread::spawn(move || {
-        while !turn.is_finished() {
+        while !turn.has_exited() {
             thread::sleep(CHILDREN_POLL);
             turn.poll_children();
         }
@@ -458,8 +459,10 @@ fn failure(error: &RpcError) -> TurnFailure {
 struct Agent {
     child: Arc<Mutex<Child>>,
     pid: u32,
+    /// `None` when it couldn't be read as the process started.
+    identity: Option<Identity>,
     exited: Arc<AtomicBool>,
-    noted: Option<crate::agent_processes::Noted>,
+    noted: Option<agent_processes::Noted>,
     stderr: Option<std::process::ChildStderr>,
     pipes: Option<(std::process::ChildStdin, std::process::ChildStdout)>,
 }
@@ -474,9 +477,11 @@ impl Agent {
             detail: error.to_string(),
         })?;
         let pipes = child.stdin.take().zip(child.stdout.take());
+        let noted = agent_processes::Noted::new(child.id());
         Ok(Self {
             pid: child.id(),
-            noted: Some(crate::agent_processes::Noted::new(child.id())),
+            identity: noted.identity(),
+            noted: Some(noted),
             stderr: child.stderr.take(),
             child: Arc::new(Mutex::new(child)),
             exited: Arc::default(),
@@ -498,14 +503,21 @@ impl Agent {
         let noted = self.noted.take();
         Connection::start(stdin, stdout, incoming, move || {
             let _ = lock(&child).wait();
+            if let Some(identity) = noted.as_ref().and_then(agent_processes::Noted::identity) {
+                agent_processes::end_left_behind(identity);
+            }
             drop(noted);
             exited.store(true, Ordering::SeqCst);
             ended();
         })
     }
 
+    /// Ends the process and everything it started.
     fn kill(&self) {
-        if !self.exited.load(Ordering::SeqCst) {
+        if self.exited.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.identity.is_some_and(agent_processes::end) {
             kill_tree(self.pid, &self.child);
         }
     }
@@ -530,14 +542,15 @@ struct AntigravityTurn {
 
 impl RunningTurn for AntigravityTurn {
     fn interrupt(&self) {
-        if self.turn.is_finished() {
+        if self.turn.is_finished() || self.turn.stop_woken() {
             return;
         }
+        let stopped = self.turn.turn_number();
         self.turn.cancel();
         let (turn, agent) = (self.turn.clone(), self.agent.clone());
         thread::spawn(move || {
             thread::sleep(CANCEL_GRACE);
-            if !turn.is_finished() {
+            if !turn.is_finished() && turn.turn_number() == stopped {
                 agent.kill();
             }
         });
@@ -578,7 +591,6 @@ impl RunningTurn for AntigravityTurn {
         let Some(connection) = self.turn.next(&request) else {
             return false;
         };
-        watch_children(self.turn.clone());
         let turn = self.turn.clone();
         thread::spawn(move || {
             let outcome = turn.run_next(&connection, &request);
@@ -589,6 +601,7 @@ impl RunningTurn for AntigravityTurn {
 
     fn close(&self) {
         self.turn.cancel();
+        self.turn.shut_down();
         self.agent.kill();
     }
 

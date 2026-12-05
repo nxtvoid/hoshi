@@ -5,9 +5,10 @@ use super::edits::Edits;
 use super::outcome::{SessionLog, failure as ended_on};
 use super::profile::Profile;
 use super::protocol::{
-    antigravity_instructions, changed_paths, instructions_meta, normalize, runs_hoshi_tool,
+    Unlisted, antigravity_instructions, changed_paths, instructions_meta, normalize,
+    runs_hoshi_tool,
 };
-use super::questions::{self, ASK_TOOL, Form};
+use super::questions::{self, Form};
 use super::{HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, SETTING_TIMEOUT, failure, initialize_params, lock};
 use crate::acp::{Translator, normalize_tool};
 use crate::jsonrpc::{Connection, Incoming, RpcError};
@@ -19,14 +20,19 @@ use hoshi_core::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 const APPROVAL_INPUT_MAX_CHARS: usize = 2_000;
 /// The largest text file a prompt carries whole; a larger one goes as a link to it.
 const EMBEDDED_TEXT_MAX_BYTES: u64 = 1024 * 1024;
+/// The largest image a prompt carries whole; a larger one goes as a link to it.
+const IMAGE_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// The images `agy` reads.
+const IMAGE_TYPES: [&str; 4] = ["image/bmp", "image/jpeg", "image/png", "image/webp"];
 const IMPLEMENT_PLAN: &str = "The plan is approved. Implement it now.";
 /// A plan written this long before its prompt was sent is still that prompt's.
 const PLAN_CLOCK_SLACK: Duration = Duration::from_secs(1);
@@ -35,6 +41,9 @@ const PLAN_CLOCK_SLACK: Duration = Duration::from_secs(1);
 const PROMPT_SILENCE: Duration = Duration::from_secs(15 * 60);
 const SILENCE_CHECK: Duration = Duration::from_secs(30);
 const SECURITY_WARNING_MAX_CHARS: usize = 512;
+/// How long a turn whose agent stopped answering waits for the process's end to tell why.
+const EXIT_WAIT: Duration = Duration::from_secs(5);
+const EXIT_POLL: Duration = Duration::from_millis(20);
 
 /// A request the agent waits on the user for.
 enum Pending {
@@ -54,8 +63,15 @@ enum Pending {
 struct Steering {
     /// Whether a prompt runs that more can join.
     open: bool,
-    prompts: VecDeque<mpsc::Receiver<Result<Value, RpcError>>>,
+    prompts: VecDeque<Steered>,
     capabilities: Capabilities,
+}
+
+/// A message sent to the prompt at work: where its answer arrives, and the conversation's log
+/// as it was sent.
+struct Steered {
+    answers: mpsc::Receiver<Result<Value, RpcError>>,
+    log: Option<SessionLog>,
 }
 
 /// A permission the agent waits for.
@@ -99,6 +115,7 @@ pub(super) struct Turn {
     /// may start that next turn.
     lifecycle: Mutex<()>,
     translator: Mutex<Translator>,
+    unlisted: Mutex<Unlisted>,
     session_id: Mutex<Option<String>>,
     /// While a session resumes, what the agent sends of its history is already shown.
     resuming: AtomicBool,
@@ -125,6 +142,10 @@ pub(super) struct Turn {
     lingering: AtomicBool,
     /// Whether `agy` answers by itself, outside any prompt, as a daemon ended.
     woke: AtomicBool,
+    /// Counts the turns the process ran, woken ones included.
+    turns: AtomicU64,
+    /// Whether the process is gone.
+    exited: AtomicBool,
     /// Ends the process and the connection to it.
     shutdown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The session's options, as it opened.
@@ -143,6 +164,7 @@ impl Turn {
             sink: Mutex::new(sink),
             lifecycle: Mutex::default(),
             translator: Mutex::default(),
+            unlisted: Mutex::default(),
             session_id: Mutex::default(),
             resuming: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -161,6 +183,8 @@ impl Turn {
             daemons: Mutex::default(),
             lingering: AtomicBool::new(false),
             woke: AtomicBool::new(false),
+            turns: AtomicU64::new(0),
+            exited: AtomicBool::new(false),
             shutdown: Mutex::default(),
             session: Mutex::default(),
             launch: Launch {
@@ -176,7 +200,7 @@ impl Turn {
         *lock(&self.shutdown) = Some(shutdown);
     }
 
-    fn shut_down(&self) {
+    pub(super) fn shut_down(&self) {
         let shutdown = lock(&self.shutdown).take();
         if let Some(shutdown) = shutdown {
             shutdown();
@@ -248,6 +272,7 @@ impl Turn {
             return None;
         }
         let connection = self.connection()?;
+        self.turns.fetch_add(1, Ordering::SeqCst);
         self.cancelled.store(false, Ordering::SeqCst);
         lock(&self.requests).clear();
         lock(&self.plan_answer).take();
@@ -291,12 +316,64 @@ impl Turn {
         if !self.is_finished() || !self.lingers() {
             return;
         }
+        self.turns.fetch_add(1, Ordering::SeqCst);
         *lock(&self.nonce) = nonce();
+        *lock(&self.heard) = Instant::now();
+        if let Some(session_id) = lock(&self.session_id).clone() {
+            *lock(&self.children) = Some(Children::new(
+                self.profile.brain_dir(),
+                session_id,
+                SystemTime::now(),
+            ));
+        }
         self.cancelled.store(false, Ordering::SeqCst);
         self.woke.store(true, Ordering::SeqCst);
         self.finished.store(false, Ordering::SeqCst);
         drop(lifecycle);
         lock(&self.sink)(ProviderOutput::Woke);
+    }
+
+    /// Whether a woken turn has nothing left open: no call of its own but the daemons, and
+    /// nobody asked.
+    fn woken_idle(&self) -> bool {
+        if !lock(&self.requests).is_empty() {
+            return false;
+        }
+        let daemons = lock(&self.daemons).ids();
+        !lock(&self.translator)
+            .open_calls()
+            .any(|call| !daemons.iter().any(|daemon| daemon == call))
+    }
+
+    /// Ends the turn `agy` gave by itself: stopped, it keeps the process for its daemons.
+    fn end_woken(&self) {
+        if self.cancelled.load(Ordering::SeqCst) {
+            self.finish(TurnOutcome::Interrupted);
+        } else {
+            self.end(TurnOutcome::Completed);
+        }
+    }
+
+    /// Stops the turn `agy` gives by itself, which no prompt ends: it ends at once, and the
+    /// process stays for its daemons. Whether the turn was such a one.
+    pub(super) fn stop_woken(&self) -> bool {
+        let lifecycle = lock(&self.lifecycle);
+        if self.is_finished() || !self.woke.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        drop(lifecycle);
+        self.cancel();
+        self.finish(TurnOutcome::Interrupted);
+        true
+    }
+
+    /// Which of the process's turns runs, to tell it from a later one.
+    pub(super) fn turn_number(&self) -> u64 {
+        self.turns.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
     }
 
     /// Reports what happens to the daemons between turns.
@@ -333,8 +410,21 @@ impl Turn {
 
     /// Ends the turn once, after what it and its subagents still streamed.
     pub(super) fn finish(&self, outcome: TurnOutcome) {
+        if self.is_finished() {
+            return;
+        }
         let mut outputs = Vec::new();
-        lock(&self.translator).flush(&mut outputs);
+        let mut translator = lock(&self.translator);
+        translator.flush(&mut outputs);
+        translator.settle();
+        drop(translator);
+        lock(&self.plan_answer).take();
+        let orphans: Vec<Pending> = lock(&self.requests).drain().map(|(_, open)| open).collect();
+        if let Some(connection) = self.connection().filter(|_| !orphans.is_empty()) {
+            for pending in orphans {
+                turn_down(&connection, pending);
+            }
+        }
         let children = lock(&self.children).as_mut().map(Children::finish);
         outputs.extend(children.into_iter().flatten());
         let mut sink = lock(&self.sink);
@@ -348,6 +438,7 @@ impl Turn {
     }
 
     pub(super) fn process_ended(&self, stderr: String) {
+        self.exited.store(true, Ordering::SeqCst);
         if self.is_finished() {
             if self.lingering.swap(false, Ordering::SeqCst) {
                 self.emit_between(vec![ProviderOutput::ProcessEnded]);
@@ -386,33 +477,29 @@ impl Turn {
                 } else {
                     self.emit(ended);
                 }
-                if self.woke.load(Ordering::SeqCst) && update["sessionUpdate"] == "usage_update" {
-                    self.woke.store(false, Ordering::SeqCst);
-                    self.end(TurnOutcome::Completed);
-                    return;
-                }
-                if update["name"] == ASK_TOOL
-                    || self.is_childs(update)
-                    || self.held_by_child(update)
+                self.show(update);
+                if update["sessionUpdate"] == "usage_update"
+                    && self.woke.load(Ordering::SeqCst)
+                    && self.woken_idle()
+                    && self.woke.swap(false, Ordering::SeqCst)
                 {
-                    return;
+                    self.end_woken();
                 }
-                let Some(normalized) = normalize(update) else {
-                    return;
-                };
-                let mut edits = lock(&self.edits);
-                edits.before(update);
-                let mut outputs = lock(&self.translator).update(&normalized);
-                edits.after(update, &mut outputs);
-                drop(edits);
-                self.emit(outputs);
             }
             Incoming::Notification { .. } => {}
             Incoming::Request { id, method, params } if method == "session/request_permission" => {
-                self.permission(id, &params);
+                if self.heeds_request() {
+                    self.permission(id, &params);
+                } else if let Some(connection) = self.connection() {
+                    connection.reply(&id, cancelled_permission());
+                }
             }
             Incoming::Request { id, method, params } if method == "elicitation/create" => {
-                self.elicitation(id, &params);
+                if self.heeds_request() {
+                    self.elicitation(id, &params);
+                } else if let Some(connection) = self.connection() {
+                    connection.reply(&id, json!({ "action": "cancel" }));
+                }
             }
             Incoming::Request { id, .. } => {
                 if let Some(connection) = self.connection() {
@@ -420,6 +507,31 @@ impl Turn {
                 }
             }
         }
+    }
+
+    /// Shows what `update` tells of the turn's work.
+    fn show(&self, update: &Value) {
+        if self.is_childs(update) || self.held_by_child(update) {
+            return;
+        }
+        let Some(normalized) = lock(&self.unlisted).normalize(update) else {
+            return;
+        };
+        let mut edits = lock(&self.edits);
+        edits.before(update);
+        let mut outputs = lock(&self.translator).update(&normalized);
+        edits.after(update, &mut outputs);
+        drop(edits);
+        self.emit(outputs);
+    }
+
+    /// Whether a request `agy` sends has a turn to ask it in: the one at work, or one `agy`
+    /// starts by itself in the kept process.
+    fn heeds_request(&self) -> bool {
+        if self.is_finished() && self.lingers() {
+            self.wake();
+        }
+        !self.is_finished()
     }
 
     /// Whether `update` tells of a subagent's own call, which `agy` names `<child>:<call>`:
@@ -464,6 +576,9 @@ impl Turn {
 
     /// Reports what the subagents at work did since the last look.
     pub(super) fn poll_children(&self) {
+        if self.is_finished() {
+            return;
+        }
         let outputs = match lock(&self.children).as_mut() {
             Some(children) if !children.is_idle() => children.poll(),
             _ => return,
@@ -472,17 +587,20 @@ impl Turn {
     }
 
     fn permission(&self, id: Value, params: &Value) {
-        let options: HashMap<String, String> = params["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|option| {
-                Some((
-                    option["kind"].as_str()?.to_owned(),
-                    option["optionId"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
+        let mut options: HashMap<String, String> = HashMap::new();
+        for option in params["options"].as_array().into_iter().flatten() {
+            let (Some(kind), Some(option)) = (
+                option["kind"].as_str(),
+                option["optionId"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty()),
+            ) else {
+                continue;
+            };
+            options
+                .entry(kind.to_owned())
+                .or_insert_with(|| option.to_owned());
+        }
         let call = Some(params["toolCall"].clone())
             .filter(Value::is_object)
             .and_then(|mut call| {
@@ -629,7 +747,8 @@ impl Turn {
                 let kind = match decision {
                     ApprovalDecision::Accept => "allow_once",
                     ApprovalDecision::AcceptForSession => "allow_always",
-                    ApprovalDecision::Decline | ApprovalDecision::Cancel => "reject_once",
+                    ApprovalDecision::Decline => "reject_once",
+                    ApprovalDecision::Cancel => "cancel",
                 };
                 self.answer(&permission, kind);
             }
@@ -676,33 +795,48 @@ impl Turn {
         let Some(connection) = self.connection() else {
             return;
         };
-        for (_, pending) in lock(&self.requests).drain() {
-            match pending {
-                Pending::Approval(permission) | Pending::Choice(permission, _) => connection.reply(
-                    &permission.id,
-                    json!({ "outcome": { "outcome": "cancelled" } }),
-                ),
-                Pending::Form { id, .. } => connection.reply(&id, json!({ "action": "cancel" })),
-            }
+        let pending: Vec<Pending> = lock(&self.requests).drain().map(|(_, open)| open).collect();
+        for pending in pending {
+            turn_down(&connection, pending);
         }
         if let Some(session_id) = lock(&self.session_id).clone() {
             connection.notify("session/cancel", json!({ "sessionId": session_id }));
         }
     }
 
+    /// How a request `agy` turned down ends the turn. When `agy` ended first, its end tells
+    /// why, with what it printed.
+    fn failed_on(&self, error: &RpcError) -> TurnOutcome {
+        if *error == RpcError::gone() {
+            let deadline = Instant::now() + EXIT_WAIT;
+            while !self.has_exited() && Instant::now() < deadline {
+                std::thread::sleep(EXIT_POLL);
+            }
+        }
+        TurnOutcome::Failed {
+            reason: failure(error),
+        }
+    }
+
     /// Opens the session, sets what the turn asks of it and sends the prompt.
     pub(super) fn run(&self, connection: &Connection, request: &TurnRequest) -> TurnOutcome {
-        let failed = |reason: TurnFailure| TurnOutcome::Failed { reason };
         let initialized =
             match connection.call("initialize", initialize_params(), HANDSHAKE_TIMEOUT) {
                 Ok(initialized) => initialized,
-                Err(error) => return failed(failure(&error)),
+                Err(error) => return self.failed_on(&error),
             };
         let capabilities = Capabilities::of(&initialized);
         lock(&self.steering).capabilities = capabilities;
+        if let Err(error) = connection.call(
+            "authenticate",
+            json!({ "methodId": self.profile.access().id() }),
+            HANDSHAKE_TIMEOUT,
+        ) {
+            return self.failed_on(&error);
+        }
         let (session_id, session, fresh) = match self.open(connection, request, capabilities) {
             Ok(opened) => opened,
-            Err(error) => return failed(failure(&error)),
+            Err(error) => return self.failed_on(&error),
         };
         *lock(&self.session_id) = Some(session_id.clone());
         *lock(&self.children) = Some(Children::new(
@@ -799,10 +933,7 @@ impl Turn {
     /// Sends one prompt and tells how it ended.
     fn prompt(&self, connection: &Connection, session_id: &str, prompt: Vec<Value>) -> TurnOutcome {
         let failed = |reason: TurnFailure| TurnOutcome::Failed { reason };
-        let log = self
-            .profile
-            .conversation_database(session_id)
-            .and_then(SessionLog::before_prompt);
+        let mut log = self.session_log(session_id);
         *lock(&self.heard) = Instant::now();
         let mut answers = connection.request(
             "session/prompt",
@@ -817,7 +948,8 @@ impl Turn {
                         .as_ref()
                         .is_ok_and(|result| result["stopReason"] == "end_turn");
                     if ended && let Some(next) = steering.prompts.pop_front() {
-                        answers = next;
+                        answers = next.answers;
+                        log = next.log;
                         continue;
                     }
                     steering.open = false;
@@ -828,14 +960,12 @@ impl Turn {
                     break Err(RpcError::gone());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if self.silent() => {
-                    lock(&self.steering).open = false;
-                    return if log.as_ref().is_some_and(SessionLog::replied) {
-                        TurnOutcome::Completed
-                    } else {
-                        failed(TurnFailure::ProviderError {
-                            detail: "agy stopped answering".into(),
-                        })
-                    };
+                    let mut steering = lock(&self.steering);
+                    steering.open = false;
+                    let unanswered = !steering.prompts.is_empty();
+                    steering.prompts.clear();
+                    drop(steering);
+                    return fell_silent(log.as_ref(), unanswered);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -855,7 +985,7 @@ impl Turn {
                     None => TurnOutcome::Completed,
                 }
             }
-            Err(error) => failed(failure(&error)),
+            Err(error) => self.failed_on(&error),
         }
     }
 
@@ -868,17 +998,34 @@ impl Turn {
         let (Some(connection), Some(session_id)) = (self.connection(), session_id) else {
             return false;
         };
+        let capabilities = {
+            let steering = lock(&self.steering);
+            if !steering.open {
+                return false;
+            }
+            steering.capabilities
+        };
+        let blocks = prompt_blocks(prompt, attachments, None, capabilities);
+        let log = self.session_log(&session_id);
         let mut steering = lock(&self.steering);
         if !steering.open {
             return false;
         }
-        let blocks = prompt_blocks(prompt, attachments, None, steering.capabilities);
-        let answers = connection.request(
+        let Ok(answers) = connection.try_request(
             "session/prompt",
             json!({ "sessionId": session_id, "prompt": blocks }),
-        );
-        steering.prompts.push_back(answers);
+        ) else {
+            return false;
+        };
+        steering.prompts.push_back(Steered { answers, log });
         true
+    }
+
+    /// The conversation's log as it is now, to tell what a prompt sent next did.
+    fn session_log(&self, session_id: &str) -> Option<SessionLog> {
+        self.profile
+            .conversation_database(session_id)
+            .and_then(SessionLog::before_prompt)
     }
 
     /// Whether `agy` has said nothing for long while nothing is at work and nobody is asked.
@@ -970,6 +1117,38 @@ impl Turn {
 
 fn nonce() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn cancelled_permission() -> Value {
+    json!({ "outcome": { "outcome": "cancelled" } })
+}
+
+/// Turns down a request nobody will answer.
+fn turn_down(connection: &Connection, pending: Pending) {
+    match pending {
+        Pending::Approval(permission) | Pending::Choice(permission, _) => {
+            connection.reply(&permission.id, cancelled_permission());
+        }
+        Pending::Form { id, .. } => connection.reply(&id, json!({ "action": "cancel" })),
+    }
+}
+
+/// How a prompt `agy` stopped answering ended, by the conversation's log since it was sent:
+/// on the error it logged, else completed when it logged a finished reply and no message
+/// sent meanwhile waits for one.
+fn fell_silent(log: Option<&SessionLog>, unanswered: bool) -> TurnOutcome {
+    let error = log.and_then(SessionLog::error);
+    if let Some(reason) = ended_on("end_turn", error.as_deref(), chrono::Utc::now()) {
+        return TurnOutcome::Failed { reason };
+    }
+    if !unanswered && log.is_some_and(SessionLog::replied) {
+        return TurnOutcome::Completed;
+    }
+    TurnOutcome::Failed {
+        reason: TurnFailure::ProviderError {
+            detail: "agy stopped answering".into(),
+        },
+    }
 }
 
 /// Whether `update` starts an answer of the agent's own, which it gives after its turn when a
@@ -1139,14 +1318,10 @@ fn prompt_blocks(
         match &attachment.attachment {
             MessageAttachment::Image {
                 mime_type, name, ..
-            } => match std::fs::read(path).ok().filter(|_| capabilities.images) {
-                Some(bytes) => blocks.push(json!({
-                    "type": "image",
-                    "mimeType": mime_type,
-                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                })),
-                None => blocks.push(resource_link(path, name, mime_type)),
-            },
+            } => blocks.push(
+                image(path, mime_type, capabilities)
+                    .unwrap_or_else(|| resource_link(path, name, mime_type)),
+            ),
             MessageAttachment::File {
                 name, mime_type, ..
             } => {
@@ -1199,13 +1374,46 @@ fn decoded(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// The image as a block of its own, when `agy` reads images, this type and this size.
+fn image(path: &Path, mime_type: &str, capabilities: Capabilities) -> Option<Value> {
+    let mime_type = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !capabilities.images || !IMAGE_TYPES.contains(&mime_type.as_str()) {
+        return None;
+    }
+    if std::fs::metadata(path).ok()?.len() > IMAGE_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > IMAGE_MAX_BYTES {
+        return None;
+    }
+    Some(json!({
+        "type": "image",
+        "mimeType": mime_type,
+        "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
+}
+
 fn file_uri(path: &Path) -> String {
     let path = path.to_string_lossy().replace('\\', "/");
-    if path.starts_with('/') {
-        format!("file://{path}")
+    let mut uri = String::from(if path.starts_with('/') {
+        "file://"
     } else {
-        format!("file:///{path}")
+        "file:///"
+    });
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/:-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
     }
+    uri
 }
 
 fn resource_link(path: &Path, name: &str, mime_type: &str) -> Value {
@@ -1398,6 +1606,217 @@ mod tests {
             Some("Reaches the network.")
         );
         assert_eq!(security_warning(&json!({ "options": [] })), None);
+    }
+
+    fn recorded_turn() -> (Turn, std::sync::Arc<Mutex<Vec<ProviderOutput>>>) {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let turn = Turn::new(
+            Box::new(move |output| lock(&sink).push(output)),
+            &TurnRequest {
+                access_mode: AccessMode::Ask,
+                ..request()
+            },
+            Vec::new(),
+            Profile::new("/home/dev/.hoshi/providers/antigravity".into()),
+        );
+        *lock(&turn.session_id) = Some("parent".into());
+        (turn, seen)
+    }
+
+    fn update(update: Value) -> Incoming {
+        Incoming::Notification {
+            method: "session/update".into(),
+            params: json!({ "sessionId": "parent", "update": update }),
+        }
+    }
+
+    fn kept(turn: &Turn) {
+        turn.finished.store(true, Ordering::SeqCst);
+        turn.lingering.store(true, Ordering::SeqCst);
+    }
+
+    fn said(text: &str) -> Value {
+        json!({
+            "sessionUpdate": "agent_message_chunk", "messageId": "woke",
+            "content": { "type": "text", "text": text },
+        })
+    }
+
+    #[test]
+    fn a_call_left_open_by_an_ended_turn_never_holds_off_the_silence_watchdog() {
+        let (turn, _) = recorded_turn();
+        turn.receive(update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call_1", "name": "client_view_file",
+            "kind": "read", "status": "in_progress", "rawInput": { "absolute_path": "/a.rs" },
+        })));
+        assert!(lock(&turn.translator).working());
+        turn.finish(TurnOutcome::Completed);
+        assert!(!lock(&turn.translator).working());
+    }
+
+    #[test]
+    fn a_woken_turn_ends_on_its_usage_once_nothing_is_open_and_keeps_it() {
+        let (turn, seen) = recorded_turn();
+        kept(&turn);
+        turn.receive(update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call_2", "name": "run_command",
+            "kind": "execute", "status": "in_progress", "rawInput": { "CommandLine": "ls" },
+        })));
+        turn.receive(update(
+            json!({ "sessionUpdate": "usage_update", "used": 10, "size": 100 }),
+        ));
+        assert!(!turn.is_finished(), "its command still runs");
+        turn.receive(update(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call_2", "status": "completed",
+        })));
+        turn.receive(update(
+            json!({ "sessionUpdate": "usage_update", "used": 12, "size": 100 }),
+        ));
+        assert!(turn.is_finished());
+        let seen = lock(&seen);
+        assert_eq!(seen.first(), Some(&ProviderOutput::Woke));
+        let usage = seen
+            .iter()
+            .rposition(|output| matches!(output, ProviderOutput::ContextUsage(usage) if usage.used_tokens == 12));
+        assert_eq!(usage, Some(seen.len() - 2));
+        assert_eq!(
+            seen.last(),
+            Some(&ProviderOutput::TurnCompleted {
+                outcome: TurnOutcome::Completed
+            })
+        );
+    }
+
+    #[test]
+    fn a_request_agy_sends_by_itself_wakes_the_kept_process_to_ask_it() {
+        let (turn, seen) = recorded_turn();
+        kept(&turn);
+        turn.receive(Incoming::Request {
+            id: json!(9),
+            method: "session/request_permission".into(),
+            params: json!({
+                "toolCall": { "toolCallId": "call_3", "kind": "execute", "title": "rm -rf build" },
+                "options": [
+                    { "optionId": "allow", "kind": "allow_once" },
+                    { "optionId": "", "kind": "reject_once" },
+                    { "optionId": "deny", "kind": "reject_once" },
+                    { "optionId": "never", "kind": "reject_once" },
+                ],
+            }),
+        });
+        assert!(!turn.is_finished());
+        let seen = lock(&seen);
+        assert_eq!(seen.first(), Some(&ProviderOutput::Woke));
+        assert!(
+            seen.iter()
+                .any(|output| matches!(output, ProviderOutput::RequestOpened { .. })),
+            "{seen:?}"
+        );
+        let requests = lock(&turn.requests);
+        let Some(Pending::Approval(permission)) = requests.values().next() else {
+            panic!("an approval waits");
+        };
+        assert_eq!(
+            permission.options.get("reject_once").map(String::as_str),
+            Some("deny")
+        );
+    }
+
+    #[test]
+    fn stopping_a_woken_turn_ends_it_at_once_and_keeps_the_process() {
+        let (turn, seen) = recorded_turn();
+        kept(&turn);
+        turn.receive(update(said("The server stopped.")));
+        let woken = turn.turn_number();
+        assert!(turn.stop_woken());
+        assert!(turn.is_finished() && turn.lingers());
+        assert_eq!(
+            lock(&seen).last(),
+            Some(&ProviderOutput::TurnCompleted {
+                outcome: TurnOutcome::Interrupted
+            })
+        );
+        assert!(!turn.stop_woken());
+        turn.receive(update(said("Again.")));
+        assert_ne!(turn.turn_number(), woken, "a later turn tells apart");
+    }
+
+    #[test]
+    fn a_silent_prompt_is_judged_by_its_own_log() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.db");
+        let _ = std::fs::remove_file(&file);
+        let database = rusqlite::Connection::open(&file).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer,
+                 step_payload blob);
+                 INSERT INTO steps VALUES (0, 14, 3, NULL), (1, 15, 3, NULL);",
+            )
+            .unwrap();
+        let first = SessionLog::before_prompt(file.clone()).unwrap();
+        database
+            .execute("INSERT INTO steps VALUES (2, 15, 3, NULL)", [])
+            .unwrap();
+        let steered = SessionLog::before_prompt(file.clone()).unwrap();
+        assert_eq!(fell_silent(Some(&first), false), TurnOutcome::Completed);
+        assert!(matches!(
+            fell_silent(Some(&steered), false),
+            TurnOutcome::Failed { .. }
+        ));
+        assert!(
+            matches!(fell_silent(Some(&first), true), TurnOutcome::Failed { .. }),
+            "a message sent meanwhile has no answer"
+        );
+        database
+            .execute(
+                "INSERT INTO steps VALUES (3, 17, 3, CAST('Error 429, Message: slow down, Status: RESOURCE_EXHAUSTED' AS BLOB))",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            fell_silent(Some(&steered), false),
+            TurnOutcome::Failed {
+                reason: TurnFailure::UsageLimited { .. }
+            }
+        ));
+        drop(database);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_files_link_escapes_what_a_uri_cant_hold() {
+        assert_eq!(
+            file_uri(Path::new("/home/dev/my notes#1?.md")),
+            "file:///home/dev/my%20notes%231%3F.md"
+        );
+        assert_eq!(
+            file_uri(Path::new("C:\\dev\\año 100%.txt")),
+            "file:///C:/dev/a%C3%B1o%20100%25.txt"
+        );
+    }
+
+    #[test]
+    fn only_images_agy_reads_go_whole() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        std::fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
+        let reads = Capabilities {
+            images: true,
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            image(&png, "image/PNG", reads).map(|block| block["mimeType"].clone()),
+            Some(json!("image/png"))
+        );
+        assert_eq!(image(&png, "image/svg+xml", reads), None);
+        assert_eq!(image(&png, "image/gif", reads), None);
+        assert_eq!(image(&png, "image/png", Capabilities::default()), None);
+        assert_eq!(image(&dir.join("gone.png"), "image/png", reads), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

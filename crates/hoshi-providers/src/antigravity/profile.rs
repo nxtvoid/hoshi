@@ -55,7 +55,7 @@ impl Access {
     }
 
     /// The id `agy` names the method by.
-    fn id(&self) -> &'static str {
+    pub(super) fn id(&self) -> &'static str {
         match self.method {
             AntigravitySignInMethod::GoogleAccount => "oauth-personal",
             AntigravitySignInMethod::GeminiEnterprise => "oauth-business",

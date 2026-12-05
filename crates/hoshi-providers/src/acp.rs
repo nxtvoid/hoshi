@@ -44,7 +44,23 @@ impl Translator {
 
     /// Whether a tool call it reported has not ended yet.
     pub fn working(&self) -> bool {
-        self.tools.values().any(|tool| !tool.done)
+        self.open_calls().next().is_some()
+    }
+
+    /// The ids of the tool calls it reported that have not ended yet.
+    pub fn open_calls(&self) -> impl Iterator<Item = &str> {
+        self.tools
+            .iter()
+            .filter(|(_, tool)| !tool.done)
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// Takes every call still open as ended, without a word: their turn ended, and what
+    /// `agy` says of them later is not news.
+    pub fn settle(&mut self) {
+        for tool in self.tools.values_mut() {
+            tool.done = true;
+        }
     }
 
     /// The output one update makes. Updates hoshi does not show make none.
@@ -423,6 +439,22 @@ mod tests {
                 detail: None,
             }]
         );
+    }
+
+    #[test]
+    fn a_settled_call_is_no_longer_at_work_and_its_late_end_says_nothing() {
+        let mut translator = Translator::default();
+        translator.update(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "v1", "kind": "read",
+            "rawInput": { "path": "a.txt" },
+        }));
+        assert!(translator.working());
+        translator.settle();
+        assert!(!translator.working());
+        let late = translator.update(&json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "v1", "status": "completed",
+        }));
+        assert_eq!(late, []);
     }
 
     #[test]

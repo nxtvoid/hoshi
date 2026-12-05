@@ -2,7 +2,9 @@
 //! [`crate::acp::Translator`] reads: its tools' own argument names, its plans as a tool call,
 //! paths written as `/C:/…`, and shell output behind a header.
 
+use super::questions::ASK_TOOL;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// The tool `agy` reports its plan's steps with, instead of a `plan` update.
@@ -13,6 +15,8 @@ const SWARM_TOOL: &str = "swarm";
 const HOSHI_TOOL_PREFIX: &str = "mcp_hoshi_";
 /// The tool `agy` calls an MCP server's tool through, naming the server and tool.
 const MCP_CALL_TOOL: &str = "call_mcp_tool";
+/// The tools `agy` starts a subagent with.
+const SUBAGENT_TOOLS: [&str; 2] = [super::children::LAUNCH_TOOL, "start_subagent"];
 /// The arguments of `agy`'s file tools that name the file they change.
 const PATH_KEYS: [&str; 7] = [
     "TargetFile",
@@ -25,10 +29,43 @@ const PATH_KEYS: [&str; 7] = [
 ];
 const OUTPUT_HEADER: &str = "Command output:\n";
 
+/// The calls `agy` makes that hoshi shows as something else, its steps as the turn's task list
+/// and its questions as questions, whose later updates name them by id only.
+#[derive(Debug, Default)]
+pub(super) struct Unlisted {
+    calls: HashSet<String>,
+}
+
+impl Unlisted {
+    /// `update` as the translator reads it; `None` for an update hoshi doesn't show.
+    pub(super) fn normalize(&mut self, update: &Value) -> Option<Value> {
+        let Some(id) = update["toolCallId"].as_str().filter(|_| is_call(update)) else {
+            return normalize(update);
+        };
+        if self.calls.contains(id) {
+            return None;
+        }
+        let name = tool_name(update);
+        if name != STEPS_TOOL && name != ASK_TOOL {
+            return normalize(update);
+        }
+        self.calls.insert(id.to_owned());
+        (name == STEPS_TOOL && update["sessionUpdate"] == "tool_call")
+            .then(|| plan(&arguments(update)))
+    }
+}
+
+fn is_call(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    )
+}
+
 /// `update` as the translator reads it; `None` for an update hoshi doesn't show.
 pub(super) fn normalize(update: &Value) -> Option<Value> {
     let kind = update["sessionUpdate"].as_str().unwrap_or_default();
-    if !matches!(kind, "tool_call" | "tool_call_update") {
+    if !is_call(update) {
         return Some(update.clone());
     }
     let mut update = update.clone();
@@ -37,62 +74,17 @@ pub(super) fn normalize(update: &Value) -> Option<Value> {
         if kind != "tool_call" {
             return None;
         }
-        return Some(plan(&update["rawInput"]));
+        return Some(plan(&arguments(&update)));
     }
     let raw = arguments(&update);
     if let Some((tool, input)) = hoshi_tool(&name, &raw) {
         update["rawInput"] = input;
         update["title"] = Value::String(format!("{}-{tool}", crate::MCP_SERVER_NAME));
-        return Some(update);
+        update["kind"] = json!("other");
+    } else {
+        update["rawInput"] = tool_input(&name, &raw, &update);
+        update["title"] = Value::String(title(&update, &name));
     }
-    let input = match name.as_str() {
-        "run_command" => json!({
-            "command": text(&raw, &["CommandLine", "command_line", "Command"]),
-            "description": text(&raw, &["toolSummary"]),
-            "cwd": text(&raw, &["Cwd", "WorkingDirectory", "working_dir"]),
-        }),
-        "write_file" | "write_to_file" => json!({
-            "path": text(&raw, &["Path", "TargetFile", "AbsolutePath", "FilePath"]),
-            "file_text": text(&raw, &["Content", "CodeContent", "content"]),
-        }),
-        "replace_file_content" | "multi_replace_file_content" => {
-            let (old, new) = replacements(&raw);
-            json!({
-                "path": text(&raw, &["TargetFile", "Path", "AbsolutePath", "FilePath"])
-                    .or_else(|| location(&update)),
-                "old_str": old,
-                "new_str": new,
-            })
-        }
-        "invoke_subagent" => json!({
-            "agent_type": text(&raw, &["TypeName", "Type"]).unwrap_or_else(|| "subagent".into()),
-            "description": text(&raw, &["Role", "Name"]),
-            "prompt": text(&raw, &["Prompt"]).unwrap_or_default(),
-        }),
-        SWARM_TOOL if adds_workers(&raw) => json!({
-            "agent_type": "worker",
-            "description": text(&raw, &["name"]).map(|name| name.trim_start_matches('@').to_owned()),
-            "prompt": text(&raw, &["brief"]).unwrap_or_else(|| briefs(&raw)),
-        }),
-        "view_file" | "view_file_outline" | "client_view_file" | "read_file" => json!({
-            "path": text(&raw, &["AbsolutePath", "Path", "File", "FilePath"])
-                .or_else(|| location(&update)),
-        }),
-        "grep_search" => json!({
-            "pattern": text(&raw, &["Query", "Pattern", "query"]),
-            "path": text(&raw, &["SearchPath", "Path", "DirectoryPath"]),
-            "output_mode": "content",
-        }),
-        "find_by_name" => json!({
-            "pattern": text(&raw, &["Pattern", "Query", "pattern"]),
-            "path": text(&raw, &["SearchDirectory", "SearchPath", "Path"]),
-        }),
-        "search_web" => json!({ "query": text(&raw, &["query", "Query"]) }),
-        "read_url_content" => json!({ "url": text(&raw, &["Url", "url", "URL"]) }),
-        _ => without_summary(raw),
-    };
-    update["rawInput"] = input;
-    update["title"] = Value::String(title(&update, &name));
     if update["rawOutput"]
         .as_object()
         .is_some_and(|output| output.is_empty())
@@ -115,6 +107,58 @@ pub(super) fn normalize(update: &Value) -> Option<Value> {
             json!([{ "type": "content", "content": { "type": "text", "text": output } }]);
     }
     Some(update)
+}
+
+/// The arguments of `agy`'s tool `name`, under the names the translator reads.
+fn tool_input(name: &str, raw: &Value, update: &Value) -> Value {
+    match name {
+        "run_command" => json!({
+            "command": text(raw, &["CommandLine", "command_line", "commandLine", "Command", "command"]),
+            "description": text(raw, &["toolSummary"]),
+            "cwd": text(raw, &["Cwd", "cwd", "WorkingDirectory", "working_dir", "workingDir"]),
+        }),
+        "write_file" | "write_to_file" => json!({
+            "path": text(raw, &["Path", "TargetFile", "AbsolutePath", "FilePath"]),
+            "file_text": text(raw, &["Content", "CodeContent", "content"]),
+        }),
+        "replace_file_content" | "multi_replace_file_content" | "edit_file" => {
+            let (old, new) = replacements(raw);
+            json!({
+                "path": text(raw, &[
+                    "TargetFile", "Path", "AbsolutePath", "FilePath", "path", "file_path", "filePath",
+                ])
+                .or_else(|| location(update)),
+                "old_str": old,
+                "new_str": new,
+            })
+        }
+        name if SUBAGENT_TOOLS.contains(&name) => json!({
+            "agent_type": text(raw, &["TypeName", "Type"]).unwrap_or_else(|| "subagent".into()),
+            "description": text(raw, &["Role", "Name"]),
+            "prompt": text(raw, &["Prompt"]).unwrap_or_default(),
+        }),
+        SWARM_TOOL if adds_workers(raw) => json!({
+            "agent_type": "worker",
+            "description": text(raw, &["name"]).map(|name| name.trim_start_matches('@').to_owned()),
+            "prompt": text(raw, &["brief"]).unwrap_or_else(|| briefs(raw)),
+        }),
+        "view_file" | "view_file_outline" | "client_view_file" | "read_file" => json!({
+            "path": text(raw, &["AbsolutePath", "absolute_path", "Path", "File", "FilePath"])
+                .or_else(|| location(update)),
+        }),
+        "grep_search" => json!({
+            "pattern": text(raw, &["Query", "Pattern", "query"]),
+            "path": text(raw, &["SearchPath", "Path", "DirectoryPath"]),
+            "output_mode": "content",
+        }),
+        "find_by_name" => json!({
+            "pattern": text(raw, &["Pattern", "Query", "pattern"]),
+            "path": text(raw, &["SearchDirectory", "SearchPath", "Path"]),
+        }),
+        "search_web" => json!({ "query": text(raw, &["query", "Query"]) }),
+        "read_url_content" => json!({ "url": text(raw, &["Url", "url", "URL"]) }),
+        _ => without_summary(raw.clone()),
+    }
 }
 
 /// The tool `agy` runs: its `name`, else the one its title gives.
@@ -145,9 +189,12 @@ fn hoshi_tool(name: &str, raw: &Value) -> Option<(String, Value)> {
 /// Whether the call `update` reports starts children that work in conversations of their own:
 /// a subagent, or workers `agy` adds to its swarm.
 pub(super) fn starts_children(update: &Value) -> bool {
-    match update["name"].as_str() {
-        Some(super::children::LAUNCH_TOOL) => true,
-        Some(SWARM_TOOL) => adds_workers(&arguments(update)),
+    if update["_meta"]["is_mcp_tool_call"] == true {
+        return false;
+    }
+    match tool_name(update).as_str() {
+        name if SUBAGENT_TOOLS.contains(&name) => true,
+        SWARM_TOOL => adds_workers(&arguments(update)),
         _ => false,
     }
 }
@@ -242,9 +289,9 @@ fn location(update: &Value) -> Option<String> {
 
 /// The text an edit replaced and what it put instead, its chunks one after another.
 fn replacements(raw: &Value) -> (Option<String>, Option<String>) {
-    let chunks: Vec<&Value> = match raw
-        .get("ReplacementChunks")
-        .or_else(|| raw.get("replacement_chunks"))
+    let chunks: Vec<&Value> = match ["ReplacementChunks", "replacement_chunks", "Edits", "edits"]
+        .iter()
+        .find_map(|key| raw.get(*key))
     {
         Some(Value::Array(chunks)) => chunks.iter().collect(),
         _ => vec![raw],
@@ -257,8 +304,8 @@ fn replacements(raw: &Value) -> (Option<String>, Option<String>) {
         (!parts.is_empty()).then(|| parts.join("\n"))
     };
     (
-        side(&["TargetContent", "target_content"]),
-        side(&["ReplacementContent", "replacement_content"]),
+        side(&["TargetContent", "target_content", "Target"]),
+        side(&["ReplacementContent", "replacement_content", "Replacement"]),
     )
 }
 
@@ -316,9 +363,14 @@ fn plan(raw: &Value) -> Value {
         .into_iter()
         .flatten()
         .map(|step| {
+            let status = match step["status"].as_str() {
+                Some("done") => "completed",
+                Some(status) => status,
+                None => "pending",
+            };
             json!({
                 "content": step["title"].as_str().or_else(|| step["content"].as_str()).unwrap_or_default(),
-                "status": step["status"].as_str().unwrap_or("pending"),
+                "status": status,
             })
         })
         .collect();
@@ -466,6 +518,111 @@ mod tests {
             }]
         );
         assert_eq!(normalize(&completed), None);
+    }
+
+    #[test]
+    fn done_steps_are_completed_and_later_updates_of_steps_or_questions_show_nothing() {
+        let steps = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call_3", "title": "Run update_steps",
+            "kind": "other", "status": "in_progress",
+            "args": { "steps": [{ "status": "done", "title": "Check workspace files" }] },
+        });
+        let question = json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call_q", "name": "ask_question",
+            "kind": "other", "status": "in_progress",
+        });
+        let by_id = |id: &str| json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed" });
+        let mut unlisted = Unlisted::default();
+        let plan = unlisted.normalize(&steps).unwrap();
+        assert_eq!(
+            Translator::default().update(&plan),
+            [ProviderOutput::TaskList {
+                tasks: vec![hoshi_core::Task {
+                    subject: "Check workspace files".into(),
+                    active_form: None,
+                    status: hoshi_core::TaskStatus::Completed,
+                }],
+            }]
+        );
+        assert_eq!(unlisted.normalize(&question), None);
+        assert_eq!(unlisted.normalize(&by_id("call_3")), None);
+        assert_eq!(unlisted.normalize(&by_id("call_q")), None);
+        assert!(unlisted.normalize(&by_id("call_other")).is_some());
+    }
+
+    #[test]
+    fn agys_other_names_for_its_tools_read_as_the_transcripts() {
+        let named = |name: &str, raw: Value| {
+            crate::acp::normalize_tool(
+                &normalize(&json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "c", "name": name,
+                    "kind": "other", "rawInput": raw,
+                }))
+                .unwrap(),
+            )
+        };
+        let edit = crate::acp::normalize_tool(
+            &normalize(&json!({
+                "sessionUpdate": "tool_call", "toolCallId": "c", "name": "edit_file", "kind": "edit",
+                "rawInput": { "Path": "/home/dev/a.rs", "Edits": [
+                    { "Target": "a", "Replacement": "b" }, { "Target": "c", "Replacement": "d" },
+                ] },
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            edit,
+            (
+                "Edit".into(),
+                json!({ "file_path": "/home/dev/a.rs", "old_string": "a\nc", "new_string": "b\nd" })
+            )
+        );
+        let read = crate::acp::normalize_tool(
+            &normalize(&json!({
+                "sessionUpdate": "tool_call", "toolCallId": "c", "title": "Running client_view_file",
+                "kind": "read", "rawInput": { "absolute_path": "/home/dev/a.rs" },
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            read,
+            ("Read".into(), json!({ "file_path": "/home/dev/a.rs" }))
+        );
+        let subagent = named(
+            "start_subagent",
+            json!({ "TypeName": "explore", "Prompt": "Look around" }),
+        );
+        assert_eq!(subagent.0, "Task");
+        assert!(starts_children(&json!({
+            "title": "Running start_subagent", "rawInput": { "Prompt": "Look around" },
+        })));
+        assert!(!starts_children(&json!({
+            "name": "invoke_subagent", "_meta": { "is_mcp_tool_call": true },
+        })));
+        let command = crate::acp::normalize_tool(
+            &normalize(&json!({
+                "sessionUpdate": "tool_call", "toolCallId": "c", "name": "run_command",
+                "kind": "execute", "rawInput": { "commandLine": "ls", "workingDir": "/home/dev" },
+            }))
+            .unwrap(),
+        );
+        assert_eq!(command.0, "Bash");
+        assert_eq!(command.1["command"], "ls");
+    }
+
+    #[test]
+    fn a_hoshi_tool_reads_as_one_whatever_kind_agy_gives_it() {
+        let call = normalize(&json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c", "name": "mcp_hoshi_thread_list",
+            "kind": "fetch", "rawInput": {}, "rawOutput": {},
+        }))
+        .unwrap();
+        assert_eq!(call["kind"], "other");
+        assert!(call.get("rawOutput").is_none());
+        assert_eq!(
+            crate::acp::normalize_tool(&call).0,
+            "mcp__hoshi__thread_list"
+        );
     }
 
     #[test]
