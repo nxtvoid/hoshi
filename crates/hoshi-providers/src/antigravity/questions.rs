@@ -20,12 +20,15 @@ pub(super) fn is_choice(params: &Value) -> bool {
 pub(super) fn choice(params: &Value) -> Option<(Question, Vec<(String, String)>)> {
     let mut picks: Vec<(String, String)> = Vec::new();
     for option in params["options"].as_array()? {
-        let id = option["optionId"].as_str()?.trim();
-        if id.is_empty() || picks.iter().any(|(_, known)| known == id) {
+        let id = option["optionId"].as_str()?;
+        if id.trim().is_empty() || picks.iter().any(|(_, known)| known == id) {
             return None;
         }
         let name = option["name"].as_str().map(str::trim).unwrap_or_default();
-        let label = bounded(if name.is_empty() { id } else { name }, LABEL_MAX_CHARS);
+        let label = bounded(
+            if name.is_empty() { id.trim() } else { name },
+            LABEL_MAX_CHARS,
+        );
         picks.push((label, id.to_owned()));
     }
     if picks.is_empty() {
@@ -53,13 +56,18 @@ pub(super) fn choice(params: &Value) -> Option<(Question, Vec<(String, String)>)
     Some((question, picks))
 }
 
-/// The option id the user's answer picks.
+/// The option id the user's answer picks: the option of that label, when only one has it,
+/// else the one of that id.
 pub(super) fn picked<'a>(picks: &'a [(String, String)], answer: &str) -> Option<&'a str> {
     let answer = answer.trim();
-    picks
-        .iter()
-        .find(|(label, id)| label == answer || id == answer)
-        .map(|(_, id)| id.as_str())
+    let mut labeled = picks.iter().filter(|(label, _)| label == answer);
+    match (labeled.next(), labeled.next()) {
+        (Some((_, id)), None) => Some(id.as_str()),
+        _ => picks
+            .iter()
+            .find(|(_, id)| id == answer || id.trim() == answer)
+            .map(|(_, id)| id.as_str()),
+    }
 }
 
 /// A form's field as the user answers it.
@@ -155,13 +163,14 @@ pub(super) fn form(params: &Value) -> Option<(Vec<Question>, Form)> {
             ],
             Kind::Text | Kind::Number { .. } => Vec::new(),
         };
-        let asked_as = match (text("title"), text("description")) {
-            (Some(title), None) => title,
-            (_, Some(description)) => description,
-            (None, None) => message,
+        let (header, asked_as) = match (text("title"), text("description")) {
+            (Some(title), Some(description)) => (title, description),
+            (Some(title), None) => ("", title),
+            (None, Some(description)) => ("", description),
+            (None, None) => ("", message),
         };
         questions.push(Question {
-            header: String::new(),
+            header: bounded(header, LABEL_MAX_CHARS),
             question: bounded(asked_as, TEXT_MAX_CHARS),
             options: options
                 .into_iter()
@@ -217,13 +226,15 @@ impl Form {
                     "false" => Some(json!(false)),
                     _ => None,
                 },
-                Kind::Number { integer } => answer.parse::<f64>().ok().and_then(|number| {
-                    if *integer {
-                        (number.fract() == 0.0).then(|| json!(number as i64))
-                    } else {
-                        Some(json!(number))
-                    }
-                }),
+                Kind::Number { integer } => match answer.parse::<i64>() {
+                    Ok(number) => Some(json!(number)),
+                    Err(_) if *integer => None,
+                    Err(_) => answer
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|number| number.is_finite())
+                        .map(|number| json!(number)),
+                },
             };
             let own = own
                 .filter(|text| !text.is_empty())
@@ -318,17 +329,21 @@ fn values_of<'a>(choices: &[(String, String)], answer: &'a str) -> (Vec<String>,
     let mut picked = Vec::new();
     let mut rest = answer;
     loop {
-        let found = choices.iter().find(|(label, _)| {
-            rest.strip_prefix(label.as_str())
-                .is_some_and(|after| after.is_empty() || after.starts_with(", "))
-        });
+        let found = choices
+            .iter()
+            .filter(|(label, _)| {
+                rest.strip_prefix(label.as_str())
+                    .is_some_and(|after| after.is_empty() || after.starts_with(", "))
+            })
+            .max_by_key(|(label, _)| label.len());
         let Some((label, value)) = found else {
             break;
         };
         if !picked.contains(value) {
             picked.push(value.clone());
         }
-        rest = rest[label.len()..].trim_start_matches(", ");
+        let after = &rest[label.len()..];
+        rest = after.strip_prefix(", ").unwrap_or(after);
     }
     (picked, rest.trim())
 }
@@ -461,5 +476,78 @@ mod tests {
         assert!(!is_choice(
             &json!({ "toolCall": { "toolCallId": "call_1" } })
         ));
+    }
+
+    #[test]
+    fn a_choice_answers_with_the_option_id_as_sent_and_a_unique_label_first() {
+        let (_, picks) = choice(&json!({
+            "toolCall": { "toolCallId": "interaction_8", "title": "Which one?" },
+            "options": [
+                { "optionId": " a ", "name": "Keep" },
+                { "optionId": "Keep", "name": "Drop" },
+                { "optionId": "c", "name": "Twice" },
+                { "optionId": "d", "name": "Twice" },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(picked(&picks, "Keep"), Some(" a "));
+        assert_eq!(picked(&picks, "a"), Some(" a "));
+        assert_eq!(picked(&picks, "Twice"), None);
+        assert_eq!(picked(&picks, "d"), Some("d"));
+    }
+
+    #[test]
+    fn a_field_with_a_title_and_a_description_heads_its_question_with_the_title() {
+        let (questions, _) = form(&json!({
+            "mode": "form",
+            "requestedSchema": { "properties": {
+                "color": { "type": "string", "title": "Color", "description": "Which color?" },
+            } },
+        }))
+        .unwrap();
+        assert_eq!(
+            (questions[0].header.as_str(), questions[0].question.as_str()),
+            ("Color", "Which color?")
+        );
+    }
+
+    #[test]
+    fn numbers_send_only_finite_values_and_integers_exactly() {
+        let (_, form) = form(&json!({
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {
+                "count": { "type": "integer" },
+                "ratio": { "type": "number" },
+            } },
+        }))
+        .unwrap();
+        let sent = |count: &str, ratio: &str| form.content(&[count.into(), ratio.into()]);
+        assert_eq!(sent("NaN", "inf"), Some(json!({})));
+        assert_eq!(sent("1e30", "NaN"), Some(json!({})));
+        assert_eq!(
+            sent("9007199254740993", "0.5"),
+            Some(json!({ "count": 9_007_199_254_740_993_i64, "ratio": 0.5 }))
+        );
+        assert_eq!(
+            sent("", "9007199254740993"),
+            Some(json!({ "ratio": 9_007_199_254_740_993_i64 }))
+        );
+    }
+
+    #[test]
+    fn a_label_that_starts_another_does_not_take_its_answer() {
+        let choices = vec![
+            ("Option A".to_owned(), "1".to_owned()),
+            ("Option A, extended".to_owned(), "2".to_owned()),
+            ("B".to_owned(), "3".to_owned()),
+        ];
+        assert_eq!(
+            values_of(&choices, "Option A, extended, B"),
+            (vec!["2".to_owned(), "3".to_owned()], "")
+        );
+        assert_eq!(
+            values_of(&choices, "Option A, , B"),
+            (vec!["1".to_owned()], ", B")
+        );
     }
 }
