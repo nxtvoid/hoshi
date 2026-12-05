@@ -40,6 +40,11 @@ impl Translator {
         self.tools.get(tool_call_id)
     }
 
+    /// Whether a tool call it reported has not ended yet.
+    pub fn working(&self) -> bool {
+        self.tools.values().any(|tool| !tool.done)
+    }
+
     /// The output one update makes. Updates hoshi does not show make none.
     pub fn update(&mut self, update: &Value) -> Vec<ProviderOutput> {
         let mut outputs = Vec::new();

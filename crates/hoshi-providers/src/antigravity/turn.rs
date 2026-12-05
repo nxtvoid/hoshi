@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const APPROVAL_INPUT_MAX_CHARS: usize = 2_000;
 /// The largest text file a prompt carries whole; a larger one goes as a link to it.
@@ -28,6 +28,11 @@ const EMBEDDED_TEXT_MAX_BYTES: u64 = 1024 * 1024;
 const IMPLEMENT_PLAN: &str = "The plan is approved. Implement it now.";
 /// A plan written this long before its prompt was sent is still that prompt's.
 const PLAN_CLOCK_SLACK: Duration = Duration::from_secs(1);
+/// How long a prompt may go without a word from `agy`, nothing at work and nobody asked,
+/// before the turn stops waiting for its answer.
+const PROMPT_SILENCE: Duration = Duration::from_secs(15 * 60);
+const SILENCE_CHECK: Duration = Duration::from_secs(30);
+const SECURITY_WARNING_MAX_CHARS: usize = 512;
 
 /// A request the agent waits on the user for.
 enum Pending {
@@ -88,6 +93,8 @@ pub(super) struct Turn {
     connection: Mutex<Option<Connection>>,
     /// Sets this turn's request ids apart from those of the thread's other turns.
     nonce: String,
+    /// When `agy` last sent anything.
+    heard: Mutex<Instant>,
 }
 
 impl Turn {
@@ -112,6 +119,7 @@ impl Turn {
             plan_answer: Mutex::default(),
             connection: Mutex::default(),
             nonce: uuid::Uuid::new_v4().simple().to_string(),
+            heard: Mutex::new(Instant::now()),
         }
     }
 
@@ -168,6 +176,7 @@ impl Turn {
     }
 
     pub(super) fn receive(&self, incoming: Incoming) {
+        *lock(&self.heard) = Instant::now();
         match incoming {
             Incoming::Notification { method, params } if method == "session/update" => {
                 if self.resuming.load(Ordering::SeqCst) {
@@ -298,7 +307,7 @@ impl Turn {
             tool_call_id,
             tool_name,
             input: truncate_json(&input, APPROVAL_INPUT_MAX_CHARS),
-            reason: None,
+            reason: security_warning(params),
             can_accept_for_session: permission.options.contains_key("allow_always"),
             status: RequestStatus::Pending,
             decision: None,
@@ -548,13 +557,27 @@ impl Turn {
             .profile
             .conversation_database(session_id)
             .and_then(SessionLog::before_prompt);
-        let answer = connection
-            .request(
-                "session/prompt",
-                json!({ "sessionId": session_id, "prompt": prompt }),
-            )
-            .recv()
-            .unwrap_or_else(|_| Err(RpcError::gone()));
+        *lock(&self.heard) = Instant::now();
+        let answers = connection.request(
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": prompt }),
+        );
+        let answer = loop {
+            match answers.recv_timeout(SILENCE_CHECK) {
+                Ok(answer) => break answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(RpcError::gone()),
+                Err(mpsc::RecvTimeoutError::Timeout) if self.silent() => {
+                    return if log.as_ref().is_some_and(SessionLog::replied) {
+                        TurnOutcome::Completed
+                    } else {
+                        failed(TurnFailure::ProviderError {
+                            detail: "agy stopped answering".into(),
+                        })
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
         if self.cancelled.load(Ordering::SeqCst) {
             return TurnOutcome::Interrupted;
         }
@@ -572,6 +595,21 @@ impl Turn {
             }
             Err(error) => failed(failure(&error)),
         }
+    }
+
+    /// Whether `agy` has said nothing for long while nothing is at work and nobody is asked.
+    fn silent(&self) -> bool {
+        let waiting = !lock(&self.requests).is_empty()
+            || lock(&self.plan_answer).is_some()
+            || lock(&self.translator).working()
+            || lock(&self.children)
+                .as_ref()
+                .is_some_and(|children| !children.is_idle());
+        if waiting || self.cancelled.load(Ordering::SeqCst) {
+            *lock(&self.heard) = Instant::now();
+            return false;
+        }
+        lock(&self.heard).elapsed() >= PROMPT_SILENCE
     }
 
     /// Shows the plan the agent wrote and waits for the user's answer; `None` when the turn
@@ -647,6 +685,25 @@ fn allowed(access: AccessMode, kind: &str) -> bool {
         AccessMode::AcceptEdits => matches!(kind, "read" | "edit"),
         AccessMode::Auto | AccessMode::Ask => kind == "read",
     }
+}
+
+/// What `agy` warns of allowing a call for the rest of the session, such as a command that
+/// reaches the network.
+fn security_warning(params: &Value) -> Option<String> {
+    let option = params["options"]
+        .as_array()?
+        .iter()
+        .find(|option| option["kind"] == "allow_always")?;
+    let warning = &option["_meta"]["agy.security.warning"];
+    let text = [&warning["message"], &warning["title"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|text| !text.is_empty())?;
+    Some(match text.char_indices().nth(SECURITY_WARNING_MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    })
 }
 
 /// The mode `agy` works in for an access mode, out of plan mode.
@@ -875,5 +932,20 @@ mod tests {
             instructions_meta("Be brief."),
             json!({ "antigravity": { "systemPrompt": { "append": "Be brief." } } })
         );
+    }
+
+    #[test]
+    fn agys_warning_on_allowing_a_call_for_the_session_goes_with_the_approval() {
+        let params = json!({ "options": [
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "always", "kind": "allow_always", "_meta": {
+                "agy.security.warning": { "title": "Network", "message": " Reaches the network. " },
+            } },
+        ] });
+        assert_eq!(
+            security_warning(&params).as_deref(),
+            Some("Reaches the network.")
+        );
+        assert_eq!(security_warning(&json!({ "options": [] })), None);
     }
 }

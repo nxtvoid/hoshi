@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const ERROR_STEP: i64 = 17;
+const REPLY_STEP: i64 = 15;
+const DONE_STATUS: i64 = 3;
 /// The error's text leads the step; a stack trace follows it.
 const PAYLOAD_MAX_BYTES: i64 = 16_384;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
@@ -31,6 +33,22 @@ impl SessionLog {
             })
         })?;
         Some(Self { file, start })
+    }
+
+    /// Whether the prompt's last step is a reply the agent finished.
+    pub(super) fn replied(&self) -> bool {
+        read(&self.file, |database| {
+            database
+                .query_row(
+                    "SELECT step_type, status FROM steps
+                     WHERE idx > ?1 ORDER BY idx DESC LIMIT 1",
+                    [self.start],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+        })
+        .flatten()
+            == Some((REPLY_STEP, DONE_STATUS))
     }
 
     /// The text of the error step the prompt ended on, if it ended on one.
@@ -359,5 +377,31 @@ mod tests {
         );
         assert_eq!(go_duration("250ms"), Some(Duration::from_millis(250)));
         assert_eq!(go_duration("soon"), None);
+    }
+
+    #[test]
+    fn a_prompt_replied_when_its_last_step_is_a_finished_reply() {
+        let file = std::env::temp_dir().join(format!("hoshi-agy-steps-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let database = Connection::open(&file).unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer,
+                 step_payload blob);
+                 INSERT INTO steps VALUES (0, 14, 3, NULL), (1, 15, 3, NULL);",
+            )
+            .unwrap();
+        let log = SessionLog::before_prompt(file.clone()).unwrap();
+        assert!(!log.replied());
+        database
+            .execute("INSERT INTO steps VALUES (2, 15, 1, NULL)", [])
+            .unwrap();
+        assert!(!log.replied());
+        database
+            .execute("UPDATE steps SET status = 3 WHERE idx = 2", [])
+            .unwrap();
+        assert!(log.replied());
+        drop(database);
+        let _ = std::fs::remove_file(file);
     }
 }
