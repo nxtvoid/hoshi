@@ -303,10 +303,18 @@ impl Browsers {
         }
     }
 
-    pub fn move_mini(&mut self, thread_id: &str, position: layout::Point, cx: &mut Context<Self>) {
+    /// The user left the player at `frame` in a chat of size `container`.
+    pub fn move_mini(
+        &mut self,
+        thread_id: &str,
+        frame: layout::Frame,
+        container: layout::Size,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(placement) = self.minis.get_mut(thread_id) {
-            placement.position = Some(position);
+            placement.position = Some(frame.position());
             placement.interaction = Interaction::Drag;
+            placement.anchor = Some(layout::Anchor::of(frame, container));
             cx.notify();
         }
     }
@@ -314,15 +322,16 @@ impl Browsers {
     pub fn resize_mini(
         &mut self,
         thread_id: &str,
-        width: f64,
-        position: layout::Point,
+        frame: layout::Frame,
+        container: layout::Size,
         cx: &mut Context<Self>,
     ) {
         if let Some(placement) = self.minis.get_mut(thread_id) {
             *placement = Placement {
-                position: Some(position),
-                width: Some(width),
+                position: Some(frame.position()),
+                width: Some(frame.width),
                 interaction: Interaction::Resize,
+                anchor: Some(layout::Anchor::of(frame, container)),
             };
             cx.notify();
         }

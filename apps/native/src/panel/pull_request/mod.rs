@@ -16,7 +16,7 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 use hoshi_core::{
     ChecksState, PullRequest, PullRequestAction, PullRequestCheck, PullRequestDetail,
-    PullRequestState, ReviewState, ReviewThread,
+    PullRequestState, PullRequestTask, ReviewState, ReviewThread, TimelineItem,
 };
 use hoshi_ui::prelude::*;
 use pickers::{LabelPicker, ReviewerPicker};
@@ -51,6 +51,10 @@ pub enum Editing {
     /// A reply to the review thread of that id.
     Reply(String),
     Comment,
+    /// A new task.
+    Task,
+    /// The signed-in account's comment of that id, rewritten.
+    EditComment(String),
 }
 
 impl Editing {
@@ -60,6 +64,8 @@ impl Editing {
             Self::Body => "body".into(),
             Self::Reply(id) => format!("reply-{id}"),
             Self::Comment => "comment".into(),
+            Self::Task => "task".into(),
+            Self::EditComment(id) => format!("edit-comment-{id}"),
         }
     }
 }
@@ -73,12 +79,13 @@ struct TextBox {
 /// What changes when the forge's pull request changes, so the detail is read again.
 pub fn version(pull_request: &PullRequest) -> String {
     format!(
-        "{}|{}|{:?}|{:?}|{}",
+        "{}|{}|{:?}|{:?}|{}|{}",
         pull_request.number,
         pull_request.updated_at,
         pull_request.state,
         pull_request.checks,
-        pull_request.unresolved_comments
+        pull_request.unresolved_comments,
+        pull_request.open_tasks
     )
 }
 
@@ -150,6 +157,15 @@ pub fn checks_summary(checks: &[PullRequestCheck]) -> Option<(ChecksState, Strin
     })
 }
 
+/// Where a review thread is: its file and line, or the whole pull request.
+pub fn thread_place(thread: &ReviewThread) -> String {
+    match (&thread.path, thread.line) {
+        (Some(path), Some(line)) => format!("{path}:{line}"),
+        (Some(path), None) => path.clone(),
+        (None, _) => m::pr_general_comment(),
+    }
+}
+
 /// The unresolved review threads as plain text for the agent: where each one is, then who
 /// said what.
 pub fn format_review_threads(threads: &[&ReviewThread]) -> String {
@@ -157,11 +173,7 @@ pub fn format_review_threads(threads: &[&ReviewThread]) -> String {
         .iter()
         .filter(|thread| !thread.resolved && !thread.comments.is_empty())
         .map(|thread| {
-            let place = match thread.line {
-                Some(line) => format!("{}:{line}", thread.path),
-                None => thread.path.clone(),
-            };
-            let mut lines = vec![format!("- {place}")];
+            let mut lines = vec![format!("- {}", thread_place(thread))];
             lines.extend(thread.comments.iter().map(|comment| {
                 let body = comment.body.trim().replace('\n', "\n    ");
                 format!("  - {}: {body}", comment.author.as_deref().unwrap_or("?"))
@@ -172,10 +184,127 @@ pub fn format_review_threads(threads: &[&ReviewThread]) -> String {
         .join("\n")
 }
 
+/// The open tasks as plain text for the agent.
+pub fn format_tasks(tasks: &[PullRequestTask]) -> String {
+    tasks
+        .iter()
+        .filter(|task| !task.resolved && !task.body.trim().is_empty())
+        .map(|task| format!("- {}", task.body.trim().replace('\n', "\n  ")))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the agent is asked to address: the unresolved threads, then the open tasks; `None`
+/// when there is neither.
+pub fn address_prompt(
+    number: u32,
+    threads: &[&ReviewThread],
+    tasks: &[PullRequestTask],
+) -> Option<String> {
+    let threads = format_review_threads(threads);
+    let tasks = format_tasks(tasks);
+    match (threads.is_empty(), tasks.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(m::address_comments_prompt(threads, number)),
+        (true, false) => Some(m::address_tasks_prompt(number, tasks)),
+        (false, false) => Some(format!(
+            "{}\n\n{}",
+            m::address_comments_prompt(threads, number),
+            m::open_tasks_prompt(tasks)
+        )),
+    }
+}
+
+/// Whether `author` is the account hoshi reads the forge with.
+pub fn is_viewer(author: Option<&str>, viewer: Option<&str>) -> bool {
+    matches!((author, viewer), (Some(author), Some(viewer)) if author.eq_ignore_ascii_case(viewer))
+}
+
 /// A label's color as the forge stores it: hex without `#`.
 fn label_color(hex: &str) -> Option<Hsla> {
     let value = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()?;
     (hex.trim_start_matches('#').len() == 6).then(|| rgb(value).into())
+}
+
+/// Who a comment on the pull request can mention by name: whoever wrote, voted or was
+/// named on it, its author and the viewer.
+fn people(
+    pull_request: &PullRequest,
+    detail: &PullRequestDetail,
+    viewer: Option<String>,
+) -> Vec<String> {
+    let said = detail.timeline.iter().flat_map(|item| match item {
+        TimelineItem::Comment {
+            author, mentions, ..
+        } => author.iter().chain(mentions).cloned().collect(),
+        TimelineItem::Review { author, .. } => author.iter().cloned().collect(),
+        TimelineItem::Commit { .. } => Vec::new(),
+    });
+    detail
+        .review_threads
+        .iter()
+        .flat_map(|thread| &thread.comments)
+        .flat_map(|comment| comment.author.iter().chain(&comment.mentions).cloned())
+        .chain(said)
+        .chain(detail.votes().map(|vote| vote.name.clone()))
+        .chain(pull_request.author.clone())
+        .chain(viewer)
+        .collect()
+}
+
+/// Markdown as typed, without the blank lines around it; a first line's indent is kept.
+fn markdown_sent(text: &str) -> String {
+    let start = text
+        .find(|c: char| !c.is_whitespace())
+        .map_or(0, |at| text[..at].rfind('\n').map_or(0, |line| line + 1));
+    text[start..].trim_end().to_owned()
+}
+
+/// What a change that shows at once switches; asking for it again while the same ask is
+/// on its way is the same click twice.
+fn subject(action: &PullRequestAction) -> Option<String> {
+    Some(match action {
+        PullRequestAction::SetThreadResolved { thread_id, .. } => format!("thread {thread_id}"),
+        PullRequestAction::DeleteComment { comment_id } => format!("comment {comment_id}"),
+        PullRequestAction::SetTaskResolved { task_id, .. }
+        | PullRequestAction::DeleteTask { task_id } => format!("task {task_id}"),
+        PullRequestAction::SetApproved { .. } | PullRequestAction::SetChangesRequested { .. } => {
+            "vote".to_owned()
+        }
+        PullRequestAction::RemoveReviewers { names } => format!("reviewers {}", names.join(",")),
+        PullRequestAction::RemoveLabel { name } => format!("label {name}"),
+        _ => return None,
+    })
+}
+
+/// Changes that show at once still on their way to the forge, oldest first.
+#[derive(Default)]
+struct InFlight {
+    asks: Vec<(u64, PullRequestAction)>,
+    last: u64,
+}
+
+impl InFlight {
+    /// Keeps `action` until [`done`](Self::done) with the returned ask; `None` when the
+    /// latest ask on its subject is this same one.
+    fn ask(&mut self, action: &PullRequestAction) -> Option<u64> {
+        let latest = self
+            .asks
+            .iter()
+            .rev()
+            .map(|(_, asked)| asked)
+            .find(|asked| subject(asked) == subject(action));
+        if latest == Some(action) {
+            return None;
+        }
+        self.last += 1;
+        self.asks.push((self.last, action.clone()));
+        Some(self.last)
+    }
+
+    fn done(&mut self, ask: u64) {
+        self.asks.retain(|(id, _)| *id != ask);
+    }
 }
 
 /// How long the checkout command shows as copied.
@@ -192,12 +321,15 @@ pub struct PullRequestSurface {
     forge: Arc<dyn PullRequestForge>,
     /// A change is on its way to the forge.
     pending: bool,
+    in_flight: InFlight,
     /// Why the last change failed, until dismissed or the next one.
     error: Option<String>,
     title: Option<(Entity<gpui_kit::component::input::InputState>, Subscription)>,
     body: Option<TextBox>,
     replies: HashMap<String, TextBox>,
     comment: Option<TextBox>,
+    task: Option<TextBox>,
+    edits: HashMap<String, TextBox>,
     reviewers: ReviewerPicker,
     labels: LabelPicker,
     copied: Option<Task<()>>,
@@ -240,6 +372,7 @@ impl PullRequestSurface {
                             true
                         }
                         (false, Editing::Comment) => false,
+                        (false, _) if this.pending => true,
                         (false, _) => {
                             this.cancel(&editing, cx);
                             true
@@ -263,11 +396,14 @@ impl PullRequestSurface {
             sending: false,
             forge,
             pending: false,
+            in_flight: InFlight::default(),
             error: None,
             title: None,
             body: None,
             replies: HashMap::new(),
             comment: None,
+            task: None,
+            edits: HashMap::new(),
             reviewers,
             labels,
             copied: None,
@@ -293,12 +429,25 @@ impl PullRequestSurface {
     }
 
     #[cfg(test)]
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Asks for a change as a click would.
+    #[cfg(test)]
+    pub fn ask(&mut self, action: PullRequestAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(action, window, cx, |_, _, _| {});
+    }
+
+    #[cfg(test)]
     pub fn is_editing(&self, editing: &Editing) -> bool {
         match editing {
             Editing::Title => self.title.is_some(),
             Editing::Body => self.body.is_some(),
             Editing::Reply(id) => self.replies.contains_key(id),
             Editing::Comment => self.comment.is_some(),
+            Editing::Task => self.task.is_some(),
+            Editing::EditComment(id) => self.edits.contains_key(id),
         }
     }
 
@@ -325,6 +474,12 @@ impl PullRequestSurface {
             .pull_requests
             .get(&self.thread_id)
             .cloned()
+    }
+
+    /// The account hoshi reads this pull request's forge with.
+    fn viewer(&self, cx: &App) -> Option<String> {
+        let forge = self.pull_request(cx)?.forge;
+        self.workspace.read(cx).logins.get(&forge).cloned()
     }
 
     fn detail(&self, cx: &App) -> Option<PullRequestDetail> {
@@ -372,10 +527,11 @@ impl PullRequestSurface {
             };
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| {
-                    workspace
-                        .pull_request_details
-                        .insert(thread_id, Some(detail));
-                    cx.notify();
+                    let shown = workspace.pull_request_details.entry(thread_id).or_default();
+                    if shown.is_none() {
+                        *shown = Some(detail);
+                        cx.notify();
+                    }
                 });
             })
             .ok();
@@ -396,7 +552,9 @@ impl PullRequestSurface {
         cx.notify();
     }
 
-    /// Asks the forge for a change, then reads the detail again; `done` runs once it made it.
+    /// Asks the forge for a change, which the engine shows on the detail; `done` runs once
+    /// the forge made it. A change that [shows at once](PullRequestAction::shows_at_once)
+    /// leaves the rest free to use meanwhile.
     fn run(
         &mut self,
         action: PullRequestAction,
@@ -404,29 +562,41 @@ impl PullRequestSurface {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        if self.pending {
+        let at_once = action.shows_at_once();
+        if self.pending && !at_once {
             return;
         }
+        let ask = if at_once {
+            match self.in_flight.ask(&action) {
+                Some(ask) => Some(ask),
+                None => return,
+            }
+        } else {
+            None
+        };
         let forge_id = self
             .detail(cx)
             .map(|detail| detail.forge_id)
             .unwrap_or_default();
-        self.pending = true;
+        self.pending |= !at_once;
         self.error = None;
         cx.notify();
         let forge = self.forge.clone();
         let thread_id = self.thread_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { forge.act(&thread_id, &forge_id, &action) })
+                .background_spawn({
+                    let action = action.clone();
+                    async move { forge.act(&thread_id, &forge_id, &action) }
+                })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.pending = false;
+                match ask {
+                    Some(ask) => this.in_flight.done(ask),
+                    None => this.pending = false,
+                }
                 match result {
-                    Ok(()) => {
-                        this.read_detail(cx);
-                        done(this, window, cx);
-                    }
+                    Ok(()) => done(this, window, cx),
                     Err(error) => this.error = Some(forge_error_message(&error)),
                 }
                 cx.notify();
@@ -470,6 +640,8 @@ impl PullRequestSurface {
             Editing::Body => self.body.as_ref(),
             Editing::Reply(id) => self.replies.get(id),
             Editing::Comment => self.comment.as_ref(),
+            Editing::Task => self.task.as_ref(),
+            Editing::EditComment(id) => self.edits.get(id),
         }
         .map(|text_box| &text_box.state)
     }
@@ -489,10 +661,16 @@ impl PullRequestSurface {
                     .iter()
                     .map(|text_box| (Editing::Comment, text_box)),
             )
+            .chain(self.task.iter().map(|text_box| (Editing::Task, text_box)))
             .chain(
                 self.replies
                     .iter()
                     .map(|(id, text_box)| (Editing::Reply(id.clone()), text_box)),
+            )
+            .chain(
+                self.edits
+                    .iter()
+                    .map(|(id, text_box)| (Editing::EditComment(id.clone()), text_box)),
             );
         boxes
             .find(|(_, text_box)| text_box.state.focus_handle(cx).is_focused(window))
@@ -544,6 +722,30 @@ impl PullRequestSurface {
         cx.notify();
     }
 
+    pub(in crate::panel) fn start_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text_box = self.new_text_box("", Some(m::describe_task), (2, 6), window, cx);
+        text_box
+            .state
+            .update(cx, |state, cx| state.focus(window, cx));
+        self.task = Some(text_box);
+        cx.notify();
+    }
+
+    pub(in crate::panel) fn start_edit_comment(
+        &mut self,
+        comment_id: String,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text_box = self.new_text_box(body, None, (3, 10), window, cx);
+        text_box
+            .state
+            .update(cx, |state, cx| state.focus(window, cx));
+        self.edits.insert(comment_id, text_box);
+        cx.notify();
+    }
+
     fn cancel(&mut self, editing: &Editing, cx: &mut Context<Self>) {
         match editing {
             Editing::Title => self.title = None,
@@ -552,6 +754,10 @@ impl PullRequestSurface {
                 self.replies.remove(id);
             }
             Editing::Comment => {}
+            Editing::Task => self.task = None,
+            Editing::EditComment(id) => {
+                self.edits.remove(id);
+            }
         }
         cx.notify();
     }
@@ -570,7 +776,7 @@ impl PullRequestSurface {
             return;
         };
         if editing == Editing::Title {
-            let Some((title, _)) = &self.title else {
+            let Some(title) = self.title.as_ref().map(|(title, _)| title.clone()) else {
                 return;
             };
             let next = title.read(cx).value().trim().to_owned();
@@ -582,17 +788,17 @@ impl PullRequestSurface {
                 title: next,
                 body: detail.body,
             };
-            self.run(action, window, cx, |this, _, cx| {
-                this.cancel(&Editing::Title, cx)
+            self.run(action, window, cx, move |this, _, cx| {
+                if this.title.as_ref().map(|(shown, _)| shown) == Some(&title) {
+                    this.cancel(&Editing::Title, cx)
+                }
             });
             return;
         }
-        let Some(text) = self
-            .text_box(&editing)
-            .map(|state| state.read(cx).value().to_string())
-        else {
+        let Some(state) = self.text_box(&editing).cloned() else {
             return;
         };
+        let text = state.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
@@ -603,18 +809,27 @@ impl PullRequestSurface {
             },
             Editing::Reply(id) => PullRequestAction::ReplyToThread {
                 thread_id: id.clone(),
-                body: text,
+                body: markdown_sent(&text),
             },
-            Editing::Comment => PullRequestAction::Comment { body: text },
+            Editing::Comment => PullRequestAction::Comment {
+                body: markdown_sent(&text),
+            },
+            Editing::Task => PullRequestAction::CreateTask {
+                body: text.trim().to_owned(),
+                comment_id: None,
+            },
+            Editing::EditComment(id) => PullRequestAction::EditComment {
+                comment_id: id.clone(),
+                body: markdown_sent(&text),
+            },
             Editing::Title => return,
         };
         self.run(action, window, cx, move |this, window, cx| {
+            if this.text_box(&editing) != Some(&state) {
+                return;
+            }
             if editing == Editing::Comment {
-                if let Some(text_box) = &this.comment {
-                    text_box
-                        .state
-                        .update(cx, |state, cx| state.set_value("", window, cx));
-                }
+                state.update(cx, |state, cx| state.set_value("", window, cx));
             } else {
                 this.cancel(&editing, cx);
             }
@@ -677,9 +892,12 @@ impl PullRequestSurface {
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(state) = self.text_box(&editing) else {
+        let Some(state) = self.text_box(&editing).cloned() else {
             return div().into_any_element();
         };
+        let pending = self.pending;
+        state.update(cx, |state, cx| state.set_disabled(pending, cx));
+        let state = &state;
         let empty = state.read(cx).value().trim().is_empty();
         let key = editing.key();
         let cancel_editing = editing.clone();
@@ -712,6 +930,7 @@ impl PullRequestSurface {
                                 .label(m::cancel())
                                 .size(ButtonSize::Xs)
                                 .variant(ButtonVariant::Ghost)
+                                .disabled(self.pending)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.cancel(&cancel_editing, cx)
                                 })),
@@ -998,7 +1217,9 @@ impl Render for PullRequestSurface {
                 .into_any_element(),
             (Some(_), Tab::Code) => self.code(&colors, cx),
             (Some(detail), Tab::Summary) => self.summary(&pull_request, detail, &colors, cx),
-            (Some(detail), Tab::Timeline) => self.timeline(detail, commenting, &colors, cx),
+            (Some(detail), Tab::Timeline) => {
+                self.timeline(&pull_request, detail, commenting, &colors, cx)
+            }
         };
         let scrolls = detail.is_none() || self.tab != Tab::Code;
         div()
@@ -1027,8 +1248,33 @@ impl Render for PullRequestSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::{checks_summary, format_review_threads, label_color};
-    use hoshi_core::{ChecksState, PullRequestCheck, ReviewComment, ReviewThread};
+    use super::{InFlight, address_prompt, checks_summary, format_review_threads, label_color};
+    use hoshi_core::{
+        ChecksState, PullRequestAction, PullRequestCheck, PullRequestTask, ReviewComment,
+        ReviewThread,
+    };
+
+    #[test]
+    fn a_switch_done_out_of_order_still_lets_the_next_ask_through() {
+        let resolve = |resolved| PullRequestAction::SetThreadResolved {
+            thread_id: "r1".into(),
+            resolved,
+        };
+        let mut in_flight = InFlight::default();
+        let first = in_flight.ask(&resolve(true)).unwrap();
+        assert_eq!(in_flight.ask(&resolve(true)), None, "the same click twice");
+        let undo = in_flight.ask(&resolve(false)).unwrap();
+        let again = in_flight.ask(&resolve(true)).unwrap();
+
+        in_flight.done(again);
+        assert!(
+            in_flight.ask(&resolve(true)).is_some(),
+            "the latest ask still on its way is the undo"
+        );
+        in_flight.done(first);
+        in_flight.done(undo);
+        assert_eq!(in_flight.ask(&resolve(true)), None);
+    }
 
     fn check(state: ChecksState) -> PullRequestCheck {
         PullRequestCheck {
@@ -1065,14 +1311,17 @@ mod tests {
     #[test]
     fn review_threads_read_as_where_then_who_said_what() {
         let comment = |author: Option<&str>, body: &str| ReviewComment {
+            id: String::new(),
             author: author.map(str::to_owned),
             body: body.into(),
             created_at: "2026-11-12T10:00:00Z".into(),
             url: "u".into(),
+            source: String::new(),
+            mentions: Vec::new(),
         };
         let open = ReviewThread {
             id: "1".into(),
-            path: "src/a.rs".into(),
+            path: Some("src/a.rs".into()),
             line: Some(12),
             resolved: false,
             comments: vec![
@@ -1082,7 +1331,7 @@ mod tests {
         };
         let moved = ReviewThread {
             id: "2".into(),
-            path: "b.rs".into(),
+            path: Some("b.rs".into()),
             line: None,
             resolved: false,
             comments: vec![comment(Some("bo"), "Why?")],
@@ -1091,11 +1340,72 @@ mod tests {
             resolved: true,
             ..moved.clone()
         };
+        let general = ReviewThread {
+            id: "3".into(),
+            path: None,
+            line: None,
+            resolved: false,
+            comments: vec![comment(Some("cy"), "Add a changelog entry")],
+        };
 
         assert_eq!(
-            format_review_threads(&[&open, &resolved, &moved]),
-            "- src/a.rs:12\n  - ana: Rename this\n    please\n  - ?: ok\n- b.rs\n  - bo: Why?"
+            format_review_threads(&[&open, &resolved, &moved, &general]),
+            "- src/a.rs:12\n  - ana: Rename this\n    please\n  - ?: ok\n- b.rs\n  - bo: Why?\n- General comment\n  - cy: Add a changelog entry"
         );
+    }
+
+    #[test]
+    fn open_tasks_join_the_prompt_or_make_their_own() {
+        let task = |body: &str, resolved: bool| PullRequestTask {
+            id: "1".into(),
+            body: body.into(),
+            resolved,
+            author: None,
+            comment_id: None,
+            created_at: "2026-11-12T10:00:00Z".into(),
+        };
+        let tasks = [
+            task("Bump the version", true),
+            task(
+                "Add a test
+for login",
+                false,
+            ),
+        ];
+        let thread = ReviewThread {
+            id: "1".into(),
+            path: None,
+            line: None,
+            resolved: false,
+            comments: vec![ReviewComment {
+                id: "1".into(),
+                author: Some("bo".into()),
+                body: "Why?".into(),
+                created_at: "2026-11-12T10:00:00Z".into(),
+                url: "u".into(),
+                source: String::new(),
+                mentions: Vec::new(),
+            }],
+        };
+
+        assert_eq!(address_prompt(4, &[], &tasks[..1]), None);
+        let only_tasks = address_prompt(4, &[], &tasks).unwrap();
+        assert!(only_tasks.starts_with("Do the open tasks on pull request #4"));
+        assert!(only_tasks.ends_with(
+            "- Add a test
+  for login"
+        ));
+        let both = address_prompt(4, &[&thread], &tasks).unwrap();
+        assert!(both.contains(
+            "- General comment
+  - bo: Why?"
+        ));
+        assert!(both.ends_with(
+            "Do these open tasks too:
+
+- Add a test
+  for login"
+        ));
     }
 
     #[test]
@@ -1104,5 +1414,14 @@ mod tests {
         assert!(label_color("#0e8a16").is_some());
         assert!(label_color("zzz").is_none());
         assert!(label_color("fff").is_none());
+    }
+
+    #[test]
+    fn markdown_keeps_its_first_indent_and_loses_the_blank_lines_around() {
+        assert_eq!(
+            super::markdown_sent("\n\n    first();\n    second();\n  \n"),
+            "    first();\n    second();"
+        );
+        assert_eq!(super::markdown_sent("  Done  "), "  Done");
     }
 }

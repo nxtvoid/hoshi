@@ -1,5 +1,6 @@
 use crate::{
-    BackgroundTask, ContextUsage, ItemContent, Task, ToolDetail, TurnOutcome, UsageLimits,
+    BackgroundTask, ContextUsage, ItemContent, StartupPhase, Task, ToolDetail, TurnOutcome,
+    UsageLimits,
 };
 
 /// What a provider adapter reports while it runs a turn, in provider-neutral terms.
@@ -7,6 +8,11 @@ use crate::{
 pub enum ProviderOutput {
     SessionStarted {
         session_id: String,
+    },
+    /// How far the provider got before the turn's first output, where it tells: `None` once
+    /// it is up and only the model's answer is awaited.
+    Startup {
+        phase: Option<StartupPhase>,
     },
     /// Streaming text for an assistant message that is still being written.
     TextDelta {
@@ -37,6 +43,11 @@ pub enum ProviderOutput {
     /// agent moves, such as into a worktree.
     WorkingDirectory {
         path: String,
+    },
+    /// The model began writing a call to `name`; it starts, with its input, once written.
+    ToolCallWriting {
+        item_id: String,
+        name: String,
     },
     ToolCallStarted {
         item_id: String,

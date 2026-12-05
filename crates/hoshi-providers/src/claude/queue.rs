@@ -13,8 +13,8 @@ pub(super) struct QueueState {
     pub(super) closing: bool,
     /// The user asked the turn to stop.
     pub(super) interrupted: bool,
-    /// A turn runs. Between turns, the process only keeps the commands the last one left
-    /// running in the background.
+    /// A turn runs. Between turns, the process waits for the thread's next one and keeps
+    /// the commands the last one left running in the background.
     pub(super) turn_open: bool,
     /// The turn open is one the agent started by itself, as a task it left running ended:
     /// the next turn's message joins it, as the task's result tells its run apart.
@@ -52,8 +52,11 @@ pub(super) struct QueueState {
     pub(super) retarget: Option<(Option<String>, Option<Effort>)>,
     /// Claude Code refused a model switch: what the process runs is no longer known.
     pub(super) model_unsure: bool,
-    /// The agent scheduled a wakeup that has not run yet.
-    pub(super) wakeup: bool,
+    /// Besides its background commands, the process has work ahead: a wakeup the agent
+    /// scheduled, or a subagent.
+    pub(super) awaits_work: bool,
+    /// A task that ended is still to be answered by the agent.
+    pub(super) may_wake: bool,
 }
 
 impl QueueState {
@@ -104,7 +107,8 @@ impl Default for QueueState {
             model: None,
             retarget: None,
             model_unsure: false,
-            wakeup: false,
+            awaits_work: false,
+            may_wake: false,
         }
     }
 }
@@ -274,17 +278,4 @@ pub(super) fn model_switch(live: &TurnModel, wanted: &TurnModel) -> Option<Vec<S
         lines.push(flags.to_string());
     }
     Some(lines)
-}
-
-pub(super) fn same_folder(one: &str, other: &str) -> bool {
-    let normal = |path: &str| {
-        let path = path.replace('\\', "/");
-        let path = path.trim_end_matches('/');
-        if cfg!(windows) {
-            path.to_lowercase()
-        } else {
-            path.to_owned()
-        }
-    };
-    normal(one) == normal(other)
 }

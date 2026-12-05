@@ -150,6 +150,7 @@ struct Harness {
     engine: Engine,
     adapter: Arc<FakeAdapter>,
     events: Receiver<Event>,
+    startups: Receiver<hoshi_core::ThreadStartup>,
     root: String,
     data_dir: PathBuf,
 }
@@ -330,7 +331,7 @@ fn an_outdated_cli_is_updated_and_checked_again() {
         missing: false,
     })));
 
-    let checked = engine.check_provider_version().unwrap();
+    let checked = checked_version(&engine);
     assert!(checked.update_available);
     assert!(checked.update_command.is_some());
 
@@ -464,6 +465,19 @@ fn while_update_waits(
     (engine, updates, dir)
 }
 
+/// The CLI as checked, by this ask or by the check `set_adapter` starts, which this ask
+/// skips while it runs.
+fn checked_version(engine: &Engine) -> ProviderVersion {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(version) = engine.check_provider_version() {
+            return version;
+        }
+        assert!(Instant::now() < deadline, "the CLI was never checked");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn wait_until_updated(engine: &Engine) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !lock(&engine.state).updating.is_empty() {
@@ -527,7 +541,7 @@ fn a_missing_cli_is_installed_and_its_account_checked_again() {
         marker: dir.join("updated"),
         missing: true,
     })));
-    let checked = engine.check_provider_version().unwrap();
+    let checked = checked_version(&engine);
     assert_eq!(checked.installed, None);
     assert!(!checked.update_available);
 
@@ -918,10 +932,15 @@ impl Harness {
     /// An engine with project `p` on `root` and a local thread `t`.
     fn new(name: &str, root: PathBuf, store: Store, script: Vec<ProviderOutput>) -> Self {
         let (sender, events) = mpsc::channel();
-        let notify: Notify = Arc::new(move |notification| {
-            if let Notification::Event(envelope) = notification {
+        let (startup, startups) = mpsc::channel();
+        let notify: Notify = Arc::new(move |notification| match notification {
+            Notification::Event(envelope) => {
                 let _ = sender.send(envelope.event);
             }
+            Notification::TurnStartup(update) => {
+                let _ = startup.send(update);
+            }
+            _ => {}
         });
         let data_dir = scratch_dir(&format!("{name}-data"));
         let engine = Engine::from_store(store, &data_dir, notify).unwrap();
@@ -949,6 +968,7 @@ impl Harness {
             engine,
             adapter,
             events,
+            startups,
             root,
             data_dir,
         };
@@ -1079,6 +1099,114 @@ fn completed_turn() -> Vec<ProviderOutput> {
             outcome: TurnOutcome::Completed,
         },
     ]
+}
+
+/// The startup phases the app heard of, until the startup ended.
+fn startup_phases(harness: &Harness) -> Vec<Option<StartupPhase>> {
+    let mut phases = Vec::new();
+    loop {
+        let update = harness
+            .startups
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the startup goes on");
+        assert_eq!(update.thread_id, "t");
+        phases.push(update.phase);
+        if update.phase.is_none() {
+            return phases;
+        }
+    }
+}
+
+#[test]
+fn a_turn_starts_connects_as_its_provider_says_and_settles_at_its_first_streamed_text() {
+    let harness = Harness::in_memory(
+        "startup",
+        vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s1".into(),
+            },
+            ProviderOutput::Startup {
+                phase: Some(StartupPhase::Connecting),
+            },
+            ProviderOutput::TextDelta {
+                item_id: "a".into(),
+                delta: "Hi".into(),
+            },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [
+            Some(StartupPhase::Starting),
+            Some(StartupPhase::Connecting),
+            None
+        ]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(harness.startups.try_recv().is_err(), "it ended once");
+}
+
+#[test]
+fn a_tool_call_s_end_settles_the_startup_too() {
+    let harness = Harness::in_memory(
+        "startup-tool-end",
+        vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s1".into(),
+            },
+            ProviderOutput::ToolCallCompleted {
+                item_id: "c1".into(),
+                output: "done".into(),
+                is_error: false,
+                detail: None,
+            },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+}
+
+#[test]
+fn a_provider_that_is_up_ends_the_startup_before_its_first_output() {
+    let harness = Harness::in_memory(
+        "startup-up",
+        vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s1".into(),
+            },
+            ProviderOutput::Startup { phase: None },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(harness.startups.try_recv().is_err(), "it ended once");
+}
+
+#[test]
+fn a_turn_that_ends_before_any_output_ends_its_startup() {
+    let harness = Harness::in_memory(
+        "startup-ended",
+        vec![ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        }],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
 }
 
 #[test]
@@ -2974,7 +3102,11 @@ fn a_task_that_wakes_for_a_command_it_left_running_answers_again() {
             process: 99,
             turn_id: "m1".into(),
             running: Box::new(KeptTurn(Arc::default())),
-            background: None,
+            background: Some(ThreadBackgroundTasks {
+                thread_id: child.clone(),
+                tasks: vec![dev_server()],
+                waiting: false,
+            }),
             owes_answer: true,
             holds_answer: false,
             ended: false,
@@ -2983,6 +3115,7 @@ fn a_task_that_wakes_for_a_command_it_left_running_answers_again() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
 
@@ -3059,6 +3192,7 @@ fn a_message_to_a_task_that_takes_in_its_agent_waking_answers_again() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
 
@@ -3133,6 +3267,7 @@ fn task_awaits_a_command(name: &str) -> (Harness, Arc<FakeAdapter>, String) {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -3245,6 +3380,7 @@ fn task_left_a_command_running(
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -3694,7 +3830,11 @@ fn cancelling_a_task_that_answered_stops_the_commands_it_left_running() {
             process: 99,
             turn_id: "m1".into(),
             running: Box::new(KeptTurn(process.clone())),
-            background: None,
+            background: Some(ThreadBackgroundTasks {
+                thread_id: child.clone(),
+                tasks: vec![dev_server()],
+                waiting: false,
+            }),
             owes_answer: true,
             holds_answer: false,
             ended: false,
@@ -3703,6 +3843,7 @@ fn cancelling_a_task_that_answered_stops_the_commands_it_left_running() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            awaits_turn: false,
         },
     );
     child_turn_ends(&harness, &adapter, 1);
@@ -4014,6 +4155,7 @@ fn a_task_a_restart_cut_short_answers_once_the_user_has_it_finish() {
         engine,
         adapter: again.clone(),
         events,
+        startups: mpsc::channel().1,
         root: String::new(),
         data_dir,
     };
@@ -4543,7 +4685,7 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
         updated_at: "2026-11-07T12:00:00Z".into(),
     };
     let detail = |state: hoshi_core::ChecksState| hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -4552,6 +4694,7 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
@@ -4559,6 +4702,8 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
             url: None,
         }],
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
     let call =
@@ -4665,7 +4810,7 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
     let commented_at =
         (Utc::now() + chrono::Duration::minutes(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let detail = hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -4674,14 +4819,19 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: Vec::new(),
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: vec![hoshi_core::TimelineItem::Comment {
+            id: String::new(),
             author: Some("reviewer".into()),
             body: "Please rename this.".into(),
             created_at: commented_at,
             url: "https://github.com/o/r/pull/7#c1".into(),
+            mentions: Vec::new(),
         }],
     };
 
@@ -4740,7 +4890,7 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
         updated_at: "2026-11-07T12:00:00Z".into(),
     };
     let detail = |state: hoshi_core::ChecksState| hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -4749,6 +4899,7 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
@@ -4756,6 +4907,8 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
             url: None,
         }],
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
     lock(&harness.engine.state).pull_requests.record(
@@ -6255,7 +6408,7 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
         )
         .unwrap();
     let detail = hoshi_core::PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::all(),
+        supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "id".into(),
         repository: "o/r".into(),
         mergeability: hoshi_core::Mergeability::Mergeable,
@@ -6264,6 +6417,7 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
         body: String::new(),
         changed_files: 1,
         reviewers: Vec::new(),
+        voters: Vec::new(),
         labels: Vec::new(),
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
@@ -6271,6 +6425,8 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
             url: None,
         }],
         review_threads: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
 
@@ -6499,6 +6655,7 @@ struct KeptProcess {
     spawned: Mutex<usize>,
     lingers: Mutex<bool>,
     awaits_work: Mutex<bool>,
+    may_wake: Mutex<bool>,
     /// Whether a next turn may run in it.
     takes_turns: Mutex<bool>,
     continued: Mutex<Vec<String>>,
@@ -6546,6 +6703,10 @@ impl RunningTurn for KeptTurn {
 
     fn awaits_work(&self) -> bool {
         *self.0.awaits_work.lock().unwrap()
+    }
+
+    fn may_wake(&self) -> bool {
+        *self.0.may_wake.lock().unwrap()
     }
 
     fn continue_with(&self, request: &TurnRequest) -> bool {
@@ -6907,6 +7068,213 @@ fn a_command_left_running_that_ends_wakes_the_agent_in_a_turn_of_its_own() {
 }
 
 #[test]
+fn a_turn_in_a_process_still_up_shows_no_startup() {
+    let (harness, process) = leave_dev_server_running("kept-process-startup");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
+    let said = |text: &str| ProviderOutput::TextDelta {
+        item_id: "a".into(),
+        delta: text.into(),
+    };
+
+    harness.send("t", "m2", "and now?");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+    process.report(said("Sure"));
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+
+    process.report(ProviderOutput::Woke);
+    process.report(said("It ended"));
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(
+        harness.startups.try_recv().is_err(),
+        "it never started up again"
+    );
+}
+
+/// Thread `t`'s first turn completes with nothing left running, and its process stays.
+fn leave_process_waiting(name: &str) -> (Harness, Arc<KeptProcess>) {
+    let harness = Harness::in_memory(name, Vec::new());
+    let process = Arc::new(KeptProcess {
+        takes_turns: Mutex::new(true),
+        lingers: Mutex::new(true),
+        ..KeptProcess::default()
+    });
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    harness.send("t", "m1", "hello");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+    process.report(ProviderOutput::SessionStarted {
+        session_id: "s1".into(),
+    });
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
+    (harness, process)
+}
+
+#[test]
+fn a_process_kept_with_nothing_running_takes_the_next_message() {
+    let (harness, process) = leave_process_waiting("kept-process-idle");
+    assert!(!lock(&harness.engine.state).keeps_agents_busy(hoshi_core::DEFAULT_PROVIDER));
+
+    harness.send("t", "m2", "and now?");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+
+    assert_eq!(*process.spawned.lock().unwrap(), 1);
+    assert_eq!(*process.continued.lock().unwrap(), ["and now?"]);
+    assert!(harness.startups.try_recv().is_err(), "it was already up");
+}
+
+#[test]
+fn a_kept_process_that_cannot_take_the_next_message_gives_way_to_a_new_one() {
+    let (harness, process) = leave_process_waiting("kept-process-misfit");
+    *process.takes_turns.lock().unwrap() = false;
+
+    harness.send("t", "m2", "and now?");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+
+    assert!(*process.closed.lock().unwrap());
+    assert_eq!(*process.spawned.lock().unwrap(), 2);
+    assert_eq!(
+        harness
+            .startups
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .phase,
+        Some(StartupPhase::Starting)
+    );
+}
+
+#[test]
+fn a_process_kept_only_for_a_next_turn_is_ended_after_two_minutes_or_when_its_adapter_changes() {
+    let (harness, process) = leave_process_waiting("kept-process-two-minutes");
+    let now = SystemTime::now();
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(60));
+    assert!(!*process.closed.lock().unwrap());
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(3 * 60));
+    assert!(*process.closed.lock().unwrap());
+
+    let (harness, process) = leave_process_waiting("kept-process-adapter");
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    assert!(*process.closed.lock().unwrap());
+
+    let (harness, process) = leave_dev_server_running("kept-process-adapter-busy");
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    assert!(!*process.closed.lock().unwrap(), "its dev server runs");
+    assert!(lock(&harness.engine.state).keeps_agents_busy(hoshi_core::DEFAULT_PROVIDER));
+}
+
+#[test]
+fn a_step_of_starting_up_told_after_the_first_output_is_not_shown() {
+    let harness = Harness::in_memory(
+        "startup-late",
+        vec![
+            ProviderOutput::CompactionStarted,
+            ProviderOutput::Startup {
+                phase: Some(StartupPhase::Connecting),
+            },
+        ],
+    );
+    harness.send("t", "m1", "first");
+    assert_eq!(
+        startup_phases(&harness),
+        [Some(StartupPhase::Starting), None]
+    );
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(harness.startups.try_recv().is_err(), "it ended once");
+}
+
+#[test]
+fn a_task_that_answered_keeps_its_process_only_for_what_it_left_running() {
+    let ends = |background: bool| {
+        let harness = Harness::in_memory("kept-process-task", Vec::new());
+        let process = Arc::new(KeptProcess {
+            lingers: Mutex::new(true),
+            ..KeptProcess::default()
+        });
+        harness
+            .engine
+            .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+        harness.send("t", "m1", "split the work");
+        harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+        let task = delegate(&harness, serde_json::json!({ "task": "count the files" }));
+        let child = task["taskId"].as_str().unwrap().to_owned();
+        if background {
+            process.report(ProviderOutput::BackgroundTasks {
+                tasks: vec![dev_server()],
+                waiting: false,
+            });
+        }
+        process.report(ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        });
+        harness.wait_for_turn_end();
+        let kept = lock(&harness.engine.state).lingering.contains_key(&child);
+        (kept, *process.closed.lock().unwrap())
+    };
+
+    assert_eq!(ends(false), (false, true));
+    assert_eq!(ends(true), (true, false));
+}
+
+#[test]
+fn a_task_s_kept_process_goes_moments_after_nothing_is_due_in_it() {
+    let quiet = |may_wake: bool| {
+        let harness = Harness::in_memory("kept-process-task-done", Vec::new());
+        let process = Arc::new(KeptProcess {
+            lingers: Mutex::new(true),
+            ..KeptProcess::default()
+        });
+        harness
+            .engine
+            .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+        harness.send("t", "m1", "split the work");
+        harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+        delegate(&harness, serde_json::json!({ "task": "count the files" }));
+        process.report(ProviderOutput::BackgroundTasks {
+            tasks: vec![dev_server()],
+            waiting: false,
+        });
+        process.report(ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        });
+        harness.wait_for_turn_end();
+        process.report(ProviderOutput::BackgroundTasks {
+            tasks: Vec::new(),
+            waiting: false,
+        });
+        *process.may_wake.lock().unwrap() = may_wake;
+        let now = SystemTime::now();
+        lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(10));
+        let soon = *process.closed.lock().unwrap();
+        lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(3 * 60));
+        (soon, *process.closed.lock().unwrap())
+    };
+
+    assert_eq!(quiet(false), (true, true));
+    assert_eq!(quiet(true), (false, true), "its agent may still answer");
+}
+
+#[test]
 fn a_message_that_joins_the_agent_as_it_wakes_takes_in_what_woke_it() {
     let (harness, process) = leave_dev_server_running("kept-process-wake-joined");
 
@@ -7172,7 +7540,7 @@ fn a_kept_process_that_stays_quiet_too_long_is_ended() {
 }
 
 #[test]
-fn a_kept_process_whose_commands_ended_is_ended_after_half_an_hour_quiet() {
+fn a_kept_process_with_nothing_running_is_ended_after_two_minutes_quiet() {
     let (harness, process) = leave_dev_server_running("kept-process-done");
     process.report(ProviderOutput::BackgroundTasks {
         tasks: Vec::new(),
@@ -7180,10 +7548,10 @@ fn a_kept_process_whose_commands_ended_is_ended_after_half_an_hour_quiet() {
     });
     let now = SystemTime::now();
 
-    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(20 * 60));
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(60));
     assert!(!*process.closed.lock().unwrap());
 
-    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(31 * 60));
+    lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(3 * 60));
     assert!(*process.closed.lock().unwrap());
 }
 
@@ -7478,3 +7846,231 @@ fn a_kept_file_holding_another_provider_s_models_is_ignored() {
 }
 
 mod agent_threads;
+
+/// A forge that holds each change until the test answers it, and makes the ones it takes.
+struct HeldForge {
+    detail: Mutex<PullRequestDetail>,
+    asked: Mutex<Sender<PullRequestAction>>,
+    answers: Mutex<Receiver<bool>>,
+}
+
+impl Forge for HeldForge {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Bitbucket
+    }
+    fn viewer(&self) -> Result<String, ForgeError> {
+        Ok("ana".into())
+    }
+    fn pull_request_for_branch(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Option<PullRequest>, ForgeError> {
+        Ok(None)
+    }
+    fn pull_request(&self, _: &RepositoryRef, _: u32) -> Result<PullRequest, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+    fn search_pull_requests(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<PullRequest>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn pull_request_detail(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<PullRequestDetail, ForgeError> {
+        Ok(self.detail.lock().unwrap().clone())
+    }
+    fn pull_request_files(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<Vec<hoshi_forge::PullRequestFile>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn act(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+        _: &str,
+        action: &PullRequestAction,
+    ) -> Result<(), ForgeError> {
+        self.asked.lock().unwrap().send(action.clone()).unwrap();
+        let answer = self
+            .answers
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        if answer != Ok(true) {
+            return Err(ForgeError::Rejected("refused".into()));
+        }
+        let mut detail = self.detail.lock().unwrap();
+        detail.expect(action, Some("ana"), "2026-11-09T12:30:00Z");
+        for (index, comment) in detail
+            .review_threads
+            .iter_mut()
+            .flat_map(|thread| &mut thread.comments)
+            .enumerate()
+        {
+            if comment.id.is_empty() {
+                comment.id = format!("new{index}");
+            }
+        }
+        Ok(())
+    }
+    fn create_pull_request(
+        &self,
+        _: &RepositoryRef,
+        _: &hoshi_forge::NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+    fn reviewer_candidates(&self, _: &RepositoryRef, _: &str) -> Result<Vec<String>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn repository(&self, _: &RepositoryRef) -> Result<RemoteRepository, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+}
+
+#[test]
+fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_undoes_it() {
+    let harness = Harness::in_memory("pr-act", completed_turn());
+    let (asked_sender, asked) = mpsc::channel();
+    let (answer, answers) = mpsc::channel();
+    let forge = Arc::new(HeldForge {
+        detail: Mutex::new(PullRequestDetail {
+            supports: hoshi_core::PullRequestSupport::github(),
+            forge_id: "12".into(),
+            repository: "acme/shop".into(),
+            mergeability: hoshi_core::Mergeability::Mergeable,
+            merge_methods: Vec::new(),
+            can_edit: true,
+            body: String::new(),
+            changed_files: 1,
+            reviewers: Vec::new(),
+            voters: Vec::new(),
+            labels: Vec::new(),
+            checks: Vec::new(),
+            review_threads: vec![hoshi_core::ReviewThread {
+                id: "r1".into(),
+                path: None,
+                line: None,
+                resolved: false,
+                comments: vec![hoshi_core::ReviewComment {
+                    id: "c1".into(),
+                    author: Some("bo".into()),
+                    body: "Rename this".into(),
+                    created_at: "2026-11-09T12:00:00Z".into(),
+                    url: String::new(),
+                    source: String::new(),
+                    mentions: Vec::new(),
+                }],
+            }],
+            tasks: Vec::new(),
+            merge_blockers: Vec::new(),
+            timeline: Vec::new(),
+        }),
+        asked: Mutex::new(asked_sender),
+        answers: Mutex::new(answers),
+    });
+    harness.engine.set_forges(vec![forge.clone()]);
+    {
+        let mut state = lock(&harness.engine.state);
+        state.repositories.insert(
+            "p".into(),
+            RepositoryRef {
+                forge: ForgeKind::Bitbucket,
+                host: "bitbucket.org".into(),
+                owner: "acme".into(),
+                name: "shop".into(),
+            },
+        );
+        state.viewers.insert(ForgeKind::Bitbucket, "ana".into());
+        state.pull_requests.record(
+            "t",
+            ForgeKind::Bitbucket,
+            Ok(Some(FakeBitbucket::pull_request(
+                &hoshi_forge::NewPullRequest {
+                    head: "fix/login".into(),
+                    base: "main".into(),
+                    title: "Fix the login".into(),
+                    body: String::new(),
+                    draft: false,
+                },
+            ))),
+            false,
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+    }
+    let engine = &harness.engine;
+    let shown = |what: &str, check: &dyn Fn(&PullRequestDetail) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if engine
+                .pull_request_detail("t")
+                .is_some_and(|detail| check(&detail))
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let resolved = |detail: &PullRequestDetail| detail.review_threads[0].resolved;
+    shown("the first read", &|detail| !resolved(detail));
+    let resolve = |resolved| PullRequestAction::SetThreadResolved {
+        thread_id: "r1".into(),
+        resolved,
+    };
+    let reply = PullRequestAction::ReplyToThread {
+        thread_id: "r1".into(),
+        body: "Renamed".into(),
+    };
+    let wait = Duration::from_secs(10);
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(true)));
+        assert_eq!(asked.recv_timeout(wait).unwrap(), resolve(true));
+        shown("a switch shows before the forge answers", &resolved);
+        let second = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(false)));
+        shown("the later ask shows over the earlier", &|detail| {
+            !resolved(detail)
+        });
+        assert!(
+            asked.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the next change waits for the one before"
+        );
+        answer.send(true).unwrap();
+        assert_eq!(asked.recv_timeout(wait).unwrap(), resolve(false));
+        answer.send(false).unwrap();
+        assert!(first.join().unwrap().is_ok());
+        assert!(second.join().unwrap().is_err());
+        shown("a refused change stops showing", &resolved);
+
+        let third = scope.spawn(|| engine.run_pull_request_action("t", "12", &reply));
+        assert_eq!(asked.recv_timeout(wait).unwrap(), reply);
+        let replies = |detail: &PullRequestDetail| detail.review_threads[0].comments.len();
+        assert_eq!(
+            engine
+                .pull_request_detail("t")
+                .map(|detail| replies(&detail)),
+            Some(1),
+            "typed text shows once the forge took it"
+        );
+        answer.send(true).unwrap();
+        assert!(third.join().unwrap().is_ok());
+        shown("the reply shows once taken", &|detail| replies(detail) == 2);
+    });
+    shown("the forge's read agrees", &|detail| {
+        resolved(detail) && detail.review_threads[0].comments.len() == 2
+    });
+}

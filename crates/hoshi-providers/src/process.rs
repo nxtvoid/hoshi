@@ -12,9 +12,9 @@ const STDERR_TAIL_BYTES: usize = 2_000;
 /// How long a process whose stdin hoshi closed gets to exit before it is ended.
 const ENDING_GRACE: Duration = Duration::from_secs(5);
 
-/// One agent process, running a turn or kept between turns for the commands it left in the
-/// background. Dropping it does not stop the process; closing its stdin does, after
-/// [`ENDING_GRACE`].
+/// One agent process, running a turn or kept between turns for the thread's next one and the
+/// commands it left in the background. Dropping it does not stop the process; closing its
+/// stdin does, after [`ENDING_GRACE`].
 #[derive(Clone)]
 pub struct ProcessTurn {
     process: Process,
@@ -47,6 +47,10 @@ impl Process {
 impl ProcessTurn {
     pub fn stdin(&self) -> &Stdin {
         &self.stdin
+    }
+
+    pub fn exited(&self) -> bool {
+        self.process.exited.load(Ordering::SeqCst)
     }
 }
 

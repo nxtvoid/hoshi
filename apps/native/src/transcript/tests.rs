@@ -510,6 +510,123 @@ fn a_waited_background_task_shows_its_end_and_the_status_follows_it() {
     assert_eq!(super::status_anchor(&rows, &items), (ended + 1, Some(4)));
 }
 
+fn at(id: &str, created_at: &str, content: ItemContent) -> ThreadItem {
+    ThreadItem {
+        id: id.into(),
+        thread_id: "t".into(),
+        created_at: created_at.into(),
+        content,
+    }
+}
+
+/// The agent delegates, answers and rests; the task's answer wakes it and it works on.
+fn woken_by_a_task() -> Vec<ThreadItem> {
+    let mut delegated = call(
+        "d1",
+        "mcp__hoshi__delegate_task",
+        r#"{"title":"Audit"}"#,
+        None,
+    );
+    if let ItemContent::ToolCall { output, .. } = &mut delegated.content {
+        *output = Some(r#"{"taskId":"task-1"}"#.into());
+    }
+    let returned = ItemContent::UserMessage {
+        text: "Delegated task task-1 (Audit) [completed]:\nAll good".into(),
+        attachments: Vec::new(),
+        steer: false,
+        task_result: Some("task-1".into()),
+        pull_request_update: None,
+        resumed: None,
+        rewind: None,
+        dropped: false,
+        model_switch: None,
+        author: hoshi_core::MessageAuthor::User,
+    };
+    vec![
+        user("u1", "2026-11-12T10:00:00Z"),
+        call("g1", "Grep", r#"{"pattern":"main"}"#, None),
+        delegated,
+        answer("a1", "2026-11-12T10:01:00Z"),
+        at("e1", "2026-11-12T10:01:01Z", ItemContent::RunEnded),
+        at("r1", "2026-11-12T10:06:22Z", returned),
+        call("g2", "Grep", r#"{"pattern":"audit"}"#, None),
+    ]
+}
+
+#[test]
+fn a_task_s_answer_shows_where_it_woke_the_agent_and_the_status_counts_from_it() {
+    let items = woken_by_a_task();
+    let thread = ThreadState::new("t", items.clone());
+    let rows = super::build_rows(&thread, true, false, false);
+    let folds = rows
+        .iter()
+        .filter(|row| matches!(row, super::Row::Fold(_)))
+        .count();
+    assert_eq!(
+        folds, 1,
+        "only the run before the task's answer folds: {rows:?}"
+    );
+    let returned = rows
+        .iter()
+        .position(|row| *row == super::Row::Item(5))
+        .expect("the task's answer is a row");
+    assert_eq!(rows[returned + 1], super::Row::Status(Some(5)));
+
+    let mut done = items;
+    done.push(answer("a2", "2026-11-12T10:08:00Z"));
+    let thread = ThreadState::new("t", done);
+    let rows = super::build_rows(&thread, false, false, false);
+    let fold_starts: Vec<usize> = rows
+        .iter()
+        .filter_map(|row| match row {
+            super::Row::Fold(fold) => Some(fold.start),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fold_starts, [0, 5], "each run folds on its own: {rows:?}");
+}
+
+#[test]
+fn a_task_s_card_shows_once_its_answer_came_back_even_if_its_turn_cannot_fold() {
+    let without_answer: Vec<ThreadItem> = woken_by_a_task()
+        .into_iter()
+        .filter(|item| item.id != "a1")
+        .collect();
+    let mut steered = woken_by_a_task();
+    steered.retain(|item| item.id != "a1" && item.id != "e1");
+    if let ItemContent::UserMessage { steer, .. } = &mut steered[3].content {
+        *steer = true;
+    }
+    for (items, working) in [(without_answer, true), (steered, true)] {
+        let delegation = items.iter().position(|item| item.id == "d1").unwrap();
+        let thread = ThreadState::new("t", items);
+        let rows = super::build_rows(&thread, working, false, false);
+        assert!(
+            !rows.contains(&super::Row::Item(delegation)),
+            "the delegation's card gives way to its answer: {rows:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_task_s_answer_reads_as_the_task_and_how_it_ended(cx: &mut TestAppContext) {
+    let (mut cx, _, _) = open_with(cx, woken_by_a_task());
+    redraw(&mut cx);
+    assert!(cx.debug_bounds("task-returned-r1").is_some());
+    assert!(
+        cx.debug_bounds("task-returned-r1-Done").is_some(),
+        "it reads as done"
+    );
+    assert!(
+        cx.debug_bounds("collapse-r1").is_none(),
+        "no bubble of the user"
+    );
+    assert!(
+        cx.debug_bounds("stop-task-returned-r1").is_none(),
+        "an ended task cannot be stopped"
+    );
+}
+
 #[gpui_kit::test]
 fn a_turn_still_at_work_stays_open_until_it_ends(cx: &mut TestAppContext) {
     let (mut cx, _, view) = open_with(cx, answered_turn());

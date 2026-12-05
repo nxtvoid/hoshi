@@ -72,7 +72,10 @@ impl State {
             || thread.pending_model.is_some()
             || self.snoozed(thread_id)
             || thread.parent_thread_id.is_some()
-            || self.lingering.contains_key(thread_id)
+            || self
+                .lingering
+                .get(thread_id)
+                .is_some_and(|lingering| lingering.has_work_ahead() || lingering.holds_answer)
             || self
                 .queued
                 .get(thread_id)
@@ -144,7 +147,8 @@ impl State {
         let idle = self
             .model
             .thread(thread_id)
-            .is_some_and(|thread| thread.active_turn_id.is_none());
+            .is_some_and(|thread| thread.active_turn_id.is_none())
+            && !self.setups.holds(thread_id);
         let Some(queued) = self.queued.get_mut(thread_id).filter(|_| idle) else {
             return;
         };

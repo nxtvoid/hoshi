@@ -121,6 +121,7 @@ pub fn retry_settled(
         output,
         ProviderOutput::Retrying { .. }
             | ProviderOutput::SessionStarted { .. }
+            | ProviderOutput::Startup { .. }
             | ProviderOutput::WorkingDirectory { .. }
             | ProviderOutput::UsageLimits(_)
             | ProviderOutput::BackgroundTasks { .. }
@@ -145,6 +146,7 @@ pub fn retry_settled(
             | ProviderOutput::ReasoningDelta { .. }
             | ProviderOutput::Reasoning { .. }
             | ProviderOutput::AssistantMessage { .. }
+            | ProviderOutput::ToolCallWriting { .. }
             | ProviderOutput::ToolCallStarted { .. }
             | ProviderOutput::RequestOpened { .. }
             | ProviderOutput::TaskList { .. }
@@ -221,12 +223,14 @@ fn record_turn_output(
         ProviderOutput::TextDelta { .. }
         | ProviderOutput::ReasoningDelta { .. }
         | ProviderOutput::ToolOutput { .. }
+        | ProviderOutput::ToolCallWriting { .. }
         | ProviderOutput::ContextUsage(_)
         | ProviderOutput::UsageLimits(_)
         | ProviderOutput::WorkingDirectory { .. }
         | ProviderOutput::BackgroundTasks { .. }
         | ProviderOutput::ConversationCursor { .. }
         | ProviderOutput::ContextHandoffDelivered { .. }
+        | ProviderOutput::Startup { .. }
         | ProviderOutput::Woke
         | ProviderOutput::ProcessEnded => Vec::new(),
         ProviderOutput::Retrying {
@@ -505,8 +509,11 @@ pub fn start_queued_turn(
         Some(ItemContent::UserMessage {
             task_result,
             pull_request_update,
+            resumed,
             ..
-        }) => task_result.is_none() && pull_request_update.is_none() && !compacts,
+        }) => {
+            task_result.is_none() && pull_request_update.is_none() && resumed.is_none() && !compacts
+        }
         Some(_) => false,
         None => true,
     };

@@ -8,7 +8,9 @@ use crate::tool_calls::{is_subagent, tool_name, tool_target};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::Icon;
 use gpui_kit::*;
-use hoshi_core::{Command, ItemContent, ThreadBackgroundTasks, ThreadItem, TurnRetry};
+use hoshi_core::{
+    Command, ItemContent, StartupPhase, ThreadBackgroundTasks, ThreadItem, TurnRetry,
+};
 use hoshi_engine::Engine;
 use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::*;
@@ -122,6 +124,40 @@ pub fn status_row(
                 .text_color(colors.muted_foreground)
                 .child(div().flex_none().child(label))
                 .children(retry),
+        )
+        .into_any_element()
+}
+
+/// Under the running turn's status, until its provider's first output: how far the provider
+/// got, by its mark and name.
+pub fn startup_row(phase: StartupPhase, provider: &str, colors: &Colors) -> AnyElement {
+    let name = crate::request_rows::provider_name(provider);
+    let text = match phase {
+        StartupPhase::Starting => m::provider_starting(name),
+        StartupPhase::StartingMcp => m::provider_starting_mcp(name),
+        StartupPhase::Resuming => m::provider_resuming(name),
+        StartupPhase::Connecting => m::provider_connecting(name),
+    };
+    div()
+        .debug_selector(|| "turn-startup".into())
+        .min_h_6()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .text_sm()
+        .child(
+            svg()
+                .path(crate::composer::provider_mark(provider))
+                .size_4()
+                .flex_none()
+                .text_color(crate::composer::provider_tint(provider, colors)),
+        )
+        .child(
+            Shimmer::new(text)
+                .min_w_0()
+                .truncate()
+                .text_color(colors.muted_foreground),
         )
         .into_any_element()
 }

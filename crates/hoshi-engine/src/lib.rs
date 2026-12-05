@@ -27,6 +27,7 @@ mod project_icon;
 mod provider_cache;
 mod pull_request_cache;
 mod pull_request_tool;
+mod pull_request_turns;
 mod pull_request_watch;
 mod pull_requests;
 mod recent_folders;
@@ -60,8 +61,10 @@ use background::Lingering;
 use browser::tools::Browsing;
 use checkpoint::{Checkpointer, Moment};
 use chrono::{SecondsFormat, Utc};
+pub use delegation::task_said;
 use hoshi_core::{
-    BankedResetFailure, BankedResetSpend, HeldMessage, ModelChoice, ThreadHeldMessage,
+    BankedResetFailure, BankedResetSpend, HeldMessage, ModelChoice, StartupPhase,
+    ThreadHeldMessage, ThreadStartup,
 };
 use hoshi_core::{
     BrowserFrame, BrowserInput, BrowserPage, BrowserSettings, GitActionProgress, ProviderUpdate,
@@ -129,6 +132,9 @@ pub enum Notification {
     /// The commands a thread's agent runs in the background, during its turn or after it;
     /// empty once none is left.
     BackgroundTasks(ThreadBackgroundTasks),
+    /// How far a running turn's provider got before its first output; not part of the event
+    /// log.
+    TurnStartup(ThreadStartup),
     /// The provider plan's limits, as a running turn last reported them.
     UsageLimits(UsageLimits),
     ProviderVersion(ProviderVersionUpdate),
@@ -191,6 +197,8 @@ pub struct Engine {
     slash_commands: Refreshing<Vec<SlashCommand>>,
     /// Held while a provider is asked for its limits, so one ask serves everyone waiting.
     usage_probes: Arc<UsageProbes>,
+    /// Hands each thread's pull request its changes one at a time, in the order asked.
+    pull_request_turns: Arc<pull_request_turns::Turns>,
     /// Held while a banked reset is spent: by provider and grant, the request id a retry of
     /// that grant reuses until the provider answers.
     reset_spend: Mutex<HashMap<(String, String), String>>,
@@ -209,7 +217,7 @@ const UPDATE_PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const CODEX: &str = "codex";
 const ANTIGRAVITY: &str = "antigravity";
 const IDLE_BROWSER_CHECK: Duration = Duration::from_secs(60);
-const IDLE_LINGERING_CHECK: Duration = Duration::from_secs(60);
+const IDLE_LINGERING_CHECK: Duration = Duration::from_secs(5);
 /// The folder under hoshi's home that notes the agent processes each run of hoshi runs.
 const AGENT_PROCESSES_DIR: &str = "agent-processes";
 /// The most quitting waits for the browser, which may be busy with a slow page.
@@ -239,9 +247,11 @@ struct State {
     /// Running turns by thread id.
     turns: HashMap<String, Turn>,
     keep_awake: keep_awake::KeepAwake,
-    /// Agent processes kept after their turn for the commands it left running in the
-    /// background, by thread id.
+    /// Agent processes kept after their turn, for the thread's next one and the commands it
+    /// left running in the background, by thread id.
     lingering: HashMap<String, Lingering>,
+    /// Agent processes closed and not gone yet, each with its thread's id.
+    ending: Vec<(String, Box<dyn RunningTurn>)>,
     /// How many agent processes the engine started, which numbers each one.
     processes: u64,
     /// The default provider's adapter, which also answers for the plan's limits and the CLI's
@@ -602,6 +612,11 @@ struct Turn {
     owes_answer: bool,
     /// The modes it started in, which it keeps when the user changes the thread's.
     modes: thread_tools::Modes,
+    /// How far its provider got, until its first output.
+    startup: Option<StartupPhase>,
+    /// Its provider gave its first output: a step of starting up it tells of later is not
+    /// shown.
+    answered: bool,
 }
 
 /// What a background check for a worktree the turn created needs from the state.
@@ -655,6 +670,7 @@ impl Engine {
             turns: HashMap::new(),
             keep_awake: keep_awake::KeepAwake::system(),
             lingering: HashMap::new(),
+            ending: Vec::new(),
             processes: 0,
             adapter: None,
             adapters: Vec::new(),
@@ -847,6 +863,7 @@ impl Engine {
             paths: Refreshing::new(PATHS_FRESH_FOR),
             slash_commands: Refreshing::new(SLASH_COMMANDS_FRESH_FOR),
             usage_probes: Arc::default(),
+            pull_request_turns: Arc::default(),
             reset_spend: Mutex::default(),
             maintenance,
             servers: servers::Servers::new(notify_servers),
@@ -886,7 +903,7 @@ fn release_worktree(
     let release = Command::ThreadWorktreeRelease {
         thread_id: thread_id.to_owned(),
     };
-    let (op, root, path, checkpoints) = {
+    let (op, root, path, checkpoints, leaving) = {
         let mut state = lock(shared);
         let (thread, root) = state.removable(thread_id)?;
         let path = thread
@@ -898,10 +915,12 @@ fn release_worktree(
         if thread.worktree_released {
             return state.decide_and_commit(release);
         }
-        state.close_lingering(thread_id);
         let op = state.begin_op(thread_id, &[&path])?;
-        (op, root, path, state.checkpoints.clone())
+        state.close_lingering(thread_id);
+        let leaving = state.leaving(&[thread_id.to_owned()]);
+        (op, root, path, state.checkpoints.clone(), leaving)
     };
+    leaving.wait(&[&path]);
     checkpoints.settle(&path);
     let removed = State::remove_clean_worktree(&root, &path, thread_id);
     let mut state = lock(shared);
@@ -1206,38 +1225,44 @@ fn read_detail(state: Weak<Mutex<State>>, thread_id: String, version: Version) {
         let Some(shared) = state.upgrade() else {
             return;
         };
-        let target = lock(&shared).pull_request_target_of(&thread_id);
-        let result = target.and_then(|(forge, repository)| {
-            forge
-                .pull_request_detail(&repository, version.number)
-                .inspect_err(|error| {
-                    eprintln!(
-                        "hoshi: couldn't read pull request #{}: {error}",
-                        version.number
-                    );
-                })
-                .ok()
-        });
-        let mut state = lock(&shared);
-        let read = result.clone().map(|detail| (version.clone(), detail));
-        state
-            .pull_request_cache
-            .finish_detail(&thread_id, read, Instant::now());
-        if let Some(detail) = &result {
-            let cached = CachedPullRequestDetail {
+        loop {
+            let target = lock(&shared).pull_request_target_of(&thread_id);
+            let result = target.and_then(|(forge, repository)| {
+                forge
+                    .pull_request_detail(&repository, version.number)
+                    .inspect_err(|error| {
+                        eprintln!(
+                            "hoshi: couldn't read pull request #{}: {error}",
+                            version.number
+                        );
+                    })
+                    .ok()
+            });
+            let mut state = lock(&shared);
+            let read = result.clone().map(|detail| (version.clone(), detail));
+            let (shown, again) =
+                state
+                    .pull_request_cache
+                    .finish_detail(&thread_id, read, Instant::now());
+            if let Some(detail) = &result {
+                let cached = CachedPullRequestDetail {
+                    thread_id: thread_id.clone(),
+                    number: version.number,
+                    version: version.updated_at.clone(),
+                    detail: detail.clone(),
+                };
+                if let Err(error) = state.store.save_pull_request_detail(&cached) {
+                    eprintln!("hoshi: failed to save a pull request detail: {error}");
+                }
+            }
+            (state.notify)(Notification::PullRequestDetail(ThreadPullRequestDetail {
                 thread_id: thread_id.clone(),
-                number: version.number,
-                version: version.updated_at.clone(),
-                detail: detail.clone(),
-            };
-            if let Err(error) = state.store.save_pull_request_detail(&cached) {
-                eprintln!("hoshi: failed to save a pull request detail: {error}");
+                detail: result.and(shown),
+            }));
+            if !again {
+                return;
             }
         }
-        (state.notify)(Notification::PullRequestDetail(ThreadPullRequestDetail {
-            thread_id,
-            detail: result,
-        }));
     });
 }
 
@@ -1520,6 +1545,8 @@ fn start_turn(
                 handoff,
                 owes_answer: lingering.owes_answer,
                 modes,
+                startup: None,
+                answered: false,
             };
             state.turns.insert(thread_id.to_owned(), turn);
             state.refresh_keep_awake();
@@ -1548,6 +1575,7 @@ fn start_turn(
     });
     match adapter.start_turn(request, sink) {
         Ok(running) => {
+            let startup = running.startup();
             let turn = Turn {
                 id: turn_id.to_owned(),
                 process,
@@ -1561,8 +1589,11 @@ fn start_turn(
                 handoff,
                 owes_answer: false,
                 modes,
+                startup: None,
+                answered: false,
             };
             state.turns.insert(thread_id.to_owned(), turn);
+            state.set_startup(thread_id, startup);
             state.refresh_keep_awake();
             if delivers_inline {
                 state.handoff_delivered(thread_id, turn_id, false);
@@ -1699,8 +1730,13 @@ fn run_provider_update(
     {
         return ended(Some(before), ProviderUpdate::Idle);
     }
-    lock(state).close_lingering_of(provider);
+    let leaving = {
+        let mut state = lock(state);
+        state.close_lingering_of(provider);
+        state.leaving_all()
+    };
     adapter.end_idle_processes();
+    leaving.wait(&[]);
     let result = if upkeep == Upkeep::Remove {
         adapter.remove_installation()
     } else {

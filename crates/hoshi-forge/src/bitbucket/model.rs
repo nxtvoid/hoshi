@@ -1,9 +1,9 @@
 //! Bitbucket Cloud's JSON, and how it maps onto hoshi-core's pull request types.
 
 use hoshi_core::{
-    ChecksState, DiffFile, DiffFileStatus, ForgeKind, PullRequest, PullRequestCheck,
-    PullRequestState, ReviewAction, ReviewApproval, ReviewAsk, ReviewComment, ReviewState,
-    ReviewThread, ReviewTurn, Reviewer, TimelineItem,
+    ChecksState, DiffFile, DiffFileStatus, ForgeKind, MergeBlocker, MergeMethod, PullRequest,
+    PullRequestCheck, PullRequestState, PullRequestTask, ReviewAction, ReviewApproval, ReviewAsk,
+    ReviewComment, ReviewState, ReviewThread, ReviewTurn, Reviewer, TimelineItem,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -59,6 +59,10 @@ impl Links {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Branch {
     pub name: String,
+    /// Only on a pull request's destination, and only when asked for with `fields`.
+    #[serde(default)]
+    pub merge_strategies: Vec<String>,
+    pub default_merge_strategy: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -273,13 +277,17 @@ pub struct Content {
 impl Content {
     /// The markdown with mentions named and Bitbucket's attribute lists left out.
     pub fn readable(&self) -> String {
-        let named = name_mentions(&self.raw, self.html.as_deref().unwrap_or_default());
-        strip_attribute_lists(&named)
+        strip_attribute_lists(&self.named().0)
+    }
+
+    /// The markdown as Bitbucket keeps it with mentions named, and the names.
+    fn named(&self) -> (String, Vec<String>) {
+        name_mentions(&self.raw, self.html.as_deref().unwrap_or_default())
     }
 }
 
-/// `@{account_id}` as `@Display Name`, for the accounts the rendering names.
-fn name_mentions(raw: &str, html: &str) -> String {
+/// `@{account_id}` as `@Display Name`, for the accounts the rendering names, and the names.
+fn name_mentions(raw: &str, html: &str) -> (String, Vec<String>) {
     const MARK: &str = "data-atlassian-id=\"";
     let mut names = HashMap::new();
     let mut rest = html;
@@ -299,10 +307,15 @@ fn name_mentions(raw: &str, html: &str) -> String {
         }
     }
     let mut text = raw.to_owned();
+    let mut named = Vec::new();
     for (mention, name) in names {
-        text = text.replace(&mention, &name);
+        if text.contains(&mention) {
+            text = text.replace(&mention, &name);
+            named.push(name[1..].to_owned());
+        }
     }
-    text
+    named.sort();
+    (text, named)
 }
 
 fn unescape_html(text: &str) -> String {
@@ -335,7 +348,7 @@ pub fn encode_mentions(text: &str, users: &[User]) -> String {
     names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '.';
     let mut out = String::with_capacity(text.len());
-    let mut in_code = false;
+    let mut code: Option<usize> = None;
     let mut previous: Option<char> = None;
     let mut index = 0;
     while index < text.len() {
@@ -345,11 +358,15 @@ pub fn encode_mentions(text: &str, users: &[User]) -> String {
             let ticks = rest.chars().take_while(|tick| *tick == '`').count();
             out.push_str(&rest[..ticks]);
             index += ticks;
-            in_code = !in_code;
+            code = match code {
+                None => Some(ticks),
+                Some(open) if ticks == open || (open >= 3 && ticks > open) => None,
+                open => open,
+            };
             previous = Some('`');
             continue;
         }
-        if c == '@' && !in_code && !previous.is_some_and(word) {
+        if c == '@' && code.is_none() && !previous.is_some_and(word) {
             let after = &rest[1..];
             let found = names.iter().find(|(name, _)| {
                 after
@@ -429,12 +446,27 @@ impl RawComment {
         !self.deleted && !self.pending && !self.content.raw.trim().is_empty()
     }
 
+    fn by_app(&self) -> bool {
+        self.user
+            .as_ref()
+            .is_some_and(|user| user.kind.as_deref() == Some("app_user"))
+    }
+
     fn review_comment(&self, fallback_url: &str) -> ReviewComment {
+        let (source, mentions) = self.content.named();
+        let body = strip_attribute_lists(&source);
         ReviewComment {
+            id: self.id.to_string(),
             author: self.user.as_ref().and_then(User::login),
-            body: self.content.readable(),
+            source: if source == body {
+                String::new()
+            } else {
+                source
+            },
+            body,
             created_at: self.created_on.clone(),
             url: self.links.html().unwrap_or_else(|| fallback_url.to_owned()),
+            mentions,
         }
     }
 }
@@ -461,18 +493,23 @@ fn roots(comments: &[RawComment]) -> HashMap<u64, u64> {
         .collect()
 }
 
-/// Comments on a line of code, one thread per reply chain, oldest first.
-pub fn review_threads(comments: &[RawComment], pull_request_url: &str) -> Vec<ReviewThread> {
+/// Comments people left on a line of code or on the whole pull request, one thread per
+/// reply chain, oldest first. Bitbucket lets either kind be resolved. A general thread only
+/// `author` wrote is a note, not a review, and an app's word on the whole pull request is a
+/// report, not a review.
+pub fn review_threads(
+    comments: &[RawComment],
+    pull_request_url: &str,
+    author: Option<&str>,
+) -> Vec<ReviewThread> {
     let roots = roots(comments);
     let by_id: HashMap<u64, &RawComment> = comments.iter().map(|each| (each.id, each)).collect();
     let mut order: Vec<u64> = Vec::new();
     let mut threads: HashMap<u64, Vec<&RawComment>> = HashMap::new();
     for comment in comments {
         let root = roots[&comment.id];
-        let Some(head) = by_id.get(&root) else {
-            continue;
-        };
-        if head.inline.is_none() || !comment.shown() {
+        let general = by_id[&root].inline.is_none();
+        if !comment.shown() || (general && comment.by_app()) {
             continue;
         }
         threads
@@ -492,7 +529,7 @@ pub fn review_threads(comments: &[RawComment], pull_request_url: &str) -> Vec<Re
             chain.sort_by(|a, b| a.created_on.cmp(&b.created_on));
             ReviewThread {
                 id: root.to_string(),
-                path: inline.map(|inline| inline.path.clone()).unwrap_or_default(),
+                path: inline.map(|inline| inline.path.clone()),
                 line: inline.and_then(|inline| inline.to.or(inline.from)),
                 resolved: head
                     .resolution
@@ -504,12 +541,23 @@ pub fn review_threads(comments: &[RawComment], pull_request_url: &str) -> Vec<Re
                     .collect(),
             }
         })
+        .filter(|thread| {
+            thread.path.is_some()
+                || !thread
+                    .comments
+                    .iter()
+                    .all(|comment| is_login(comment.author.as_deref(), author))
+        })
         .collect()
 }
 
-/// Open threads on lines of code whose last word isn't `author`'s.
+fn is_login(login: Option<&str>, other: Option<&str>) -> bool {
+    matches!((login, other), (Some(login), Some(other)) if login.eq_ignore_ascii_case(other))
+}
+
+/// Open threads whose last word isn't `author`'s.
 pub fn unresolved_threads(comments: &[RawComment], author: Option<&str>) -> u32 {
-    let threads = review_threads(comments, "");
+    let threads = review_threads(comments, "", author);
     threads
         .iter()
         .filter(|thread| !thread.resolved)
@@ -518,10 +566,7 @@ pub fn unresolved_threads(comments: &[RawComment], author: Option<&str>) -> u32 
                 .comments
                 .last()
                 .and_then(|last| last.author.as_deref());
-            !matches!(
-                (last, author),
-                (Some(last), Some(author)) if last.eq_ignore_ascii_case(author)
-            )
+            !is_login(last, author)
         })
         .count() as u32
 }
@@ -583,10 +628,12 @@ pub fn timeline(
         .map(|comment| {
             let review = comment.review_comment(&url);
             TimelineItem::Comment {
+                id: review.id,
                 author: review.author,
                 body: review.body,
                 created_at: review.created_at,
                 url: review.url,
+                mentions: review.mentions,
             }
         })
         .collect();
@@ -728,7 +775,7 @@ fn vote(participant: &Participant) -> Option<ReviewState> {
     }
 }
 
-/// Requested reviewers with their vote, then anyone else who voted.
+/// Requested reviewers with their vote; who else voted is in [`voters`].
 pub fn reviewers(pull_request: &RawPullRequest) -> Vec<Reviewer> {
     let votes: HashMap<String, ReviewState> = pull_request
         .participants
@@ -740,7 +787,7 @@ pub fn reviewers(pull_request: &RawPullRequest) -> Vec<Reviewer> {
             ))
         })
         .collect();
-    let mut reviewers: Vec<Reviewer> = pull_request
+    let reviewers: Vec<Reviewer> = pull_request
         .reviewers
         .iter()
         .filter_map(User::login)
@@ -749,20 +796,26 @@ pub fn reviewers(pull_request: &RawPullRequest) -> Vec<Reviewer> {
             name,
         })
         .collect();
-    for participant in &pull_request.participants {
-        let (Some(name), Some(state)) = (
-            participant.user.as_ref().and_then(User::login),
-            vote(participant),
-        ) else {
-            continue;
-        };
-        if participant.role.as_deref() != Some("REVIEWER")
-            && !reviewers.iter().any(|reviewer| reviewer.name == name)
-        {
-            reviewers.push(Reviewer { name, state });
-        }
-    }
     reviewers
+}
+
+/// Who voted without being a reviewer, as Bitbucket lists them apart.
+pub fn voters(pull_request: &RawPullRequest) -> Vec<Reviewer> {
+    let reviewers: Vec<String> = pull_request
+        .reviewers
+        .iter()
+        .filter_map(User::login)
+        .collect();
+    pull_request
+        .participants
+        .iter()
+        .filter_map(|participant| {
+            let name = participant.user.as_ref().and_then(User::login)?;
+            let state = vote(participant)?;
+            (participant.role.as_deref() != Some("REVIEWER") && !reviewers.contains(&name))
+                .then_some(Reviewer { name, state })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -804,6 +857,215 @@ pub fn diff_files(stats: &[RawDiffStat]) -> Vec<DiffFile> {
             })
         })
         .collect()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommentRef {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawTask {
+    pub id: u64,
+    pub content: Content,
+    pub state: String,
+    pub creator: Option<User>,
+    pub comment: Option<CommentRef>,
+    pub created_on: String,
+    #[serde(default)]
+    pub pending: bool,
+}
+
+/// The tasks people can see, oldest first; pending ones belong to an unpublished review.
+pub fn tasks(raw: &[RawTask]) -> Vec<PullRequestTask> {
+    let mut tasks: Vec<PullRequestTask> = raw
+        .iter()
+        .filter(|task| !task.pending)
+        .map(|task| PullRequestTask {
+            id: task.id.to_string(),
+            body: task.content.readable().trim().to_owned(),
+            resolved: task.state.eq_ignore_ascii_case("RESOLVED"),
+            author: task.creator.as_ref().and_then(User::login),
+            comment_id: task.comment.as_ref().map(|comment| comment.id.to_string()),
+            created_at: task.created_on.clone(),
+        })
+        .collect();
+    tasks.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    tasks
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckDefinition {
+    pub kind: Option<String>,
+}
+
+/// One entry of `mergeability/checks`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawMergeCheck {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "null_as_false")]
+    pub blocking: bool,
+    pub reason: Option<String>,
+    pub state: Option<String>,
+    pub check: Option<CheckDefinition>,
+    pub requirement: Option<serde_json::Value>,
+    pub observed: Option<serde_json::Value>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "null_as_false")]
+    pub queued: bool,
+}
+
+fn null_as_false<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// The number in a check's `requirement` or `observed`: the field whose name has `hint`,
+/// else the first one, as the field names vary by kind.
+fn number(value: Option<&serde_json::Value>, hint: &str) -> Option<u32> {
+    fn as_u32(value: &serde_json::Value) -> Option<u32> {
+        value.as_u64().and_then(|number| u32::try_from(number).ok())
+    }
+    match value? {
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .filter(|(name, _)| !hint.is_empty() && name.contains(hint))
+            .find_map(|(_, field)| as_u32(field))
+            .or_else(|| fields.values().find_map(as_u32)),
+        value => as_u32(value),
+    }
+}
+
+/// Whether Git finds conflicts, when the checks say.
+pub fn git_conflicts(checks: &[RawMergeCheck]) -> Option<bool> {
+    checks
+        .iter()
+        .find(|check| check.kind == "git_mergeability_check")
+        .and_then(|check| match check.reason.as_deref()? {
+            "clean" => Some(false),
+            "conflicts" | "merge_impossible" => Some(true),
+            _ => None,
+        })
+}
+
+/// What holds the merge back, from the checks that block it now. A state other than open
+/// is left out: the panel tells draft, merged and declined apart already.
+pub fn merge_blockers(checks: &[RawMergeCheck]) -> Vec<MergeBlocker> {
+    let mut blockers = Vec::new();
+    for check in checks.iter().filter(|check| check.blocking) {
+        let blocker = match check.kind.as_str() {
+            "pullrequest_state_check" if check.state.as_deref() == Some("OPEN") => {
+                MergeBlocker::Queued
+            }
+            "pullrequest_state_check" => continue,
+            "current_user_permission_check" => MergeBlocker::Permission,
+            "git_mergeability_check" => MergeBlocker::Conflicts,
+            "merge_queue_check" if check.queued => MergeBlocker::Queued,
+            "standard_merge_check" => standard_blocker(check),
+            _ => MergeBlocker::Other {
+                name: check.name.clone(),
+            },
+        };
+        if !blockers.contains(&blocker) {
+            blockers.push(blocker);
+        }
+    }
+    blockers
+}
+
+fn standard_blocker(check: &RawMergeCheck) -> MergeBlocker {
+    let kind = check
+        .check
+        .as_ref()
+        .and_then(|check| check.kind.as_deref())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let hint = if kind.contains("approv") {
+        "approv"
+    } else if kind.contains("build") {
+        "success"
+    } else {
+        ""
+    };
+    let required = number(check.requirement.as_ref(), hint);
+    let current = number(check.observed.as_ref(), hint);
+    if kind.contains("approv") {
+        MergeBlocker::Approvals {
+            required,
+            current,
+            default_reviewers: kind.contains("default"),
+        }
+    } else if kind.contains("build") {
+        MergeBlocker::Builds { required, current }
+    } else if kind.contains("task") {
+        MergeBlocker::OpenTasks
+    } else if kind.contains("change") {
+        MergeBlocker::ChangesRequested
+    } else if kind.contains("behind") {
+        MergeBlocker::Behind {
+            maximum: required,
+            current,
+        }
+    } else {
+        MergeBlocker::Other { name: None }
+    }
+}
+
+/// Bitbucket's strategies behind each of hoshi's merge methods, most wanted first.
+const STRATEGIES: [(MergeMethod, &[&str]); 4] = [
+    (MergeMethod::Merge, &["merge_commit"]),
+    (MergeMethod::Squash, &["squash", "squash_fast_forward"]),
+    (
+        MergeMethod::Rebase,
+        &["rebase_fast_forward", "rebase_merge"],
+    ),
+    (MergeMethod::FastForward, &["fast_forward"]),
+];
+
+/// The methods the destination branch allows with the strategy each one merges with, the
+/// branch's default first. A branch read without its strategies allows the usual three.
+pub fn merge_methods(branch: &Branch) -> Vec<(MergeMethod, &'static str)> {
+    let listed = |strategy: &str| {
+        branch
+            .merge_strategies
+            .iter()
+            .any(|allowed| allowed == strategy)
+    };
+    let default = branch
+        .default_merge_strategy
+        .as_deref()
+        .filter(|default| branch.merge_strategies.is_empty() || listed(default));
+    let allowed = |strategy: &str| {
+        (branch.merge_strategies.is_empty() && strategy != "fast_forward") || listed(strategy)
+    };
+    let mut methods: Vec<(MergeMethod, &'static str)> = STRATEGIES
+        .iter()
+        .filter_map(|(method, strategies)| {
+            let chosen = strategies
+                .iter()
+                .find(|strategy| Some(**strategy) == default)
+                .or_else(|| strategies.iter().find(|strategy| allowed(strategy)))?;
+            Some((*method, *chosen))
+        })
+        .collect();
+    methods.sort_by_key(|(_, strategy)| Some(*strategy) != default);
+    methods
+}
+
+/// The strategy `method` merges into `branch` with; one the branch doesn't allow when none
+/// is, so Bitbucket refuses in its own words.
+pub fn merge_strategy(branch: &Branch, method: MergeMethod) -> &'static str {
+    merge_methods(branch)
+        .into_iter()
+        .find(|(allowed, _)| *allowed == method)
+        .map(|(_, strategy)| strategy)
+        .or_else(|| {
+            STRATEGIES
+                .iter()
+                .find(|(each, _)| *each == method)
+                .and_then(|(_, strategies)| strategies.first().copied())
+        })
+        .unwrap_or("merge_commit")
 }
 
 #[cfg(test)]

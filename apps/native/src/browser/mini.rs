@@ -1,4 +1,6 @@
-use super::layout::{self, Canvas, DetailsCard, EDGE_GAP, Frame, Obstacles, ResizeDirection};
+use super::layout::{
+    self, Canvas, DetailsCard, EDGE_GAP, Frame, Interaction, Obstacles, Placement, ResizeDirection,
+};
 use super::{Browsers, PageFit, PageView};
 use crate::m;
 use crate::panel::RightPanel;
@@ -278,9 +280,28 @@ impl MiniBrowser {
                     Obstacles::default(),
                     EDGE_GAP,
                 );
-                self.browsers.update(cx, |browsers, cx| {
-                    browsers.move_mini(&thread_id, position, cx)
+                let placed = self.browsers.read(cx).mini(&thread_id).map(|placement| {
+                    let placement = Placement {
+                        position: Some(position),
+                        interaction: Interaction::Drag,
+                        anchor: None,
+                        ..placement
+                    };
+                    let chat = self.chat;
+                    layout::resolve_canvas(
+                        container,
+                        placement,
+                        source,
+                        chat.composer_height,
+                        chat.details_card,
+                    )
+                    .frame
                 });
+                if let Some(shown) = placed {
+                    self.browsers.update(cx, |browsers, cx| {
+                        browsers.move_mini(&thread_id, shown, container, cx)
+                    });
+                }
             }
             Some(direction) => {
                 let next = layout::resize_frame(
@@ -291,8 +312,22 @@ impl MiniBrowser {
                     container,
                     Obstacles::default(),
                 );
+                let chat = self.chat;
+                let shown = layout::resolve_canvas(
+                    container,
+                    Placement {
+                        position: Some(next.position()),
+                        width: Some(next.width),
+                        interaction: Interaction::Resize,
+                        anchor: None,
+                    },
+                    source,
+                    chat.composer_height,
+                    chat.details_card,
+                )
+                .frame;
                 self.browsers.update(cx, |browsers, cx| {
-                    browsers.resize_mini(&thread_id, next.width, next.position(), cx)
+                    browsers.resize_mini(&thread_id, shown, container, cx)
                 });
             }
         }
@@ -555,3 +590,5 @@ impl Render for MiniBrowser {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ui_tests;

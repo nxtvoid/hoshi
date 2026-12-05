@@ -22,7 +22,8 @@ use catalog::ULTRA_EFFORT;
 use hoshi_core::{
     AccessMode, ApprovalDecision, BankedResetFailure, BankedResetSpend, ContextHandoff,
     ItemContent, MessageAttachment, ProviderAccountStatus, ProviderModels, ProviderOutput,
-    RequestResponse, RequestStatus, SlashCommand, TurnFailure, TurnOutcome, UsageLimits,
+    RequestResponse, RequestStatus, SlashCommand, StartupPhase, TurnFailure, TurnOutcome,
+    UsageLimits,
 };
 use items::{Conversation, plan_request_id};
 use requests::Kind;
@@ -700,6 +701,10 @@ impl RunningTurn for CodexTurn {
     fn close(&self) {
         self.turn.cancelled.store(true, Ordering::SeqCst);
         self.server.kill();
+    }
+
+    fn gone(&self) -> bool {
+        self.server.exited.load(Ordering::SeqCst)
     }
 }
 

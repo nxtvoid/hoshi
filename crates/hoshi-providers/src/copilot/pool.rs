@@ -136,6 +136,29 @@ impl Pool {
         }
     }
 
+    /// Ends the processes kept that work in `folder`, and waits a moment for them to be gone.
+    pub(super) fn leave(&self, folder: &str) {
+        let ended: Vec<Kept> = {
+            let mut kept = lock(&self.kept);
+            let there: Vec<String> = kept
+                .iter()
+                .filter(|(_, kept)| crate::same_folder(&kept.launch.cwd, folder))
+                .map(|(session_id, _)| session_id.clone())
+                .collect();
+            there
+                .iter()
+                .filter_map(|session_id| kept.remove(session_id))
+                .collect()
+        };
+        for kept in &ended {
+            kept.live.end();
+        }
+        let deadline = Instant::now() + LEAVE_WAIT;
+        while ended.iter().any(|kept| kept.live.running()) && Instant::now() < deadline {
+            thread::sleep(LEAVE_POLL);
+        }
+    }
+
     pub(super) fn end_all(&self) {
         let ended: Vec<Kept> = lock(&self.kept).drain().map(|(_, kept)| kept).collect();
         for kept in ended {
@@ -175,6 +198,9 @@ impl Work {
                         Ok(fresh) => {
                             *lock(&self.live) = fresh;
                             reused = false;
+                            self.turn.send(vec![ProviderOutput::Startup {
+                                phase: Some(StartupPhase::Starting),
+                            }]);
                             continue;
                         }
                         Err(reason) => (TurnOutcome::Failed { reason }, false),

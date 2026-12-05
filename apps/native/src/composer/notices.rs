@@ -190,16 +190,13 @@ impl Composer {
         if detail.is_none() && self.notices.detail_asked.insert(thread.id.clone()) {
             self.read_pull_request_detail(thread.id.clone(), cx);
         }
-        let prompt = detail.map(|detail| {
+        let prompt = detail.and_then(|detail| {
             let unresolved: Vec<&ReviewThread> = detail
                 .review_threads
                 .iter()
                 .filter(|thread| !thread.resolved)
                 .collect();
-            m::address_comments_prompt(
-                crate::panel::format_review_threads(&unresolved),
-                pull_request.number,
-            )
+            crate::panel::address_prompt(pull_request.number, &unresolved, &detail.tasks)
         });
         let colors = cx.hoshi().clone();
         let running = self.notices.running.as_deref() == Some(thread.id.as_str());
@@ -238,10 +235,11 @@ impl Composer {
             };
             workspace
                 .update(cx, |workspace, cx| {
-                    workspace
-                        .pull_request_details
-                        .insert(thread_id, Some(detail));
-                    cx.notify();
+                    let shown = workspace.pull_request_details.entry(thread_id).or_default();
+                    if shown.is_none() {
+                        *shown = Some(detail);
+                        cx.notify();
+                    }
                 })
                 .ok();
         })

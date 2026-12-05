@@ -95,7 +95,9 @@ fn shows(cx: &mut VisualTestContext, selector: &'static str) -> bool {
 }
 
 #[gpui_kit::test]
-fn the_task_list_and_compaction_show_and_the_messages_hoshi_sent_do_not(cx: &mut TestAppContext) {
+fn the_task_list_compaction_and_task_answers_show_and_the_compact_command_does_not(
+    cx: &mut TestAppContext,
+) {
     let items = vec![
         user("u1", "Write the files", None),
         item(
@@ -128,6 +130,7 @@ fn the_task_list_and_compaction_show_and_the_messages_hoshi_sent_do_not(cx: &mut
     assert!(shows(&mut cx, "rewind-u1"));
     assert!(!shows(&mut cx, "rewind-c1"));
     assert!(!shows(&mut cx, "rewind-r1"));
+    assert!(shows(&mut cx, "task-returned-r1"));
 }
 
 #[gpui_kit::test]
@@ -201,9 +204,46 @@ fn a_delegated_task_alone_is_its_own_card(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_reply_to_a_task_answer_folds_as_a_note_and_the_answer_stays_hidden(cx: &mut TestAppContext) {
+fn a_task_the_agent_is_still_writing_shows_until_its_card_does(cx: &mut TestAppContext) {
+    let (mut cx, view) = open(cx, vec![user("u1", "Fix it elsewhere", None)], true);
+    let write = |name: &str| crate::state::Streaming {
+        item_id: format!("w-{name}"),
+        kind: hoshi_core::StreamKind::ToolCall,
+        text: name.into(),
+    };
+    view.update(&mut cx, |view, cx| {
+        view.thread.update(cx, |thread, cx| {
+            thread.streaming.push(write("mcp__hoshi__delegate_task"));
+            thread.streaming.push(write("Bash"));
+            cx.notify();
+        });
+    });
+    redraw(&mut cx);
+    assert!(shows(&mut cx, "writing-w-mcp__hoshi__delegate_task"));
+    assert!(!shows(&mut cx, "writing-w-Bash"));
+
+    view.update(&mut cx, |view, cx| {
+        view.thread.update(cx, |thread, cx| {
+            thread.streaming.clear();
+            thread.items.push(call(
+                "w-mcp__hoshi__delegate_task",
+                "mcp__hoshi__delegate_task",
+                r#"{"task":"Fix the build"}"#,
+                None,
+            ));
+            cx.notify();
+        });
+    });
+    redraw(&mut cx);
+    assert!(!shows(&mut cx, "writing-w-mcp__hoshi__delegate_task"));
+    assert!(shows(&mut cx, "delegation-w-mcp__hoshi__delegate_task"));
+}
+
+#[gpui_kit::test]
+fn a_task_answer_shows_the_task_s_card_between_the_runs_it_parts(cx: &mut TestAppContext) {
     let items = vec![
         user("u1", "Fix it elsewhere", None),
+        call("c0", "Read", r#"{"file_path":"build.rs"}"#, Some("fn main")),
         call(
             "d1",
             "mcp__hoshi__delegate_task",
@@ -216,20 +256,27 @@ fn a_reply_to_a_task_answer_folds_as_a_note_and_the_answer_stays_hidden(cx: &mut
             "Delegated task child (Fix CI) [failed]:\nNo luck",
             Some("child"),
         ),
-        answer("noted"),
+        call("c1", "Read", r#"{"file_path":"ci.yml"}"#, Some("jobs")),
         answer("summary"),
     ];
     let (mut cx, _) = open(cx, items, false);
-    assert!(shows(&mut cx, "fold-row-tasks:u1"));
-    assert!(!shows(&mut cx, "task-note-noted"));
+    assert!(shows(&mut cx, "fold-row-fold:u1"));
+    assert!(
+        !shows(&mut cx, "delegation-d1"),
+        "its card moved to its answer"
+    );
+    assert!(shows(&mut cx, "answer-started"));
+    assert!(shows(&mut cx, "task-returned-r1"));
+    assert!(!shows(&mut cx, "rewind-r1"));
+    assert!(shows(&mut cx, "fold-row-fold:r1"));
+    assert!(shows(&mut cx, "answer-summary"));
+
     let fold = cx
-        .debug_bounds("fold-row-tasks:u1")
-        .expect("the settled work folds");
+        .debug_bounds("fold-row-fold:u1")
+        .expect("the first run folds");
     cx.simulate_click(fold.center(), Modifiers::default());
     redraw(&mut cx);
-    assert!(shows(&mut cx, "task-note-noted"));
     assert!(shows(&mut cx, "delegation-d1"));
-    assert!(!shows(&mut cx, "rewind-r1"));
 }
 
 #[gpui_kit::test]
@@ -326,44 +373,6 @@ fn a_message_the_agent_showed_stays_out_of_the_fold(cx: &mut TestAppContext) {
     assert!(shows(&mut cx, "fold-row-fold:u1"));
     assert!(shows(&mut cx, "message-to-user-m1"));
     assert!(shows(&mut cx, "answer-a1"));
-}
-
-#[gpui_kit::test]
-fn a_reply_to_a_task_answer_reads_as_a_note_while_it_is_still_written(cx: &mut TestAppContext) {
-    let items = vec![
-        user("u1", "Fix it elsewhere", None),
-        call(
-            "d1",
-            "mcp__hoshi__delegate_task",
-            r#"{"task":"Fix the build"}"#,
-            Some(r#"{"taskId":"child","title":"Fix CI"}"#),
-        ),
-        call(
-            "d2",
-            "mcp__hoshi__delegate_task",
-            r#"{"task":"Write the docs"}"#,
-            Some(r#"{"taskId":"other","title":"Docs"}"#),
-        ),
-        user(
-            "r1",
-            "Delegated task child (Fix CI) [completed]:\nFixed",
-            Some("child"),
-        ),
-    ];
-    let (mut cx, view) = open(cx, items, true);
-    view.update(&mut cx, |view, cx| {
-        view.tasks = vec![("other".into(), crate::details::agents::AgentState::Running)];
-        view.thread.update(cx, |thread, cx| {
-            thread.streaming.push(crate::state::Streaming {
-                item_id: "s1".into(),
-                kind: hoshi_core::StreamKind::Text,
-                text: "CI is green again".into(),
-            });
-            cx.notify();
-        });
-    });
-    redraw(&mut cx);
-    assert!(shows(&mut cx, "task-note-s1"));
 }
 
 #[gpui_kit::test]
@@ -910,6 +919,27 @@ fn a_turn_hoshi_resumed_opens_with_a_notice_and_a_recovered_provider_leaves_one(
 }
 
 #[gpui_kit::test]
+fn the_prompt_an_agent_left_for_its_new_worktree_reads_as_a_notice(cx: &mut TestAppContext) {
+    let mut continued = user("u2", "Start the server here.", None);
+    if let ItemContent::UserMessage {
+        author, resumed, ..
+    } = &mut continued.content
+    {
+        *author = hoshi_core::MessageAuthor::Agent;
+        *resumed = Some(hoshi_core::Resumption::Worktree);
+    }
+    let items = vec![
+        user("u1", "Start the server in a worktree.", None),
+        answer("a1"),
+        continued,
+        answer("a2"),
+    ];
+    let (mut cx, _) = open(cx, items, false);
+    assert!(shows(&mut cx, "notice-u2"));
+    assert!(!shows(&mut cx, "rewind-u2"));
+}
+
+#[gpui_kit::test]
 fn a_retry_shows_beside_the_status_until_it_clears(cx: &mut TestAppContext) {
     let (mut cx, view) = open(cx, vec![user("u1", "Go", None)], true);
     assert!(!shows(&mut cx, "turn-retry"));
@@ -932,6 +962,58 @@ fn a_retry_shows_beside_the_status_until_it_clears(cx: &mut TestAppContext) {
     view.update(&mut cx, |view, cx| view.set_retry(None, cx));
     redraw(&mut cx);
     assert!(!shows(&mut cx, "turn-retry"));
+}
+
+#[gpui_kit::test]
+fn the_provider_s_startup_shows_under_the_status_until_its_first_output(cx: &mut TestAppContext) {
+    use hoshi_core::StartupPhase;
+    let (mut cx, view) = open(cx, vec![user("u1", "Go", None)], true);
+    let startup = |phase| Some((phase, "claudeCode".to_owned()));
+    view.update(&mut cx, |view, cx| {
+        view.set_startup(startup(StartupPhase::Starting), cx)
+    });
+    redraw(&mut cx);
+    let status = cx.debug_bounds("turn-startup").expect("the startup shows");
+
+    view.update(&mut cx, |view, cx| {
+        view.set_startup(startup(StartupPhase::Connecting), cx)
+    });
+    redraw(&mut cx);
+    assert_eq!(cx.debug_bounds("turn-startup"), Some(status));
+
+    view.update(&mut cx, |view, cx| view.set_startup(None, cx));
+    redraw(&mut cx);
+    assert!(!shows(&mut cx, "turn-startup"));
+
+    view.update(&mut cx, |view, cx| {
+        view.set_startup(startup(StartupPhase::Starting), cx);
+        view.set_retry(
+            Some(TurnRetry {
+                attempt: 2,
+                max_attempts: Some(10),
+                retry_in_ms: Some(30_000),
+                error: None,
+                at: "2026-11-13T10:00:00Z".into(),
+            }),
+            cx,
+        );
+    });
+    redraw(&mut cx);
+    assert!(shows(&mut cx, "turn-retry"));
+    assert!(
+        !shows(&mut cx, "turn-startup"),
+        "a retry takes the startup's place"
+    );
+
+    view.update(&mut cx, |view, cx| {
+        view.set_retry(None, cx);
+        view.set_working(false, cx);
+    });
+    redraw(&mut cx);
+    assert!(
+        !shows(&mut cx, "turn-startup"),
+        "only a running turn shows it"
+    );
 }
 
 /// Where each piece of the reply's text is drawn, from the first piece.
@@ -996,4 +1078,91 @@ fn a_reply_drawn_a_block_at_a_time_lays_out_as_the_whole_reply(cx: &mut TestAppC
     let whole = reply_layout(&mut cx, reply);
     assert!(streamed.len() > 8, "{streamed:?}");
     assert_eq!(streamed, whole);
+}
+
+#[gpui_kit::test]
+fn an_answer_shows_a_model_chip_once_the_attached_workspace_lists_the_model(
+    cx: &mut TestAppContext,
+) {
+    use crate::panel::RightPanel;
+    use crate::state::{self, Workspace};
+    use hoshi_core::{ModelInfo, ProviderModels};
+    use std::sync::Arc;
+
+    cx.executor().allow_parking();
+    let home = std::env::temp_dir().join(format!("hoshi-native-models-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let (notify, notifications) = state::channel();
+    let engine = Arc::new(hoshi_engine::Engine::open(&home, notify).unwrap());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        hoshi_ui::theme::apply(ThemeMode::Dark, cx);
+        crate::markdown::init(engine.clone(), home.clone(), cx);
+    });
+    let workspace = cx.update(|cx| cx.new(|cx| Workspace::new(engine, notifications, cx)));
+    let items = vec![
+        user("u1", "Which model?", None),
+        item(
+            "a1",
+            ItemContent::AssistantMessage {
+                text: "It ran on `claudeCode/claude-opus-5-5`.".into(),
+            },
+        ),
+    ];
+    let (window, _) = cx
+        .update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(800.), px(600.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let panel = cx.new(|cx| RightPanel::new(workspace.clone(), window, cx));
+                crate::markdown::attach(&workspace, &panel, cx);
+                let thread = cx.new(|_| ThreadState::new("t", items));
+                let transcript = cx.new(|cx| TranscriptView::new(thread, false, cx));
+                cx.new(|_| CachedShell {
+                    transcript,
+                    room: hoshi_ui::LaneRoom::default(),
+                })
+            })
+        })
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window, cx);
+    redraw(&mut cx);
+    let chip = "model-chip-claudeCode/claude-opus-5-5";
+    assert!(!shows(&mut cx, chip), "no catalog lists the model yet");
+
+    let opus = ProviderModels {
+        provider: "claudeCode".into(),
+        default_model: None,
+        models: vec![ModelInfo {
+            slug: "claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            short_name: "Opus 5.5".into(),
+            legacy: false,
+            is_new: false,
+            update_required: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            fast_mode: false,
+            ultracode: false,
+        }],
+        compacts_idle_threads: false,
+    };
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.models = vec![opus];
+        cx.notify();
+    });
+    redraw(&mut cx);
+    assert!(shows(&mut cx, chip), "the catalog arrived");
+
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.models = Vec::new();
+        cx.notify();
+    });
+    redraw(&mut cx);
+    assert!(!shows(&mut cx, chip), "the catalog no longer lists it");
 }

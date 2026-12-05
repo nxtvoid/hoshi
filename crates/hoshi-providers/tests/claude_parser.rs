@@ -29,7 +29,12 @@ fn a_turn_with_a_tool_call_becomes_session_tool_and_reply() {
 
     let [
         ProviderOutput::SessionStarted { session_id },
+        ProviderOutput::Startup { phase: None },
         ProviderOutput::WorkingDirectory { path: cwd },
+        ProviderOutput::ToolCallWriting {
+            item_id: writing_id,
+            name: writing,
+        },
         ProviderOutput::ToolCallStarted {
             item_id: tool_id,
             name,
@@ -50,6 +55,7 @@ fn a_turn_with_a_tool_call_becomes_session_tool_and_reply() {
     assert_eq!(session_id, "efe578f3-875d-4ecb-9bd7-af911b691388");
     assert_eq!(cwd, r"C:\work");
     assert_eq!(name, "Read");
+    assert_eq!((writing_id, writing), (tool_id, name));
     assert!(input.contains("note.txt"));
     assert_eq!(tool_id, result_id);
     assert!(output.contains("hello from hoshi"));

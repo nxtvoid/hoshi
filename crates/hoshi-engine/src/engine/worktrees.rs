@@ -44,7 +44,7 @@ impl Engine {
     /// The cleanup itself; returns the root threads whose branch changed under them. What
     /// git does runs outside the lock.
     pub(crate) fn clean_up_locked(&self, thread_id: &str) -> Result<Vec<String>, CommandError> {
-        let (op, plan, checkpoints) = {
+        let (op, plan, checkpoints, leaving) = {
             let mut state = lock(&self.state);
             let (thread, root) = state.removable(thread_id)?;
             let thread = thread.clone();
@@ -80,6 +80,7 @@ impl Engine {
             }
             let op = state.begin_op(thread_id, &folders)?;
             state.close_lingering(thread_id);
+            let leaving = state.leaving(&[thread_id.to_owned()]);
             let plan = CleanUpPlan {
                 root,
                 pull_request,
@@ -88,8 +89,10 @@ impl Engine {
                 in_root,
                 sharing_root,
             };
-            (op, plan, state.checkpoints.clone())
+            (op, plan, state.checkpoints.clone(), leaving)
         };
+        let folders: Vec<&str> = plan.worktree.as_deref().into_iter().collect();
+        leaving.wait(&folders);
         let cleaned = plan.run(thread_id, &checkpoints);
         let mut state = lock(&self.state);
         let committed = match cleaned {
@@ -208,6 +211,7 @@ impl Engine {
         for command in state.setups.stop_waiting(thread_id) {
             state.run_command(command)?;
         }
+        state.start_next_queued(thread_id);
         Ok(())
     }
 }

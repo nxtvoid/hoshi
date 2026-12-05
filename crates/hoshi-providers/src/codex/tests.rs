@@ -462,7 +462,61 @@ fn approvals_for_the_session_end_with_the_access_mode_they_were_given_in() {
 }
 
 #[test]
-fn a_turn_that_leaves_commands_running_keeps_its_server_until_they_end() {
+fn a_thread_s_servers_still_starting_are_a_step_of_starting_up() {
+    let (sink, outputs) = recorded();
+    let turn = Turn::new(sink, Arc::default());
+    let status = |thread: Value, name: &str, status: &str| {
+        turn.notification(
+            "mcpServer/startupStatus/updated",
+            &json!({ "threadId": thread, "name": name, "status": status }),
+        );
+    };
+
+    status(Value::Null, "global", "starting");
+    status(json!("t"), "docs", "starting");
+    status(json!("t"), "tickets", "starting");
+    status(json!("t"), "docs", "ready");
+    status(json!("t"), "tickets", "failed");
+    turn.opened("t".into());
+    status(json!("another"), "docs", "starting");
+
+    let steps: Vec<Option<StartupPhase>> = lock(&outputs)
+        .iter()
+        .filter_map(|output| match output {
+            ProviderOutput::Startup { phase } => Some(*phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            Some(StartupPhase::StartingMcp),
+            Some(StartupPhase::Starting)
+        ]
+    );
+}
+
+#[test]
+fn a_completed_turn_keeps_its_server_for_the_next_one() {
+    let (sink, outputs) = recorded();
+    let turn = Turn::new(sink, Arc::default());
+    turn.opened("t".into());
+
+    turn.end(TurnOutcome::Completed);
+
+    assert!(turn.lingering.load(Ordering::SeqCst));
+    assert_eq!(
+        lock(&outputs).last(),
+        Some(&ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed
+        })
+    );
+    turn.gone(String::new());
+    assert_eq!(lock(&outputs).last(), Some(&ProviderOutput::ProcessEnded));
+}
+
+#[test]
+fn a_turn_that_leaves_commands_running_tells_of_them_from_the_server_it_keeps() {
     let (sink, outputs) = recorded();
     let turn = Turn::new(sink, Arc::default());
     turn.opened("t".into());

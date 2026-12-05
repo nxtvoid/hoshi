@@ -168,6 +168,8 @@ pub struct Workspace {
     pub background_tasks: HashMap<String, usize>,
     /// The commands each thread's agent left running, by thread id.
     pub background: HashMap<String, hoshi_core::ThreadBackgroundTasks>,
+    /// How far each running turn's provider got, until its first output, by thread id.
+    pub startups: HashMap<String, hoshi_core::StartupPhase>,
     /// Delegated tasks whose answer hasn't gone back yet, by thread id.
     pub pending_tasks: HashSet<String>,
     /// Delegated tasks whose card, waiting on the user, is on screen.
@@ -359,6 +361,7 @@ impl Workspace {
             git_phases: HashMap::new(),
             background_tasks: HashMap::new(),
             background: HashMap::new(),
+            startups: HashMap::new(),
             pending_tasks,
             tasks_on_screen: HashSet::new(),
             pull_request_details: HashMap::new(),
@@ -430,6 +433,8 @@ impl Workspace {
                     self.stream_held(cx);
                 }
                 let model = &self.model;
+                self.startups
+                    .retain(|thread_id, _| model.thread(thread_id).is_some());
                 self.stopping.retain(|thread_id, (turn_id, _)| {
                     model
                         .thread(thread_id)
@@ -562,6 +567,13 @@ impl Workspace {
                     self.background_tasks
                         .insert(update.thread_id, update.tasks.len());
                 }
+                cx.notify();
+            }
+            Notification::TurnStartup(update) => {
+                match update.phase {
+                    Some(phase) => self.startups.insert(update.thread_id, phase),
+                    None => self.startups.remove(&update.thread_id),
+                };
                 cx.notify();
             }
             Notification::WorktreeSetup(run) => {

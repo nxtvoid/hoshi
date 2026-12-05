@@ -475,6 +475,8 @@ pub enum Resumption {
     RestartEndedWork,
     /// The usage limit that failed the turn reset.
     UsageLimitReset,
+    /// Its agent moved the thread to a new worktree and goes on there with what it left.
+    Worktree,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -718,6 +720,29 @@ pub struct TurnRetry {
     pub error: Option<String>,
     /// RFC 3339 timestamp of when the provider said so.
     pub at: String,
+}
+
+/// How far the running turn's provider got before its first output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StartupPhase {
+    /// The provider's process or session is starting.
+    Starting,
+    /// The provider connects the MCP servers the turn is given.
+    StartingMcp,
+    /// The provider loads the conversation the turn goes on with.
+    Resuming,
+    /// The provider's process, just started, sent the model its first request.
+    Connecting,
+}
+
+/// How far a thread's running turn's provider got; `None` once it gave its first output or the
+/// turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadStartup {
+    pub thread_id: String,
+    pub phase: Option<StartupPhase>,
 }
 
 /// One step of the agent's task list.

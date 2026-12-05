@@ -579,6 +579,10 @@ impl RunningTurn for AntigravityTurn {
         self.turn.cancel();
         self.agent.kill();
     }
+
+    fn gone(&self) -> bool {
+        self.agent.exited.load(Ordering::SeqCst)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

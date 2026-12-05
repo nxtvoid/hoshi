@@ -13,10 +13,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hoshi_core::{
     ChecksState, ForgeKind, MergeMethod, Mergeability, PullRequest, PullRequestAction,
-    PullRequestDetail, PullRequestLabel, PullRequestState, PullRequestSupport, RemoteRepository,
+    PullRequestDetail, PullRequestLabel, PullRequestSupport, RemoteRepository,
 };
 use model::{
-    Page, RawActivity, RawComment, RawCommit, RawDiffStat, RawPullRequest, RawStatus, Summary, User,
+    Page, RawActivity, RawComment, RawCommit, RawDiffStat, RawMergeCheck, RawPullRequest,
+    RawStatus, RawTask, Summary, User,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -45,6 +46,10 @@ const REVIEW_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 /// Diffs past this size come without patches, like GitHub's.
 const MAX_DIFF_BYTES: u64 = 8 * 1024 * 1024;
 const ALL_STATES: &str = "state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED";
+/// A pull request with the merge strategies its destination branch allows, which Bitbucket
+/// only sends when asked.
+const WITH_STRATEGIES: &str =
+    "fields=%2Bdestination.branch.merge_strategies,%2Bdestination.branch.default_merge_strategy";
 
 /// An Atlassian account's email and one of its API tokens.
 #[derive(Clone, PartialEq, Eq)]
@@ -238,7 +243,7 @@ impl Bitbucket {
         };
         let credentials = self.credentials()?;
         let authorization = credentials.header();
-        let payload = body.map(Value::to_string).unwrap_or_default();
+        let payload = body.map(Value::to_string);
         let sent = match method {
             Method::Get => self
                 .agent
@@ -250,18 +255,21 @@ impl Bitbucket {
                 .delete(&url)
                 .header("Authorization", &authorization)
                 .call(),
-            Method::Post => self
-                .agent
-                .post(&url)
-                .header("Authorization", &authorization)
-                .header("Content-Type", "application/json")
-                .send(payload.as_str()),
-            Method::Put => self
-                .agent
-                .put(&url)
-                .header("Authorization", &authorization)
-                .header("Content-Type", "application/json")
-                .send(payload.as_str()),
+            // Bitbucket refuses JSON that is empty, so a request without a body says nothing
+            // of its type.
+            Method::Post | Method::Put => {
+                let request = match method {
+                    Method::Post => self.agent.post(&url),
+                    _ => self.agent.put(&url),
+                }
+                .header("Authorization", &authorization);
+                match &payload {
+                    Some(payload) => request
+                        .header("Content-Type", "application/json")
+                        .send(payload.as_str()),
+                    None => request.send_empty(),
+                }
+            }
         };
         let mut response = sent.map_err(|error| ForgeError::Network(error.to_string()))?;
         let header = |name: &str| {
@@ -406,6 +414,42 @@ impl Bitbucket {
             "{}/comments?pagelen={PAGE_LEN}",
             pull_request_path(repository, number)
         ))
+    }
+
+    fn tasks(&self, repository: &RepositoryRef, number: u32) -> Result<Vec<RawTask>, ForgeError> {
+        self.get_all(&format!(
+            "{}/tasks?pagelen={PAGE_LEN}",
+            pull_request_path(repository, number)
+        ))
+    }
+
+    fn merge_checks(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+    ) -> Result<Vec<RawMergeCheck>, ForgeError> {
+        self.get_all(&format!(
+            "{}/mergeability/checks",
+            pull_request_path(repository, number)
+        ))
+    }
+
+    /// Merges with the strategy behind `method` that the destination branch allows.
+    fn merge(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+        method: MergeMethod,
+    ) -> Result<(), ForgeError> {
+        let path = pull_request_path(repository, number);
+        let raw: RawPullRequest = self.get(&format!("{path}?{WITH_STRATEGIES}"))?;
+        let strategy = model::merge_strategy(&raw.destination.branch, method);
+        self.request(
+            Method::Post,
+            &format!("{path}/merge"),
+            Some(&json!({ "merge_strategy": strategy })),
+        )
+        .map(drop)
     }
 
     fn diffstat(
@@ -563,6 +607,8 @@ impl Bitbucket {
         match &mut action {
             PullRequestAction::Comment { body }
             | PullRequestAction::ReplyToThread { body, .. }
+            | PullRequestAction::EditComment { body, .. }
+            | PullRequestAction::CreateTask { body, .. }
             | PullRequestAction::Edit { body, .. } => {
                 *body = self.mentions_in(repository, number, body);
             }
@@ -783,19 +829,27 @@ impl Forge for Bitbucket {
         number: u32,
     ) -> Result<PullRequestDetail, ForgeError> {
         let path = pull_request_path(repository, number);
-        let raw: RawPullRequest = self.get(&path)?;
+        let raw: RawPullRequest = self.get(&format!("{path}?{WITH_STRATEGIES}"))?;
         let statuses = best_effort(self.statuses(repository, number))?.unwrap_or_default();
         let comments = best_effort(self.comments(repository, number))?.unwrap_or_default();
+        let tasks = best_effort(self.tasks(repository, number))?.unwrap_or_default();
         let stats = best_effort(self.diffstat(repository, number))?.unwrap_or_default();
         let commits: Vec<RawCommit> =
             best_effort(self.get_all(&format!("{path}/commits?pagelen={PAGE_LEN}")))?
                 .unwrap_or_default();
-        let mergeability = if raw.state() == PullRequestState::Merged {
-            Mergeability::Unknown
+        let open = !raw.state().is_finished();
+        let merge_checks = if open {
+            best_effort(self.merge_checks(repository, number))?
         } else {
-            mergeability(best_effort(
+            None
+        };
+        let mergeability = match merge_checks.as_deref().and_then(model::git_conflicts) {
+            Some(true) => Mergeability::Conflicting,
+            Some(false) => Mergeability::Mergeable,
+            None if !open => Mergeability::Unknown,
+            None => mergeability(best_effort(
                 self.get::<Page<Value>>(&format!("{path}/conflicts")),
-            )?)
+            )?),
         };
         let checks = model::checks(&statuses);
         Ok(PullRequestDetail {
@@ -803,20 +857,36 @@ impl Forge for Bitbucket {
                 labels: false,
                 draft: false,
                 reopen: false,
+                tasks: true,
+                edit_comments: true,
+                votes: true,
             },
             forge_id: raw.id.to_string(),
             repository: format!("{}/{}", repository.owner, repository.name),
             mergeability,
-            merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
+            merge_methods: model::merge_methods(&raw.destination.branch)
+                .into_iter()
+                .map(|(method, _)| method)
+                .collect(),
             // Bitbucket doesn't say up front; the forge refuses what the account can't do.
             can_edit: true,
             body: raw.body(),
             changed_files: stats.len() as u32,
             reviewers: model::reviewers(&raw),
+            voters: model::voters(&raw),
             labels: Vec::new(),
-            review_threads: model::review_threads(&comments, &raw.url()),
+            review_threads: model::review_threads(
+                &comments,
+                &raw.url(),
+                raw.author.as_ref().and_then(model::User::login).as_deref(),
+            ),
             timeline: model::timeline(&raw, &comments, &commits),
             checks,
+            tasks: model::tasks(&tasks),
+            merge_blockers: merge_checks
+                .as_deref()
+                .map(model::merge_blockers)
+                .unwrap_or_default(),
         })
     }
 
@@ -865,6 +935,7 @@ impl Forge for Bitbucket {
                     body.as_ref(),
                 )
                 .map(drop),
+            Plan::Merge(method) => self.merge(repository, number, method),
             Plan::Reviewers { add, remove } => {
                 self.change_reviewers(repository, number, &add, &remove)
             }

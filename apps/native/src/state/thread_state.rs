@@ -340,7 +340,11 @@ impl ThreadState {
                     }
                 }
             }
-            Event::TurnCompleted { thread_id, .. } if *thread_id == self.thread_id => {
+            Event::TurnCompleted { thread_id, .. }
+            | Event::TurnRetrying {
+                thread_id,
+                retry: Some(_),
+            } if *thread_id == self.thread_id => {
                 self.drop_unfinished_replies();
             }
             _ => return,
@@ -368,11 +372,9 @@ impl ThreadState {
                 continue;
             }
             changed = true;
-            let index = match self
-                .streaming
-                .iter()
-                .position(|streaming| streaming.item_id == delta.item_id)
-            {
+            let index = match self.streaming.iter().position(|streaming| {
+                streaming.item_id == delta.item_id && streaming.kind == delta.kind
+            }) {
                 Some(index) => index,
                 None => {
                     self.streaming.push(Streaming {
@@ -384,7 +386,7 @@ impl ThreadState {
                 }
             };
             let streaming = &mut self.streaming[index];
-            if delta.kind == StreamKind::ToolOutput {
+            if delta.kind.replaces() {
                 streaming.text = delta.delta;
             } else {
                 streaming.text.push_str(&delta.delta);
@@ -528,5 +530,85 @@ mod tests {
             );
         });
         assert_eq!(streams(&thread, cx), ["call"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_call_being_written_goes_once_it_starts_or_its_api_call_is_retried(
+        cx: &mut TestAppContext,
+    ) {
+        let thread = cx.update(|cx| cx.new(|_| ThreadState::new("t", Vec::new())));
+        let kinds = |thread: &gpui_kit::Entity<ThreadState>, cx: &mut TestAppContext| {
+            thread.read_with(cx, |thread, _| {
+                thread
+                    .streaming
+                    .iter()
+                    .map(|streaming| (streaming.kind, streaming.text.clone()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        thread.update(cx, |thread, cx| {
+            thread.stream(
+                vec![
+                    delta("call", StreamKind::ToolCall, "mcp__hoshi__delegate_task"),
+                    delta("call", StreamKind::ToolOutput, "line 1\n"),
+                ],
+                cx,
+            );
+        });
+        assert_eq!(
+            kinds(&thread, cx),
+            [
+                (StreamKind::ToolCall, "mcp__hoshi__delegate_task".into()),
+                (StreamKind::ToolOutput, "line 1\n".into()),
+            ]
+        );
+
+        thread.update(cx, |thread, cx| {
+            thread.apply(
+                &Event::ItemAdded {
+                    item: ThreadItem {
+                        id: "call".into(),
+                        thread_id: "t".into(),
+                        created_at: "2026-11-15T10:00:01Z".into(),
+                        content: ItemContent::ToolCall {
+                            name: "mcp__hoshi__delegate_task".into(),
+                            input: "{}".into(),
+                            output: None,
+                            is_error: false,
+                            detail: None,
+                            output_omitted: false,
+                            interrupted: false,
+                        },
+                    },
+                },
+                cx,
+            );
+            thread.stream(
+                vec![delta(
+                    "other",
+                    StreamKind::ToolCall,
+                    "mcp__hoshi__html_preview",
+                )],
+                cx,
+            );
+        });
+        assert_eq!(streams(&thread, cx), ["other"]);
+
+        thread.update(cx, |thread, cx| {
+            thread.apply(
+                &Event::TurnRetrying {
+                    thread_id: "t".into(),
+                    retry: Some(hoshi_core::TurnRetry {
+                        attempt: 1,
+                        max_attempts: Some(10),
+                        retry_in_ms: Some(500),
+                        error: None,
+                        at: "2026-11-15T10:00:03Z".into(),
+                    }),
+                },
+                cx,
+            );
+        });
+        assert_eq!(streams(&thread, cx), Vec::<String>::new());
     }
 }

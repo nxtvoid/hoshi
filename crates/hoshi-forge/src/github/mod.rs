@@ -377,6 +377,7 @@ impl Forge for GitHub {
                 let text = self.request(Method::Post, "/graphql", Some(&body))?;
                 actions::check_mutation(&text)
             }
+            actions::Call::Unsupported(reason) => Err(ForgeError::Rejected(reason.to_owned())),
         }
     }
 

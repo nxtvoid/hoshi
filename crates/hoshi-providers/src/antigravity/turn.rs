@@ -13,7 +13,7 @@ use crate::{McpServer, OutputSink, TurnAttachment, TurnRequest, truncate_json};
 use base64::Engine as _;
 use hoshi_core::{
     AccessMode, ApprovalDecision, ItemContent, MessageAttachment, ProviderOutput, RequestResponse,
-    RequestStatus, TurnFailure, TurnOutcome,
+    RequestStatus, StartupPhase, TurnFailure, TurnOutcome,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -679,9 +679,12 @@ impl Turn {
             std::time::SystemTime::now(),
         ));
         *lock(&self.session) = session.clone();
-        self.emit(vec![ProviderOutput::SessionStarted {
-            session_id: session_id.clone(),
-        }]);
+        self.emit(vec![
+            ProviderOutput::SessionStarted {
+                session_id: session_id.clone(),
+            },
+            ProviderOutput::Startup { phase: None },
+        ]);
         self.converse(connection, request, &session_id, &session, fresh)
     }
 
@@ -894,6 +897,9 @@ impl Turn {
         capabilities: Capabilities,
     ) -> Result<(String, Value, bool), RpcError> {
         if let Some(resumed) = &request.resume_session_id {
+            self.emit(vec![ProviderOutput::Startup {
+                phase: Some(StartupPhase::Resuming),
+            }]);
             self.resuming.store(true, Ordering::SeqCst);
             let answer = connection.call(
                 "session/resume",
@@ -904,6 +910,9 @@ impl Turn {
             if let Ok(session) = answer {
                 return Ok((resumed.clone(), session, false));
             }
+            self.emit(vec![ProviderOutput::Startup {
+                phase: Some(StartupPhase::Starting),
+            }]);
         }
         let mut params = json!({ "cwd": request.cwd, "mcpServers": self.mcp_servers });
         if let Some(instructions) = request

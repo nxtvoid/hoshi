@@ -713,7 +713,7 @@ impl State {
             && (self
                 .lingering
                 .get(thread_id)
-                .is_some_and(|lingering| lingering.owes_answer)
+                .is_some_and(|lingering| lingering.owes_answer && lingering.has_work_ahead())
                 || self.model.threads().any(|task| {
                     task.parent_thread_id.as_deref() == Some(thread_id) && self.in_flight(&task.id)
                 }))
@@ -737,7 +737,8 @@ impl State {
             return;
         };
         let text = format!(
-            "Delegated task {child} ({title}) [stopped]:\n{STOPPED_BY_USER}\n\n{}",
+            "{}\n{STOPPED_BY_USER}\n\n{}",
+            answer_head(child, &title, "stopped"),
             self.what_next(child, &parent)
         );
         self.reopen_task(&parent);
@@ -765,7 +766,10 @@ impl State {
         if let Err(error) = self.commit(&events, &now) {
             eprintln!("hoshi: failed to record a cancelled task: {error}");
         }
-        let kept = self.lingering.contains_key(child);
+        let kept = self
+            .lingering
+            .get(child)
+            .is_some_and(|lingering| lingering.has_work_ahead() || lingering.holds_answer);
         self.close_lingering(child);
         let running = match self.turns.get(child) {
             Some(turn) => {
@@ -834,7 +838,7 @@ impl State {
             .then(|| self.store.last_plan(thread_id).ok().flatten())
             .flatten();
         let answer = match plan {
-            Some(plan) => format!("{said}\n\nThe plan, not approved yet:\n{plan}"),
+            Some(plan) => format!("{said}\n\n{PLAN_NOT_APPROVED}\n{plan}"),
             None => said,
         };
         match answer.char_indices().nth(ANSWER_MAX_CHARS) {
@@ -912,8 +916,8 @@ impl State {
             TurnOutcome::Failed { .. } => "failed",
         };
         let text = format!(
-            "Delegated task {child} ({}) [{status}]:\n{}\n\n{}",
-            delegation.title,
+            "{}\n{}\n\n{}",
+            answer_head(child, &delegation.title, status),
             self.answer_of(child),
             self.what_next(child, &delegation.parent)
         );
@@ -973,6 +977,39 @@ const ONE_LEFT: &str =
 pub(crate) const ALL_ANSWERED: &str = "None of the tasks you delegated is still running.";
 pub(crate) const STOPPED_BY_USER: &str =
     "The user stopped this task before it answered. Don't start it again unless they ask.";
+const PLAN_NOT_APPROVED: &str = "The plan, not approved yet:";
+
+/// The line that opens a task's answer to its parent, which the app reads the task's card from.
+fn answer_head(child: &str, title: &str, status: &str) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Delegated task {child} ({title}) [{status}]:")
+}
+
+/// What a delegated task said itself in the answer hoshi handed back to its parent: without
+/// the line naming it, what hoshi tells the parent to do next or that the user stopped it.
+/// A plan the task proposed without a word before it is what it said.
+pub fn task_said(text: &str) -> &str {
+    let body = text.split_once('\n').map_or("", |(_, body)| body);
+    let body = match body.rsplit_once("\n\n") {
+        Some((said, next))
+            if [ALL_ANSWERED, ONE_LEFT, ONE_LINE]
+                .iter()
+                .any(|end| next.ends_with(end)) =>
+        {
+            said
+        }
+        _ => body,
+    };
+    let body = body.trim();
+    if body == STOPPED_BY_USER {
+        return "";
+    }
+    match body.split_once(PLAN_NOT_APPROVED) {
+        Some((said, plan)) if said.trim().is_empty() => plan.trim(),
+        Some((said, _)) => said.trim(),
+        None => body,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1150,5 +1187,51 @@ mod tests {
                 .unwrap_err()
                 .contains("claude-opus-5-5")
         );
+    }
+
+    #[test]
+    fn what_a_task_said_leaves_out_what_hoshi_tells_its_parent() {
+        let handed = |said: &str, next: &str| {
+            format!("Delegated task c (Audit) [completed]:\n{said}\n\n{next}")
+        };
+        assert_eq!(
+            task_said(&handed("Three files.\n\nAll fine.", ALL_ANSWERED)),
+            "Three files.\n\nAll fine."
+        );
+        assert_eq!(task_said(&handed("", ALL_ANSWERED)), "");
+        assert_eq!(
+            task_said(&handed("", &format!("1 other task still runs. {ONE_LINE}"))),
+            ""
+        );
+        assert_eq!(
+            task_said(&handed("", &format!("{ANSWERS_AGAIN} {ONE_LEFT}"))),
+            ""
+        );
+        assert_eq!(task_said(&handed(STOPPED_BY_USER, ALL_ANSWERED)), "");
+        assert_eq!(
+            task_said(&handed(
+                &format!("\n\n{PLAN_NOT_APPROVED}\n# Move the cache"),
+                ALL_ANSWERED
+            )),
+            "# Move the cache"
+        );
+        assert_eq!(
+            task_said(&handed(
+                &format!("Here it is.\n\n{PLAN_NOT_APPROVED}\n# Move the cache"),
+                ALL_ANSWERED
+            )),
+            "Here it is."
+        );
+        assert_eq!(
+            task_said("Delegated task c (Audit) [failed]:\nNo luck"),
+            "No luck"
+        );
+    }
+
+    #[test]
+    fn a_task_s_answer_names_it_on_one_line() {
+        let head = answer_head("c", "Audit\nphase  2", "failed");
+        assert_eq!(head, "Delegated task c (Audit phase 2) [failed]:");
+        assert_eq!(task_said(&format!("{head}\nNo luck")), "No luck");
     }
 }

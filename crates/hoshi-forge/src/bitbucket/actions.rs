@@ -12,6 +12,8 @@ pub enum Plan {
         path: String,
         body: Option<Value>,
     },
+    /// The strategy depends on what the destination branch allows, read first.
+    Merge(MergeMethod),
     /// Bitbucket replaces the whole reviewer list, so the current one is read first.
     Reviewers {
         add: Vec<String>,
@@ -31,11 +33,7 @@ fn request(method: Method, path: impl Into<String>, body: Option<Value>) -> Plan
 
 pub fn plan(action: &PullRequestAction) -> Plan {
     match action {
-        PullRequestAction::Merge { method } => request(
-            Method::Post,
-            "/merge",
-            Some(json!({ "merge_strategy": merge_strategy(*method) })),
-        ),
+        PullRequestAction::Merge { method } => Plan::Merge(*method),
         PullRequestAction::SetOpen { open: false } => request(Method::Post, "/decline", None),
         PullRequestAction::SetOpen { open: true } => {
             Plan::Unsupported("Bitbucket can't reopen a declined pull request")
@@ -87,15 +85,63 @@ pub fn plan(action: &PullRequestAction) -> Plan {
             ),
             Err(_) => Plan::Unsupported("not a Bitbucket comment"),
         },
+        PullRequestAction::EditComment { comment_id, body } => match id(comment_id) {
+            Some(id) => request(
+                Method::Put,
+                format!("/comments/{id}"),
+                Some(json!({ "content": { "raw": body } })),
+            ),
+            None => Plan::Unsupported("not a Bitbucket comment"),
+        },
+        PullRequestAction::DeleteComment { comment_id } => match id(comment_id) {
+            Some(id) => request(Method::Delete, format!("/comments/{id}"), None),
+            None => Plan::Unsupported("not a Bitbucket comment"),
+        },
+        PullRequestAction::CreateTask { body, comment_id } => {
+            let mut task = json!({ "content": { "raw": body } });
+            if let Some(comment) = comment_id.as_deref() {
+                let Some(comment) = id(comment) else {
+                    return Plan::Unsupported("not a Bitbucket comment");
+                };
+                task["comment"] = json!({ "id": comment });
+            }
+            request(Method::Post, "/tasks", Some(task))
+        }
+        PullRequestAction::SetTaskResolved { task_id, resolved } => match id(task_id) {
+            Some(id) => request(
+                Method::Put,
+                format!("/tasks/{id}"),
+                Some(json!({ "state": if *resolved { "RESOLVED" } else { "UNRESOLVED" } })),
+            ),
+            None => Plan::Unsupported("not a Bitbucket task"),
+        },
+        PullRequestAction::DeleteTask { task_id } => match id(task_id) {
+            Some(id) => request(Method::Delete, format!("/tasks/{id}"), None),
+            None => Plan::Unsupported("not a Bitbucket task"),
+        },
+        PullRequestAction::SetApproved { approved } => request(
+            if *approved {
+                Method::Post
+            } else {
+                Method::Delete
+            },
+            "/approve",
+            None,
+        ),
+        PullRequestAction::SetChangesRequested { requested } => request(
+            if *requested {
+                Method::Post
+            } else {
+                Method::Delete
+            },
+            "/request-changes",
+            None,
+        ),
     }
 }
 
-fn merge_strategy(method: MergeMethod) -> &'static str {
-    match method {
-        MergeMethod::Merge => "merge_commit",
-        MergeMethod::Squash => "squash",
-        MergeMethod::Rebase => "rebase_fast_forward",
-    }
+fn id(text: &str) -> Option<u64> {
+    text.parse().ok()
 }
 
 /// The reviewer list to send: the current one, plus the added, minus the removed, by UUID.
@@ -117,17 +163,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_with_bitbucket_strategy_names() {
+    fn tasks_hang_under_their_comment_and_resolve_by_state() {
         assert_eq!(
-            plan(&PullRequestAction::Merge {
-                method: MergeMethod::Rebase
+            plan(&PullRequestAction::CreateTask {
+                body: "add a test".into(),
+                comment_id: Some("41".into()),
             }),
             request(
                 Method::Post,
-                "/merge",
-                Some(json!({ "merge_strategy": "rebase_fast_forward" }))
+                "/tasks",
+                Some(json!({ "content": { "raw": "add a test" }, "comment": { "id": 41 } }))
             )
         );
+        assert_eq!(
+            plan(&PullRequestAction::CreateTask {
+                body: "add a test".into(),
+                comment_id: None,
+            }),
+            request(
+                Method::Post,
+                "/tasks",
+                Some(json!({ "content": { "raw": "add a test" } }))
+            )
+        );
+        assert_eq!(
+            plan(&PullRequestAction::SetTaskResolved {
+                task_id: "7".into(),
+                resolved: true,
+            }),
+            request(
+                Method::Put,
+                "/tasks/7",
+                Some(json!({ "state": "RESOLVED" }))
+            )
+        );
+    }
+
+    #[test]
+    fn votes_are_taken_back_with_delete() {
+        assert_eq!(
+            plan(&PullRequestAction::SetApproved { approved: false }),
+            request(Method::Delete, "/approve", None)
+        );
+        assert_eq!(
+            plan(&PullRequestAction::SetChangesRequested { requested: true }),
+            request(Method::Post, "/request-changes", None)
+        );
+        assert_eq!(
+            plan(&PullRequestAction::Merge {
+                method: MergeMethod::Squash
+            }),
+            Plan::Merge(MergeMethod::Squash)
+        );
+    }
+
+    #[test]
+    fn comments_are_edited_and_deleted_by_id() {
+        assert_eq!(
+            plan(&PullRequestAction::EditComment {
+                comment_id: "41".into(),
+                body: "better".into(),
+            }),
+            request(
+                Method::Put,
+                "/comments/41",
+                Some(json!({ "content": { "raw": "better" } }))
+            )
+        );
+        assert!(matches!(
+            plan(&PullRequestAction::DeleteComment {
+                comment_id: "PRRC_x".into(),
+            }),
+            Plan::Unsupported(_)
+        ));
     }
 
     #[test]

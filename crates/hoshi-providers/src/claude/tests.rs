@@ -512,7 +512,7 @@ fn a_turn_goes_on_while_a_message_sent_to_it_waits() {
             outcome: TurnOutcome::Completed
         }]
     ));
-    assert!(parser.queue.state().closing);
+    assert!(only_waits_for_a_turn(&parser));
 }
 
 #[test]
@@ -535,6 +535,12 @@ fn feed(parser: &mut ClaudeParser, lines: &[Value]) -> Vec<ProviderOutput> {
         .iter()
         .flat_map(|line| parser.parse_line(&line.to_string()))
         .collect()
+}
+
+/// Between turns with nothing due, the process only waits for the thread's next turn.
+fn only_waits_for_a_turn(parser: &ClaudeParser) -> bool {
+    let queue = parser.queue.state();
+    !queue.closing && !queue.turn_open && !queue.awaits_work && !queue.may_wake
 }
 
 fn roster(tasks: Value) -> Value {
@@ -674,7 +680,7 @@ fn an_awaited_background_command_ends_the_turn_and_wakes_the_agent_once_it_ends(
     let woke = feed(&mut parser, &answer_to_sleep());
     assert_eq!(woke[..2], [ProviderOutput::Woke, sleep_ended_output()]);
     assert_eq!(completions(&woke), [TurnOutcome::Completed]);
-    assert!(parser.queue.state().closing);
+    assert!(only_waits_for_a_turn(&parser));
 }
 #[test]
 fn a_command_left_running_ends_the_turn_and_keeps_the_process() {
@@ -705,7 +711,7 @@ fn a_command_left_running_that_ends_wakes_the_agent_in_a_turn_of_its_own() {
             waiting: false
         }]
     );
-    assert!(!parser.queue.state().closing, "Claude still answers it");
+    assert!(parser.queue.state().may_wake, "Claude still answers it");
 
     let woke = feed(&mut parser, &answer_to_sleep());
     assert_eq!(woke[..2], [ProviderOutput::Woke, sleep_ended_output()]);
@@ -714,7 +720,7 @@ fn a_command_left_running_that_ends_wakes_the_agent_in_a_turn_of_its_own() {
         text: "It printed done.".into()
     }));
     assert_eq!(completions(&woke), [TurnOutcome::Completed]);
-    assert!(parser.queue.state().closing, "nothing is left running");
+    assert!(only_waits_for_a_turn(&parser), "nothing is left running");
 }
 
 #[test]
@@ -919,7 +925,7 @@ fn only_running_commands_can_be_awaited() {
 }
 
 #[test]
-fn a_process_left_running_ends_once_its_commands_were_stopped() {
+fn a_process_left_running_has_nothing_due_once_its_commands_were_stopped() {
     let mut parser = ClaudeParser::new(None);
     leave_sleep_running(&mut parser);
 
@@ -934,7 +940,7 @@ fn a_process_left_running_ends_once_its_commands_were_stopped() {
 
     assert!(completions(&stopped).is_empty());
     assert!(!stopped.contains(&ProviderOutput::Woke));
-    assert!(parser.queue.state().closing);
+    assert!(only_waits_for_a_turn(&parser));
 }
 
 #[test]
@@ -943,14 +949,113 @@ fn a_process_waits_for_the_end_of_a_command_that_left_the_list_first() {
     leave_sleep_running(&mut parser);
 
     feed(&mut parser, &[roster(json!([]))]);
-    assert!(!parser.queue.state().closing);
+    assert!(parser.queue.state().may_wake);
 
     let mut lines = sleep_ended();
     lines.pop();
     lines.extend(answer_to_sleep());
     let woke = feed(&mut parser, &lines);
     assert_eq!(woke[..2], [ProviderOutput::Woke, sleep_ended_output()]);
+    assert!(only_waits_for_a_turn(&parser));
+}
+
+#[test]
+fn a_completed_turn_keeps_its_process_for_the_next_one_and_a_failed_one_does_not() {
+    let mut parser = ClaudeParser::new(None);
+
+    let completed = feed(&mut parser, &[run_result()]);
+    assert_eq!(completions(&completed), [TurnOutcome::Completed]);
+    assert!(only_waits_for_a_turn(&parser));
+    assert!(
+        next_turn(
+            &launch("/repo"),
+            None,
+            Some("s1"),
+            &mut parser.queue.state(),
+            &request("/repo", "and now?"),
+        )
+        .is_ok()
+    );
+
+    let failed = feed(
+        &mut parser,
+        &[json!({ "type": "result", "subtype": "error_during_execution", "is_error": true })],
+    );
+    assert!(matches!(
+        completions(&failed).as_slice(),
+        [TurnOutcome::Failed { .. }]
+    ));
     assert!(parser.queue.state().closing);
+}
+
+#[test]
+fn a_stop_that_comes_once_the_turn_completed_leaves_the_kept_process_alone() {
+    let mut parser = ClaudeParser::new(None);
+    feed(&mut parser, &[run_result()]);
+    let turn = ClaudeTurn {
+        process: LiveProcess::default(),
+        requests: Requests::default(),
+        grants: Grants::default(),
+        live_output: LiveOutput::default(),
+        queue: parser.queue.clone(),
+        launch: launch("/repo"),
+        default_model: None,
+    };
+
+    turn.interrupt();
+
+    assert!(!parser.queue.state().interrupted);
+    assert!(only_waits_for_a_turn(&parser));
+}
+
+#[test]
+fn only_the_first_request_of_a_process_is_part_of_starting_up() {
+    let mut parser = ClaudeParser::new(None);
+    let requesting = json!({ "type": "system", "subtype": "status", "status": "requesting" });
+
+    let up = ProviderOutput::Startup { phase: None };
+    let started = feed(
+        &mut parser,
+        &[
+            json!({ "type": "system", "subtype": "init", "session_id": "s1" }),
+            requesting.clone(),
+            json!({ "type": "stream_event", "event": { "type": "message_start" } }),
+        ],
+    );
+    assert_eq!(
+        started,
+        [
+            ProviderOutput::SessionStarted {
+                session_id: "s1".into()
+            },
+            up.clone(),
+            ProviderOutput::Startup {
+                phase: Some(StartupPhase::Connecting)
+            },
+            up.clone(),
+        ]
+    );
+    let rest = feed(&mut parser, &[requesting.clone(), run_result()]);
+    assert_eq!(completions(&rest), [TurnOutcome::Completed]);
+    assert_eq!(rest.len(), 1, "{rest:#?}");
+
+    next_turn(
+        &launch("/repo"),
+        None,
+        Some("s1"),
+        &mut parser.queue.state(),
+        &request("/repo", "and now?"),
+    )
+    .unwrap();
+    let again = feed(
+        &mut parser,
+        &[
+            json!({ "type": "system", "subtype": "init", "session_id": "s1" }),
+            requesting,
+        ],
+    );
+    assert!(!again.contains(&up), "{again:#?}");
+    assert_eq!(again.len(), 1, "{again:#?}");
 }
 
 #[test]
@@ -1165,7 +1270,7 @@ fn a_background_task_of_a_subagent_wakes_that_subagent_and_not_the_agent() {
 
     let ended = feed(&mut parser, &sleep_ends_and_subagent_runs_again());
     assert!(told_ended(&ended).is_empty(), "{ended:#?}");
-    assert!(!parser.queue.state().closing, "Claude still answers a1");
+    assert!(parser.queue.state().may_wake, "Claude still answers a1");
 
     let woke = feed(
         &mut parser,
@@ -1179,7 +1284,7 @@ fn a_background_task_of_a_subagent_wakes_that_subagent_and_not_the_agent() {
     assert_eq!(woke[0], ProviderOutput::Woke);
     assert_eq!(told_ended(&woke), ["a1"]);
     assert_eq!(completions(&woke), [TurnOutcome::Completed]);
-    assert!(parser.queue.state().closing, "nothing is left running");
+    assert!(only_waits_for_a_turn(&parser), "nothing is left running");
 }
 
 #[test]
@@ -1203,7 +1308,7 @@ fn a_subagent_run_again_for_its_own_task_holds_the_turn() {
     let answered = feed(&mut parser, &rest);
     assert!(!answered.contains(&ProviderOutput::Woke), "{answered:#?}");
     assert_eq!(completions(&answered), [TurnOutcome::Completed]);
-    assert!(parser.queue.state().closing);
+    assert!(only_waits_for_a_turn(&parser));
 }
 
 #[test]
@@ -1362,7 +1467,7 @@ fn a_queued_message_outlasts_the_wake_claude_code_runs_before_it() {
         ],
     );
     assert_eq!(completions(&answered), [TurnOutcome::Completed]);
-    assert!(parser.queue.state().closing, "nothing is left running");
+    assert!(only_waits_for_a_turn(&parser), "nothing is left running");
 }
 
 #[test]
@@ -1624,6 +1729,27 @@ fn what_a_cut_run_streamed_lands_as_items_before_the_run_ends() {
             ("run ended", ""),
         ]
     );
+}
+
+#[test]
+fn a_call_is_told_as_the_model_begins_writing_it() {
+    let mut parser = ClaudeParser::new(None);
+    let start = |block: Value| {
+        json!({ "type": "stream_event", "api_message_id": "msg1",
+                "event": { "type": "content_block_start", "index": 0, "content_block": block } })
+        .to_string()
+    };
+    let call = start(json!({ "type": "tool_use", "id": "toolu_1",
+            "name": "mcp__hoshi__delegate_task", "input": {} }));
+    assert_eq!(
+        parser.parse_line(&call),
+        [ProviderOutput::ToolCallWriting {
+            item_id: "toolu_1".into(),
+            name: "mcp__hoshi__delegate_task".into(),
+        }]
+    );
+    let text = start(json!({ "type": "text", "text": "" }));
+    assert_eq!(parser.parse_line(&text), []);
 }
 
 fn stream_delta(message_id: &str, index: u64, delta: Value) -> Value {
@@ -2050,6 +2176,80 @@ fn a_cli_that_never_connects_hoshi_s_server_fails_to_start() {
 }
 
 #[test]
+fn a_new_process_is_asked_whether_it_runs_before_it_is_given_hoshi_s_server() {
+    let server = McpServer {
+        url: "http://127.0.0.1:9/mcp".into(),
+        authorization: "Bearer x".into(),
+    };
+    let requests = |input: String| -> Vec<String> {
+        input
+            .lines()
+            .map(|line| {
+                let value: Value = serde_json::from_str(line).unwrap();
+                value["request_id"].as_str().unwrap_or("message").to_owned()
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        requests(first_input(Some(&server), "{}".into())),
+        [BOOT_REQUEST_ID, MCP_REQUEST_ID, "message"]
+    );
+    assert_eq!(requests(first_input(None, "{}".into())), ["message"]);
+}
+
+#[test]
+fn connecting_hoshi_s_server_is_a_step_of_starting_up_once_the_cli_runs() {
+    let _noting = noting();
+    let deadlines = Deadlines {
+        boot: Duration::from_secs(10),
+        mcp: Duration::from_secs(10),
+    };
+    let runs =
+        r#"{"type":"control_response","response":{"subtype":"error","request_id":"hoshi-boot"}}"#;
+    let registered =
+        r#"{"type":"control_response","response":{"subtype":"success","request_id":"hoshi-mcp"}}"#;
+    let init = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
+    let steps = |lines: &[&str]| {
+        let command = script(
+            &lines
+                .iter()
+                .map(|line| format!("echo {line}"))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                ),
+            &lines
+                .iter()
+                .map(|line| format!("echo '{line}'"))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                ),
+        );
+        until_completed(&starting(command, true, false, deadlines))
+            .into_iter()
+            .filter_map(|output| match output {
+                ProviderOutput::Startup { phase } => Some(phase),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        steps(&[runs, registered, init]),
+        [
+            Some(StartupPhase::StartingMcp),
+            Some(StartupPhase::Starting),
+            None
+        ]
+    );
+    assert_eq!(steps(&[registered, init]), [None]);
+}
+
+#[test]
 fn a_resumed_session_that_does_not_start_gets_a_second_try() {
     let _noting = noting();
     let deadlines = Deadlines {
@@ -2318,7 +2518,7 @@ fn a_workflow_holds_its_call_and_the_turn_and_shows_each_agent() {
         );
     assert_eq!(told_ended(&ended), ["w1"]);
     assert_eq!(completions(&ended), [TurnOutcome::Completed]);
-    assert!(parser.queue.state().closing);
+    assert!(only_waits_for_a_turn(&parser));
 }
 
 #[test]
@@ -2624,7 +2824,7 @@ fn a_scheduled_wakeup_keeps_the_process_for_the_run_it_starts() {
     assert_eq!(completions(&scheduled), [TurnOutcome::Completed]);
     {
         let queue = parser.queue.state();
-        assert!(!queue.closing && !queue.turn_open);
+        assert!(!queue.closing && !queue.turn_open && queue.awaits_work);
     }
 
     let woke = feed(
@@ -2643,7 +2843,7 @@ fn a_scheduled_wakeup_keeps_the_process_for_the_run_it_starts() {
     );
     assert_eq!(woke[0], ProviderOutput::Woke);
     assert_eq!(completions(&woke), [TurnOutcome::Completed]);
-    assert!(parser.queue.state().closing, "nothing else is scheduled");
+    assert!(only_waits_for_a_turn(&parser), "nothing else is scheduled");
 }
 
 #[test]
@@ -2708,10 +2908,10 @@ fn a_message_waits_out_a_run_a_scheduled_wakeup_started() {
 }
 
 #[test]
-fn a_wakeup_called_off_lets_the_process_end() {
+fn a_wakeup_called_off_leaves_nothing_due() {
     let mut parser = ClaudeParser::new(None);
     feed(&mut parser, &schedule_wakeup(0));
-    assert!(parser.queue.state().closing);
+    assert!(only_waits_for_a_turn(&parser));
 }
 
 /// The agent's subagent `a1` runs in the background and the turn waits for it.

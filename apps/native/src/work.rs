@@ -313,6 +313,33 @@ fn live_line(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> Vec<AnyElement> 
     }
 }
 
+/// Whether a call the agent is still writing shows before it starts: only hoshi's own, whose
+/// input (a task, a page) can take the agent a while to write.
+pub fn shows_writing(name: &str) -> bool {
+    hoshi_label(name, true).is_some()
+}
+
+/// A call to one of hoshi's tools the agent is still writing: what it is about to do.
+pub fn writing_call(id: &str, name: &str, colors: &Colors) -> AnyElement {
+    let selector = format!("writing-{id}");
+    div()
+        .debug_selector({
+            let selector = selector.clone();
+            move || selector
+        })
+        .child(
+            Disclosure::new(SharedString::from(selector))
+                .expandable(false)
+                .child(action_icon(tool_action(name), colors))
+                .child(label(
+                    hoshi_label(name, true).unwrap_or_default(),
+                    true,
+                    colors,
+                )),
+        )
+        .into_any_element()
+}
+
 /// One entry of a run: a tool call or a thought.
 pub fn entry(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
     match &item.content {
