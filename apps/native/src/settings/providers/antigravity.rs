@@ -355,7 +355,9 @@ impl SettingsView {
                             .label(m::antigravity_sign_in_confirm())
                             .size(ButtonSize::Sm)
                             .loading(fields.submitting)
-                            .disabled(fields.submitting)
+                            .disabled(
+                                fields.submitting || fields.code.read(cx).value().trim().is_empty(),
+                            )
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.submit_antigravity_code(cx)),
                             ),
@@ -541,6 +543,8 @@ impl SettingsView {
 
     pub(in crate::settings) fn cancel_antigravity_sign_in(&mut self, cx: &mut Context<Self>) {
         self.antigravity.submitting = false;
+        self.antigravity.code_rejected = false;
+        cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
         cx.background_spawn(async move { engine.cancel_antigravity_sign_in() })
             .detach();

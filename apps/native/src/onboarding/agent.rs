@@ -1,10 +1,12 @@
 //! The agents band: whether each provider's CLI is installed and signed in, and a terminal
 //! under its row that gets it there.
 
-use super::Onboarding;
 use super::page::{band, row_icon};
+use super::{Onboarding, OnboardingEvent};
 use crate::m;
-use crate::providers::{CODEX, COPILOT, KNOWN_PROVIDERS, KnownProvider, sign_in_failure};
+use crate::providers::{
+    ANTIGRAVITY, CODEX, COPILOT, KNOWN_PROVIDERS, KnownProvider, sign_in_failure,
+};
 use crate::terminal::{ShellExited, TerminalView};
 use crate::updates::provider::{self, running_text, update_status};
 use gpui_kit::component::ActiveTheme as _;
@@ -127,7 +129,8 @@ fn link(
 ) -> Stateful<Div> {
     let hover = colors.foreground;
     div()
-        .id(SharedString::from(id))
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id)
         .text_xs()
         .text_color(colors.muted_foreground)
         .underline()
@@ -135,6 +138,11 @@ fn link(
         .hover(move |style| style.text_color(hover))
         .on_click(on_click)
         .child(label)
+}
+
+/// Whether hoshi sets the agent up itself, in a panel under its row, rather than in a terminal.
+fn has_drawer(provider: &str) -> bool {
+    matches!(provider, CODEX | ANTIGRAVITY)
 }
 
 fn actions() -> Div {
@@ -257,8 +265,8 @@ impl Onboarding {
             .get(id)
             .and_then(|version| version.installed.clone());
         let setup = self.setup.as_ref().filter(|setup| setup.provider == id);
-        let codex_open = id == CODEX
-            && self.codex_open
+        let drawer = self.open == Some(id)
+            && has_drawer(id)
             && matches!(state, AgentState::NotInstalled | AgentState::SignedOut);
         div()
             .debug_selector(move || format!("onboarding-agent-{id}"))
@@ -292,21 +300,26 @@ impl Onboarding {
                                     .child(detail(state, version.as_deref())),
                             ),
                     )
-                    .child(self.action(id, state, setup.is_some() || codex_open, colors, cx)),
+                    .child(self.action(id, state, setup.is_some() || drawer, colors, cx)),
             )
             .when_some(setup, |this, setup| {
                 this.child(self.setup_box(setup, provider, colors, cx))
             })
-            .when(codex_open, |this| {
+            .when(drawer, |this| {
                 this.child(
                     div()
+                        .debug_selector(move || format!("onboarding-drawer-{id}"))
                         .flex()
                         .flex_col()
                         .items_start()
                         .gap_2p5()
                         .pl(px(32.))
                         .pb_3()
-                        .children(self.codex_help(state, colors, cx)),
+                        .children(if id == ANTIGRAVITY {
+                            self.antigravity_help(state, colors, cx)
+                        } else {
+                            self.codex_help(state, colors, cx)
+                        }),
                 )
             })
             .into_any_element()
@@ -372,17 +385,17 @@ impl Onboarding {
                     {
                         this.close_setup(cx);
                     } else {
-                        this.codex_open = false;
+                        this.open = None;
                         cx.notify();
                     }
                 }))
                 .into_any_element(),
-            _ if id == CODEX => button("set-up")
+            _ if has_drawer(id) => button("set-up")
                 .label(m::onboarding_agent_set_up())
                 .variant(ButtonVariant::Outline)
                 .size(ButtonSize::Xs)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.codex_open = true;
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open = Some(id);
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -486,21 +499,12 @@ impl Onboarding {
         let mono = cx.theme().mono_font_family.clone();
         match state {
             AgentState::NotInstalled => {
-                if let Some(ProviderUpdate::Running { line, step }) =
-                    version.as_ref().map(|version| &version.update)
-                {
-                    let text = match step {
-                        Some(_) => running_text(line.as_deref(), *step),
-                        None => m::onboarding_codex_installing(),
-                    };
-                    let percent = match step {
-                        Some(UpdateStep::Downloading { percent }) => *percent,
-                        _ => None,
-                    };
-                    return vec![
-                        waiting(text, colors).into_any_element(),
-                        progress(percent, colors).into_any_element(),
-                    ];
+                if let Some(installing) = installing(
+                    version.as_ref().map(|version| &version.update),
+                    m::onboarding_codex_installing,
+                    colors,
+                ) {
+                    return installing;
                 }
                 if can_install && !self.codex_cli {
                     let status = version
@@ -646,6 +650,201 @@ impl Onboarding {
         }
     }
 
+    fn antigravity_help(
+        &self,
+        state: AgentState,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let workspace = self.workspace.read(cx);
+        let version = workspace.providers.versions.get(ANTIGRAVITY).cloned();
+        let sign_in = workspace
+            .providers
+            .sign_ins
+            .get(ANTIGRAVITY)
+            .cloned()
+            .unwrap_or_default();
+        let google = workspace
+            .settings
+            .providers
+            .antigravity
+            .sign_in
+            .uses_google_sign_in();
+        let running = provider::any_running(workspace);
+        let mono = cx.theme().mono_font_family.clone();
+        let error = |text: String| {
+            div()
+                .text_xs()
+                .text_color(colors.status_error)
+                .child(text)
+                .into_any_element()
+        };
+        let other_methods = |label: String, cx: &mut Context<Self>| {
+            let this = cx.weak_entity();
+            link(
+                "onboarding-antigravity-settings".into(),
+                label,
+                colors,
+                move |_, _, cx| {
+                    this.update(cx, |_, cx| {
+                        cx.emit(OnboardingEvent::OpenProviderSettings(ANTIGRAVITY))
+                    })
+                    .ok();
+                },
+            )
+        };
+        match state {
+            AgentState::NotInstalled => {
+                if let Some(installing) = installing(
+                    version.as_ref().map(|version| &version.update),
+                    m::onboarding_antigravity_installing,
+                    colors,
+                ) {
+                    return installing;
+                }
+                let can_install = version.as_ref().is_some_and(|version| {
+                    version.installed.is_none() && version.update_command.is_some()
+                });
+                let status = version
+                    .as_ref()
+                    .and_then(|version| update_status(ANTIGRAVITY, version, colors, mono));
+                [
+                    Some(
+                        hint_text(m::onboarding_antigravity_install_hint(), colors)
+                            .into_any_element(),
+                    ),
+                    Some(
+                        actions()
+                            .child(
+                                Button::new("onboarding-antigravity-install")
+                                    .icon(IconName::Download)
+                                    .label(m::onboarding_antigravity_install())
+                                    .size(ButtonSize::Sm)
+                                    .disabled(!can_install || running)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        provider::start_update_of(&this.workspace, ANTIGRAVITY, cx)
+                                    })),
+                            )
+                            .into_any_element(),
+                    ),
+                    status,
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            }
+            AgentState::SignedOut if !google => vec![
+                hint_text(m::onboarding_antigravity_finish_in_settings(), colors)
+                    .into_any_element(),
+                actions()
+                    .debug_selector(|| "onboarding-antigravity-open-settings".into())
+                    .child(
+                        Button::new("onboarding-antigravity-open-settings")
+                            .icon(IconName::Settings)
+                            .label(m::onboarding_antigravity_open_settings())
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(OnboardingEvent::OpenProviderSettings(ANTIGRAVITY))
+                            })),
+                    )
+                    .into_any_element(),
+            ],
+            AgentState::SignedOut => match sign_in {
+                ProviderSignIn::Waiting { url } => {
+                    let submitting = self.antigravity_submitting;
+                    let empty = self.antigravity_code.read(cx).value().trim().is_empty();
+                    [
+                        Some(waiting(m::antigravity_sign_in_waiting(), colors).into_any_element()),
+                        Some(
+                            actions()
+                                .child(
+                                    div()
+                                        .debug_selector(|| "onboarding-antigravity-code".into())
+                                        .w(px(260.))
+                                        .child(text_input(&self.antigravity_code)),
+                                )
+                                .child(
+                                    Button::new("onboarding-antigravity-confirm")
+                                        .label(m::antigravity_sign_in_confirm())
+                                        .size(ButtonSize::Sm)
+                                        .loading(submitting)
+                                        .disabled(submitting || empty)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.submit_antigravity_code(cx)
+                                        })),
+                                )
+                                .into_any_element(),
+                        ),
+                        self.antigravity_code_rejected
+                            .then(|| error(m::antigravity_sign_in_code_rejected())),
+                        Some(
+                            actions()
+                                .child(
+                                    Button::new("onboarding-antigravity-open-again")
+                                        .icon(IconName::ExternalLink)
+                                        .label(m::codex_sign_in_open_again())
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm)
+                                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                                )
+                                .child(
+                                    Button::new("onboarding-antigravity-cancel")
+                                        .label(m::codex_sign_in_cancel())
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::Sm)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_antigravity_sign_in(cx)
+                                        })),
+                                )
+                                .into_any_element(),
+                        ),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+                }
+                sign_in => {
+                    let starting = sign_in == ProviderSignIn::Starting;
+                    let failure = match &sign_in {
+                        ProviderSignIn::Failed { reason } => Some(error(sign_in_failure(reason))),
+                        _ => None,
+                    };
+                    [
+                        Some(
+                            hint_text(m::onboarding_antigravity_sign_in_hint(), colors)
+                                .into_any_element(),
+                        ),
+                        Some(
+                            actions()
+                                .child(
+                                    div()
+                                        .debug_selector(|| "onboarding-antigravity-sign-in".into())
+                                        .child(
+                                            Button::new("onboarding-antigravity-sign-in")
+                                                .label(m::antigravity_sign_in())
+                                                .size(ButtonSize::Sm)
+                                                .loading(starting)
+                                                .disabled(starting)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.sign_in_antigravity(window, cx)
+                                                })),
+                                        ),
+                                )
+                                .child(other_methods(m::onboarding_antigravity_other_methods(), cx))
+                                .into_any_element(),
+                        ),
+                        failure,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+                }
+            },
+            _ => Vec::new(),
+        }
+    }
+
     /// Runs Codex's own command in the terminal under its row.
     fn terminal_button(
         &self,
@@ -683,6 +882,29 @@ impl Onboarding {
             .ok();
         })
     }
+}
+
+/// What an install hoshi runs is doing, while it runs.
+fn installing(
+    update: Option<&ProviderUpdate>,
+    starting: fn() -> String,
+    colors: &Colors,
+) -> Option<Vec<AnyElement>> {
+    let Some(ProviderUpdate::Running { line, step }) = update else {
+        return None;
+    };
+    let text = match step {
+        Some(_) => running_text(line.as_deref(), *step),
+        None => starting(),
+    };
+    let percent = match step {
+        Some(UpdateStep::Downloading { percent }) => *percent,
+        _ => None,
+    };
+    Some(vec![
+        waiting(text, colors).into_any_element(),
+        progress(percent, colors).into_any_element(),
+    ])
 }
 
 fn hint_text(hint: String, colors: &Colors) -> Div {

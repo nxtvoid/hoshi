@@ -89,9 +89,8 @@ impl SettingsView {
                         .unwrap_or_default(),
                 )
         });
-        let antigravity_code = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(m::antigravity_sign_in_code_placeholder())
-        });
+        let antigravity_code =
+            cx.new(|cx| crate::locale::input(m::antigravity_sign_in_code_placeholder, window, cx));
         let antigravity_binary_path = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(m::antigravity_binary_placeholder())
@@ -224,11 +223,18 @@ impl SettingsView {
                     }
                 },
             ),
-            cx.subscribe_in(&antigravity_code, window, |this, _, event, _, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.submit_antigravity_code(cx);
-                }
-            }),
+            cx.subscribe_in(
+                &antigravity_code,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_antigravity_code(cx),
+                    InputEvent::Change => {
+                        this.antigravity.code_rejected = false;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe_in(
                 &antigravity_api_key,
                 window,
