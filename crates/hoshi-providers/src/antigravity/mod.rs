@@ -259,12 +259,10 @@ impl ProviderAdapter for AntigravityAdapter {
         let installed = self
             .version()
             .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"));
-        let managed = self.binary_path.is_none()
-            && (self.managed_binary().is_some() || self.binary().is_none());
         let updater = self
             .install
             .clone()
-            .filter(|_| managed && AntigravityInstall::supported())
+            .filter(|_| self.binary_path.is_none() && AntigravityInstall::supported())
             .map(Updater::ManagedAntigravity);
         let latest = updater.as_ref().and_then(|_| install::latest_version());
         Some(Installation {
