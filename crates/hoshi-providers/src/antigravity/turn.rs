@@ -401,9 +401,9 @@ impl Turn {
                     return;
                 };
                 let mut edits = lock(&self.edits);
-                edits.before(update);
+                edits.before(update, &self.launch.cwd);
                 let mut outputs = lock(&self.translator).update(&normalized);
-                edits.after(update, &mut outputs);
+                edits.after(update, &self.launch.cwd, &mut outputs);
                 drop(edits);
                 self.emit(outputs);
             }

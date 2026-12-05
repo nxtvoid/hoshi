@@ -5,10 +5,21 @@ use super::protocol::native_path;
 use hoshi_core::{ProviderOutput, ToolDetail};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 const DIFF_MAX_CHARS: usize = 60_000;
 /// A larger file is not read to place an edit.
 const READ_MAX_BYTES: u64 = 1024 * 1024;
+const PATH_KEYS: [&str; 8] = [
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "FilePath",
+    "path",
+    "target_file",
+    "file_path",
+    "filePath",
+];
 
 /// A part of an edit: the line its old text starts on, before the edit, and both texts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,8 +36,9 @@ pub(super) struct Edits {
 }
 
 impl Edits {
-    /// Reads where an edit's parts go, once, while `agy` waits to make it.
-    pub(super) fn before(&mut self, update: &Value) {
+    /// Reads where an edit's parts go, once, while `agy` waits to make it. Relative paths are
+    /// read from `cwd`.
+    pub(super) fn before(&mut self, update: &Value, cwd: &str) {
         if update["kind"] != "edit"
             || matches!(update["status"].as_str(), Some("completed" | "failed"))
         {
@@ -38,17 +50,20 @@ impl Edits {
         if self.placed.contains_key(id) {
             return;
         }
-        if let Some(parts) = placed(&update["rawInput"]) {
+        if let Some(parts) = placed(update, cwd) {
             self.placed.insert(id.to_owned(), parts);
         }
     }
 
     /// `outputs` with the change a completed edit made.
-    pub(super) fn after(&mut self, update: &Value, outputs: &mut [ProviderOutput]) {
+    pub(super) fn after(&mut self, update: &Value, cwd: &str, outputs: &mut [ProviderOutput]) {
+        if !matches!(update["status"].as_str(), Some("completed" | "failed")) {
+            return;
+        }
         let parts = update["toolCallId"]
             .as_str()
             .and_then(|id| self.placed.remove(id));
-        let Some(change) = file_change(update, parts.as_deref()) else {
+        let Some(change) = file_change(update, cwd, parts.as_deref()) else {
             return;
         };
         for output in outputs {
@@ -61,24 +76,32 @@ impl Edits {
     }
 }
 
+/// A chunk of an edit: the text it replaces, what it puts instead and the lines `agy` searches.
+type Chunk = (String, String, Option<usize>, Option<usize>);
+
 /// The parts an edit's arguments replace, each placed in the file as it is now; `None` when
 /// any can't be told apart.
-fn placed(input: &Value) -> Option<Vec<Part>> {
-    let path = ["Path", "TargetFile", "path", "target_file"]
+fn placed(update: &Value, cwd: &str) -> Option<Vec<Part>> {
+    let input = &update["rawInput"];
+    let path = PATH_KEYS
         .iter()
-        .find_map(|key| input[key].as_str())?;
+        .find_map(|key| input[key].as_str())
+        .or_else(|| update["locations"][0]["path"].as_str())?;
     let field = |part: &Value, names: &[&str]| {
         names
             .iter()
             .find_map(|name| part[name].as_str().map(str::to_owned))
     };
-    let start_line = |part: &Value| {
-        ["StartLine", "start_line"]
+    let line = |part: &Value, names: &[&str]| {
+        names
             .iter()
             .find_map(|name| part[name].as_u64())
+            .filter(|line| *line > 0)
             .map(|line| line as usize)
     };
-    let chunks: Vec<(String, String, Option<usize>)> = match input["ReplacementChunks"]
+    let start_line = |part: &Value| line(part, &["StartLine", "start_line"]);
+    let end_line = |part: &Value| line(part, &["EndLine", "end_line"]);
+    let chunks: Vec<Chunk> = match input["ReplacementChunks"]
         .as_array()
         .or_else(|| input["replacement_chunks"].as_array())
     {
@@ -89,6 +112,7 @@ fn placed(input: &Value) -> Option<Vec<Part>> {
                     field(chunk, &["TargetContent", "target_content"])?,
                     field(chunk, &["ReplacementContent", "replacement_content"])?,
                     start_line(chunk),
+                    end_line(chunk),
                 ))
             })
             .collect::<Option<_>>()?,
@@ -98,20 +122,17 @@ fn placed(input: &Value) -> Option<Vec<Part>> {
                 input,
                 &["Replacement", "ReplacementContent", "replacement_content"],
             )?,
-            start_line(input),
+            start_line(input).or_else(|| line(&update["locations"][0], &["line"])),
+            end_line(input),
         )],
     };
-    let path = std::path::PathBuf::from(native_path(path));
-    if std::fs::metadata(&path).ok()?.len() > READ_MAX_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?.replace("\r\n", "\n");
+    let text = read(&resolve(cwd, path))?;
     let mut parts: Vec<Part> = chunks
         .into_iter()
-        .map(|(old, new, hint)| {
+        .map(|(old, new, from, to)| {
             let old = old.replace("\r\n", "\n");
             Some(Part {
-                line: line_of(&text, &old, hint)?,
+                line: line_of(&text, &old, from, to)?,
                 old,
                 new: new.replace("\r\n", "\n"),
             })
@@ -121,26 +142,55 @@ fn placed(input: &Value) -> Option<Vec<Part>> {
     Some(parts)
 }
 
-/// The line `target` starts on in `text`, from the start of a line: its only place, else the
-/// one at `hint`.
-fn line_of(text: &str, target: &str, hint: Option<usize>) -> Option<usize> {
+/// `path` as `agy` names it, from `cwd` when relative.
+fn resolve(cwd: &str, path: &str) -> PathBuf {
+    Path::new(cwd).join(native_path(path))
+}
+
+/// A file small enough to place edits in, with `\n` line ends.
+fn read(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > READ_MAX_BYTES {
+        return None;
+    }
+    Some(std::fs::read_to_string(path).ok()?.replace("\r\n", "\n"))
+}
+
+/// The line `target` starts on in `text`: its only place starting from line `from` to `to`,
+/// when it spans whole lines.
+fn line_of(text: &str, target: &str, from: Option<usize>, to: Option<usize>) -> Option<usize> {
     if target.is_empty() {
         return None;
     }
-    let lines: Vec<usize> = text
-        .match_indices(target)
-        .filter(|(at, _)| *at == 0 || text.as_bytes()[at - 1] == b'\n')
-        .map(|(at, _)| text[..at].matches('\n').count() + 1)
-        .collect();
-    match lines.as_slice() {
-        [line] => Some(*line),
-        _ => hint.filter(|hint| lines.contains(hint)),
+    let (from, to) = (from.unwrap_or(1), to.unwrap_or(usize::MAX));
+    let bytes = text.as_bytes();
+    let (mut line, mut counted, mut start) = (1, 0, 0);
+    let mut found = None;
+    while let Some(offset) = text[start..].find(target) {
+        let at = start + offset;
+        start = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        line += text[counted..at].matches('\n').count();
+        counted = at;
+        if line > to {
+            break;
+        }
+        if line < from {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let end = at + target.len();
+        let whole = (at == 0 || bytes[at - 1] == b'\n')
+            && (end == text.len() || target.ends_with('\n') || bytes[end] == b'\n');
+        found = Some(whole.then_some(line));
     }
+    found.flatten()
 }
 
 /// The change a completed edit made: its placed parts, else the old and new text it reports,
 /// placed where the new text now is.
-fn file_change(update: &Value, parts: Option<&[Part]>) -> Option<ToolDetail> {
+fn file_change(update: &Value, cwd: &str, parts: Option<&[Part]>) -> Option<ToolDetail> {
     if update["status"] != "completed" || update["kind"] != "edit" {
         return None;
     }
@@ -153,20 +203,21 @@ fn file_change(update: &Value, parts: Option<&[Part]>) -> Option<ToolDetail> {
     let parts = match parts {
         Some(parts) => parts,
         None => {
-            let old = block["oldText"].as_str().unwrap_or_default();
-            let new = block["newText"].as_str().unwrap_or_default();
-            let line = std::fs::read_to_string(&path)
-                .ok()
+            let old = block["oldText"]
+                .as_str()
+                .unwrap_or_default()
+                .replace("\r\n", "\n");
+            let new = block["newText"]
+                .as_str()
+                .unwrap_or_default()
+                .replace("\r\n", "\n");
+            let line = read(&resolve(cwd, &path))
                 .and_then(|now| {
-                    let at = now.find(new).filter(|_| !new.is_empty())?;
+                    let at = now.find(&new).filter(|_| !new.is_empty())?;
                     Some(now[..at].matches('\n').count() + 1)
                 })
                 .unwrap_or(1);
-            reported = [Part {
-                line,
-                old: old.to_owned(),
-                new: new.to_owned(),
-            }];
+            reported = [Part { line, old, new }];
             &reported
         }
     };
@@ -253,19 +304,56 @@ mod tests {
         }]
     }
 
+    const CWD: &str = "/home/dev/project";
+
     #[test]
     fn an_edit_shows_where_its_old_text_was_before_the_edit() {
-        let path = file("place", "fn a() {}\nlet x = 1;\nfn b() {}\n");
-        let input = json!({ "Target": "let x = 1;\n", "Replacement": "fn b() {}\nlet x = 2;\n" });
+        let path = file("place", "let x = 2;\nlet x = 1;\nfn b() {}\n");
+        let input = json!({ "Target": "let x = 1;\n", "Replacement": "let x = 2;\n" });
         let mut edits = Edits::default();
-        edits.before(&edit(&path, "pending", input.clone()));
-        std::fs::write(&path, "fn a() {}\nfn b() {}\nlet x = 2;\nfn b() {}\n").unwrap();
+        for status in ["pending", "in_progress"] {
+            let update = edit(&path, status, input.clone());
+            edits.before(&update, CWD);
+            edits.after(&update, CWD, &mut []);
+        }
+        std::fs::write(&path, "let x = 2;\nlet x = 2;\nfn b() {}\n").unwrap();
         let mut outputs = completed();
-        edits.after(&edit(&path, "completed", input), &mut outputs);
+        let update = edit(&path, "completed", input);
+        edits.before(&update, CWD);
+        edits.after(&update, CWD, &mut outputs);
         assert_eq!(
             diff(&outputs),
-            "@@ -2,1 +2,2 @@\n-let x = 1;\n+fn b() {}\n+let x = 2;\n"
+            "@@ -2,1 +2,1 @@\n-let x = 1;\n+let x = 2;\n"
         );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_relative_path_is_read_from_the_threads_folder() {
+        let path = file("relative", "a\nb\n");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let cwd = path.parent().unwrap().to_string_lossy().into_owned();
+        let update = json!({ "rawInput": {
+            "TargetFile": name, "TargetContent": "b\n", "ReplacementContent": "c\n",
+        } });
+        assert_eq!(placed(&update, &cwd).map(|parts| parts[0].line), Some(2));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_edit_reported_without_its_place_is_found_in_a_crlf_file() {
+        let path = file("crlf", "a\r\nb\r\nc\r\n");
+        let update = json!({
+            "status": "completed", "kind": "edit",
+            "content": [{
+                "type": "diff", "path": path.to_string_lossy(),
+                "oldText": "x\r\n", "newText": "b\r\nc\r\n",
+            }],
+        });
+        let Some(ToolDetail::FileChange { diff, .. }) = file_change(&update, CWD, None) else {
+            panic!("a change");
+        };
+        assert_eq!(diff.unwrap(), "@@ -2,1 +2,2 @@\n-x\n+b\n+c\n");
         let _ = std::fs::remove_file(path);
     }
 
@@ -273,14 +361,16 @@ mod tests {
     fn chunks_go_at_their_own_lines_and_shift_the_ones_after() {
         let path = file("chunks", "a\nb\nc\nb\n");
         let input = json!({ "ReplacementChunks": [
-            { "TargetContent": "b\n", "ReplacementContent": "B\n", "StartLine": 4 },
+            { "TargetContent": "b\n", "ReplacementContent": "B\n", "StartLine": 3 },
             { "TargetContent": "a\n", "ReplacementContent": "x\ny\n" },
         ] });
-        let parts = placed(&{
-            let mut input = input;
-            input["Path"] = json!(path.to_string_lossy());
-            input
-        })
+        let parts = placed(
+            &json!({ "rawInput": {
+                "Path": path.to_string_lossy(),
+                "ReplacementChunks": input["ReplacementChunks"],
+            } }),
+            CWD,
+        )
         .unwrap();
         assert_eq!(
             parts.iter().map(|part| part.line).collect::<Vec<_>>(),
@@ -295,7 +385,7 @@ mod tests {
             additions,
             deletions,
             ..
-        }) = file_change(&update, Some(&parts))
+        }) = file_change(&update, CWD, Some(&parts))
         else {
             panic!("a change");
         };
@@ -308,9 +398,24 @@ mod tests {
     }
 
     #[test]
-    fn a_part_found_twice_without_a_line_is_not_placed() {
-        assert_eq!(line_of("b\nb\n", "b\n", None), None);
-        assert_eq!(line_of("b\nb\n", "b\n", Some(2)), Some(2));
-        assert_eq!(line_of("ab\nb\n", "b\n", None), Some(2));
+    fn a_part_is_placed_only_at_its_one_whole_line_match_in_range() {
+        assert_eq!(line_of("b\nb\n", "b\n", None, None), None);
+        assert_eq!(line_of("b\nb\n", "b\n", Some(2), None), Some(2));
+        assert_eq!(line_of("b\nb\nb\n", "b\n", Some(2), Some(2)), Some(2));
+        assert_eq!(line_of("a\nb\nb\n", "b\n", Some(1), Some(3)), None);
+        assert_eq!(line_of("ab\nb\n", "b\n", Some(2), None), Some(2));
+        assert_eq!(line_of("let x = 100;\n", "let x = 1", None, None), None);
+        assert_eq!(line_of("a\nlet x = 1\n", "let x = 1", None, None), Some(2));
+    }
+
+    #[test]
+    fn a_single_part_searches_from_the_line_agy_reports() {
+        let path = file("location", "b\nb\n");
+        let update = json!({
+            "locations": [{ "path": path.to_string_lossy(), "line": 2 }],
+            "rawInput": { "TargetContent": "b\n", "ReplacementContent": "c\n" },
+        });
+        assert_eq!(placed(&update, CWD).map(|parts| parts[0].line), Some(2));
+        let _ = std::fs::remove_file(path);
     }
 }

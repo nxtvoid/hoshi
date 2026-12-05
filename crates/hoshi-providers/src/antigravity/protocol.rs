@@ -369,7 +369,7 @@ mod tests {
 
         let done = write_file("completed");
         let mut outputs = translator.update(&normalize(&done).unwrap());
-        super::super::edits::Edits::default().after(&done, &mut outputs);
+        super::super::edits::Edits::default().after(&done, "/home/dev", &mut outputs);
         let ProviderOutput::ToolCallCompleted { detail, .. } = &outputs[0] else {
             panic!("expected a completed call, got {outputs:?}");
         };
