@@ -15,6 +15,8 @@ use hoshi_store::StoreError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const ANTIGRAVITY: &str = "antigravity";
+
 /// Opens the engine on `home` and configures it from the saved settings.
 pub fn open_engine(home: &Path, notify: Notify) -> Result<Engine, StoreError> {
     let engine = Engine::open(home, notify)?;
@@ -48,6 +50,9 @@ pub fn apply_settings(
             engine.set_adapters(adapters_for(settings, home));
         }
         configure(engine, settings, home);
+        if before.antigravity != after.antigravity {
+            engine.check_provider_account(ANTIGRAVITY);
+        }
     })
 }
 
@@ -73,7 +78,13 @@ pub fn antigravity_adapter(settings: &AppSettings, home: &Path) -> Option<Arc<An
             antigravity.binary_path.clone(),
             home::antigravity_profile(home),
         )
-        .with_install(AntigravityInstall::new(home));
+        .with_install(AntigravityInstall::new(home))
+        .with_sign_in(
+            antigravity.sign_in,
+            antigravity.gcp_project.clone(),
+            antigravity.gcp_location.clone(),
+        )
+        .with_api_key(Arc::new(hoshi_engine::antigravity_api_key));
         Arc::new(match std::env::current_exe() {
             Ok(program) => adapter.with_mcp_bridge(program),
             Err(_) => adapter,

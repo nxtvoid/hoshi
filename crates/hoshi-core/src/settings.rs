@@ -348,6 +348,40 @@ pub struct AntigravitySettings {
     pub enabled: bool,
     /// `None` runs the `agy` hoshi installs, else the one on the PATH.
     pub binary_path: Option<String>,
+    pub sign_in: AntigravitySignInMethod,
+    /// The Google Cloud project Gemini Enterprise and Agent Platform use.
+    pub gcp_project: Option<String>,
+    /// That project's region, such as `us-central1`.
+    pub gcp_location: Option<String>,
+}
+
+/// How `agy` reaches Gemini. The API key the key methods use is kept in the system's
+/// credential store, never in the settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AntigravitySignInMethod {
+    #[default]
+    GoogleAccount,
+    /// A Google sign-in billed to a Google Cloud project.
+    GeminiEnterprise,
+    GeminiApiKey,
+    /// Vertex AI: an API key, or Application Default Credentials and a project.
+    AgentPlatform,
+}
+
+impl AntigravitySignInMethod {
+    /// Signs in with Google in the browser, instead of a key.
+    pub fn uses_google_sign_in(self) -> bool {
+        matches!(self, Self::GoogleAccount | Self::GeminiEnterprise)
+    }
+
+    pub fn uses_api_key(self) -> bool {
+        matches!(self, Self::GeminiApiKey | Self::AgentPlatform)
+    }
+
+    pub fn uses_gcp_project(self) -> bool {
+        matches!(self, Self::GeminiEnterprise | Self::AgentPlatform)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

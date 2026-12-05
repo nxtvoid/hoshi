@@ -19,7 +19,7 @@ mod updater;
 mod version;
 mod writing;
 
-pub use antigravity::{AntigravityAdapter, AntigravityInstall, AntigravitySignIn};
+pub use antigravity::{AntigravityAdapter, AntigravityInstall, AntigravitySignIn, ApiKeySource};
 pub use claude::{ClaudeCodeAdapter, ClaudeParser};
 pub use codex::CodexAdapter;
 pub use codex::install::{

@@ -29,9 +29,10 @@ use crate::{
     writing,
 };
 use hoshi_core::{
-    ProviderAccountStatus, ProviderModels, ProviderSignInFailure, SlashCommand, TurnFailure,
+    AntigravitySignInMethod, ProviderAccountStatus, ProviderModels, ProviderSignInFailure,
+    SlashCommand, TurnFailure,
 };
-use profile::Profile;
+use profile::{Access, Profile};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -56,6 +57,9 @@ const WRITING_TIMEOUT: Duration = Duration::from_secs(180);
 const CHILDREN_POLL: Duration = Duration::from_millis(500);
 const STDERR_TAIL_BYTES: usize = 2_000;
 
+/// Reads the API key hoshi keeps for the sign-in methods that use one.
+pub type ApiKeySource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 pub struct AntigravityAdapter {
     /// Empty means `agy` on the PATH.
     binary_path: Option<String>,
@@ -64,6 +68,7 @@ pub struct AntigravityAdapter {
     mcp_bridge: Option<PathBuf>,
     /// hoshi's own install of `agy`, used when the settings name none.
     install: Option<AntigravityInstall>,
+    api_key: Option<ApiKeySource>,
     models: Mutex<Option<ProviderModels>>,
     /// `None` until asked; then `Some(None)` when the CLI can't be run.
     version: Mutex<Option<Option<Version>>>,
@@ -77,6 +82,7 @@ impl AntigravityAdapter {
             profile: Profile::new(profile_dir),
             mcp_bridge: None,
             install: None,
+            api_key: None,
             models: Mutex::default(),
             version: Mutex::default(),
         }
@@ -85,6 +91,28 @@ impl AntigravityAdapter {
     /// Gives the agent hoshi's tools through `program`, run as [`crate::mcp_bridge`].
     pub fn with_mcp_bridge(mut self, program: PathBuf) -> Self {
         self.mcp_bridge = Some(program);
+        self
+    }
+
+    /// Reaches Gemini through `method`, billing `gcp_project` in `gcp_location` when the
+    /// method uses a project.
+    pub fn with_sign_in(
+        mut self,
+        method: AntigravitySignInMethod,
+        gcp_project: Option<String>,
+        gcp_location: Option<String>,
+    ) -> Self {
+        self.profile = self.profile.with_access(Access {
+            method,
+            gcp_project,
+            gcp_location,
+        });
+        self
+    }
+
+    /// Where the API key of the methods that use one is read from, each time `agy` starts.
+    pub fn with_api_key(mut self, source: ApiKeySource) -> Self {
+        self.api_key = Some(source);
         self
     }
 
@@ -104,6 +132,36 @@ impl AntigravityAdapter {
 
     fn managed_binary(&self) -> Option<PathBuf> {
         self.install.as_ref()?.binary()
+    }
+
+    /// The saved key, when the method reads one.
+    fn api_key(&self) -> Option<String> {
+        if !self.profile.access().method.uses_api_key() {
+            return None;
+        }
+        let key = (self.api_key.as_ref()?)()?;
+        let key = key.trim();
+        (!key.is_empty()).then(|| key.to_owned())
+    }
+
+    /// Whether `agy` has what its sign-in method needs: a Google sign-in, a key, or a project.
+    fn ready(&self) -> bool {
+        let access = self.profile.access();
+        match access.method {
+            AntigravitySignInMethod::GoogleAccount => self.profile.signed_in(),
+            AntigravitySignInMethod::GeminiEnterprise => {
+                self.profile.signed_in() && access.gcp().is_some()
+            }
+            AntigravitySignInMethod::GeminiApiKey => self.api_key().is_some(),
+            AntigravitySignInMethod::AgentPlatform => {
+                access.gcp().is_some() || self.api_key().is_some()
+            }
+        }
+    }
+
+    /// `agy acp` on hoshi's profile, with the key the method reads.
+    fn command(&self, binary: &Path) -> Command {
+        self.profile.command(binary, self.api_key().as_deref())
     }
 
     fn version(&self) -> Option<Version> {
@@ -140,13 +198,22 @@ impl AntigravityAdapter {
     /// Starts signing in with Google; the user then opens [`AntigravitySignIn::url`] and
     /// gives back the code the page shows.
     pub fn start_sign_in(&self) -> Result<AntigravitySignIn, ProviderSignInFailure> {
+        let access = self.profile.access();
+        let unready = match access.method {
+            AntigravitySignInMethod::GoogleAccount => false,
+            AntigravitySignInMethod::GeminiEnterprise => access.gcp().is_none(),
+            _ => true,
+        };
+        if unready {
+            return Err(ProviderSignInFailure::Rejected { detail: None });
+        }
         let binary = self
             .runnable()
             .map_err(|_| ProviderSignInFailure::NotInstalled)?;
         self.profile
             .prepare()
             .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
-        let sign_in = login::start(self.profile.command(&binary))?;
+        let sign_in = login::start(self.command(&binary))?;
         *lock(&self.models) = None;
         Ok(sign_in)
     }
@@ -156,7 +223,7 @@ impl AntigravityAdapter {
         let binary = self
             .runnable()
             .map_err(|_| ProviderSignInFailure::NotInstalled)?;
-        login::sign_out(self.profile.command(&binary))?;
+        login::sign_out(self.command(&binary))?;
         *lock(&self.models) = None;
         Ok(())
     }
@@ -175,7 +242,7 @@ impl ProviderAdapter for AntigravityAdapter {
             provider: PROVIDER.into(),
             ..ProviderModels::default()
         };
-        if !self.profile.signed_in() {
+        if !self.ready() {
             return empty;
         }
         let Some(session) = self.probe() else {
@@ -214,7 +281,7 @@ impl ProviderAdapter for AntigravityAdapter {
         if self.version().is_none() {
             return ProviderAccountStatus::NotInstalled;
         }
-        if self.profile.signed_in() {
+        if self.ready() {
             ProviderAccountStatus::Ready
         } else {
             ProviderAccountStatus::SignedOut
@@ -222,7 +289,7 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn slash_commands(&self, cwd: &Path) -> Option<Vec<SlashCommand>> {
-        if !self.profile.signed_in() {
+        if !self.ready() {
             return None;
         }
         self.commands(cwd)
@@ -263,7 +330,7 @@ impl ProviderAdapter for AntigravityAdapter {
                 detail: error.to_string(),
             })?;
         let request = request.with_inline_handoff();
-        let mut command = self.profile.command(&binary);
+        let mut command = self.command(&binary);
         command
             .current_dir(&request.cwd)
             .envs(request.environment.iter().cloned());

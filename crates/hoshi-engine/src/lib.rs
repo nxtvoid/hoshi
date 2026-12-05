@@ -1830,6 +1830,11 @@ fn unix_millis() -> u64 {
     Utc::now().timestamp_millis().max(0) as u64
 }
 
+/// The API key Antigravity signs in with, kept in the system's credential store.
+pub fn antigravity_api_key() -> Option<String> {
+    secrets::read(SecretKey::AntigravityApiKey)
+}
+
 /// GitHub through its CLI's account, Bitbucket Cloud through the API token kept in the
 /// system's credential store.
 pub fn default_forges() -> Vec<Arc<dyn Forge>> {

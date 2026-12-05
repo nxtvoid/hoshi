@@ -73,11 +73,11 @@ pub use pull_request::{
 pub use request::{ApprovalDecision, Question, QuestionOption, RequestResponse, RequestStatus};
 pub use server::{LocalServer, ServerOrigin, ThreadServers};
 pub use settings::{
-    AntigravitySettings, AppSettings, BrowserSettings, ClaudeCodeSettings, CodexSettings,
-    ContextMeterPlace, CopilotSettings, FavoriteModel, GeneralSettings, IDLE_COMPACTION_TOKENS,
-    IdleCompaction, Language, LinkTarget, NewThreadModel, NewThreadSettings, NewThreadWorkspace,
-    PageColorScheme, PageSize, ProviderSettings, SearchEngine, StartupView, SubagentEffort,
-    ThreadTitleSettings,
+    AntigravitySettings, AntigravitySignInMethod, AppSettings, BrowserSettings, ClaudeCodeSettings,
+    CodexSettings, ContextMeterPlace, CopilotSettings, FavoriteModel, GeneralSettings,
+    IDLE_COMPACTION_TOKENS, IdleCompaction, Language, LinkTarget, NewThreadModel,
+    NewThreadSettings, NewThreadWorkspace, PageColorScheme, PageSize, ProviderSettings,
+    SearchEngine, StartupView, SubagentEffort, ThreadTitleSettings,
 };
 pub use snooze::{
     CustomSnooze, MAX_SNOOZE_MINUTES, MAX_SNOOZE_PRESETS, SnoozeAmount, SnoozeChoice, SnoozeDay,

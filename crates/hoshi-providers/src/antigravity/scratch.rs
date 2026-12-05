@@ -82,7 +82,7 @@ impl AntigravityAdapter {
             std::fs::create_dir_all(own).ok()?;
         }
         let cwd: PathBuf = cwd.map_or_else(|| own.clone().unwrap_or_default(), Path::to_path_buf);
-        let mut command = self.profile.command(&binary);
+        let mut command = self.command(&binary);
         command.current_dir(&cwd);
         let opened = Agent::spawn(command).ok().map(|mut agent| {
             let connection = agent.connect(incoming, || {});

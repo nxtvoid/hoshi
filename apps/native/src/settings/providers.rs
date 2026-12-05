@@ -385,32 +385,34 @@ impl SettingsView {
             );
         };
         let id = provider.id;
-        split = split
-            .heading(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        svg()
-                            .path(provider.mark)
-                            .size_4()
-                            .text_color((provider.tint)(&colors)),
-                    )
-                    .child(div().flex_1().child((provider.name)()))
-                    .child(
-                        Button::new("provider-remove")
-                            .label(m::provider_remove())
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Xs)
-                            .text_color(colors.destructive)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove_provider(id, cx)),
-                            ),
-                    ),
-            )
-            .child(self.status_row(id, cx));
+        split = split.heading(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    svg()
+                        .path(provider.mark)
+                        .size_4()
+                        .text_color((provider.tint)(&colors)),
+                )
+                .child(div().flex_1().child((provider.name)()))
+                .child(
+                    Button::new("provider-remove")
+                        .label(m::provider_remove())
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Xs)
+                        .text_color(colors.destructive)
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_provider(id, cx))),
+                ),
+        );
+        if id == ANTIGRAVITY {
+            for row in self.antigravity_sign_in_rows(cx) {
+                split = split.child(row);
+            }
+        }
+        split = split.child(self.status_row(id, cx));
         let version = match self.version_row(id, cx) {
             Some(row) => Some(row),
             None if id == CODEX || id == ANTIGRAVITY => self.install_row(id, cx),

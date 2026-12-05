@@ -340,6 +340,47 @@ impl Engine {
         }
     }
 
+    /// Keeps `key` as the API key Antigravity signs in with, or forgets the saved one for
+    /// `None`, and checks the account again.
+    pub fn set_antigravity_api_key(&self, key: Option<&str>) -> Result<(), String> {
+        match key.map(str::trim).filter(|key| !key.is_empty()) {
+            Some(key) => secrets::write(SecretKey::AntigravityApiKey, key)?,
+            None => secrets::delete(SecretKey::AntigravityApiKey)?,
+        }
+        self.check_provider_account(ANTIGRAVITY);
+        Ok(())
+    }
+
+    /// Whether an Antigravity API key is saved. Reads the system's credential store.
+    pub fn antigravity_api_key_saved(&self) -> bool {
+        crate::antigravity_api_key().is_some_and(|key| !key.trim().is_empty())
+    }
+
+    /// Checks again, in the background, whether `provider` is installed and signed in, as
+    /// after its sign-in settings changed.
+    pub fn check_provider_account(&self, provider: &str) {
+        let Some(adapter) = lock(&self.state).adapter_for(provider) else {
+            return;
+        };
+        let state = Arc::downgrade(&self.state);
+        let provider = provider.to_owned();
+        thread::spawn(move || {
+            adapter.forget_version();
+            let status = adapter.account_status();
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut state = lock(&state);
+            let current = state
+                .adapter_for(&provider)
+                .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
+            if current {
+                state.provider_accounts.insert(provider, status);
+                state.notify_providers();
+            }
+        });
+    }
+
     /// Signs Antigravity out through `agy` itself. Runs the CLI.
     pub fn sign_out_antigravity(&self) -> Result<(), ProviderSignInFailure> {
         let adapter = lock(&self.state)

@@ -10,12 +10,15 @@ const SERVICE: &str = "dev.hoshi.app";
 pub enum SecretKey {
     /// `email\ntoken` of a Bitbucket Cloud API token.
     Bitbucket,
+    /// The Gemini or Agent Platform key Antigravity signs in with.
+    AntigravityApiKey,
 }
 
 impl SecretKey {
     fn account(self) -> &'static str {
         match self {
             Self::Bitbucket => "forge:bitbucket.org",
+            Self::AntigravityApiKey => "provider:antigravity-api-key",
         }
     }
 }

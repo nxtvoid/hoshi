@@ -1,18 +1,38 @@
-//! Antigravity's Status row: signing in with Google, where the page shows a code to paste
-//! back, and signing out.
+//! Antigravity's sign-in: the method `agy` reaches Gemini with and the key or Google Cloud
+//! project it needs, signing in with Google, where the page shows a code to paste back, and
+//! signing out.
 
 use super::{status_detail, status_text};
 use crate::m;
 use crate::providers::ANTIGRAVITY;
 use crate::settings::SettingsView;
 use gpui_kit::component::input::InputState;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hoshi_core::{ProviderAccountStatus, ProviderSignIn, ProviderSignInFailure};
+use hoshi_core::{
+    AntigravitySettings, AntigravitySignInMethod, ProviderAccountStatus, ProviderSignIn,
+    ProviderSignInFailure,
+};
 use hoshi_ui::prelude::*;
+
+const METHODS: [AntigravitySignInMethod; 4] = [
+    AntigravitySignInMethod::GoogleAccount,
+    AntigravitySignInMethod::GeminiEnterprise,
+    AntigravitySignInMethod::GeminiApiKey,
+    AntigravitySignInMethod::AgentPlatform,
+];
 
 /// Antigravity's own fields on the providers page, and how its sign-in and sign-out go.
 pub(in crate::settings) struct AntigravityFields {
     pub code: Entity<InputState>,
+    pub api_key: Entity<InputState>,
+    pub gcp_project: Entity<InputState>,
+    pub gcp_location: Entity<InputState>,
+    /// Whether an API key is saved; `None` until read.
+    pub key_saved: Option<bool>,
+    pub saving_key: bool,
+    /// The credential store didn't keep or forget the key.
+    pub key_failed: bool,
     /// The code went to `agy`, which is checking it.
     pub submitting: bool,
     /// The last code pasted wasn't one.
@@ -37,21 +57,217 @@ fn tagged(selector: &'static str, control: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+fn method_label(method: AntigravitySignInMethod) -> String {
+    match method {
+        AntigravitySignInMethod::GoogleAccount => m::antigravity_method_google_account(),
+        AntigravitySignInMethod::GeminiEnterprise => m::antigravity_method_gemini_enterprise(),
+        AntigravitySignInMethod::GeminiApiKey => m::antigravity_method_gemini_api_key(),
+        AntigravitySignInMethod::AgentPlatform => m::antigravity_method_agent_platform(),
+    }
+}
+
+fn method_description(method: AntigravitySignInMethod) -> String {
+    match method {
+        AntigravitySignInMethod::GoogleAccount => {
+            m::antigravity_method_google_account_description()
+        }
+        AntigravitySignInMethod::GeminiEnterprise => {
+            m::antigravity_method_gemini_enterprise_description()
+        }
+        AntigravitySignInMethod::GeminiApiKey => m::antigravity_method_gemini_api_key_description(),
+        AntigravitySignInMethod::AgentPlatform => {
+            m::antigravity_method_agent_platform_description()
+        }
+    }
+}
+
+/// Whether the settings name both a Google Cloud project and its region.
+fn gcp_given(settings: &AntigravitySettings) -> bool {
+    let given = |value: &Option<String>| {
+        value
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    given(&settings.gcp_project) && given(&settings.gcp_location)
+}
+
+/// What the Status row says for a method that doesn't sign in with Google alone, when it
+/// differs from any provider's.
+pub(super) fn method_status(
+    settings: &AntigravitySettings,
+    status: Option<ProviderAccountStatus>,
+    key_saved: Option<bool>,
+) -> Option<(String, Option<Status>)> {
+    let method = settings.sign_in;
+    match status? {
+        ProviderAccountStatus::Ready => match method {
+            AntigravitySignInMethod::GeminiApiKey => Some((m::provider_status_api_key(), None)),
+            AntigravitySignInMethod::AgentPlatform if key_saved == Some(true) => {
+                Some((m::provider_status_api_key(), None))
+            }
+            AntigravitySignInMethod::AgentPlatform => {
+                Some((m::antigravity_status_default_credentials(), None))
+            }
+            _ => None,
+        },
+        ProviderAccountStatus::SignedOut => {
+            let text = match method {
+                AntigravitySignInMethod::GoogleAccount => return None,
+                AntigravitySignInMethod::GeminiEnterprise if gcp_given(settings) => return None,
+                AntigravitySignInMethod::GeminiEnterprise => m::antigravity_status_needs_gcp(),
+                AntigravitySignInMethod::GeminiApiKey => m::antigravity_status_needs_key(),
+                AntigravitySignInMethod::AgentPlatform => m::antigravity_status_needs_key_or_gcp(),
+            };
+            Some((text, Some(Status::Waiting)))
+        }
+        _ => None,
+    }
+}
+
 impl SettingsView {
+    /// The rows above Status: how `agy` reaches Gemini, and the key or project that needs.
+    pub(super) fn antigravity_sign_in_rows(&self, cx: &mut Context<Self>) -> Vec<SettingsRow> {
+        if !self.provider_enabled(ANTIGRAVITY, cx) {
+            return Vec::new();
+        }
+        let current = self.settings(cx).providers.antigravity.sign_in;
+        let options = METHODS.map(|method| {
+            let this = cx.weak_entity();
+            SelectOption::new(
+                SharedString::from(format!("antigravity-sign-in-{method:?}")),
+                method_label(method),
+                method == current,
+            )
+            .description(method_description(method))
+            .on_select(move |_, cx| {
+                this.update(cx, |this, cx| {
+                    this.change(cx, |settings| {
+                        settings.providers.antigravity.sign_in = method
+                    });
+                    this.load_antigravity_api_key(cx);
+                })
+                .ok();
+            })
+        });
+        let mut rows = vec![
+            SettingsRow::new(m::antigravity_sign_in_method())
+                .description(m::antigravity_sign_in_method_description())
+                .control(
+                    Select::new("antigravity-sign-in-method", method_label(current))
+                        .align(Align::End)
+                        .menu_width(px(288.))
+                        .options(options),
+                ),
+        ];
+        if current.uses_api_key() {
+            rows.push(self.antigravity_api_key_row(current, cx));
+        }
+        if current.uses_gcp_project() {
+            let fields = &self.antigravity;
+            rows.push(
+                SettingsRow::new(m::antigravity_gcp_project())
+                    .description(if current == AntigravitySignInMethod::GeminiEnterprise {
+                        m::antigravity_gcp_enterprise_description()
+                    } else {
+                        m::antigravity_gcp_agent_platform_description()
+                    })
+                    .child(
+                        div()
+                            .mt_3()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().flex_1().child(text_input(&fields.gcp_project)))
+                            .child(div().w(px(160.)).child(text_input(&fields.gcp_location))),
+                    ),
+            );
+        }
+        rows
+    }
+
+    fn antigravity_api_key_row(
+        &self,
+        method: AntigravitySignInMethod,
+        cx: &mut Context<Self>,
+    ) -> SettingsRow {
+        let colors = cx.hoshi().clone();
+        let fields = &self.antigravity;
+        let saved = fields.key_saved == Some(true);
+        let typed = !fields.api_key.read(cx).value().trim().is_empty();
+        let note = |text: String, tone: Hsla| div().mt_2().text_xs().text_color(tone).child(text);
+        SettingsRow::new(m::antigravity_api_key())
+            .description(if method == AntigravitySignInMethod::AgentPlatform {
+                m::antigravity_agent_platform_key_description()
+            } else {
+                m::antigravity_api_key_description()
+            })
+            .child(
+                div()
+                    .mt_3()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().flex_1().child(text_input(&fields.api_key)))
+                    .child(tagged(
+                        "antigravity-api-key-save",
+                        Button::new("antigravity-api-key-save")
+                            .label(m::save())
+                            .size(ButtonSize::Sm)
+                            .loading(fields.saving_key)
+                            .disabled(!typed || fields.saving_key)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_antigravity_api_key(window, cx)
+                            })),
+                    ))
+                    .when(saved, |this| {
+                        this.child(tagged(
+                            "antigravity-api-key-remove",
+                            Button::new("antigravity-api-key-remove")
+                                .label(m::antigravity_api_key_remove())
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .disabled(fields.saving_key)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.store_antigravity_api_key(None, window, cx)
+                                })),
+                        ))
+                    }),
+            )
+            .when(saved, |row| {
+                row.child(note(
+                    m::antigravity_api_key_saved_placeholder(),
+                    colors.muted_foreground,
+                ))
+            })
+            .when(fields.key_failed, |row| {
+                row.child(note(
+                    m::antigravity_api_key_save_failed(),
+                    colors.status_error,
+                ))
+            })
+    }
+
     pub(super) fn antigravity_status_row(&self, cx: &mut Context<Self>) -> SettingsRow {
         let workspace = self.workspace.read(cx);
         let status = workspace.providers.accounts.get(ANTIGRAVITY).copied();
-        let binary = self
-            .settings(cx)
-            .providers
-            .antigravity
+        let settings = self.settings(cx).providers.antigravity.clone();
+        let binary = settings
             .binary_path
             .clone()
             .unwrap_or_else(m::antigravity_binary_placeholder);
         let enabled = self.provider_enabled(ANTIGRAVITY, cx);
-        let (text, dot) = status_detail(ANTIGRAVITY, enabled, status, None, None, &binary);
+        let (text, dot) = enabled
+            .then(|| method_status(&settings, status, self.antigravity.key_saved))
+            .flatten()
+            .unwrap_or_else(|| status_detail(ANTIGRAVITY, enabled, status, None, None, &binary));
         let row = SettingsRow::new(m::provider_status()).description(status_text(text, dot));
-        if !enabled {
+        let method = settings.sign_in;
+        let signs_in = match method {
+            AntigravitySignInMethod::GoogleAccount => true,
+            AntigravitySignInMethod::GeminiEnterprise => gcp_given(&settings),
+            _ => false,
+        };
+        if !enabled || !signs_in {
             return row;
         }
         let (control, notes) = self.antigravity_account_controls(status, cx);
@@ -240,6 +456,78 @@ impl SettingsView {
                 if submitted.is_err() {
                     this.antigravity.submitting = false;
                     this.antigravity.code_rejected = true;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads whether an API key is saved, once the method uses one.
+    pub(in crate::settings) fn load_antigravity_api_key(&mut self, cx: &mut Context<Self>) {
+        let uses_key = self
+            .settings(cx)
+            .providers
+            .antigravity
+            .sign_in
+            .uses_api_key();
+        if !uses_key || self.antigravity.key_saved.is_some() {
+            return;
+        }
+        let engine = self.workspace.read(cx).engine.clone();
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_spawn(async move { engine.antigravity_api_key_saved() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.antigravity.key_saved = Some(saved);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Keeps the key typed in the field.
+    pub(in crate::settings) fn save_antigravity_api_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.antigravity.api_key.read(cx).value().trim().to_owned();
+        if !key.is_empty() {
+            self.store_antigravity_api_key(Some(key), window, cx);
+        }
+    }
+
+    /// Keeps `key` in the system's credential store, or forgets the saved one for `None`.
+    fn store_antigravity_api_key(
+        &mut self,
+        key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.antigravity.saving_key {
+            return;
+        }
+        self.antigravity.saving_key = true;
+        self.antigravity.key_failed = false;
+        self.antigravity
+            .api_key
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        cx.notify();
+        let engine = self.workspace.read(cx).engine.clone();
+        let saving = key.is_some();
+        cx.spawn(async move |this, cx| {
+            let stored = cx
+                .background_spawn(async move { engine.set_antigravity_api_key(key.as_deref()) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.antigravity.saving_key = false;
+                match stored {
+                    Ok(()) => this.antigravity.key_saved = Some(saving),
+                    Err(_) => this.antigravity.key_failed = true,
                 }
                 cx.notify();
             })

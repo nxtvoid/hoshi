@@ -338,3 +338,47 @@ fn antigravity_signs_in_with_the_code_its_page_shows(cx: &mut TestAppContext) {
     h.cx.run_until_parked();
     assert!(h.cx.debug_bounds("antigravity-sign-out").is_some());
 }
+
+#[gpui_kit::test]
+fn antigravity_asks_for_what_its_sign_in_method_needs(cx: &mut TestAppContext) {
+    use hoshi_core::{AntigravitySignInMethod, ProviderAccountStatus};
+    let mut h = harness(cx, Section::Providers);
+    let method = |h: &mut Harness, method, project: Option<&str>| {
+        h.workspace.update(&mut h.cx, |workspace, cx| {
+            let antigravity = &mut workspace.settings.providers.antigravity;
+            (antigravity.added, antigravity.enabled) = (true, true);
+            antigravity.sign_in = method;
+            antigravity.gcp_project = project.map(str::to_owned);
+            antigravity.gcp_location = project.map(|_| "us-central1".to_owned());
+            workspace
+                .providers
+                .accounts
+                .insert("antigravity".into(), ProviderAccountStatus::SignedOut);
+            cx.notify();
+        });
+        h.cx.run_until_parked();
+    };
+    h.view
+        .update(&mut h.cx, |view, cx| view.show_provider("antigravity", cx));
+
+    method(&mut h, AntigravitySignInMethod::GeminiApiKey, None);
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_none());
+    assert!(h.cx.debug_bounds("antigravity-api-key-save").is_some());
+    assert!(h.cx.debug_bounds("antigravity-api-key-remove").is_none());
+    h.view.update(&mut h.cx, |view, cx| {
+        view.antigravity.key_saved = Some(true);
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-api-key-remove").is_some());
+
+    method(&mut h, AntigravitySignInMethod::GeminiEnterprise, None);
+    assert!(h.cx.debug_bounds("antigravity-api-key-save").is_none());
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_none());
+    method(
+        &mut h,
+        AntigravitySignInMethod::GeminiEnterprise,
+        Some("acme-project"),
+    );
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_some());
+}

@@ -104,6 +104,32 @@ impl SettingsView {
                         .unwrap_or_default(),
                 )
         });
+        let antigravity_api_key =
+            cx.new(|cx| locale::input(m::antigravity_api_key_placeholder, window, cx).masked(true));
+        let antigravity_gcp_project = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("my-project-id")
+                .default_value(
+                    settings
+                        .providers
+                        .antigravity
+                        .gcp_project
+                        .clone()
+                        .unwrap_or_default(),
+                )
+        });
+        let antigravity_gcp_location = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("us-central1")
+                .default_value(
+                    settings
+                        .providers
+                        .antigravity
+                        .gcp_location
+                        .clone()
+                        .unwrap_or_default(),
+                )
+        });
         let copilot_binary_path = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(m::copilot_binary_placeholder())
@@ -203,6 +229,39 @@ impl SettingsView {
                     this.submit_antigravity_code(cx);
                 }
             }),
+            cx.subscribe_in(
+                &antigravity_api_key,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.save_antigravity_api_key(window, cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &antigravity_gcp_project,
+                window,
+                |this, field, event, _, cx| {
+                    if commits(event) {
+                        let value = optional(&field.read(cx).value());
+                        this.change(cx, |settings| {
+                            settings.providers.antigravity.gcp_project = value
+                        });
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &antigravity_gcp_location,
+                window,
+                |this, field, event, _, cx| {
+                    if commits(event) {
+                        let value = optional(&field.read(cx).value());
+                        this.change(cx, |settings| {
+                            settings.providers.antigravity.gcp_location = value
+                        });
+                    }
+                },
+            ),
             cx.subscribe_in(&codex_binary_path, window, |this, field, event, _, cx| {
                 if commits(event) {
                     let value = optional(&field.read(cx).value());
@@ -268,6 +327,12 @@ impl SettingsView {
             },
             antigravity: providers::antigravity::AntigravityFields {
                 code: antigravity_code,
+                api_key: antigravity_api_key,
+                gcp_project: antigravity_gcp_project,
+                gcp_location: antigravity_gcp_location,
+                key_saved: None,
+                saving_key: false,
+                key_failed: false,
                 submitting: false,
                 code_rejected: false,
                 signing_out: false,
@@ -300,6 +365,7 @@ impl SettingsView {
         };
         view.load_accounts(cx);
         view.load_providers(cx);
+        view.load_antigravity_api_key(cx);
         view
     }
 

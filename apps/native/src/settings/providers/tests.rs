@@ -284,3 +284,53 @@ fn a_missing_codex_is_offered_unless_the_settings_name_a_binary() {
         ("Checking…".to_owned(), None)
     );
 }
+
+#[test]
+fn antigravity_says_what_its_sign_in_method_lacks() {
+    use super::antigravity::method_status;
+    use crate::m;
+    use hoshi_core::{AntigravitySettings, AntigravitySignInMethod};
+    let settings = |sign_in, project: Option<&str>| AntigravitySettings {
+        sign_in,
+        gcp_project: project.map(str::to_owned),
+        gcp_location: Some("us-central1".into()),
+        ..AntigravitySettings::default()
+    };
+    let signed_out = Some(ProviderAccountStatus::SignedOut);
+    let ready = Some(ProviderAccountStatus::Ready);
+    assert_eq!(
+        method_status(
+            &settings(AntigravitySignInMethod::GoogleAccount, None),
+            signed_out,
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        method_status(
+            &settings(AntigravitySignInMethod::GeminiApiKey, None),
+            signed_out,
+            None
+        ),
+        Some((m::antigravity_status_needs_key(), Some(Status::Waiting)))
+    );
+    assert_eq!(
+        method_status(
+            &settings(AntigravitySignInMethod::GeminiEnterprise, None),
+            signed_out,
+            None
+        ),
+        Some((m::antigravity_status_needs_gcp(), Some(Status::Waiting)))
+    );
+    let enterprise = settings(AntigravitySignInMethod::GeminiEnterprise, Some("acme"));
+    assert_eq!(method_status(&enterprise, signed_out, None), None);
+    let platform = settings(AntigravitySignInMethod::AgentPlatform, Some("acme"));
+    assert_eq!(
+        method_status(&platform, ready, Some(false)),
+        Some((m::antigravity_status_default_credentials(), None))
+    );
+    assert_eq!(
+        method_status(&platform, ready, Some(true)),
+        Some((m::provider_status_api_key(), None))
+    );
+}

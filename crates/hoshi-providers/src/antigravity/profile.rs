@@ -2,6 +2,8 @@
 //! conversations in, apart from the user's `~/.gemini`.
 
 use crate::process::hide_console;
+use hoshi_core::AntigravitySignInMethod;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,17 +32,89 @@ const REMOVED_ENVIRONMENT: [&str; 18] = [
 
 /// Where `agy` keeps its data, beneath the profile.
 const APP_DATA_DIR: &str = "antigravity-acp";
-const SIGN_IN_METHOD: &str = "oauth-personal";
 const SIGN_IN_FILES: [&str; 2] = ["antigravity-oauth-token", "acp_token.json"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Profile {
     dir: PathBuf,
+    access: Access,
+}
+
+/// How `agy` reaches Gemini, and the Google Cloud project it bills when the method uses one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Access {
+    pub method: AntigravitySignInMethod,
+    pub gcp_project: Option<String>,
+    pub gcp_location: Option<String>,
+}
+
+impl Access {
+    /// The project and its region, when both are given.
+    pub(super) fn gcp(&self) -> Option<(&str, &str)> {
+        given(&self.gcp_project).zip(given(&self.gcp_location))
+    }
+
+    /// The id `agy` names the method by.
+    fn id(&self) -> &'static str {
+        match self.method {
+            AntigravitySignInMethod::GoogleAccount => "oauth-personal",
+            AntigravitySignInMethod::GeminiEnterprise => "oauth-business",
+            AntigravitySignInMethod::GeminiApiKey => "gemini-api-key",
+            AntigravitySignInMethod::AgentPlatform => "agent-platform",
+        }
+    }
+
+    /// The profile's `settings.json`: the method, and the project when the method uses one.
+    /// Never a credential.
+    fn settings(&self) -> String {
+        let mut settings = json!({ "auth": { "type": self.id() } });
+        if self.method.uses_gcp_project() {
+            let mut gcp = serde_json::Map::new();
+            if let Some(project) = given(&self.gcp_project) {
+                gcp.insert("project".into(), project.into());
+            }
+            if let Some(location) = given(&self.gcp_location) {
+                gcp.insert("location".into(), location.into());
+            }
+            if !gcp.is_empty() {
+                settings["gcp"] = gcp.into();
+            }
+        }
+        format!("{settings}\n")
+    }
+
+    /// The variable that hands `agy` the API key, for the methods that read one.
+    fn key_variable(&self) -> Option<&'static str> {
+        match self.method {
+            AntigravitySignInMethod::GeminiApiKey => Some("GEMINI_API_KEY"),
+            AntigravitySignInMethod::AgentPlatform => Some("GOOGLE_API_KEY"),
+            _ => None,
+        }
+    }
+}
+
+fn given(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 impl Profile {
     pub(super) fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            access: Access::default(),
+        }
+    }
+
+    pub(super) fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
+    }
+
+    pub(super) fn access(&self) -> &Access {
+        &self.access
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -108,12 +182,12 @@ impl Profile {
         files
     }
 
-    /// Makes the profile's folders and the settings that pick the Google sign-in, and brings
+    /// Makes the profile's folders and the settings that pick the sign-in method, and brings
     /// in the user's own skills and rules.
     pub(super) fn prepare(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.data_dir())?;
         let settings = self.data_dir().join("settings.json");
-        let wanted = format!("{{\"auth\":{{\"type\":\"{SIGN_IN_METHOD}\"}}}}\n");
+        let wanted = self.access.settings();
         if std::fs::read_to_string(&settings).ok().as_deref() != Some(wanted.as_str()) {
             std::fs::write(settings, wanted)?;
         }
@@ -124,9 +198,10 @@ impl Profile {
     }
 
     /// `agy acp` on this profile, with an environment of its own: nothing that signs it in
-    /// otherwise, no update of itself, and a sign-in kept in the profile's files instead of
-    /// the system keyring all profiles share, which `agy` skips over SSH only.
-    pub(super) fn command(&self, binary: &Path) -> Command {
+    /// otherwise than `api_key`, no update of itself, and a Google sign-in kept in the
+    /// profile's files instead of the system keyring all profiles share, which `agy` skips
+    /// over SSH only.
+    pub(super) fn command(&self, binary: &Path, api_key: Option<&str>) -> Command {
         let mut command = Command::new(binary);
         command
             .args(["acp", "--gemini-dir"])
@@ -138,7 +213,11 @@ impl Profile {
             .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .env("PYTHONUNBUFFERED", "1");
-        if std::env::var_os("SSH_CONNECTION").is_none() {
+        if let Some((variable, key)) = self.access.key_variable().zip(api_key) {
+            command.env(variable, key);
+        }
+        if self.access.method.uses_google_sign_in() && std::env::var_os("SSH_CONNECTION").is_none()
+        {
             command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
         }
         crate::updater::with_search_path(&mut command);
@@ -178,6 +257,65 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().into_owned())
             .collect();
         assert_eq!(kept, ["PATH", "HOME"]);
+    }
+
+    #[test]
+    fn the_profile_names_the_method_and_its_project_but_no_key() {
+        let access = |method, project: Option<&str>| Access {
+            method,
+            gcp_project: project.map(str::to_owned),
+            gcp_location: Some(" us-central1 ".into()),
+        };
+        let settings = |access: &Access| {
+            serde_json::from_str::<serde_json::Value>(&access.settings()).unwrap()
+        };
+        assert_eq!(
+            settings(&access(AntigravitySignInMethod::GeminiApiKey, Some("acme"))),
+            json!({ "auth": { "type": "gemini-api-key" } })
+        );
+        assert_eq!(
+            settings(&access(
+                AntigravitySignInMethod::GeminiEnterprise,
+                Some("acme")
+            )),
+            json!({
+                "auth": { "type": "oauth-business" },
+                "gcp": { "project": "acme", "location": "us-central1" },
+            })
+        );
+        let platform = access(AntigravitySignInMethod::AgentPlatform, None);
+        assert_eq!(
+            settings(&platform),
+            json!({ "auth": { "type": "agent-platform" }, "gcp": { "location": "us-central1" } })
+        );
+        assert_eq!(platform.gcp(), None);
+    }
+
+    #[test]
+    fn the_key_reaches_agy_only_for_a_method_that_reads_one() {
+        let env = |method| {
+            let profile = Profile::new("/home/dev/.hoshi/providers/antigravity".into())
+                .with_access(Access {
+                    method,
+                    ..Access::default()
+                });
+            let command = profile.command(Path::new("agy"), Some("key-1"));
+            command
+                .get_envs()
+                .filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value?.to_owned())))
+                .filter(|(key, _)| key.ends_with("_API_KEY"))
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert!(env(AntigravitySignInMethod::GoogleAccount).is_empty());
+        assert_eq!(
+            env(AntigravitySignInMethod::GeminiApiKey),
+            ["GEMINI_API_KEY"]
+        );
+        assert_eq!(
+            env(AntigravitySignInMethod::AgentPlatform),
+            ["GOOGLE_API_KEY"]
+        );
     }
 
     #[test]
