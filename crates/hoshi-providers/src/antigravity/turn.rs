@@ -1,10 +1,9 @@
 use super::catalog::{config_option, offers};
 use super::children::{Children, LAUNCH_TOOL};
+use super::edits::Edits;
 use super::outcome::{SessionLog, failure as ended_on};
 use super::profile::Profile;
-use super::protocol::{
-    antigravity_instructions, instructions_meta, normalize, runs_hoshi_tool, with_file_changes,
-};
+use super::protocol::{antigravity_instructions, instructions_meta, normalize, runs_hoshi_tool};
 use super::questions::{self, ASK_TOOL, Form};
 use super::{HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, SETTING_TIMEOUT, failure, initialize_params, lock};
 use crate::acp::{Translator, normalize_tool};
@@ -106,6 +105,7 @@ pub(super) struct Turn {
     /// When `agy` last sent anything.
     heard: Mutex<Instant>,
     steering: Mutex<Steering>,
+    edits: Mutex<Edits>,
 }
 
 impl Turn {
@@ -132,6 +132,7 @@ impl Turn {
             nonce: uuid::Uuid::new_v4().simple().to_string(),
             heard: Mutex::new(Instant::now()),
             steering: Mutex::default(),
+            edits: Mutex::default(),
         }
     }
 
@@ -204,8 +205,11 @@ impl Turn {
                 let Some(normalized) = normalize(update) else {
                     return;
                 };
+                let mut edits = lock(&self.edits);
+                edits.before(update);
                 let mut outputs = lock(&self.translator).update(&normalized);
-                with_file_changes(update, &mut outputs);
+                edits.after(update, &mut outputs);
+                drop(edits);
                 self.emit(outputs);
             }
             Incoming::Notification { .. } => {}
@@ -808,11 +812,12 @@ fn prompt_blocks(
     instructions: Option<&str>,
     capabilities: Capabilities,
 ) -> Vec<Value> {
+    let prompt = crate::attachments::with_context(prompt.to_owned(), attachments);
     let text = match instructions {
         Some(instructions) => {
             format!("<hoshi-instructions>\n{instructions}\n</hoshi-instructions>\n\n{prompt}")
         }
-        None => prompt.to_owned(),
+        None => prompt,
     };
     let mut blocks = vec![json!({ "type": "text", "text": text })];
     for attachment in attachments {
@@ -828,7 +833,7 @@ fn prompt_blocks(
                     "mimeType": mime_type,
                     "data": base64::engine::general_purpose::STANDARD.encode(bytes),
                 })),
-                None => blocks.push(resource_link(path, name)),
+                None => blocks.push(resource_link(path, name, mime_type)),
             },
             MessageAttachment::File {
                 name, mime_type, ..
@@ -846,7 +851,7 @@ fn prompt_blocks(
                         "type": "resource",
                         "resource": { "uri": file_uri(path), "mimeType": mime_type, "text": text },
                     }),
-                    None => resource_link(path, name),
+                    None => resource_link(path, name, mime_type),
                 });
             }
             _ => {}
@@ -861,8 +866,25 @@ fn embeddable_text(path: &Path) -> Option<String> {
     if size > EMBEDDED_TEXT_MAX_BYTES {
         return None;
     }
-    let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
+    let text = decoded(&std::fs::read(path).ok()?)?;
     (!text.contains('\0')).then_some(text)
+}
+
+/// Text in UTF-8, or in UTF-16 when its byte order mark says so.
+fn decoded(bytes: &[u8]) -> Option<String> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (pairs, odd) = rest.as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
+        odd.is_empty()
+            .then(|| String::from_utf16(&units).ok())
+            .flatten()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        _ => String::from_utf8(bytes.to_vec()).ok(),
+    }
 }
 
 fn file_uri(path: &Path) -> String {
@@ -874,8 +896,14 @@ fn file_uri(path: &Path) -> String {
     }
 }
 
-fn resource_link(path: &Path, name: &str) -> Value {
-    json!({ "type": "resource_link", "uri": file_uri(path), "name": name })
+fn resource_link(path: &Path, name: &str, mime_type: &str) -> Value {
+    let mut link = json!({
+        "type": "resource_link", "uri": file_uri(path), "name": name, "mimeType": mime_type,
+    });
+    if let Ok(metadata) = std::fs::metadata(path) {
+        link["size"] = json!(metadata.len());
+    }
+    link
 }
 
 #[cfg(test)]
@@ -998,5 +1026,14 @@ mod tests {
             Some("Reaches the network.")
         );
         assert_eq!(security_warning(&json!({ "options": [] })), None);
+    }
+
+    #[test]
+    fn text_saved_as_utf16_reads_as_text() {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("héllo".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decoded(&bytes).as_deref(), Some("héllo"));
+        assert_eq!(decoded(b"\xEF\xBB\xBFplain").as_deref(), Some("plain"));
+        assert_eq!(decoded(&[0xFF, 0xFE, 0x41]), None);
     }
 }

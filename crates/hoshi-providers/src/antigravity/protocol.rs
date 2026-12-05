@@ -2,7 +2,6 @@
 //! [`crate::acp::Translator`] reads: its tools' own argument names, its plans as a tool call,
 //! paths written as `/C:/…`, and shell output behind a header.
 
-use hoshi_core::{ProviderOutput, ToolDetail};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -11,7 +10,6 @@ const STEPS_TOOL: &str = "update_steps";
 /// What `agy` names hoshi's MCP tools with.
 const HOSHI_TOOL_PREFIX: &str = "mcp_hoshi_";
 const OUTPUT_HEADER: &str = "Command output:\n";
-const DIFF_MAX_CHARS: usize = 60_000;
 
 /// `update` as the translator reads it; `None` for an update hoshi doesn't show.
 pub(super) fn normalize(update: &Value) -> Option<Value> {
@@ -248,64 +246,6 @@ fn plan(raw: &Value) -> Value {
     json!({ "sessionUpdate": "plan", "entries": entries })
 }
 
-/// The change a completed edit made, from the old and new text `agy` reports in its `diff`
-/// blocks; its lines are found in the file as it is now.
-pub(super) fn file_change(update: &Value) -> Option<ToolDetail> {
-    if update["status"] != "completed" || update["kind"] != "edit" {
-        return None;
-    }
-    let block = update["content"]
-        .as_array()?
-        .iter()
-        .find(|block| block["type"] == "diff")?;
-    let path = native_path(block["path"].as_str()?);
-    let old = block["oldText"].as_str().unwrap_or_default();
-    let new = block["newText"].as_str().unwrap_or_default();
-    let start = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|now| {
-            let at = now.find(new).filter(|_| !new.is_empty())?;
-            Some(now[..at].matches('\n').count() + 1)
-        })
-        .unwrap_or(1);
-    let lines = |text: &str| -> Vec<String> { text.lines().map(str::to_owned).collect() };
-    let (removed, added) = (lines(old), lines(new));
-    let mut hunk = format!(
-        "@@ -{},{} +{},{} @@\n",
-        if removed.is_empty() { 0 } else { start },
-        removed.len(),
-        start,
-        added.len()
-    );
-    for line in &removed {
-        hunk.push_str(&format!("-{line}\n"));
-    }
-    for line in &added {
-        hunk.push_str(&format!("+{line}\n"));
-    }
-    Some(ToolDetail::FileChange {
-        path,
-        additions: added.len() as u32,
-        deletions: removed.len() as u32,
-        diff: Some(crate::truncate(&hunk, DIFF_MAX_CHARS)),
-    })
-}
-
-/// `outputs` with the change each completed edit made, which `agy` reports as old and new text
-/// instead of a patch.
-pub(super) fn with_file_changes(update: &Value, outputs: &mut [ProviderOutput]) {
-    let Some(change) = file_change(update) else {
-        return;
-    };
-    for output in outputs {
-        if let ProviderOutput::ToolCallCompleted { detail, .. } = output
-            && detail.is_none()
-        {
-            *detail = Some(change.clone());
-        }
-    }
-}
-
 /// The `_meta` that adds hoshi's instructions to a new session's system prompt.
 pub(super) fn instructions_meta(instructions: &str) -> Value {
     json!({ "antigravity": { "systemPrompt": { "append": instructions } } })
@@ -315,6 +255,7 @@ pub(super) fn instructions_meta(instructions: &str) -> Value {
 mod tests {
     use super::*;
     use crate::acp::Translator;
+    use hoshi_core::{ProviderOutput, ToolDetail};
 
     fn write_file(status: &str) -> Value {
         json!({
@@ -349,7 +290,7 @@ mod tests {
 
         let done = write_file("completed");
         let mut outputs = translator.update(&normalize(&done).unwrap());
-        with_file_changes(&done, &mut outputs);
+        super::super::edits::Edits::default().after(&done, &mut outputs);
         let ProviderOutput::ToolCallCompleted { detail, .. } = &outputs[0] else {
             panic!("expected a completed call, got {outputs:?}");
         };

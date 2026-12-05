@@ -4,6 +4,7 @@
 
 mod catalog;
 mod children;
+mod edits;
 mod install;
 mod login;
 mod outcome;
