@@ -355,10 +355,10 @@ where
 {
     let name = provider_name(provider);
     match reason {
-        TurnFailure::ProviderDisabled => m::turn_failed_provider_disabled(),
-        TurnFailure::SpawnFailed { .. } => m::turn_failed_spawn(),
-        TurnFailure::ProcessExited { .. } => m::turn_failed_process_exited(),
-        TurnFailure::ProviderError { .. } => m::turn_failed_provider_error(),
+        TurnFailure::ProviderDisabled => m::turn_failed_provider_disabled(name),
+        TurnFailure::SpawnFailed { .. } => m::turn_failed_spawn(name),
+        TurnFailure::ProcessExited { .. } => m::turn_failed_process_exited(name),
+        TurnFailure::ProviderError { .. } => m::turn_failed_provider_error(name),
         TurnFailure::UsageLimited { resets_at, .. } => {
             let ahead = resets_at
                 .as_deref()
@@ -884,6 +884,14 @@ mod tests {
         assert_eq!(
             say(TurnFailure::Overloaded { detail: detail() }),
             "Codex is overloaded right now. Try again shortly."
+        );
+        assert_eq!(
+            say(TurnFailure::ProviderError { detail: detail() }),
+            "Codex reported an error and stopped this turn."
+        );
+        assert_eq!(
+            say(TurnFailure::ProcessExited { detail: detail() }),
+            m::turn_failed_process_exited("Codex")
         );
         assert_eq!(
             say(TurnFailure::AuthenticationFailed { detail: detail() }),
