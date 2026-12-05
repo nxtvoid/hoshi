@@ -438,6 +438,67 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_settings_are_written_in_camel_case_and_read_back() {
+        let settings = AntigravitySettings {
+            added: true,
+            enabled: true,
+            binary_path: Some("/opt/agy".into()),
+            sign_in: AntigravitySignInMethod::AgentPlatform,
+            gcp_project: Some("acme-project".into()),
+            gcp_location: Some("us-central1".into()),
+        };
+
+        let written = serde_json::to_value(&settings).unwrap();
+
+        assert_eq!(
+            written,
+            json!({
+                "added": true,
+                "enabled": true,
+                "binaryPath": "/opt/agy",
+                "signIn": "agentPlatform",
+                "gcpProject": "acme-project",
+                "gcpLocation": "us-central1",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AntigravitySettings>(written).unwrap(),
+            settings
+        );
+        for (method, name) in [
+            (AntigravitySignInMethod::GoogleAccount, "googleAccount"),
+            (
+                AntigravitySignInMethod::GeminiEnterprise,
+                "geminiEnterprise",
+            ),
+            (AntigravitySignInMethod::GeminiApiKey, "geminiApiKey"),
+            (AntigravitySignInMethod::AgentPlatform, "agentPlatform"),
+        ] {
+            assert_eq!(serde_json::to_value(method).unwrap(), json!(name));
+        }
+    }
+
+    #[test]
+    fn settings_saved_without_antigravity_get_its_defaults() {
+        let saved = json!({
+            "providers": {
+                "claudeCode": { "added": true, "enabled": true, "binaryPath": null },
+            },
+        });
+
+        let settings: AppSettings = serde_json::from_value(saved).unwrap();
+
+        assert_eq!(
+            settings.providers.antigravity,
+            AntigravitySettings::default()
+        );
+        assert_eq!(
+            settings.providers.antigravity.sign_in,
+            AntigravitySignInMethod::GoogleAccount
+        );
+    }
+
+    #[test]
     fn copilot_waits_to_be_added() {
         let settings = AppSettings::default().providers;
 

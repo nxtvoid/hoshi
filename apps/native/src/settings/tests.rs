@@ -384,6 +384,35 @@ fn antigravity_asks_for_what_its_sign_in_method_needs(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_second_sign_in_click_waits_for_the_first_to_start(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    h.view.update_in(&mut h.cx, |view, window, cx| {
+        view.antigravity.starting_sign_in = true;
+        view.antigravity.code_rejected = true;
+        view.sign_in_antigravity(window, cx);
+        assert!(view.antigravity.starting_sign_in);
+        assert!(view.antigravity.code_rejected);
+    });
+}
+
+#[gpui_kit::test]
+fn a_key_read_that_began_before_a_write_is_dropped(cx: &mut TestAppContext) {
+    use hoshi_core::AntigravitySignInMethod;
+    let mut h = harness(cx, Section::Providers);
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.settings.providers.antigravity.sign_in = AntigravitySignInMethod::GeminiApiKey;
+    });
+    h.view.update(&mut h.cx, |view, cx| {
+        view.load_antigravity_api_key(cx);
+        view.antigravity.key_op += 1;
+    });
+    h.cx.run_until_parked();
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.key_saved, None)
+    });
+}
+
+#[gpui_kit::test]
 fn hoshis_copy_can_be_installed_again_or_removed_but_never_the_users(cx: &mut TestAppContext) {
     use hoshi_core::{
         ProviderAccountStatus, ProviderCopy, ProviderUpdate, ProviderVersion, UpdateStep,

@@ -92,6 +92,22 @@ fn selected(cx: &mut VisualTestContext) -> String {
 }
 
 #[gpui_kit::test]
+fn a_stopping_turn_drops_its_thinking_row(cx: &mut TestAppContext) {
+    let (mut cx, _, view) = open_with(cx, vec![user("u1", "2026-11-12T10:00:00Z")]);
+    let thinking = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| view.rows.contains(&super::Row::Thinking))
+    };
+    view.update(&mut cx, |view, cx| view.set_working(true, cx));
+    assert!(thinking(&mut cx));
+    view.update(&mut cx, |view, cx| {
+        view.set_stopping(Some(std::time::Instant::now()), cx)
+    });
+    assert!(!thinking(&mut cx));
+    view.update(&mut cx, |view, cx| view.set_stopping(None, cx));
+    assert!(thinking(&mut cx));
+}
+
+#[gpui_kit::test]
 fn a_drag_selects_across_messages(cx: &mut TestAppContext) {
     let mut cx = open(cx, 6);
     drag(&mut cx, point(px(40.), px(10.)), point(px(760.), px(370.)));

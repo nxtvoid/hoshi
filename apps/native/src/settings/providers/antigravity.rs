@@ -31,14 +31,24 @@ pub(in crate::settings) struct AntigravityFields {
     /// Whether an API key is saved; `None` until read.
     pub key_saved: Option<bool>,
     pub saving_key: bool,
-    /// The credential store didn't keep or forget the key.
-    pub key_failed: bool,
+    /// What the credential store failed to do with the key.
+    pub key_error: Option<KeyError>,
+    /// Counts key writes, so a read that started before one doesn't overwrite its result.
+    pub key_op: u64,
+    /// The sign-in was asked for and hasn't started yet.
+    pub starting_sign_in: bool,
     /// The code went to `agy`, which is checking it.
     pub submitting: bool,
     /// The last code pasted wasn't one.
     pub code_rejected: bool,
     pub signing_out: bool,
     pub sign_out_failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::settings) enum KeyError {
+    Save,
+    Remove,
 }
 
 pub fn sign_in_failure(reason: &ProviderSignInFailure) -> String {
@@ -211,9 +221,9 @@ impl SettingsView {
                             .size(ButtonSize::Sm)
                             .loading(fields.saving_key)
                             .disabled(!typed || fields.saving_key)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_antigravity_api_key(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.save_antigravity_api_key(cx)),
+                            ),
                     ))
                     .when(saved, |this| {
                         this.child(tagged(
@@ -223,8 +233,8 @@ impl SettingsView {
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Sm)
                                 .disabled(fields.saving_key)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.store_antigravity_api_key(None, window, cx)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store_antigravity_api_key(None, cx)
                                 })),
                         ))
                     }),
@@ -235,9 +245,12 @@ impl SettingsView {
                     colors.muted_foreground,
                 ))
             })
-            .when(fields.key_failed, |row| {
+            .when_some(fields.key_error, |row, error| {
                 row.child(note(
-                    m::antigravity_api_key_save_failed(),
+                    match error {
+                        KeyError::Save => m::antigravity_api_key_save_failed(),
+                        KeyError::Remove => m::antigravity_api_key_remove_failed(),
+                    },
                     colors.status_error,
                 ))
             })
@@ -414,6 +427,7 @@ impl SettingsView {
                         Button::new("antigravity-sign-in")
                             .label(m::antigravity_sign_in())
                             .size(ButtonSize::Sm)
+                            .disabled(fields.starting_sign_in)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.sign_in_antigravity(window, cx)
                             })),
@@ -425,7 +439,15 @@ impl SettingsView {
         }
     }
 
-    fn sign_in_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::settings) fn sign_in_antigravity(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.antigravity.starting_sign_in {
+            return;
+        }
+        self.antigravity.starting_sign_in = true;
         self.antigravity.code_rejected = false;
         self.antigravity.submitting = false;
         self.antigravity
@@ -436,9 +458,14 @@ impl SettingsView {
             let started = cx
                 .background_spawn(async move { engine.sign_in_antigravity() })
                 .await;
-            if let Ok(url) = started {
-                this.update(cx, |_, cx| cx.open_url(&url)).ok();
-            }
+            this.update(cx, |this, cx| {
+                this.antigravity.starting_sign_in = false;
+                if let Ok(url) = started {
+                    cx.open_url(&url);
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -481,13 +508,16 @@ impl SettingsView {
             return;
         }
         let engine = self.workspace.read(cx).engine.clone();
+        let op = self.antigravity.key_op;
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_spawn(async move { engine.antigravity_api_key_saved() })
                 .await;
             this.update(cx, |this, cx| {
-                this.antigravity.key_saved = Some(saved);
-                cx.notify();
+                if this.antigravity.key_op == op {
+                    this.antigravity.key_saved = Some(saved);
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -495,32 +525,21 @@ impl SettingsView {
     }
 
     /// Keeps the key typed in the field.
-    pub(in crate::settings) fn save_antigravity_api_key(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::settings) fn save_antigravity_api_key(&mut self, cx: &mut Context<Self>) {
         let key = self.antigravity.api_key.read(cx).value().trim().to_owned();
         if !key.is_empty() {
-            self.store_antigravity_api_key(Some(key), window, cx);
+            self.store_antigravity_api_key(Some(key), cx);
         }
     }
 
     /// Keeps `key` in the system's credential store, or forgets the saved one for `None`.
-    fn store_antigravity_api_key(
-        &mut self,
-        key: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn store_antigravity_api_key(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         if self.antigravity.saving_key {
             return;
         }
         self.antigravity.saving_key = true;
-        self.antigravity.key_failed = false;
-        self.antigravity
-            .api_key
-            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.antigravity.key_error = None;
+        self.antigravity.key_op += 1;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
         let saving = key.is_some();
@@ -528,11 +547,24 @@ impl SettingsView {
             let stored = cx
                 .background_spawn(async move { engine.set_antigravity_api_key(key.as_deref()) })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.antigravity.saving_key = false;
                 match stored {
-                    Ok(()) => this.antigravity.key_saved = Some(saving),
-                    Err(_) => this.antigravity.key_failed = true,
+                    Ok(()) => {
+                        this.antigravity.key_saved = Some(saving);
+                        if saving {
+                            this.antigravity
+                                .api_key
+                                .update(cx, |field, cx| field.set_value("", window, cx));
+                        }
+                    }
+                    Err(_) => {
+                        this.antigravity.key_error = Some(if saving {
+                            KeyError::Save
+                        } else {
+                            KeyError::Remove
+                        });
+                    }
                 }
                 cx.notify();
             })

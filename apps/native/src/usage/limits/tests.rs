@@ -2,8 +2,8 @@ use super::{
     ExtraTexts, LimitTone, ResetDay, SectionState, Span, amount, banked_resets_for, even_pace_left,
     extra_left_percent, extra_texts, format_expiry, format_span, limit_tone, masked_email,
     remaining_percent, reset_moment, reset_short, restored_percent, section_state, session_spent,
-    short_window_label, spendable_resets, time_left_percent, time_to_expiry, time_to_reset,
-    window_label,
+    short_window_label, short_window_labels, spendable_resets, time_left_percent, time_to_expiry,
+    time_to_reset, window_label,
 };
 use chrono::{DateTime, FixedOffset, TimeZone, Utc};
 use hoshi_core::{
@@ -362,4 +362,18 @@ fn a_section_shows_rows_a_note_or_waits() {
 #[test]
 fn a_masked_email_keeps_only_its_shape() {
     assert_eq!(masked_email("nx@ex.io"), "••@••.••");
+}
+
+#[test]
+fn a_model_with_two_windows_is_told_apart_by_its_span_where_room_is_short() {
+    let windows = [
+        window(UsageWindowKind::Session, Some("Gemini"), None),
+        window(UsageWindowKind::Weekly, Some("Gemini"), None),
+        window(UsageWindowKind::Weekly, Some("Fable"), None),
+        window(UsageWindowKind::Session, None, None),
+    ];
+    assert_eq!(
+        short_window_labels(&windows),
+        ["Gemini 5h", "Gemini 7d", "Fable", "Session"]
+    );
 }

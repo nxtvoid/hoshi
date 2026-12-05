@@ -253,6 +253,7 @@ impl TranscriptView {
     pub fn set_retry(&mut self, retry: Option<TurnRetry>, cx: &mut Context<Self>) {
         if self.retry != retry {
             self.retry = retry;
+            self.rebuild(cx);
             cx.notify();
         }
     }
@@ -269,6 +270,7 @@ impl TranscriptView {
     pub fn set_stopping(&mut self, stopping: Option<std::time::Instant>, cx: &mut Context<Self>) {
         if self.stopping != stopping {
             self.stopping = stopping;
+            self.rebuild(cx);
             cx.notify();
         }
     }
@@ -381,16 +383,16 @@ impl TranscriptView {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let thread = self.thread.read(cx);
-        let next = crate::fork::with_dividers(
-            build_rows(
-                thread,
-                self.working,
-                self.background.is_some(),
-                self.task_waits(),
-            ),
+        let mut rows = build_rows(
             thread,
-            &self.fork_marks,
+            self.working,
+            self.background.is_some(),
+            self.task_waits(),
         );
+        if self.stopping.is_some() || self.retry.is_some() {
+            rows.retain(|row| *row != Row::Thinking);
+        }
+        let next = crate::fork::with_dividers(rows, thread, &self.fork_marks);
         self.forkable.refresh(thread, self.working, cx);
         let approvals = Rc::new(approvals_by_call(&thread.items));
         let turn_changes = Rc::new(answers_with_changes(&thread.items));
@@ -899,15 +901,12 @@ impl Render for TranscriptView {
                                         ctx.colors,
                                     ))
                                     .into_any_element(),
-                                Some(Row::Thinking) if stopping.is_none() => {
-                                    match startup.as_ref().filter(|_| retry.is_none()) {
-                                        Some((phase, provider)) => {
-                                            turn_status::startup_row(*phase, provider, ctx.colors)
-                                        }
-                                        None => turn_status::thinking_row(ctx.colors),
+                                Some(Row::Thinking) => match startup.as_ref() {
+                                    Some((phase, provider)) => {
+                                        turn_status::startup_row(*phase, provider, ctx.colors)
                                     }
-                                }
-                                Some(Row::Thinking) => div().into_any_element(),
+                                    None => turn_status::thinking_row(ctx.colors),
+                                },
                                 Some(Row::Background) => match &background {
                                     Some(background) => turn_status::background_rows(
                                         background,
