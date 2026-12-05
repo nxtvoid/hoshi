@@ -252,6 +252,13 @@ impl AntigravityAdapter {
             connection
                 .call("initialize", initialize_params(), HANDSHAKE_TIMEOUT)
                 .ok()?;
+            connection
+                .call(
+                    "authenticate",
+                    json!({ "methodId": self.profile.access().id() }),
+                    HANDSHAKE_TIMEOUT,
+                )
+                .ok()?;
             let session = connection
                 .call(
                     "session/new",

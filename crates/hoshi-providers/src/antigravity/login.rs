@@ -41,6 +41,8 @@ struct Inner {
     state: String,
     child: Mutex<Child>,
     pid: u32,
+    /// Lets hoshi end it as it quits.
+    _noted: crate::agent_processes::Noted,
     stdin: Mutex<Option<ChildStdin>>,
     /// Whether `agy` ended, and how, once it did.
     ended: Mutex<Receiver<bool>>,
@@ -60,6 +62,7 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
         .spawn()
         .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
     let pid = child.id();
+    let noted = crate::agent_processes::Noted::new(pid);
     let stdin = child.stdin.take();
     let output = Arc::new(Mutex::new(String::new()));
     let (links, link) = mpsc::channel();
@@ -101,6 +104,7 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
         state,
         child,
         pid,
+        _noted: noted,
         stdin: Mutex::new(stdin),
         ended: Mutex::new(ended),
         output,

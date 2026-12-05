@@ -2,8 +2,8 @@
 //! plays the scenario its profile names and writes down what hoshi sent it.
 
 use hoshi_core::{
-    AccessMode, ApprovalDecision, ItemContent, ProviderOutput, RequestResponse, SubagentEffort,
-    TurnOutcome,
+    AccessMode, AntigravitySignInMethod, ApprovalDecision, ItemContent, ProviderOutput,
+    RequestResponse, StartupPhase, SubagentEffort, TurnFailure, TurnOutcome,
 };
 use hoshi_providers::{AntigravityAdapter, ProviderAdapter, RunningTurn, TurnRequest};
 use serde_json::{Value, json};
@@ -29,7 +29,39 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 12] = [
+const TESTS: [(&str, fn()); 20] = [
+    (
+        "a_turn_authenticates_with_the_profiles_method_before_its_session",
+        a_turn_authenticates_with_the_profiles_method_before_its_session,
+    ),
+    (
+        "a_refused_sign_in_fails_the_turn_as_authentication",
+        a_refused_sign_in_fails_the_turn_as_authentication,
+    ),
+    (
+        "hoshis_own_sessions_authenticate_too",
+        hoshis_own_sessions_authenticate_too,
+    ),
+    (
+        "agy_ending_mid_turn_fails_it_with_what_it_printed",
+        agy_ending_mid_turn_fails_it_with_what_it_printed,
+    ),
+    (
+        "a_prompt_agy_refuses_tells_why",
+        a_prompt_agy_refuses_tells_why,
+    ),
+    (
+        "a_session_that_cant_resume_starts_anew",
+        a_session_that_cant_resume_starts_anew,
+    ),
+    (
+        "a_cancelled_approval_and_a_stop_with_one_waiting_answer_cancelled",
+        a_cancelled_approval_and_a_stop_with_one_waiting_answer_cancelled,
+    ),
+    (
+        "a_daemons_end_that_asks_first_opens_its_request_in_a_woken_turn",
+        a_daemons_end_that_asks_first_opens_its_request_in_a_woken_turn,
+    ),
     (
         "stopping_a_daemon_ends_the_agy_that_runs_it",
         stopping_a_daemon_ends_the_agy_that_runs_it,
@@ -122,6 +154,15 @@ fn agent(arguments: &[String]) {
                 &id,
                 json!({ "protocolVersion": 1, "agentCapabilities": {} }),
             ),
+            Some("authenticate") if scenario.trim() == "unauthenticated" => send(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32000, "message": "Authentication required" },
+            })),
+            Some("authenticate") => reply(&id, json!({})),
+            Some("session/resume") if scenario.trim() == "no resume" => send(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32603, "message": "no such session" },
+            })),
             Some("session/new" | "session/resume") => reply(
                 &id,
                 json!({
@@ -147,6 +188,16 @@ fn agent(arguments: &[String]) {
                 let prompts_seen = prompts_answered;
                 prompts_answered += 1;
                 match scenario.trim() {
+                    "crash" => {
+                        eprintln!("agy: lost the connection to its server");
+                        std::process::exit(3);
+                    }
+                    "busy" => send(json!({
+                        "jsonrpc": "2.0", "id": id, "error": {
+                            "code": -32603,
+                            "message": "Error 429, Message: RESOURCE_EXHAUSTED",
+                        },
+                    })),
                     edit if edit.starts_with("edit ") => {
                         prompt = Some(id);
                         let path = &edit["edit ".len()..];
@@ -184,7 +235,7 @@ fn agent(arguments: &[String]) {
                             },
                         }));
                     }
-                    "daemon" | "server" if prompts_seen == 0 => {
+                    "daemon" | "server" | "daemon asks" if prompts_seen == 0 => {
                         send(json!({
                             "jsonrpc": "2.0", "method": "session/update",
                             "params": { "sessionId": SESSION, "update": {
@@ -196,6 +247,29 @@ fn agent(arguments: &[String]) {
                             } },
                         }));
                         reply(&id, json!({ "stopReason": "end_turn" }));
+                        if scenario.trim() == "daemon asks" {
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(800));
+                                let message = json!({
+                                    "jsonrpc": "2.0", "id": 5,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": SESSION,
+                                        "toolCall": {
+                                            "toolCallId": "call-r", "kind": "execute",
+                                            "title": "python -m http.server 8765",
+                                        },
+                                        "options": [
+                                            { "optionId": "allow", "kind": "allow_once" },
+                                            { "optionId": "deny", "kind": "reject_once" },
+                                        ],
+                                    },
+                                });
+                                let mut out = std::io::stdout().lock();
+                                writeln!(out, "{message}").unwrap();
+                                out.flush().unwrap();
+                            });
+                        }
                         if scenario.trim() == "daemon" {
                             std::thread::spawn(|| {
                                 std::thread::sleep(Duration::from_millis(800));
@@ -283,6 +357,14 @@ fn agent(arguments: &[String]) {
                     _ => reply(&id, json!({ "stopReason": "end_turn" })),
                 }
             }
+            None if message["result"].is_object() && message["id"] == 5 => {
+                send(json!({
+                    "jsonrpc": "2.0", "method": "session/update",
+                    "params": { "sessionId": SESSION, "update": {
+                        "sessionUpdate": "usage_update", "used": 10, "size": 100,
+                    } },
+                }));
+            }
             None if message["result"].is_object() => {
                 if let Some(id) = prompt.take() {
                     reply(&id, json!({ "stopReason": "end_turn" }));
@@ -311,6 +393,20 @@ impl Run {
             profile.clone(),
         );
         Self { profile, adapter }
+    }
+
+    /// An adapter on the same stand-in and profile that signs in with `method`.
+    fn adapter_for(&self, method: AntigravitySignInMethod) -> AntigravityAdapter {
+        let program = std::env::current_exe().unwrap();
+        AntigravityAdapter::new(
+            Some(program.to_string_lossy().into_owned()),
+            self.profile.clone(),
+        )
+        .with_sign_in(
+            method,
+            Some("acme-project".into()),
+            Some("us-central1".into()),
+        )
     }
 
     fn request(&self, access: AccessMode, plan_mode: bool) -> TurnRequest {
@@ -766,4 +862,200 @@ fn stopping_a_daemon_ends_the_agy_that_runs_it() {
     }
     assert!(!turn.lingers());
     assert!(turn.gone());
+}
+
+/// What the turn reports up to its `TurnCompleted`, and how it ended.
+fn ended(outputs: &mpsc::Receiver<ProviderOutput>) -> (Vec<ProviderOutput>, TurnOutcome) {
+    let mut seen = until_completed(outputs);
+    match seen.pop() {
+        Some(ProviderOutput::TurnCompleted { outcome }) => (seen, outcome),
+        other => panic!("the turn ends: {other:?}"),
+    }
+}
+
+fn methods(received: &[Value]) -> Vec<&str> {
+    received
+        .iter()
+        .filter_map(|message| message["method"].as_str())
+        .collect()
+}
+
+fn a_turn_authenticates_with_the_profiles_method_before_its_session() {
+    let mut run = Run::new("authenticate", "plain");
+    let (turn, outputs) = run.start(AccessMode::Auto, false);
+    assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
+    turn.close();
+    let received = run.received();
+    assert_eq!(
+        methods(&received)[..3],
+        ["initialize", "authenticate", "session/new"]
+    );
+    assert_eq!(
+        received[1]["params"],
+        json!({ "methodId": "oauth-personal" })
+    );
+
+    run.adapter = run
+        .adapter_for(AntigravitySignInMethod::GeminiApiKey)
+        .with_api_key(Arc::new(|| Some("test-key".into())));
+    let _ = std::fs::remove_file(run.profile.join("received.ndjson"));
+    let (turn, outputs) = run.start(AccessMode::Auto, false);
+    assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
+    turn.close();
+    let received = run.received();
+    assert_eq!(
+        received[1]["params"],
+        json!({ "methodId": "gemini-api-key" })
+    );
+}
+
+fn a_refused_sign_in_fails_the_turn_as_authentication() {
+    let run = Run::new("unauthenticated", "unauthenticated");
+    let (turn, outputs) = run.start(AccessMode::Auto, false);
+    assert!(matches!(
+        ended(&outputs).1,
+        TurnOutcome::Failed {
+            reason: TurnFailure::AuthenticationFailed { .. }
+        }
+    ));
+    turn.close();
+    assert!(!methods(&run.received()).contains(&"session/new"));
+}
+
+fn hoshis_own_sessions_authenticate_too() {
+    let run = Run::new("scratch", "plain");
+    let adapter = run
+        .adapter_for(AntigravitySignInMethod::AgentPlatform)
+        .with_api_key(Arc::new(|| Some("test-key".into())));
+    adapter.models();
+    let received = run.received();
+    assert_eq!(
+        methods(&received)[..3],
+        ["initialize", "authenticate", "session/new"]
+    );
+    assert_eq!(
+        received[1]["params"],
+        json!({ "methodId": "agent-platform" })
+    );
+}
+
+fn agy_ending_mid_turn_fails_it_with_what_it_printed() {
+    let run = Run::new("crash", "crash");
+    let (turn, outputs) = run.start(AccessMode::Auto, false);
+    let outcome = ended(&outputs).1;
+    assert!(
+        matches!(
+            &outcome,
+            TurnOutcome::Failed {
+                reason: TurnFailure::ProcessExited { detail }
+            } if detail.contains("lost the connection to its server")
+        ),
+        "{outcome:?}"
+    );
+    assert!(!turn.lingers());
+    assert!(!turn.continue_with(&run.next(AccessMode::Auto)));
+}
+
+fn a_prompt_agy_refuses_tells_why() {
+    let run = Run::new("busy", "busy");
+    let (turn, outputs) = run.start(AccessMode::Auto, false);
+    assert!(matches!(
+        ended(&outputs).1,
+        TurnOutcome::Failed {
+            reason: TurnFailure::UsageLimited { .. }
+        }
+    ));
+    assert!(!turn.lingers(), "a failed turn ends its process");
+    turn.close();
+}
+
+fn a_session_that_cant_resume_starts_anew() {
+    let run = Run::new("no-resume", "no resume");
+    let (sender, outputs) = mpsc::channel();
+    let turn = run
+        .adapter
+        .start_turn(
+            run.next(AccessMode::Auto),
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let phases: Vec<&Option<StartupPhase>> = seen
+        .iter()
+        .filter_map(|output| match output {
+            ProviderOutput::Startup { phase } => Some(phase),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            &Some(StartupPhase::Resuming),
+            &Some(StartupPhase::Starting),
+            &None
+        ]
+    );
+    turn.close();
+    let received = run.received();
+    let opened: Vec<&str> = methods(&received)
+        .into_iter()
+        .filter(|method| matches!(*method, "session/resume" | "session/new"))
+        .collect();
+    assert_eq!(opened, ["session/resume", "session/new"]);
+}
+
+fn a_cancelled_approval_and_a_stop_with_one_waiting_answer_cancelled() {
+    let run = Run::new("cancelled", "permission");
+    let (turn, outputs) = run.start(AccessMode::Ask, false);
+    let (request_id, _) = next_request(&outputs);
+    turn.respond(&request_id, &decide(ApprovalDecision::Cancel, None));
+    assert_eq!(ended(&outputs).1, TurnOutcome::Interrupted);
+    turn.close();
+
+    let (turn, outputs) = run.start(AccessMode::Ask, false);
+    next_request(&outputs);
+    turn.interrupt();
+    assert_eq!(ended(&outputs).1, TurnOutcome::Interrupted);
+    turn.close();
+    let answers: Vec<Value> = run
+        .received()
+        .into_iter()
+        .filter(|message| message["method"].is_null() && message["result"].is_object())
+        .map(|message| message["result"]["outcome"].clone())
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            json!({ "outcome": "cancelled" }),
+            json!({ "outcome": "cancelled" })
+        ]
+    );
+}
+
+fn a_daemons_end_that_asks_first_opens_its_request_in_a_woken_turn() {
+    let run = Run::new("woken-asks", "daemon asks");
+    let (turn, outputs) = run.start(AccessMode::Ask, false);
+    assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
+    assert!(turn.lingers());
+    let mut seen = Vec::new();
+    let request_id = loop {
+        match outputs.recv_timeout(WAIT).expect("agy asks") {
+            ProviderOutput::RequestOpened { request_id, .. } => break request_id,
+            output => seen.push(output),
+        }
+    };
+    assert!(seen.contains(&ProviderOutput::Woke), "{seen:?}");
+    turn.respond(&request_id, &decide(ApprovalDecision::Accept, None));
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.iter()
+            .any(|output| matches!(output, ProviderOutput::ContextUsage(_))),
+        "{seen:?}"
+    );
+    assert!(turn.lingers());
+    turn.close();
 }
