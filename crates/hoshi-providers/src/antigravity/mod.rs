@@ -162,7 +162,7 @@ impl AntigravityAdapter {
 
     /// `agy acp` on hoshi's profile, with the key the method reads.
     fn command(&self, binary: &Path) -> Command {
-        self.profile.command(binary, self.api_key().as_deref())
+        self.profile.command(binary, self.api_key().as_deref(), &[])
     }
 
     fn version(&self) -> Option<Version> {
@@ -224,6 +224,9 @@ impl AntigravityAdapter {
         let binary = self
             .runnable()
             .map_err(|_| ProviderSignInFailure::NotInstalled)?;
+        self.profile
+            .prepare()
+            .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
         login::sign_out(self.command(&binary))?;
         self.profile.forget_usage_sign_in();
         *lock(&self.models) = None;
@@ -367,10 +370,10 @@ impl ProviderAdapter for AntigravityAdapter {
                 detail: error.to_string(),
             })?;
         let request = request.with_inline_handoff();
-        let mut command = self.command(&binary);
-        command
-            .current_dir(&request.cwd)
-            .envs(request.environment.iter().cloned());
+        let mut command =
+            self.profile
+                .command(&binary, self.api_key().as_deref(), &request.environment);
+        command.current_dir(&request.cwd);
         let mut agent = Agent::spawn(command)?;
         let stderr = agent.stderr();
         let mcp_servers: Vec<Value> = request
@@ -493,6 +496,9 @@ impl Agent {
         incoming: impl FnMut(Incoming) + Send + 'static,
         ended: impl FnOnce() + Send + 'static,
     ) -> Connection {
+        if let Some(mut stderr) = self.stderr.take() {
+            thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+        }
         let (stdin, stdout) = self.pipes.take().expect("connected once");
         let (child, exited) = (self.child.clone(), self.exited.clone());
         let noted = self.noted.take();
@@ -613,6 +619,41 @@ mod tests {
             message: message.into(),
             data: Value::Null,
         }
+    }
+
+    #[test]
+    fn an_agent_whose_errors_nobody_reads_still_ends() {
+        let _noting = crate::agent_processes::tests::noting();
+        let command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::raw_arg(
+                &mut command,
+                format!(
+                    "/C for /L %i in (1,1,3000) do @echo {} 1>&2",
+                    "x".repeat(80)
+                ),
+            );
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "head -c 300000 /dev/zero >&2"]);
+            command
+        };
+        let mut agent = Agent::spawn(command).unwrap();
+        let _connection = agent.connect(|_| {}, || {});
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let ended = loop {
+            if matches!(lock(&agent.child).try_wait(), Ok(Some(_))) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        agent.kill();
+        assert!(ended);
     }
 
     #[test]
