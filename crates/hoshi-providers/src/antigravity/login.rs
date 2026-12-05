@@ -5,13 +5,13 @@
 use super::{Agent, HANDSHAKE_TIMEOUT, initialize_params, lock};
 use crate::process::kill_tree;
 use hoshi_core::ProviderSignInFailure;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Where Google sends the user once they signed in: a page that shows the code.
@@ -21,7 +21,14 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(90);
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(200);
+/// How long what `agy` wrote last may take to be read once it ended.
+const READ_SETTLE: Duration = Duration::from_secs(2);
+/// How long an ended `agy` may take to be gone.
+const REAP_WAIT: Duration = Duration::from_secs(2);
 const OUTPUT_TAIL_CHARS: usize = 600;
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+const MAX_URL_LEN: usize = 16_384;
+const MAX_STATE_LEN: usize = 512;
 
 /// A Google sign-in waiting for the user to open its link and give back the code.
 #[derive(Clone)]
@@ -38,6 +45,7 @@ struct Inner {
     /// Whether `agy` ended, and how, once it did.
     ended: Mutex<Receiver<bool>>,
     output: Arc<Mutex<String>>,
+    readers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderSignInFailure> {
@@ -55,34 +63,32 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
     let stdin = child.stdin.take();
     let output = Arc::new(Mutex::new(String::new()));
     let (links, link) = mpsc::channel();
+    let mut readers = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         let output = output.clone();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Some(url) = sign_in_link(&line) {
+        readers.push(thread::spawn(move || {
+            each_line(stdout, |line| {
+                if let Some(url) = sign_in_link(line) {
                     let _ = links.send(url);
                 } else {
-                    keep_tail(&output, &line);
+                    keep_tail(&output, line);
                 }
-            }
-        });
+            });
+        }));
     }
-    if let Some(mut stderr) = child.stderr.take() {
+    if let Some(stderr) = child.stderr.take() {
         let output = output.clone();
-        thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            for line in text.lines() {
-                keep_tail(&output, line);
-            }
-        });
+        readers.push(thread::spawn(move || {
+            each_line(stderr, |line| keep_tail(&output, line));
+        }));
     }
     let child = Mutex::new(child);
     let url = match link.recv_timeout(LINK_TIMEOUT) {
         Ok(url) => url,
         Err(_) => {
             kill_tree(pid, &child);
+            reap(&mut lock(&child));
+            settle(readers);
             return Err(ProviderSignInFailure::Rejected {
                 detail: Some(lock(&output).clone()).filter(|text| !text.is_empty()),
             });
@@ -98,6 +104,7 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
         stdin: Mutex::new(stdin),
         ended: Mutex::new(ended),
         output,
+        readers: Mutex::new(readers),
     });
     let watched = Arc::downgrade(&inner);
     thread::spawn(move || {
@@ -134,13 +141,13 @@ impl AntigravitySignIn {
         let Some(response) = login_response(&self.inner.state, response) else {
             return Err(ProviderSignInFailure::Rejected { detail: None });
         };
-        let mut stdin = lock(&self.inner.stdin);
-        let written = stdin.as_mut().is_some_and(|pipe| {
-            pipe.write_all(format!("{response}\n").as_bytes())
-                .and_then(|()| pipe.flush())
-                .is_ok()
-        });
-        if written {
+        let Some(mut pipe) = lock(&self.inner.stdin).take() else {
+            return Err(ProviderSignInFailure::Ended);
+        };
+        let written = pipe
+            .write_all(format!("{response}\n").as_bytes())
+            .and_then(|()| pipe.flush());
+        if written.is_ok() {
             Ok(())
         } else {
             Err(ProviderSignInFailure::Ended)
@@ -164,6 +171,7 @@ impl AntigravitySignIn {
             match ended.recv_timeout(POLL) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
+                    settle(std::mem::take(&mut lock(&self.inner.readers)));
                     let detail = lock(&self.inner.output).clone();
                     return Err(ProviderSignInFailure::Rejected {
                         detail: Some(detail).filter(|text| !text.is_empty()),
@@ -184,6 +192,46 @@ impl AntigravitySignIn {
 impl Drop for Inner {
     fn drop(&mut self) {
         kill_tree(self.pid, &self.child);
+        reap(
+            self.child
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+    }
+}
+
+/// Waits a moment for an ended `agy` to be gone, so it leaves no zombie behind.
+fn reap(child: &mut Child) {
+    let deadline = Instant::now() + REAP_WAIT;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits a moment for `readers` to read what `agy` wrote last.
+fn settle(readers: Vec<JoinHandle<()>>) {
+    let deadline = Instant::now() + READ_SETTLE;
+    for reader in readers {
+        while !reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Hands `line` each line `source` gives, until it ends: a line too long comes in parts, and
+/// what is not UTF-8 is replaced.
+fn each_line(source: impl Read, mut line: impl FnMut(&str)) {
+    let mut reader = BufReader::new(source);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match (&mut reader)
+            .take(MAX_LINE_BYTES)
+            .read_until(b'\n', &mut buffer)
+        {
+            Ok(0) | Err(_) => return,
+            Ok(_) => line(&String::from_utf8_lossy(&buffer)),
+        }
     }
 }
 
@@ -195,7 +243,7 @@ pub(super) fn sign_out(command: Command) -> Result<(), ProviderSignInFailure> {
         let initialized = connection
             .call("initialize", initialize_params(), HANDSHAKE_TIMEOUT)
             .map_err(|_| ProviderSignInFailure::Ended)?;
-        if initialized["agentCapabilities"]["auth"]["logout"].is_null() {
+        if !offers_logout(&initialized) {
             return Err(ProviderSignInFailure::Rejected { detail: None });
         }
         connection
@@ -210,17 +258,31 @@ pub(super) fn sign_out(command: Command) -> Result<(), ProviderSignInFailure> {
     result
 }
 
+fn offers_logout(initialized: &Value) -> bool {
+    !matches!(
+        initialized["agentCapabilities"]["auth"]["logout"],
+        Value::Null | Value::Bool(false)
+    )
+}
+
 /// The Google link a line of `agy --login` gives, when it is one for this sign-in: Google's
 /// page, sending back to the page that shows the code.
 fn sign_in_link(line: &str) -> Option<String> {
     let url = line.trim();
-    if !url.starts_with(SIGN_IN_PAGE) || url.contains(char::is_whitespace) {
+    let plain = url.len() <= MAX_URL_LEN
+        && url
+            .strip_prefix(SIGN_IN_PAGE)
+            .is_some_and(|rest| rest.starts_with('?'))
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '#');
+    if !plain {
         return None;
     }
-    let redirect = query(url, "redirect_uri")?;
-    (redirect == CODE_REDIRECT
+    let state = query(url, "state")?;
+    (query(url, "redirect_uri").as_deref() == Some(CODE_REDIRECT)
         && query(url, "response_type").as_deref() == Some("code")
-        && query(url, "state").is_some_and(|state| !state.is_empty()))
+        && !state.is_empty()
+        && state.len() <= MAX_STATE_LEN
+        && !state.contains(|c: char| c.is_whitespace() || c.is_control()))
     .then(|| url.to_owned())
 }
 
@@ -238,20 +300,23 @@ fn login_response(state: &str, response: &str) -> Option<String> {
     }
     let page = value.split('?').next()?;
     let answers = page == CODE_REDIRECT
-        && !value.contains(char::is_whitespace)
+        && value.len() <= MAX_URL_LEN
+        && !value.contains(|c: char| c.is_whitespace() || c.is_control())
         && query(value, "state").as_deref() == Some(state)
         && query(value, "code").is_some_and(|code| !code.is_empty());
     answers.then(|| value.to_owned())
 }
 
-/// The decoded value of `key` in `url`'s query.
+/// The decoded value of `key` in `url`'s query, when the query holds it once.
 fn query(url: &str, key: &str) -> Option<String> {
     let (_, query) = url.split_once('?')?;
     let query = query.split('#').next().unwrap_or_default();
-    query.split('&').find_map(|pair| {
+    let mut values = query.split('&').filter_map(|pair| {
         let (name, value) = pair.split_once('=')?;
-        (name == key).then(|| percent_decode(value))
-    })
+        (name == key).then_some(value)
+    });
+    let value = values.next()?;
+    values.next().is_none().then(|| percent_decode(value))
 }
 
 fn percent_decode(value: &str) -> String {
@@ -261,6 +326,7 @@ fn percent_decode(value: &str) -> String {
     while i < bytes.len() {
         let escaped = bytes
             .get(i + 1..i + 3)
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
             .and_then(|hex| std::str::from_utf8(hex).ok())
             .and_then(|hex| u8::from_str_radix(hex, 16).ok());
         match (bytes[i], escaped) {
@@ -307,6 +373,53 @@ mod tests {
             "https%3A%2F%2Fexample.com%2Fcallback",
         );
         assert_eq!(sign_in_link(&elsewhere), None);
+        for forged in [
+            LINK.replace("/o/oauth2/auth?", "/o/oauth2/authorize?"),
+            format!("{LINK}#more"),
+            format!("{LINK}&state=s456"),
+            LINK.replace("state=s123", "state=s1%0A23"),
+            LINK.replace("state=s123", &format!("state={}", "s".repeat(513))),
+        ] {
+            assert_eq!(sign_in_link(&forged), None, "{forged}");
+        }
+    }
+
+    #[test]
+    fn a_code_page_naming_its_code_twice_is_refused() {
+        assert_eq!(
+            login_response(
+                "s123",
+                "https://antigravity.google/oauth-callback?state=s123&code=4/0Ab&code=4/1Cd"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_whole_escapes_are_decoded() {
+        assert_eq!(percent_decode("a%2Fb%+ac%zz%4"), "a/b% ac%zz%4");
+    }
+
+    #[test]
+    fn logout_counts_only_when_offered() {
+        let initialized =
+            |logout: Value| json!({ "agentCapabilities": { "auth": { "logout": logout } } });
+        assert!(offers_logout(&initialized(json!({}))));
+        assert!(!offers_logout(&initialized(json!(false))));
+        assert!(!offers_logout(&initialized(Value::Null)));
+    }
+
+    #[test]
+    fn every_line_is_read_whatever_it_holds() {
+        let mut source = b"first \xff\n".to_vec();
+        source.extend(vec![b'x'; MAX_LINE_BYTES as usize + 10]);
+        source.extend(b"\nlast\n");
+        let mut lines = Vec::new();
+        each_line(source.as_slice(), |line| lines.push(line.to_owned()));
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "first \u{fffd}\n");
+        assert_eq!(lines[1].len(), MAX_LINE_BYTES as usize);
+        assert_eq!(lines[3], "last\n");
     }
 
     #[test]

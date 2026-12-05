@@ -25,6 +25,7 @@ uuid = { version = "1", features = ["v4"] }
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
+junction = "2"
 windows-registry = "0.6"
 
 [dev-dependencies]

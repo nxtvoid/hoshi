@@ -4,8 +4,10 @@
 use crate::process::hide_console;
 use hoshi_core::AntigravitySignInMethod;
 use serde_json::json;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 /// What `agy` reads from the environment that would sign it in as someone else, point it at
 /// another profile or change how it runs. Compared without case, as Windows does.
@@ -33,6 +35,17 @@ const APP_DATA_DIR: &str = "antigravity-acp";
 const SIGN_IN_FILES: [&str; 2] = ["antigravity-oauth-token", "acp_token.json"];
 /// The home `agy usage` runs in, beneath the profile: it reads the sign-in from there.
 const USAGE_HOME: &str = "usage-home";
+const MAX_PLAN_BYTES: u64 = 1024 * 1024;
+/// Where Linux distributions keep their CA bundle, for the Python `agy` bundles, which looks
+/// where some of them keep none.
+const CA_BUNDLES: [&str; 4] = [
+    "/etc/ssl/certs/ca-bundle.crt",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+];
+
+static PREPARING: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Profile {
@@ -133,15 +146,23 @@ impl Profile {
     /// the account signed in now. `None` without a sign-in to copy.
     pub(super) fn usage_command(&self, binary: &Path) -> Option<Command> {
         let copy = self.usage_sign_in();
-        std::fs::create_dir_all(copy.parent()?).ok()?;
-        std::fs::copy(self.data_dir().join(SIGN_IN_FILES[0]), &copy).ok()?;
         let home = self.dir.join(USAGE_HOME);
+        std::fs::create_dir_all(copy.parent()?).ok()?;
+        keep_private(&home).ok()?;
+        if std::fs::copy(self.data_dir().join(SIGN_IN_FILES[0]), &copy).is_err() {
+            self.forget_usage_sign_in();
+            return None;
+        }
+        keep_private(&copy).ok()?;
         let mut command = Command::new(binary);
         command
             .args(["usage", "--json"])
             .current_dir(&home)
             .env_clear()
-            .envs(environment(std::env::vars_os()))
+            .envs(environment(std::env::vars_os()));
+        crate::updater::with_search_path(&mut command);
+        with_ca_bundle(&mut command);
+        command
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
@@ -191,8 +212,11 @@ impl Profile {
             .brain_dir()
             .join(session_id)
             .join("implementation_plan.md");
-        let written = std::fs::metadata(&file).ok()?.modified().ok()?;
-        if written < since {
+        let metadata = std::fs::symlink_metadata(&file).ok()?;
+        if !metadata.is_file()
+            || metadata.len() > MAX_PLAN_BYTES
+            || metadata.modified().ok()? < since
+        {
             return None;
         }
         std::fs::read_to_string(file)
@@ -222,7 +246,10 @@ impl Profile {
     /// Makes the profile's folders and the settings that pick the sign-in method, and brings
     /// in the user's own skills and rules.
     pub(super) fn prepare(&self) -> std::io::Result<()> {
+        let _preparing = super::lock(&PREPARING);
         std::fs::create_dir_all(self.data_dir())?;
+        keep_private(&self.dir)?;
+        keep_private(&self.data_dir())?;
         let settings = self.data_dir().join("settings.json");
         let wanted = self.access.settings();
         if std::fs::read_to_string(&settings).ok().as_deref() != Some(wanted.as_str()) {
@@ -234,18 +261,28 @@ impl Profile {
         Ok(())
     }
 
-    /// `agy acp` on this profile, with an environment of its own: nothing that signs it in
-    /// otherwise than `api_key`, no update of itself, and a Google sign-in kept in the
-    /// profile's files instead of the system keyring all profiles share, which `agy` skips
-    /// over SSH only.
-    pub(super) fn command(&self, binary: &Path, api_key: Option<&str>) -> Command {
+    /// `agy acp` on this profile, in its folder, with an environment of its own: `extra`
+    /// added, nothing that signs it in otherwise than `api_key`, no update of itself, and a
+    /// Google sign-in kept in the profile's files instead of the system keyring all profiles
+    /// share, which `agy` skips over SSH only.
+    pub(super) fn command(
+        &self,
+        binary: &Path,
+        api_key: Option<&str>,
+        extra: &[(String, String)],
+    ) -> Command {
         let mut command = Command::new(binary);
         command
             .args(["acp", "--gemini-dir"])
             .arg(&self.dir)
             .args(["--app-data-dir", APP_DATA_DIR])
+            .current_dir(&self.dir)
             .env_clear()
-            .envs(environment(std::env::vars_os()))
+            .envs(environment(std::env::vars_os()));
+        crate::updater::with_search_path(&mut command);
+        with_ca_bundle(&mut command);
+        command
+            .envs(environment(extra.iter().cloned()))
             .env("GEMINI_HOME", &self.dir)
             .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -257,22 +294,53 @@ impl Profile {
         {
             command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
         }
-        crate::updater::with_search_path(&mut command);
         hide_console(&mut command);
         command
     }
 }
 
-/// `inherited` without what [`REMOVED_ENVIRONMENT`] names.
-fn environment(
-    inherited: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
-) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    inherited
+/// `variables` without what [`REMOVED_ENVIRONMENT`] names.
+fn environment<K: AsRef<OsStr>, V>(variables: impl IntoIterator<Item = (K, V)>) -> Vec<(K, V)> {
+    variables
+        .into_iter()
         .filter(|(key, _)| {
-            let key = key.to_string_lossy().to_ascii_uppercase();
+            let key = key.as_ref().to_string_lossy().to_ascii_uppercase();
             !REMOVED_ENVIRONMENT.contains(&key.as_str())
         })
         .collect()
+}
+
+fn with_ca_bundle(command: &mut Command) {
+    if cfg!(target_os = "linux")
+        && let Some(bundle) = ca_bundle(|name| std::env::var_os(name))
+    {
+        command.env("SSL_CERT_FILE", bundle);
+    }
+}
+
+/// The CA bundle to point `SSL_CERT_FILE` at, unless the environment already names one.
+fn ca_bundle(variable: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if variable("SSL_CERT_FILE").is_some() || variable("SSL_CERT_DIR").is_some() {
+        return None;
+    }
+    variable("NIX_SSL_CERT_FILE")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(CA_BUNDLES.iter().map(PathBuf::from))
+        .find(|path| path.is_absolute() && path.is_file())
+}
+
+/// Leaves `path` to its owner alone, where the system has owners.
+#[cfg(unix)]
+fn keep_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if path.is_dir() { 0o700 } else { 0o600 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn keep_private(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -288,8 +356,8 @@ mod tests {
             ("GEMINI_HOME", "/home/dev/.gemini"),
             ("HOME", "/home/dev"),
         ]
-        .map(|(key, value)| (key.into(), value.into()));
-        let kept: Vec<String> = environment(inherited.into_iter())
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let kept: Vec<String> = environment(inherited)
             .into_iter()
             .map(|(key, _)| key.to_string_lossy().into_owned())
             .collect();
@@ -336,7 +404,7 @@ mod tests {
                     method,
                     ..Access::default()
                 });
-            let command = profile.command(Path::new("agy"), Some("key-1"));
+            let command = profile.command(Path::new("agy"), Some("key-1"), &[]);
             command
                 .get_envs()
                 .filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value?.to_owned())))
@@ -353,6 +421,56 @@ mod tests {
             env(AntigravitySignInMethod::AgentPlatform),
             ["GOOGLE_API_KEY"]
         );
+    }
+
+    #[test]
+    fn a_threads_environment_reaches_agy_but_never_another_sign_in() {
+        let dir = PathBuf::from("/home/dev/.hoshi/providers/antigravity");
+        let profile = Profile::new(dir.clone());
+        let extra = [
+            ("GEMINI_API_KEY", "other-key"),
+            ("gemini_home", "/home/dev/.gemini"),
+            ("GOOGLE_APPLICATION_CREDENTIALS", "/home/dev/adc.json"),
+            ("PROJECT_FLAG", "1"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        let command = profile.command(Path::new("agy"), None, &extra);
+        let env = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_owned())
+        };
+        assert_eq!(env("PROJECT_FLAG"), Some("1".into()));
+        assert_eq!(env("GEMINI_HOME"), Some(dir.clone().into_os_string()));
+        assert_eq!(env("GEMINI_API_KEY"), None);
+        assert_eq!(env("GOOGLE_APPLICATION_CREDENTIALS"), None);
+        assert_eq!(command.get_current_dir(), Some(dir.as_path()));
+    }
+
+    #[test]
+    fn the_ca_bundle_is_one_that_exists_unless_one_is_named() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("ca.pem");
+        std::fs::write(&bundle, "certificates").unwrap();
+        let nix = |named: Option<&'static str>| {
+            let bundle = bundle.clone();
+            move |name: &str| match name {
+                "NIX_SSL_CERT_FILE" => Some(bundle.clone().into_os_string()),
+                _ if Some(name) == named => Some(OsString::from("/etc/certs")),
+                _ => None,
+            }
+        };
+        assert_eq!(ca_bundle(nix(None)), Some(bundle.clone()));
+        assert_eq!(ca_bundle(nix(Some("SSL_CERT_FILE"))), None);
+        assert_eq!(ca_bundle(nix(Some("SSL_CERT_DIR"))), None);
+        assert_ne!(
+            ca_bundle(|name| (name == "NIX_SSL_CERT_FILE").then(|| "ca.pem".into())),
+            Some(PathBuf::from("ca.pem"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -377,7 +495,8 @@ mod tests {
             std::fs::read_to_string(profile.usage_sign_in()).unwrap(),
             "token"
         );
-        profile.forget_usage_sign_in();
+        std::fs::remove_file(dir.join(APP_DATA_DIR).join(SIGN_IN_FILES[0])).unwrap();
+        assert!(profile.usage_command(Path::new("agy")).is_none());
         assert!(!profile.usage_sign_in().exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -393,6 +512,15 @@ mod tests {
             "{\"auth\":{\"type\":\"oauth-personal\"}}\n"
         );
         assert!(!profile.signed_in());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(APP_DATA_DIR))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -422,6 +550,9 @@ mod tests {
         let after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         assert_eq!(profile.plan("session-1", after), None);
         assert_eq!(profile.plan("../session-1", before), None);
+        let long = "x".repeat(MAX_PLAN_BYTES as usize + 1);
+        std::fs::write(session.join("implementation_plan.md"), long).unwrap();
+        assert_eq!(profile.plan("session-1", before), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
