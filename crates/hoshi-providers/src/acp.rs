@@ -42,9 +42,12 @@ impl Translator {
         self.tools.get(tool_call_id)
     }
 
-    /// Whether a tool call it reported has not ended yet.
-    pub fn working(&self) -> bool {
-        self.tools.values().any(|tool| !tool.done)
+    /// The tool calls it reported that have not ended yet.
+    pub fn open_tools(&self) -> impl Iterator<Item = String> + '_ {
+        self.tools
+            .iter()
+            .filter(|(_, tool)| !tool.done)
+            .map(|(id, _)| id.clone())
     }
 
     /// The output one update makes. Updates hoshi does not show make none.

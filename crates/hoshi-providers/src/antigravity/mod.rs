@@ -336,6 +336,9 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn generate_title(&self, request: &TitleRequest) -> Option<GeneratedTitle> {
+        if !self.ready() {
+            return None;
+        }
         let output = self.write(
             &titles::prompt(request),
             request.model.as_deref(),
@@ -345,11 +348,17 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn write_commit_message(&self, request: &CommitMessageRequest) -> Option<CommitMessage> {
+        if !self.ready() {
+            return None;
+        }
         let output = self.write(&writing::commit_prompt(request), None, WRITING_TIMEOUT)?;
         writing::parse_commit(&titles::structured(&output)?)
     }
 
     fn write_pull_request(&self, request: &PullRequestTextRequest) -> Option<PullRequestText> {
+        if !self.ready() {
+            return None;
+        }
         let output = self.write(
             &writing::pull_request_prompt(request),
             None,

@@ -200,6 +200,11 @@ impl Profile {
         })
     }
 
+    /// Where `agy` reads the profile's own configuration: hooks, MCP servers, skills.
+    pub(super) fn config_dir(&self) -> PathBuf {
+        self.dir.join("config")
+    }
+
     /// Where each conversation keeps its transcript and the messages it receives.
     pub(super) fn brain_dir(&self) -> PathBuf {
         self.data_dir().join("brain")
