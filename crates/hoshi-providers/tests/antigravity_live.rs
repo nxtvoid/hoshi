@@ -606,3 +606,66 @@ fn a_message_sent_while_agy_works_joins_the_turn() {
     assert!(completed(&outputs));
     assert!(answer(&outputs).contains("BANANA"));
 }
+
+#[test]
+#[ignore = "runs agy, signed in"]
+fn a_daemon_keeps_agy_running_between_turns_and_its_end_wakes_it() {
+    let adapter = adapter();
+    let cwd = workspace("daemon");
+    let (sender, receiver) = mpsc::channel();
+    let mut first = request(
+        &cwd,
+        "Start the command `ping -n 40 127.0.0.1` as a background daemon (IsDaemon true) and do not wait for it. Reply STARTED right after starting it. When it finishes later, reply PING FINISHED.",
+        None,
+    );
+    first.access_mode = AccessMode::FullAccess;
+    let turn = adapter
+        .start_turn(
+            first.clone(),
+            Box::new(move |output| sender.send(output).unwrap()),
+        )
+        .unwrap();
+    let until_completed = || {
+        let mut outputs = Vec::new();
+        while let Ok(output) = receiver.recv_timeout(Duration::from_secs(300)) {
+            let done = matches!(output, ProviderOutput::TurnCompleted { .. });
+            outputs.push(output);
+            if done {
+                break;
+            }
+        }
+        outputs
+    };
+    let started = until_completed();
+    println!("{started:#?}");
+    assert!(completed(&started));
+    assert!(started.iter().any(|output| matches!(
+        output,
+        ProviderOutput::BackgroundTasks { tasks, .. } if tasks.len() == 1
+    )));
+    assert!(turn.lingers());
+
+    let mut next = first;
+    next.prompt = "What is 2 + 2? Answer with the number only.".into();
+    next.resume_session_id = session(&started);
+    assert!(turn.continue_with(&next));
+    let asked = until_completed();
+    println!("{asked:#?}");
+    assert!(completed(&asked));
+    assert!(answer(&asked).contains('4'));
+
+    let woken = until_completed();
+    println!("{woken:#?}");
+    assert!(woken.iter().any(|output| matches!(
+        output,
+        ProviderOutput::BackgroundTaskEnded { failed: false, .. }
+    )));
+    assert!(
+        woken
+            .iter()
+            .any(|output| matches!(output, ProviderOutput::Woke))
+    );
+    assert!(completed(&woken));
+    assert!(!turn.lingers());
+    turn.close();
+}

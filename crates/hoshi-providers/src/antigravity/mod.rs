@@ -4,6 +4,7 @@
 
 mod catalog;
 mod children;
+mod daemons;
 mod edits;
 mod install;
 mod login;
@@ -275,12 +276,7 @@ impl ProviderAdapter for AntigravityAdapter {
             .map(|(server, program)| crate::mcp_bridge::stdio_server(program, server))
             .into_iter()
             .collect();
-        let turn = Arc::new(Turn::new(
-            sink,
-            request.access_mode,
-            mcp_servers,
-            self.profile.clone(),
-        ));
+        let turn = Arc::new(Turn::new(sink, &request, mcp_servers, self.profile.clone()));
         let (reader, ended) = (turn.clone(), turn.clone());
         let connection = agent.connect(
             move |incoming| reader.receive(incoming),
@@ -288,23 +284,29 @@ impl ProviderAdapter for AntigravityAdapter {
         );
         turn.attach(connection.clone());
         let agent = Arc::new(agent);
+        let (closed, process) = (connection.clone(), agent.clone());
+        turn.on_shutdown(Box::new(move || {
+            closed.close();
+            process.kill();
+        }));
+        watch_children(turn.clone());
         let running = turn.clone();
-        let process = agent.clone();
-        let watched = turn.clone();
-        thread::spawn(move || {
-            while !watched.is_finished() {
-                thread::sleep(CHILDREN_POLL);
-                watched.poll_children();
-            }
-        });
         thread::spawn(move || {
             let outcome = running.run(&connection, &request);
-            running.finish(outcome);
-            connection.close();
-            process.kill();
+            running.end(outcome);
         });
         Ok(Box::new(AntigravityTurn { turn, agent }))
     }
+}
+
+/// Reports what the turn's subagents do until it ends.
+fn watch_children(turn: Arc<Turn>) {
+    thread::spawn(move || {
+        while !turn.is_finished() {
+            thread::sleep(CHILDREN_POLL);
+            turn.poll_children();
+        }
+    });
 }
 
 /// What hoshi tells `agy` it is and can do: nothing on the files or terminals of its own.
@@ -449,6 +451,24 @@ impl RunningTurn for AntigravityTurn {
         _at_once: bool,
     ) -> bool {
         self.turn.steer(prompt, attachments)
+    }
+
+    fn lingers(&self) -> bool {
+        self.turn.lingers() && !self.agent.exited.load(Ordering::SeqCst)
+    }
+
+    fn continue_with(&self, request: &TurnRequest) -> bool {
+        let request = request.clone().with_inline_handoff();
+        let Some(connection) = self.turn.next(&request) else {
+            return false;
+        };
+        watch_children(self.turn.clone());
+        let turn = self.turn.clone();
+        thread::spawn(move || {
+            let outcome = turn.run_next(&connection, &request);
+            turn.end(outcome);
+        });
+        true
     }
 
     fn close(&self) {

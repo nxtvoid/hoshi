@@ -1,5 +1,6 @@
 use super::catalog::{config_option, offers};
 use super::children::{Children, LAUNCH_TOOL};
+use super::daemons::Daemons;
 use super::edits::Edits;
 use super::outcome::{SessionLog, failure as ended_on};
 use super::profile::Profile;
@@ -8,7 +9,7 @@ use super::questions::{self, ASK_TOOL, Form};
 use super::{HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, SETTING_TIMEOUT, failure, initialize_params, lock};
 use crate::acp::{Translator, normalize_tool};
 use crate::jsonrpc::{Connection, Incoming, RpcError};
-use crate::{OutputSink, TurnAttachment, TurnRequest, truncate_json};
+use crate::{McpServer, OutputSink, TurnAttachment, TurnRequest, truncate_json};
 use base64::Engine as _;
 use hoshi_core::{
     AccessMode, ApprovalDecision, ItemContent, MessageAttachment, ProviderOutput, RequestResponse,
@@ -81,7 +82,15 @@ impl Capabilities {
     }
 }
 
-/// A turn's state, shared by the thread that runs it and the one that reads the agent.
+/// What a process was started with, which a later turn shares to run in it.
+struct Launch {
+    cwd: String,
+    environment: Vec<(String, String)>,
+    mcp: Option<McpServer>,
+}
+
+/// A turn's state, shared by the thread that runs it and the one that reads the agent. A
+/// process kept for its daemons runs the thread's next turns with it too.
 pub(super) struct Turn {
     sink: Mutex<OutputSink>,
     translator: Mutex<Translator>,
@@ -91,7 +100,7 @@ pub(super) struct Turn {
     finished: AtomicBool,
     cancelled: AtomicBool,
     requests: Mutex<HashMap<String, Pending>>,
-    access: AccessMode,
+    access: Mutex<AccessMode>,
     /// The MCP servers every session of the turn reaches.
     mcp_servers: Vec<Value>,
     profile: Profile,
@@ -101,17 +110,27 @@ pub(super) struct Turn {
     plan_answer: Mutex<Option<(String, mpsc::Sender<RequestResponse>)>>,
     connection: Mutex<Option<Connection>>,
     /// Sets this turn's request ids apart from those of the thread's other turns.
-    nonce: String,
+    nonce: Mutex<String>,
     /// When `agy` last sent anything.
     heard: Mutex<Instant>,
     steering: Mutex<Steering>,
     edits: Mutex<Edits>,
+    daemons: Mutex<Daemons>,
+    /// Whether the process stays after a completed turn, for the daemons it runs.
+    lingering: AtomicBool,
+    /// Whether `agy` answers by itself, outside any prompt, as a daemon ended.
+    woke: AtomicBool,
+    /// Ends the process and the connection to it.
+    shutdown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The session's options, as it opened.
+    session: Mutex<Value>,
+    launch: Launch,
 }
 
 impl Turn {
     pub(super) fn new(
         sink: OutputSink,
-        access: AccessMode,
+        request: &TurnRequest,
         mcp_servers: Vec<Value>,
         profile: Profile,
     ) -> Self {
@@ -123,16 +142,151 @@ impl Turn {
             finished: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             requests: Mutex::default(),
-            access,
+            access: Mutex::new(request.access_mode),
             mcp_servers,
             profile,
             children: Mutex::default(),
             plan_answer: Mutex::default(),
             connection: Mutex::default(),
-            nonce: uuid::Uuid::new_v4().simple().to_string(),
+            nonce: Mutex::new(nonce()),
             heard: Mutex::new(Instant::now()),
             steering: Mutex::default(),
             edits: Mutex::default(),
+            daemons: Mutex::default(),
+            lingering: AtomicBool::new(false),
+            woke: AtomicBool::new(false),
+            shutdown: Mutex::default(),
+            session: Mutex::default(),
+            launch: Launch {
+                cwd: request.cwd.clone(),
+                environment: request.environment.clone(),
+                mcp: request.mcp.clone(),
+            },
+        }
+    }
+
+    /// What ends the process, once no turn needs it.
+    pub(super) fn on_shutdown(&self, shutdown: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shutdown) = Some(shutdown);
+    }
+
+    fn shut_down(&self) {
+        let shutdown = lock(&self.shutdown).take();
+        if let Some(shutdown) = shutdown {
+            shutdown();
+        }
+    }
+
+    pub(super) fn lingers(&self) -> bool {
+        self.lingering.load(Ordering::SeqCst)
+    }
+
+    /// Ends the turn: a completed one that leaves daemons running keeps the process for them,
+    /// and their calls end as their commands go on in the background.
+    pub(super) fn end(&self, outcome: TurnOutcome) {
+        let stays = outcome == TurnOutcome::Completed && !self.cancelled.load(Ordering::SeqCst);
+        let mut daemons = lock(&self.daemons);
+        let settled = if stays { daemons.settle() } else { None };
+        let ids = daemons.ids();
+        drop(daemons);
+        let Some(report) = settled else {
+            self.lingering.store(false, Ordering::SeqCst);
+            self.finish(outcome);
+            self.shut_down();
+            return;
+        };
+        let mut outputs = Vec::new();
+        let mut translator = lock(&self.translator);
+        for id in ids {
+            outputs.extend(translator.update(&json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed",
+            })));
+        }
+        drop(translator);
+        outputs.push(report);
+        self.emit(outputs);
+        self.lingering.store(true, Ordering::SeqCst);
+        self.finish(outcome);
+    }
+
+    /// Readies the kept process for the thread's next turn; the connection to run it on, or
+    /// `None` when the request needs a process of its own.
+    pub(super) fn next(&self, request: &TurnRequest) -> Option<Connection> {
+        let _sink = lock(&self.sink);
+        if !self.is_finished() || !self.lingers() || self.woke.load(Ordering::SeqCst) {
+            return None;
+        }
+        let session_id = lock(&self.session_id).clone()?;
+        let same = request.cwd == self.launch.cwd
+            && request.environment == self.launch.environment
+            && request.mcp == self.launch.mcp
+            && !request.fork_session
+            && request
+                .resume_session_id
+                .as_deref()
+                .is_none_or(|resumed| resumed == session_id);
+        if !same {
+            return None;
+        }
+        let connection = self.connection()?;
+        self.cancelled.store(false, Ordering::SeqCst);
+        lock(&self.requests).clear();
+        lock(&self.plan_answer).take();
+        *lock(&self.access) = request.access_mode;
+        *lock(&self.nonce) = nonce();
+        *lock(&self.heard) = Instant::now();
+        *lock(&self.edits) = Edits::default();
+        let mut steering = lock(&self.steering);
+        steering.open = false;
+        steering.prompts.clear();
+        drop(steering);
+        *lock(&self.children) = Some(Children::new(
+            self.profile.brain_dir(),
+            session_id,
+            SystemTime::now(),
+        ));
+        self.lingering.store(false, Ordering::SeqCst);
+        self.finished.store(false, Ordering::SeqCst);
+        Some(connection)
+    }
+
+    /// Runs the thread's next turn on the session the process keeps.
+    pub(super) fn run_next(&self, connection: &Connection, request: &TurnRequest) -> TurnOutcome {
+        let Some(session_id) = lock(&self.session_id).clone() else {
+            return TurnOutcome::Failed {
+                reason: TurnFailure::ProcessExited {
+                    detail: String::new(),
+                },
+            };
+        };
+        let session = lock(&self.session).clone();
+        self.emit(vec![ProviderOutput::SessionStarted {
+            session_id: session_id.clone(),
+        }]);
+        self.converse(connection, request, &session_id, &session, false)
+    }
+
+    /// `agy` answers by itself after its turn completed: a turn of its own, reported as woken.
+    fn wake(&self) {
+        let mut sink = lock(&self.sink);
+        if !self.is_finished() || !self.lingers() {
+            return;
+        }
+        *lock(&self.nonce) = nonce();
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.woke.store(true, Ordering::SeqCst);
+        self.finished.store(false, Ordering::SeqCst);
+        sink(ProviderOutput::Woke);
+    }
+
+    /// Reports what happens to the daemons between turns.
+    fn emit_between(&self, outputs: Vec<ProviderOutput>) {
+        if outputs.is_empty() {
+            return;
+        }
+        let mut sink = lock(&self.sink);
+        for output in outputs {
+            sink(output);
         }
     }
 
@@ -174,6 +328,12 @@ impl Turn {
     }
 
     pub(super) fn process_ended(&self, stderr: String) {
+        if self.is_finished() {
+            if self.lingering.swap(false, Ordering::SeqCst) {
+                self.emit_between(vec![ProviderOutput::ProcessEnded]);
+            }
+            return;
+        }
         let outcome = if self.cancelled.load(Ordering::SeqCst) {
             TurnOutcome::Interrupted
         } else {
@@ -196,6 +356,21 @@ impl Turn {
                     return;
                 }
                 let update = &params["update"];
+                let ended = lock(&self.daemons).update(update);
+                if self.is_finished() {
+                    self.emit_between(ended);
+                    if !self.lingers() || !answers_unasked(update) {
+                        return;
+                    }
+                    self.wake();
+                } else {
+                    self.emit(ended);
+                }
+                if self.woke.load(Ordering::SeqCst) && update["sessionUpdate"] == "usage_update" {
+                    self.woke.store(false, Ordering::SeqCst);
+                    self.end(TurnOutcome::Completed);
+                    return;
+                }
                 if update["name"] == ASK_TOOL
                     || self.is_childs(update)
                     || self.held_by_child(update)
@@ -299,13 +474,16 @@ impl Turn {
                 self.answer(&permission, "cancel");
                 return;
             };
-            let request_id = format!("question-{}-{}", self.nonce, permission.id);
+            let request_id = format!("question-{}-{}", lock(&self.nonce), permission.id);
             lock(&self.requests).insert(request_id.clone(), Pending::Choice(permission, picks));
             self.ask(request_id, vec![question]);
             return;
         }
         if runs_hoshi_tool(&params["toolCall"])
-            || allowed(self.access, call["kind"].as_str().unwrap_or_default())
+            || allowed(
+                *lock(&self.access),
+                call["kind"].as_str().unwrap_or_default(),
+            )
         {
             self.answer(&permission, "allow_once");
             return;
@@ -318,7 +496,7 @@ impl Turn {
             .as_deref()
             .and_then(|tool| lock(&self.translator).tool(tool).cloned())
             .map_or_else(|| normalize_tool(&call), |tool| (tool.name, tool.input));
-        let request_id = format!("permission-{}-{}", self.nonce, permission.id);
+        let request_id = format!("permission-{}-{}", lock(&self.nonce), permission.id);
         let content = ItemContent::Approval {
             tool_call_id,
             tool_name,
@@ -349,7 +527,7 @@ impl Turn {
             connection.reply(&id, json!({ "action": "decline" }));
             return;
         };
-        let request_id = format!("form-{}-{id}", self.nonce);
+        let request_id = format!("form-{}-{id}", lock(&self.nonce));
         lock(&self.requests).insert(request_id.clone(), Pending::Form { id, form });
         self.ask(request_id, asked);
     }
@@ -500,10 +678,24 @@ impl Turn {
             session_id.clone(),
             std::time::SystemTime::now(),
         ));
+        *lock(&self.session) = session.clone();
         self.emit(vec![ProviderOutput::SessionStarted {
             session_id: session_id.clone(),
         }]);
-        for (option, value) in settings(request, &session) {
+        self.converse(connection, request, &session_id, &session, fresh)
+    }
+
+    /// Sets what the turn asks of the session and sends its prompt, and the plans it leads to.
+    fn converse(
+        &self,
+        connection: &Connection,
+        request: &TurnRequest,
+        session_id: &str,
+        session: &Value,
+        fresh: bool,
+    ) -> TurnOutcome {
+        let capabilities = lock(&self.steering).capabilities;
+        for (option, value) in settings(request, session) {
             let _ = connection.call(
                 "session/set_config_option",
                 json!({ "sessionId": session_id, "configId": option, "value": value }),
@@ -528,16 +720,16 @@ impl Turn {
         let mut proposals = 0;
         loop {
             let sent = SystemTime::now();
-            let outcome = self.prompt(connection, &session_id, prompt);
+            let outcome = self.prompt(connection, session_id, prompt);
             if outcome != TurnOutcome::Completed || !planning {
                 return outcome;
             }
-            let Some(plan) = self.profile.plan(&session_id, sent - PLAN_CLOCK_SLACK) else {
+            let Some(plan) = self.profile.plan(session_id, sent - PLAN_CLOCK_SLACK) else {
                 return outcome;
             };
             proposals += 1;
-            let Some(response) = self.propose(format!("plan-{}-{proposals}", self.nonce), plan)
-            else {
+            let request_id = format!("plan-{}-{proposals}", lock(&self.nonce));
+            let Some(response) = self.propose(request_id, plan) else {
                 return if self.cancelled.load(Ordering::SeqCst) {
                     TurnOutcome::Interrupted
                 } else {
@@ -551,7 +743,7 @@ impl Turn {
                 (decision, _) if decision.accepts() => {
                     planning = false;
                     let mode = working_mode(request.access_mode);
-                    if offers(&session, "mode", mode) {
+                    if offers(session, "mode", mode) {
                         let _ = connection.call(
                             "session/set_config_option",
                             json!({ "sessionId": session_id, "configId": "mode", "value": mode }),
@@ -731,6 +923,19 @@ impl Turn {
             }),
         }
     }
+}
+
+fn nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Whether `update` starts an answer of the agent's own, which it gives after its turn when a
+/// daemon ended.
+fn answers_unasked(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str(),
+        Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "plan")
+    )
 }
 
 /// Whether hoshi answers a permission for a call of `kind` itself, as the access mode allows.
@@ -979,7 +1184,7 @@ mod tests {
     fn a_subagents_own_calls_stay_out_of_the_agents() {
         let turn = Turn::new(
             Box::new(|_| {}),
-            AccessMode::Ask,
+            &request(),
             Vec::new(),
             Profile::new("/home/dev/.hoshi/providers/antigravity".into()),
         );

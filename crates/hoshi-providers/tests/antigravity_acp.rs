@@ -29,7 +29,15 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 6] = [
+const TESTS: [(&str, fn()); 8] = [
+    (
+        "a_daemon_keeps_agy_running_and_its_end_wakes_it",
+        a_daemon_keeps_agy_running_and_its_end_wakes_it,
+    ),
+    (
+        "the_next_turn_runs_in_the_process_kept_for_a_daemon",
+        the_next_turn_runs_in_the_process_kept_for_a_daemon,
+    ),
     (
         "a_message_sent_while_agy_works_joins_its_turn",
         a_message_sent_while_agy_works_joins_its_turn,
@@ -85,6 +93,7 @@ fn agent(arguments: &[String]) {
         send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     };
     let mut prompt: Option<Value> = None;
+    let mut prompts_answered = 0;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -119,6 +128,8 @@ fn agent(arguments: &[String]) {
             }
             Some("session/prompt") => {
                 let text = message["params"]["prompt"].to_string();
+                let prompts_seen = prompts_answered;
+                prompts_answered += 1;
                 match scenario.trim() {
                     "permission" => {
                         prompt = Some(id);
@@ -137,6 +148,47 @@ fn agent(arguments: &[String]) {
                                 ],
                             },
                         }));
+                    }
+                    "daemon" | "server" if prompts_seen == 0 => {
+                        send(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": SESSION, "update": {
+                                "sessionUpdate": "tool_call", "toolCallId": "call-d",
+                                "name": "run_command", "kind": "execute",
+                                "title": "python -m http.server 8765", "status": "in_progress",
+                                "rawInput": { "CommandLine": "python -m http.server 8765",
+                                    "IsDaemon": true, "toolSummary": "Local web server" },
+                            } },
+                        }));
+                        reply(&id, json!({ "stopReason": "end_turn" }));
+                        if scenario.trim() == "daemon" {
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(800));
+                                let update = |update: Value| {
+                                    let message = json!({
+                                        "jsonrpc": "2.0", "method": "session/update",
+                                        "params": { "sessionId": SESSION, "update": update },
+                                    });
+                                    let mut out = std::io::stdout().lock();
+                                    writeln!(out, "{message}").unwrap();
+                                    out.flush().unwrap();
+                                };
+                                update(json!({
+                                    "sessionUpdate": "tool_call_update", "toolCallId": "call-d",
+                                    "name": "run_command", "kind": "execute",
+                                    "status": "completed",
+                                    "rawInput": { "CommandLine": "python -m http.server 8765",
+                                        "IsDaemon": true },
+                                }));
+                                update(json!({
+                                    "sessionUpdate": "agent_message_chunk", "messageId": "woke",
+                                    "content": { "type": "text", "text": "The server stopped." },
+                                }));
+                                update(json!({
+                                    "sessionUpdate": "usage_update", "used": 10, "size": 100,
+                                }));
+                            });
+                        }
                     }
                     "steer" => {
                         let chunk = |text: &str| {
@@ -226,6 +278,29 @@ impl Run {
         Self { profile, adapter }
     }
 
+    fn request(&self, access: AccessMode, plan_mode: bool) -> TurnRequest {
+        TurnRequest {
+            cwd: self.profile.to_string_lossy().into_owned(),
+            prompt: "Add a greeting".into(),
+            attachments: Vec::new(),
+            earlier_media: Vec::new(),
+            resume_session_id: None,
+            resume_session_at: None,
+            fork_session: false,
+            handoff: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: access,
+            plan_mode,
+            mcp: None,
+            instructions: None,
+            subagent_effort: SubagentEffort::default(),
+            environment: Vec::new(),
+        }
+    }
+
     fn start(
         &self,
         access: AccessMode,
@@ -235,26 +310,7 @@ impl Run {
         let turn = self
             .adapter
             .start_turn(
-                TurnRequest {
-                    cwd: self.profile.to_string_lossy().into_owned(),
-                    prompt: "Add a greeting".into(),
-                    attachments: Vec::new(),
-                    earlier_media: Vec::new(),
-                    resume_session_id: None,
-                    resume_session_at: None,
-                    fork_session: false,
-                    handoff: None,
-                    model: None,
-                    effort: None,
-                    fast_mode: false,
-                    ultracode: false,
-                    access_mode: access,
-                    plan_mode,
-                    mcp: None,
-                    instructions: None,
-                    subagent_effort: SubagentEffort::default(),
-                    environment: Vec::new(),
-                },
+                self.request(access, plan_mode),
                 Box::new(move |output| {
                     let _ = sender.send(output);
                 }),
@@ -468,4 +524,85 @@ fn a_message_sent_while_agy_works_joins_its_turn() {
     let prompts = prompts(&run.received());
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].contains("Also add a farewell"));
+}
+
+/// What the turn reports up to its `TurnCompleted`, that included.
+fn until_completed(outputs: &mpsc::Receiver<ProviderOutput>) -> Vec<ProviderOutput> {
+    let mut seen = Vec::new();
+    loop {
+        let output = outputs.recv_timeout(WAIT).expect("the turn ends");
+        let done = matches!(output, ProviderOutput::TurnCompleted { .. });
+        seen.push(output);
+        if done {
+            return seen;
+        }
+    }
+}
+
+fn a_daemon_keeps_agy_running_and_its_end_wakes_it() {
+    let run = Run::new("daemon", "daemon");
+    let (turn, outputs) = run.start(AccessMode::FullAccess, false);
+    let first = until_completed(&outputs);
+    assert!(first.iter().any(|output| matches!(
+        output,
+        ProviderOutput::ToolCallCompleted { item_id, .. } if item_id == "call-d"
+    )));
+    assert!(matches!(
+        &first[first.len() - 2],
+        ProviderOutput::BackgroundTasks { tasks, waiting: false }
+            if tasks.len() == 1 && tasks[0].description == "Local web server"
+    ));
+    assert_eq!(
+        first.last(),
+        Some(&ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed
+        })
+    );
+    assert!(turn.lingers());
+
+    let woken = until_completed(&outputs);
+    assert!(matches!(
+        &woken[..3],
+        [
+            ProviderOutput::BackgroundTaskEnded { task_id, failed: false, .. },
+            ProviderOutput::BackgroundTasks { tasks, .. },
+            ProviderOutput::Woke,
+        ] if task_id == "call-d" && tasks.is_empty()
+    ));
+    assert!(woken.iter().any(|output| matches!(
+        output,
+        ProviderOutput::AssistantMessage { text, .. } if text == "The server stopped."
+    )));
+    assert!(!turn.lingers());
+    turn.close();
+}
+
+fn the_next_turn_runs_in_the_process_kept_for_a_daemon() {
+    let run = Run::new("server", "server");
+    let (turn, outputs) = run.start(AccessMode::FullAccess, false);
+    until_completed(&outputs);
+    assert!(turn.lingers());
+    let mut next = run.request(AccessMode::FullAccess, false);
+    next.cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    assert!(
+        !turn.continue_with(&next),
+        "another folder needs a process of its own"
+    );
+    let next = run.request(AccessMode::FullAccess, false);
+    assert!(turn.continue_with(&next));
+    let second = until_completed(&outputs);
+    assert_eq!(
+        second.last(),
+        Some(&ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed
+        })
+    );
+    assert!(turn.lingers(), "the server still runs");
+    let received = run.received();
+    let initialized = received
+        .iter()
+        .filter(|message| message["method"] == "initialize")
+        .count();
+    assert_eq!((initialized, prompts(&received).len()), (1, 2));
+    turn.close();
 }
