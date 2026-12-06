@@ -102,11 +102,13 @@ fn keep_end(text: &str, max_chars: usize) -> String {
 /// The title in the CLI's `--output-format json` result; `None` for anything else.
 pub(crate) fn parse(output: &str) -> Option<GeneratedTitle> {
     let answer = answer(output)?;
-    let title = answer["title"].as_str()?.trim();
-    let title = title
+    let title = answer["title"]
+        .as_str()?
+        .trim()
+        .trim_matches(['"', '\'', '`'])
         .trim_end_matches(['.', '!', '?', ':'])
-        .trim_matches('"');
-    (!title.is_empty()).then(|| GeneratedTitle {
+        .trim();
+    (!title.is_empty() && !title.eq_ignore_ascii_case("title")).then(|| GeneratedTitle {
         title: title.to_owned(),
         needs_refinement: answer["needsRefinement"] == true,
     })
@@ -126,11 +128,13 @@ pub(crate) fn answer(output: &str) -> Option<Value> {
 
 /// The JSON object a one-shot answer holds, around whatever else the model wrote.
 pub(crate) fn json_object(output: &str) -> Option<Value> {
-    let start = output.find('{')?;
-    let end = output.rfind('}')?;
-    serde_json::from_str(output.get(start..=end)?)
-        .ok()
-        .filter(Value::is_object)
+    output.match_indices('{').find_map(|(start, _)| {
+        serde_json::Deserializer::from_str(&output[start..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+            .filter(Value::is_object)
+    })
 }
 
 /// A one-shot answer as the result [`parse`] and the writing helpers read.
@@ -201,5 +205,52 @@ mod tests {
         );
         assert_eq!(parse(failed), None);
         assert_eq!(parse("not json"), None);
+    }
+
+    #[test]
+    fn a_title_loses_its_quotes_then_its_closing_punctuation_and_is_never_the_key() {
+        let title = |text: &str| {
+            parse(&json!({ "is_error": false, "structured_output": { "title": text } }).to_string())
+                .map(|title| title.title)
+        };
+
+        assert_eq!(
+            title("\"Fix the login redirect.\"").as_deref(),
+            Some("Fix the login redirect")
+        );
+        assert_eq!(title(" `Cache warmup?` ").as_deref(), Some("Cache warmup"));
+        assert_eq!(title("Title"), None);
+        assert_eq!(title("\"title\""), None);
+        assert_eq!(title("\"...\""), None);
+    }
+
+    #[test]
+    fn the_object_is_found_whatever_braces_surround_it() {
+        assert_eq!(
+            json_object("Sure {see below}: {\"title\":\"Login {redirect}\"} done }"),
+            Some(json!({ "title": "Login {redirect}" }))
+        );
+        assert_eq!(
+            json_object("```json\n{\"a\":1}\n```\nand {\"b\":2}"),
+            Some(json!({ "a": 1 }))
+        );
+        assert_eq!(json_object("[1, 2] {not json"), None);
+        assert_eq!(json_object("no object"), None);
+    }
+
+    #[test]
+    fn a_one_shot_answer_reads_as_a_structured_result() {
+        let output =
+            structured("Here: {\"title\":\"Login Redirect\",\"needsRefinement\":true} {x}")
+                .unwrap();
+
+        assert_eq!(
+            parse(&output),
+            Some(GeneratedTitle {
+                title: "Login Redirect".into(),
+                needs_refinement: true
+            })
+        );
+        assert_eq!(structured("nothing here"), None);
     }
 }
