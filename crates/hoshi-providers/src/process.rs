@@ -253,6 +253,55 @@ pub(crate) fn hide_console(command: &mut Command) {
     command.process_group(0);
 }
 
+/// What `command` prints to stdout, up to `limit` bytes, when it exits successfully within
+/// `timeout`; past it, the process and what it started are ended.
+pub(crate) fn output_within(mut command: Command, timeout: Duration, limit: u64) -> Option<String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let deadline = std::time::Instant::now() + timeout;
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    let _noted = Noted::new(pid);
+    let stdout = child.stdout.take();
+    let child = Mutex::new(child);
+    let (sender, output) = mpsc::channel();
+    thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(stdout) = stdout {
+            let _ = stdout.take(limit).read_to_end(&mut text);
+        }
+        let _ = sender.send(String::from_utf8_lossy(&text).into_owned());
+    });
+    let status = || {
+        child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_wait()
+    };
+    let succeeded = loop {
+        match status() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                kill_tree(pid, &child);
+                let reaped = std::time::Instant::now() + ENDING_GRACE;
+                while matches!(status(), Ok(None)) && std::time::Instant::now() < reaped {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return None;
+            }
+        }
+    };
+    let left = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(Duration::from_millis(200));
+    output.recv_timeout(left).ok().filter(|_| succeeded)
+}
+
 /// Agents start their own tools (shells, servers), so stopping a turn kills the whole tree.
 pub(crate) fn kill_tree(pid: u32, child: &Mutex<Child>) {
     if !agent_processes::end_tree(pid)
@@ -474,5 +523,63 @@ mod tests {
         wait_until("it is forgotten", || {
             !agent_processes::noted().contains(&identity)
         });
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use crate::agent_processes::tests::{long_running, noting};
+    use std::time::Instant;
+
+    fn shell(script: &str) -> Command {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.arg("/C");
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.arg("-c");
+            command
+        };
+        command.arg(script);
+        command
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_ended_at_the_deadline() {
+        let _noting = noting();
+        let started = Instant::now();
+        let mut command = long_running();
+        hide_console(&mut command);
+
+        assert_eq!(
+            output_within(command, Duration::from_millis(300), 1024),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn only_a_successful_exit_gives_its_output() {
+        let _noting = noting();
+        let output = output_within(shell("echo 1.5.23"), Duration::from_secs(30), 1024);
+        assert_eq!(output.as_deref().map(str::trim), Some("1.5.23"));
+        assert_eq!(
+            output_within(
+                shell("echo 1.5.23 && exit 3"),
+                Duration::from_secs(30),
+                1024
+            ),
+            None
+        );
+        assert_eq!(
+            output_within(
+                Command::new("hoshi-no-such-binary"),
+                Duration::from_secs(1),
+                1024
+            ),
+            None
+        );
     }
 }

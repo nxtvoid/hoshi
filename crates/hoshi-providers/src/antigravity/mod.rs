@@ -57,6 +57,10 @@ const WRITING_TIMEOUT: Duration = Duration::from_secs(180);
 /// How often the files of the subagents at work are read.
 const CHILDREN_POLL: Duration = Duration::from_millis(500);
 const STDERR_TAIL_BYTES: usize = 2_000;
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// `agy usage` unpacks the whole CLI each time it runs, so its limits are read sparingly.
+const USAGE_LIMITS_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
+const VERSION_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 /// Reads the API key hoshi keeps for the sign-in methods that use one.
 pub type ApiKeySource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -71,6 +75,8 @@ pub struct AntigravityAdapter {
     install: Option<AntigravityInstall>,
     api_key: Option<ApiKeySource>,
     models: Mutex<Option<ProviderModels>>,
+    /// Held while a session is opened to read the models, so only one is.
+    probing: Mutex<()>,
     /// `None` until asked; then `Some(None)` when the CLI can't be run.
     version: Mutex<Option<Option<Version>>>,
 }
@@ -79,12 +85,13 @@ impl AntigravityAdapter {
     /// `profile_dir` is the folder hoshi keeps Antigravity's sign-in and conversations in.
     pub fn new(binary_path: Option<String>, profile_dir: PathBuf) -> Self {
         Self {
-            binary_path: binary_path.filter(|path| !path.trim().is_empty()),
+            binary_path: binary_path.as_deref().and_then(expand_home),
             profile: Profile::new(profile_dir),
             mcp_bridge: None,
             install: None,
             api_key: None,
             models: Mutex::default(),
+            probing: Mutex::default(),
             version: Mutex::default(),
         }
     }
@@ -168,19 +175,12 @@ impl AntigravityAdapter {
     fn version(&self) -> Option<Version> {
         let mut version = lock(&self.version);
         *version.get_or_insert_with(|| {
-            let mut command = Command::new(self.binary()?);
-            command
-                .arg("--version")
-                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            crate::process::hide_console(&mut command);
-            let output = command.output().ok()?;
-            parse_version(String::from_utf8_lossy(&output.stdout).trim())
+            let output = version_output(&self.binary()?, VERSION_TIMEOUT)?;
+            parse_version(output.trim())
         })
     }
 
-    /// The CLI to run, when it is recent enough to serve hoshi.
+    /// The CLI to run, when it answers with a version recent enough to serve hoshi.
     fn runnable(&self) -> Result<PathBuf, TurnFailure> {
         let binary = self.binary().ok_or_else(|| TurnFailure::SpawnFailed {
             detail: "agy was not found".into(),
@@ -192,7 +192,10 @@ impl AntigravityAdapter {
                     version.0, version.1, version.2, MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
                 ),
             }),
-            _ => Ok(binary),
+            Some(_) => Ok(binary),
+            None => Err(TurnFailure::SpawnFailed {
+                detail: "agy didn't say its version".into(),
+            }),
         }
     }
 
@@ -240,18 +243,22 @@ impl ProviderAdapter for AntigravityAdapter {
         if let Some(models) = lock(&self.models).clone() {
             return models;
         }
-        let empty = ProviderModels {
-            provider: PROVIDER.into(),
-            ..ProviderModels::default()
-        };
-        if !self.ready() {
-            return empty;
+        let _probing = lock(&self.probing);
+        if let Some(models) = lock(&self.models).clone() {
+            return models;
         }
-        let Some(session) = self.probe() else {
-            return empty;
-        };
-        let models = catalog::catalog(&session);
-        *lock(&self.models) = Some(models.clone());
+        let models = self
+            .ready()
+            .then(|| self.probe())
+            .flatten()
+            .map(|(session, levels)| catalog::catalog(&session, &levels))
+            .unwrap_or_else(|| ProviderModels {
+                provider: PROVIDER.into(),
+                ..ProviderModels::default()
+            });
+        if !models.models.is_empty() {
+            *lock(&self.models) = Some(models.clone());
+        }
         models
     }
 
@@ -264,7 +271,9 @@ impl ProviderAdapter for AntigravityAdapter {
             .clone()
             .filter(|_| self.binary_path.is_none() && AntigravityInstall::supported())
             .map(Updater::ManagedAntigravity);
-        let latest = updater.as_ref().and_then(|_| install::latest_version());
+        let latest = AntigravityInstall::supported()
+            .then(install::latest_version)
+            .flatten();
         let copy = updater.as_ref().and(installed.as_ref()).map(|_| {
             if self.managed_binary().is_some() {
                 ProviderCopy::Hoshi
@@ -296,7 +305,11 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn usage_limits(&self) -> Option<UsageLimits> {
-        if !self.reports_usage_limits() || !self.profile.signed_in() {
+        if !self.reports_usage_limits() {
+            return None;
+        }
+        if !self.profile.signed_in() {
+            self.profile.forget_usage_sign_in();
             return None;
         }
         let binary = self.runnable().ok()?;
@@ -309,13 +322,17 @@ impl ProviderAdapter for AntigravityAdapter {
         usage::read(self.profile.usage_command(&binary)?)
     }
 
+    fn usage_limits_fresh_for(&self) -> Duration {
+        USAGE_LIMITS_FRESH_FOR
+    }
+
     fn forget_version(&self) {
         *lock(&self.version) = None;
         *lock(&self.models) = None;
     }
 
     fn account_status(&self) -> ProviderAccountStatus {
-        if self.version().is_none() {
+        if self.runnable().is_err() {
             return ProviderAccountStatus::NotInstalled;
         }
         if self.ready() {
@@ -411,6 +428,17 @@ fn watch_children(turn: Arc<Turn>) {
             turn.poll_children();
         }
     });
+}
+
+/// What `agy --version` at `binary` prints, when it answers within `timeout`.
+fn version_output(binary: &Path, timeout: Duration) -> Option<String> {
+    let mut command = Command::new(binary);
+    crate::updater::with_search_path(&mut command);
+    command
+        .arg("--version")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    crate::process::hide_console(&mut command);
+    crate::process::output_within(command, timeout, VERSION_OUTPUT_LIMIT)
 }
 
 /// What hoshi tells `agy` it is and can do: nothing on the files or terminals of its own.
@@ -597,6 +625,28 @@ impl RunningTurn for AntigravityTurn {
     }
 }
 
+impl Drop for AntigravityTurn {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A path the settings name, with a leading `~` as the user's home, which no shell expanded.
+fn expand_home(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+        .or_else(|| (path == "~").then_some(""));
+    Some(match (rest, std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        _ => path.to_owned(),
+    })
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -633,6 +683,61 @@ mod tests {
             failure(&error(-32603, "SUBSCRIPTION_REQUIRED")),
             TurnFailure::ProviderError { .. }
         ));
+    }
+
+    #[test]
+    fn a_turn_let_go_without_closing_ends_its_agy() {
+        let _noting = crate::agent_processes::tests::noting();
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-drop-{}", uuid::Uuid::new_v4()));
+        let mut command = crate::agent_processes::tests::long_running();
+        crate::process::hide_console(&mut command);
+        let mut agent = Agent::spawn(command).unwrap();
+        let _connection = agent.connect(|_| {}, || {});
+        let agent = Arc::new(agent);
+        let request = TurnRequest {
+            cwd: dir.to_string_lossy().into_owned(),
+            prompt: "hi".into(),
+            attachments: Vec::new(),
+            earlier_media: Vec::new(),
+            resume_session_id: None,
+            resume_session_at: None,
+            fork_session: false,
+            handoff: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: hoshi_core::AccessMode::default(),
+            plan_mode: false,
+            mcp: None,
+            instructions: None,
+            subagent_effort: hoshi_core::SubagentEffort::default(),
+            environment: Vec::new(),
+        };
+        let turn = Arc::new(Turn::new(
+            Box::new(|_| {}),
+            &request,
+            Vec::new(),
+            Profile::new(dir),
+        ));
+
+        drop(AntigravityTurn {
+            turn,
+            agent: agent.clone(),
+        });
+
+        assert!(agent.wait_exit(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_settings_path_under_the_user_folder_is_expanded() {
+        let home = std::env::home_dir().unwrap();
+        let expanded = |path: &str| expand_home(path).map(PathBuf::from);
+
+        assert_eq!(expanded(" ~/bin/agy "), Some(home.join("bin").join("agy")));
+        assert_eq!(expanded("~"), Some(home));
+        assert_eq!(expanded("  "), None);
+        assert_eq!(expanded(" /opt/agy "), Some(PathBuf::from("/opt/agy")));
     }
 
     #[test]
