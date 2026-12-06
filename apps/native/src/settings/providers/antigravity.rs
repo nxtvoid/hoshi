@@ -334,8 +334,8 @@ impl SettingsView {
                     colors.muted_foreground,
                 )],
             ),
-            (ProviderSignIn::Waiting { url }, _) => {
-                let url = url.clone();
+            (ProviderSignIn::Waiting { url, asks_for_code }, _) => {
+                let (url, asks_for_code) = (url.clone(), *asks_for_code);
                 let waiting = div()
                     .mt_2()
                     .flex()
@@ -345,7 +345,11 @@ impl SettingsView {
                     .text_xs()
                     .text_color(colors.muted_foreground)
                     .child(hoshi_ui::spinner(px(12.), colors.muted_foreground))
-                    .child(m::antigravity_sign_in_waiting())
+                    .child(if asks_for_code {
+                        m::antigravity_sign_in_waiting()
+                    } else {
+                        m::antigravity_sign_in_waiting_browser()
+                    })
                     .child(
                         div()
                             .id("antigravity-sign-in-open")
@@ -356,28 +360,33 @@ impl SettingsView {
                             .child(m::codex_sign_in_open_again()),
                     )
                     .into_any_element();
-                let code = div()
-                    .mt_2()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().flex_1().child(text_input(&fields.code)))
-                    .child(tagged(
-                        "antigravity-sign-in-confirm",
-                        Button::new("antigravity-sign-in-confirm")
-                            .label(m::antigravity_sign_in_confirm())
-                            .size(ButtonSize::Sm)
-                            .loading(fields.submitting)
-                            .disabled(
-                                fields.submitting || fields.code.read(cx).value().trim().is_empty(),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.submit_antigravity_code(cx)),
-                            ),
-                    ))
-                    .into_any_element();
-                let mut notes = vec![waiting, code];
-                if fields.code_rejected {
+                let mut notes = vec![waiting];
+                if asks_for_code {
+                    notes.push(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().flex_1().child(text_input(&fields.code)))
+                            .child(tagged(
+                                "antigravity-sign-in-confirm",
+                                Button::new("antigravity-sign-in-confirm")
+                                    .label(m::antigravity_sign_in_confirm())
+                                    .size(ButtonSize::Sm)
+                                    .loading(fields.submitting)
+                                    .disabled(
+                                        fields.submitting
+                                            || fields.code.read(cx).value().trim().is_empty(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_antigravity_code(cx)
+                                    })),
+                            ))
+                            .into_any_element(),
+                    );
+                }
+                if asks_for_code && fields.code_rejected {
                     notes.push(note(
                         m::antigravity_sign_in_code_rejected(),
                         colors.status_error,
@@ -456,11 +465,13 @@ impl SettingsView {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let started = cx
-                .background_spawn(async move { engine.sign_in_antigravity() })
+                .background_spawn(async move { engine.sign_in(ANTIGRAVITY) })
                 .await;
             this.update(cx, |this, cx| {
                 this.antigravity.starting_sign_in = false;
-                if let Ok(url) = started {
+                if let Ok(url) = started
+                    && !url.is_empty()
+                {
                     cx.open_url(&url);
                 }
                 cx.notify();
@@ -482,7 +493,7 @@ impl SettingsView {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let submitted = cx
-                .background_spawn(async move { engine.submit_antigravity_code(&code) })
+                .background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) })
                 .await;
             this.update(cx, |this, cx| {
                 if submitted.is_err() {
@@ -578,7 +589,7 @@ impl SettingsView {
         self.antigravity.code_rejected = false;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
-        cx.background_spawn(async move { engine.cancel_antigravity_sign_in() })
+        cx.background_spawn(async move { engine.cancel_sign_in(ANTIGRAVITY) })
             .detach();
     }
 
@@ -592,7 +603,7 @@ impl SettingsView {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let signed_out = cx
-                .background_spawn(async move { engine.sign_out_antigravity() })
+                .background_spawn(async move { engine.sign_out(ANTIGRAVITY) })
                 .await;
             this.update(cx, |this, cx| {
                 this.antigravity.signing_out = false;

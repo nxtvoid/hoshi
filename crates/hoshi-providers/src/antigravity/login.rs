@@ -1,8 +1,10 @@
-//! Signing hoshi's Antigravity profile in and out. `agy acp --login` prints a Google link;
-//! the page it leads to shows a code, which the user gives back and `agy` reads on its
-//! stdin. It keeps the sign-in itself, in the profile's files: hoshi never sees a token.
+//! Signing hoshi's Antigravity profile in and out. For a personal Google account,
+//! `agy acp --login` prints a Google link; the page it leads to shows a code, which the user
+//! gives back and `agy` reads on its stdin. It keeps the sign-in itself, in the profile's
+//! files: hoshi never sees a token.
 
 use super::{Agent, HANDSHAKE_TIMEOUT, initialize_params, lock};
+use crate::PendingSignIn;
 use crate::process::kill_tree;
 use hoshi_core::ProviderSignInFailure;
 use serde_json::{Value, json};
@@ -27,12 +29,11 @@ const READ_SETTLE: Duration = Duration::from_secs(2);
 const REAP_WAIT: Duration = Duration::from_secs(2);
 const OUTPUT_TAIL_CHARS: usize = 600;
 const MAX_LINE_BYTES: u64 = 64 * 1024;
-const MAX_URL_LEN: usize = 16_384;
-const MAX_STATE_LEN: usize = 512;
+pub(super) const MAX_URL_LEN: usize = 16_384;
+pub(super) const MAX_STATE_LEN: usize = 512;
 
 /// A Google sign-in waiting for the user to open its link and give back the code.
-#[derive(Clone)]
-pub struct AntigravitySignIn {
+pub(super) struct AntigravitySignIn {
     inner: Arc<Inner>,
 }
 
@@ -134,14 +135,17 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
     Ok(AntigravitySignIn { inner })
 }
 
-impl AntigravitySignIn {
-    /// The Google page the user signs in on.
-    pub fn url(&self) -> &str {
+impl PendingSignIn for AntigravitySignIn {
+    fn url(&self) -> &str {
         &self.inner.url
     }
 
+    fn asks_for_code(&self) -> bool {
+        true
+    }
+
     /// Gives `agy` what the user pasted: the code the page showed, or that page's address.
-    pub fn submit(&self, response: &str) -> Result<(), ProviderSignInFailure> {
+    fn submit(&self, response: &str) -> Result<(), ProviderSignInFailure> {
         let Some(response) = login_response(&self.inner.state, response) else {
             return Err(ProviderSignInFailure::Rejected { detail: None });
         };
@@ -160,7 +164,7 @@ impl AntigravitySignIn {
 
     /// Waits for `agy` to keep the sign-in, for `cancel` to turn true, or for the time to
     /// run out.
-    pub fn wait(&self, cancel: &AtomicBool) -> Result<(), ProviderSignInFailure> {
+    fn wait(&self, cancel: &AtomicBool) -> Result<(), ProviderSignInFailure> {
         let deadline = Instant::now() + SIGN_IN_TIMEOUT;
         let ended = lock(&self.inner.ended);
         loop {
@@ -186,7 +190,9 @@ impl AntigravitySignIn {
             }
         }
     }
+}
 
+impl AntigravitySignIn {
     fn end(&self) {
         lock(&self.inner.stdin).take();
         kill_tree(self.inner.pid, &self.inner.child);
@@ -205,7 +211,7 @@ impl Drop for Inner {
 }
 
 /// Waits a moment for an ended `agy` to be gone, so it leaves no zombie behind.
-fn reap(child: &mut Child) {
+pub(super) fn reap(child: &mut Child) {
     let deadline = Instant::now() + REAP_WAIT;
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
@@ -213,7 +219,7 @@ fn reap(child: &mut Child) {
 }
 
 /// Waits a moment for `readers` to read what `agy` wrote last.
-fn settle(readers: Vec<JoinHandle<()>>) {
+pub(super) fn settle(readers: Vec<JoinHandle<()>>) {
     let deadline = Instant::now() + READ_SETTLE;
     for reader in readers {
         while !reader.is_finished() && Instant::now() < deadline {
@@ -224,7 +230,7 @@ fn settle(readers: Vec<JoinHandle<()>>) {
 
 /// Hands `line` each line `source` gives, until it ends: a line too long comes in parts, and
 /// what is not UTF-8 is replaced.
-fn each_line(source: impl Read, mut line: impl FnMut(&str)) {
+pub(super) fn each_line(source: impl Read, mut line: impl FnMut(&str)) {
     let mut reader = BufReader::new(source);
     let mut buffer = Vec::new();
     loop {
@@ -347,7 +353,7 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn keep_tail(output: &Mutex<String>, line: &str) {
+pub(super) fn keep_tail(output: &Mutex<String>, line: &str) {
     let mut output = lock(output);
     if !output.is_empty() {
         output.push('\n');

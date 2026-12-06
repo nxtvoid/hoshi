@@ -319,12 +319,30 @@ fn antigravity_signs_in_with_the_code_its_page_shows(cx: &mut TestAppContext) {
             "antigravity".into(),
             ProviderSignIn::Waiting {
                 url: "https://accounts.google.com/o/oauth2/auth?state=s".into(),
+                asks_for_code: true,
             },
         );
         cx.notify();
     });
     h.cx.run_until_parked();
     assert!(h.cx.debug_bounds("antigravity-sign-in-confirm").is_some());
+    assert!(h.cx.debug_bounds("antigravity-sign-in-cancel").is_some());
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".into(),
+            ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/o/oauth2/v2/auth?state=s".into(),
+                asks_for_code: false,
+            },
+        );
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds("antigravity-sign-in-confirm").is_none(),
+        "a sign-in the browser finishes asks for no code"
+    );
     assert!(h.cx.debug_bounds("antigravity-sign-in-cancel").is_some());
 
     h.workspace.update(&mut h.cx, |workspace, cx| {

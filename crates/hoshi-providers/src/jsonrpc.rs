@@ -73,7 +73,18 @@ impl Connection {
     pub fn start(
         stdin: ChildStdin,
         stdout: ChildStdout,
+        incoming: impl FnMut(Incoming) + Send + 'static,
+        ended: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self::start_with_lines(stdin, stdout, incoming, |_| {}, ended)
+    }
+
+    /// [`Connection::start`], handing `other` each line of `stdout` that is not JSON.
+    pub fn start_with_lines(
+        stdin: ChildStdin,
+        stdout: ChildStdout,
         mut incoming: impl FnMut(Incoming) + Send + 'static,
+        mut other: impl FnMut(&str) + Send + 'static,
         ended: impl FnOnce() + Send + 'static,
     ) -> Self {
         let connection = Self {
@@ -86,6 +97,7 @@ impl Connection {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    other(&line);
                     continue;
                 };
                 if let Some(answer) = route(&message, &pending) {

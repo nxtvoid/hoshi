@@ -196,36 +196,37 @@ impl State {
         (self.notify)(Notification::Providers(self.providers_status()));
     }
 
-    /// Ends the Antigravity sign-in that waits for the user or is still starting; whether one
+    /// Ends `provider`'s sign-in that waits for the user or is still starting; whether one
     /// was going.
-    pub(crate) fn end_antigravity_sign_in(&mut self) -> bool {
-        self.antigravity_sign_ins += 1;
-        let waiting = self.antigravity_sign_in.take();
-        if let Some((_, cancel)) = &waiting {
-            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn end_sign_in(&mut self, provider: &str) -> bool {
+        *self
+            .sign_in_generations
+            .entry(provider.to_owned())
+            .or_default() += 1;
+        let waiting = self.waiting_sign_ins.remove(provider);
+        if let Some(waiting) = &waiting {
+            waiting
+                .cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         waiting.is_some()
             || matches!(
-                self.provider_sign_ins.get(ANTIGRAVITY),
+                self.provider_sign_ins.get(provider),
                 Some(ProviderSignIn::Starting)
             )
+    }
+
+    /// Which of `provider`'s sign-ins is the latest.
+    pub(crate) fn sign_in_generation(&self, provider: &str) -> u64 {
+        self.sign_in_generations
+            .get(provider)
+            .copied()
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_sign_in(&mut self, provider: &str, sign_in: ProviderSignIn) {
         self.provider_sign_ins.insert(provider.to_owned(), sign_in);
         self.notify_providers();
-    }
-
-    /// Codex signed in or out: its account as its files now say.
-    pub(crate) fn keep_codex_account(
-        &mut self,
-        account: Option<CodexAccount>,
-        status: ProviderAccountStatus,
-    ) {
-        self.codex_account = account;
-        if self.adapter_for(CODEX).is_some() {
-            self.provider_accounts.insert(CODEX.to_owned(), status);
-        }
     }
 
     pub(crate) fn keep_usage_limits(&mut self, provider: &str, limits: UsageLimits) {

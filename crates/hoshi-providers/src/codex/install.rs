@@ -8,13 +8,14 @@ use crate::process::{hide_console, kill_tree};
 use crate::release::{download, failure, get_json, hex, rename_with_retries, unique, write_failed};
 use crate::updater::{UpdateFailure, Updater, find_program};
 use crate::{
-    CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, ProviderAdapter,
-    PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest, TurnRequest,
+    CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, PendingSignIn,
+    ProviderAdapter, PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest,
+    TurnRequest,
 };
 use base64::Engine as _;
 use hoshi_core::{
-    BankedResetSpend, ProviderAccountStatus, ProviderModels, ProviderUpdateFailure, SlashCommand,
-    TurnFailure, UpdateStep, UsageLimits,
+    BankedResetSpend, ProviderAccountStatus, ProviderModels, ProviderSignInFailure,
+    ProviderUpdateFailure, SlashCommand, TurnFailure, UpdateStep, UsageLimits,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -701,6 +702,14 @@ fn account_status(
 impl ProviderAdapter for ManagedCodex {
     fn provider(&self) -> &'static str {
         self.adapter().provider()
+    }
+
+    fn start_sign_in(&self) -> Result<Box<dyn PendingSignIn>, ProviderSignInFailure> {
+        Ok(Box::new(login::start_sign_in(&self.setup)?))
+    }
+
+    fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
+        login::sign_out(&self.setup)
     }
 
     fn models(&self) -> ProviderModels {

@@ -929,6 +929,7 @@
   "antigravity_sign_in": "Iniciar sesión con Google",
   "antigravity_sign_in_starting": "Abriendo la página de Google…",
   "antigravity_sign_in_waiting": "Inicia sesión en Google y pega el código que te muestra la página.",
+  "antigravity_sign_in_waiting_browser": "Termina de iniciar sesión con Google en tu navegador.",
   "antigravity_sign_in_code_placeholder": "Código de Google",
   "antigravity_sign_in_confirm": "Confirmar",
   "antigravity_sign_in_code_rejected": "Ese no es el código que muestra la página. Cópialo de nuevo.",

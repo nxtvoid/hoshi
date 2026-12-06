@@ -34,6 +34,27 @@ impl Engine {
             .collect();
         {
             let mut state = lock(&self.state);
+            let replaced: Vec<(String, bool)> = state
+                .adapters
+                .iter()
+                .filter_map(|current| {
+                    let next = adapters
+                        .iter()
+                        .find(|next| next.provider() == current.provider());
+                    match next {
+                        Some(next) if Arc::ptr_eq(next, current) => None,
+                        next => Some((current.provider().to_owned(), next.is_some())),
+                    }
+                })
+                .collect();
+            for (provider, kept) in replaced {
+                if state.end_sign_in(&provider) && kept {
+                    state.set_sign_in(&provider, ProviderSignIn::Idle);
+                }
+                if !kept {
+                    state.provider_sign_ins.remove(&provider);
+                }
+            }
             let mut gone: Vec<String> = state
                 .adapters
                 .iter()
@@ -151,152 +172,47 @@ impl Engine {
         let mut state = lock(&self.state);
         if setup.is_none() {
             state.codex_account = None;
-            if let Some(cancel) = state.codex_sign_in.take() {
-                cancel.store(true, Ordering::SeqCst);
-            }
-            state.provider_sign_ins.remove(CODEX);
         }
         state.codex = setup;
     }
 
-    /// Starts signing Codex in with ChatGPT and returns the page the user signs in on, for
-    /// their browser. The sign-in then waits in the background; how it ends arrives as
+    /// The adapter of `provider`, when it is enabled.
+    pub fn adapter_of(&self, provider: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        lock(&self.state).adapter_for(provider)
+    }
+
+    /// Starts signing `provider` in and returns the page the user signs in on, for their
+    /// browser; empty when it was signed in already. The sign-in then waits in the background,
+    /// for [`Engine::submit_sign_in_code`] when the page shows a code; how it ends arrives as
     /// `Notification::Providers`. Runs the CLI.
-    pub fn sign_in_codex(&self) -> Result<String, ProviderSignInFailure> {
-        let setup = {
-            let mut state = lock(&self.state);
-            let setup = state
-                .codex
-                .clone()
-                .ok_or(ProviderSignInFailure::NotInstalled)?;
-            if let Some(cancel) = state.codex_sign_in.take() {
-                cancel.store(true, Ordering::SeqCst);
-            }
-            state.set_sign_in(CODEX, ProviderSignIn::Starting);
-            setup
-        };
-        let sign_in = match start_codex_sign_in(&setup) {
-            Ok(sign_in) => sign_in,
-            Err(reason) => {
-                lock(&self.state).set_sign_in(
-                    CODEX,
-                    ProviderSignIn::Failed {
-                        reason: reason.clone(),
-                    },
-                );
-                return Err(reason);
-            }
-        };
-        let url = sign_in.url().to_owned();
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut state = lock(&self.state);
-            state.codex_sign_in = Some(cancel.clone());
-            state.set_sign_in(CODEX, ProviderSignIn::Waiting { url: url.clone() });
-        }
-        let state = Arc::downgrade(&self.state);
-        thread::spawn(move || {
-            let result = sign_in.wait(&cancel);
-            let account = codex_account(setup.home.as_deref());
-            let Some(state) = state.upgrade() else {
-                return;
-            };
-            let mut state = lock(&state);
-            let current = state
-                .codex_sign_in
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &cancel));
-            if !current {
-                return;
-            }
-            state.codex_sign_in = None;
-            match result {
-                Ok(()) => {
-                    state.usage_failed_at.remove(CODEX);
-                    state.keep_codex_account(account, ProviderAccountStatus::Ready);
-                    state.set_sign_in(CODEX, ProviderSignIn::Succeeded);
-                    state.close_waiting_lingering(Some(CODEX));
-                }
-                Err(reason) => state.set_sign_in(CODEX, ProviderSignIn::Failed { reason }),
-            }
-        });
-        Ok(url)
-    }
-
-    /// Stops the Codex sign-in that waits for the user.
-    pub fn cancel_codex_sign_in(&self) {
-        let mut state = lock(&self.state);
-        if let Some(cancel) = state.codex_sign_in.take() {
-            cancel.store(true, Ordering::SeqCst);
-            state.set_sign_in(CODEX, ProviderSignIn::Idle);
-        }
-    }
-
-    /// Signs Codex out through Codex itself. Runs the CLI.
-    pub fn sign_out_codex(&self) -> Result<(), ProviderSignInFailure> {
-        let setup = lock(&self.state)
-            .codex
-            .clone()
-            .ok_or(ProviderSignInFailure::NotInstalled)?;
-        codex_sign_out(&setup)?;
-        let mut state = lock(&self.state);
-        state.keep_codex_account(None, ProviderAccountStatus::SignedOut);
-        state.set_sign_in(CODEX, ProviderSignIn::Idle);
-        state.close_waiting_lingering(Some(CODEX));
-        Ok(())
-    }
-
-    /// What signs Antigravity in and out; `None` while it isn't enabled. Another adapter ends
-    /// the sign-in that runs on the one before.
-    pub fn set_antigravity(&self, adapter: Option<Arc<AntigravityAdapter>>) {
-        let mut state = lock(&self.state);
-        let same = match (&state.antigravity, &adapter) {
-            (Some(current), Some(next)) => Arc::ptr_eq(current, next),
-            (current, next) => current.is_none() && next.is_none(),
-        };
-        if !same && state.end_antigravity_sign_in() && adapter.is_some() {
-            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
-        }
-        if adapter.is_none() {
-            state.provider_sign_ins.remove(ANTIGRAVITY);
-        }
-        state.antigravity = adapter;
-    }
-
-    /// What signs Antigravity in and out now; `None` while it isn't enabled.
-    pub fn antigravity(&self) -> Option<Arc<AntigravityAdapter>> {
-        lock(&self.state).antigravity.clone()
-    }
-
-    /// Starts signing Antigravity in with Google and returns the page the user signs in on,
-    /// for their browser. The page then shows a code, which
-    /// [`Engine::submit_antigravity_code`] hands on; how the sign-in ends arrives as
-    /// `Notification::Providers`. Runs the CLI.
-    pub fn sign_in_antigravity(&self) -> Result<String, ProviderSignInFailure> {
-        let (adapter, started) = {
+    pub fn sign_in(&self, provider: &str) -> Result<String, ProviderSignInFailure> {
+        let (adapter, started, codex) = {
             let mut state = lock(&self.state);
             let adapter = state
-                .antigravity
-                .clone()
+                .adapter_for(provider)
                 .ok_or(ProviderSignInFailure::NotInstalled)?;
-            state.end_antigravity_sign_in();
-            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Starting);
-            (adapter, state.antigravity_sign_ins)
+            state.end_sign_in(provider);
+            state.set_sign_in(provider, ProviderSignIn::Starting);
+            let codex = state.codex.clone().filter(|_| provider == CODEX);
+            (adapter, state.sign_in_generation(provider), codex)
         };
-        let sign_in = adapter.start_sign_in();
+        let started_sign_in = adapter.start_sign_in();
         let mut state = lock(&self.state);
-        let current = state.antigravity_sign_ins == started
+        let current = state.sign_in_generation(provider) == started
             && state
-                .antigravity
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &adapter));
-        let sign_in = match (sign_in, current) {
-            (Ok(sign_in), true) => sign_in,
-            (Ok(_), false) => return Err(ProviderSignInFailure::Cancelled),
+                .adapter_for(provider)
+                .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
+        let sign_in: Arc<dyn PendingSignIn> = match (started_sign_in, current) {
+            (Ok(sign_in), true) => Arc::from(sign_in),
+            (Ok(sign_in), false) => {
+                drop(state);
+                drop(sign_in);
+                return Err(ProviderSignInFailure::Cancelled);
+            }
             (Err(reason), current) => {
                 if current {
                     state.set_sign_in(
-                        ANTIGRAVITY,
+                        provider,
                         ProviderSignIn::Failed {
                             reason: reason.clone(),
                         },
@@ -307,59 +223,113 @@ impl Engine {
         };
         let url = sign_in.url().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
-        state.antigravity_sign_in = Some((sign_in.clone(), cancel.clone()));
-        state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Waiting { url: url.clone() });
+        state.waiting_sign_ins.insert(
+            provider.to_owned(),
+            WaitingSignIn {
+                sign_in: sign_in.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+        if !url.is_empty() {
+            state.set_sign_in(
+                provider,
+                ProviderSignIn::Waiting {
+                    url: url.clone(),
+                    asks_for_code: sign_in.asks_for_code(),
+                },
+            );
+        }
         drop(state);
         let state = Arc::downgrade(&self.state);
+        let provider = provider.to_owned();
         thread::spawn(move || {
             let result = sign_in.wait(&cancel);
+            if result.is_ok() {
+                adapter.forget_version();
+            }
+            let account = codex.map(|codex| codex_account(codex.home.as_deref()));
             let Some(state) = state.upgrade() else {
                 return;
             };
             let mut state = lock(&state);
             let current = state
-                .antigravity_sign_in
-                .as_ref()
-                .is_some_and(|(_, current)| Arc::ptr_eq(current, &cancel));
+                .waiting_sign_ins
+                .get(&provider)
+                .is_some_and(|waiting| Arc::ptr_eq(&waiting.cancel, &cancel));
             if !current {
                 return;
             }
-            state.antigravity_sign_in = None;
+            state.waiting_sign_ins.remove(&provider);
             match result {
                 Ok(()) => {
-                    if let Some(adapter) = state.adapter_for(ANTIGRAVITY) {
-                        adapter.forget_version();
-                        state.usage_failed_at.remove(ANTIGRAVITY);
+                    state.usage_failed_at.remove(&provider);
+                    if let Some(account) = account {
+                        state.codex_account = account;
+                    }
+                    if state.adapter_for(&provider).is_some() {
                         state
                             .provider_accounts
-                            .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::Ready);
+                            .insert(provider.clone(), ProviderAccountStatus::Ready);
                     }
-                    state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Succeeded);
-                    state.close_waiting_lingering(Some(ANTIGRAVITY));
+                    state.set_sign_in(&provider, ProviderSignIn::Succeeded);
+                    state.close_waiting_lingering(Some(&provider));
                 }
-                Err(reason) => state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Failed { reason }),
+                Err(reason) => state.set_sign_in(&provider, ProviderSignIn::Failed { reason }),
             }
         });
         Ok(url)
     }
 
-    /// Hands the Antigravity sign-in that waits the code its page showed, or that page's
-    /// address. Fails when it is neither, or when no sign-in waits.
-    pub fn submit_antigravity_code(&self, code: &str) -> Result<(), ProviderSignInFailure> {
+    /// Hands `provider`'s sign-in that waits what the user pasted: the code its page showed,
+    /// or the address the browser ended on. Fails when the sign-in takes neither, or when none
+    /// waits.
+    pub fn submit_sign_in_code(
+        &self,
+        provider: &str,
+        code: &str,
+    ) -> Result<(), ProviderSignInFailure> {
         let sign_in = lock(&self.state)
-            .antigravity_sign_in
-            .as_ref()
-            .map(|(sign_in, _)| sign_in.clone())
+            .waiting_sign_ins
+            .get(provider)
+            .map(|waiting| waiting.sign_in.clone())
             .ok_or(ProviderSignInFailure::Ended)?;
         sign_in.submit(code)
     }
 
-    /// Stops the Antigravity sign-in that waits for the user, or that is still starting.
-    pub fn cancel_antigravity_sign_in(&self) {
+    /// Stops `provider`'s sign-in that waits for the user, or that is still starting.
+    pub fn cancel_sign_in(&self, provider: &str) {
         let mut state = lock(&self.state);
-        if state.end_antigravity_sign_in() {
-            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
+        if state.end_sign_in(provider) {
+            state.set_sign_in(provider, ProviderSignIn::Idle);
         }
+    }
+
+    /// Signs `provider` out through its CLI, ending a sign-in that goes on. Runs the CLI.
+    pub fn sign_out(&self, provider: &str) -> Result<(), ProviderSignInFailure> {
+        let adapter = {
+            let mut state = lock(&self.state);
+            let adapter = state
+                .adapter_for(provider)
+                .ok_or(ProviderSignInFailure::NotInstalled)?;
+            if state.end_sign_in(provider) {
+                state.set_sign_in(provider, ProviderSignIn::Idle);
+            }
+            adapter
+        };
+        adapter.sign_out()?;
+        adapter.forget_version();
+        let mut state = lock(&self.state);
+        if provider == CODEX {
+            state.codex_account = None;
+        }
+        if state.adapter_for(provider).is_some() {
+            state
+                .provider_accounts
+                .insert(provider.to_owned(), ProviderAccountStatus::SignedOut);
+        }
+        state.set_sign_in(provider, ProviderSignIn::Idle);
+        state.close_waiting_lingering(Some(provider));
+        Ok(())
     }
 
     /// Keeps `key` as the API key Antigravity signs in with, or forgets the saved one for
@@ -421,31 +391,6 @@ impl Engine {
                 state.notify_providers();
             }
         });
-    }
-
-    /// Signs Antigravity out through `agy` itself. Runs the CLI.
-    pub fn sign_out_antigravity(&self) -> Result<(), ProviderSignInFailure> {
-        let adapter = lock(&self.state)
-            .antigravity
-            .clone()
-            .ok_or(ProviderSignInFailure::NotInstalled)?;
-        {
-            let mut state = lock(&self.state);
-            if state.end_antigravity_sign_in() {
-                state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
-            }
-        }
-        adapter.sign_out()?;
-        let mut state = lock(&self.state);
-        if let Some(adapter) = state.adapter_for(ANTIGRAVITY) {
-            adapter.forget_version();
-            state
-                .provider_accounts
-                .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::SignedOut);
-        }
-        state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
-        state.close_waiting_lingering(Some(ANTIGRAVITY));
-        Ok(())
     }
 
     /// Updates the default provider's CLI in the background; its progress arrives as

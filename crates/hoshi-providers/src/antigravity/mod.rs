@@ -8,6 +8,7 @@ mod daemons;
 mod edits;
 mod install;
 mod login;
+mod loopback;
 mod outcome;
 mod profile;
 mod protocol;
@@ -18,7 +19,6 @@ mod usage;
 mod user_config;
 
 pub use install::AntigravityInstall;
-pub use login::AntigravitySignIn;
 
 use crate::agent_processes::{self, Identity};
 use crate::jsonrpc::{Connection, Incoming, RpcError};
@@ -26,9 +26,9 @@ use crate::process::kill_tree;
 use crate::updater::{UpdateFailure, Updater, find_program};
 use crate::version::{Version, parse_version};
 use crate::{
-    CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, ProviderAdapter,
-    PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest, TurnRequest, titles,
-    writing,
+    CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, PendingSignIn,
+    ProviderAdapter, PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest,
+    TurnRequest, titles, writing,
 };
 use hoshi_core::{
     AntigravitySignInMethod, ProviderAccountStatus, ProviderCopy, ProviderModels,
@@ -72,6 +72,8 @@ pub struct AntigravityAdapter {
     profile: Profile,
     /// The program that serves hoshi's MCP server over stdio, which is how `agy` reaches it.
     mcp_bridge: Option<PathBuf>,
+    /// The program `agy` runs as its browser while it signs in, as [`crate::sign_in_link`].
+    browser: Option<PathBuf>,
     /// hoshi's own install of `agy`, used when the settings name none.
     install: Option<AntigravityInstall>,
     api_key: Option<ApiKeySource>,
@@ -89,6 +91,7 @@ impl AntigravityAdapter {
             binary_path: binary_path.as_deref().and_then(expand_home),
             profile: Profile::new(profile_dir),
             mcp_bridge: None,
+            browser: None,
             install: None,
             api_key: None,
             models: Mutex::default(),
@@ -100,6 +103,13 @@ impl AntigravityAdapter {
     /// Gives the agent hoshi's tools through `program`, run as [`crate::mcp_bridge`].
     pub fn with_mcp_bridge(mut self, program: PathBuf) -> Self {
         self.mcp_bridge = Some(program);
+        self
+    }
+
+    /// Signs in with Google through `program`, run as [`crate::sign_in_link`], so no page
+    /// opens by itself.
+    pub fn with_browser(mut self, program: PathBuf) -> Self {
+        self.browser = Some(program);
         self
     }
 
@@ -199,43 +209,6 @@ impl AntigravityAdapter {
             }),
         }
     }
-
-    /// Starts signing in with Google; the user then opens [`AntigravitySignIn::url`] and
-    /// gives back the code the page shows.
-    pub fn start_sign_in(&self) -> Result<AntigravitySignIn, ProviderSignInFailure> {
-        let access = self.profile.access();
-        let unready = match access.method {
-            AntigravitySignInMethod::GoogleAccount => false,
-            AntigravitySignInMethod::GeminiEnterprise => access.gcp().is_none(),
-            _ => true,
-        };
-        if unready {
-            return Err(ProviderSignInFailure::Rejected { detail: None });
-        }
-        let binary = self
-            .runnable()
-            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
-        self.profile
-            .prepare()
-            .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
-        let sign_in = login::start(self.command(&binary))?;
-        *lock(&self.models) = None;
-        Ok(sign_in)
-    }
-
-    /// Signs the profile out of Google.
-    pub fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
-        let binary = self
-            .runnable()
-            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
-        self.profile
-            .prepare()
-            .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
-        login::sign_out(self.command(&binary))?;
-        self.profile.forget_usage_sign_in();
-        *lock(&self.models) = None;
-        Ok(())
-    }
 }
 
 impl ProviderAdapter for AntigravityAdapter {
@@ -328,6 +301,51 @@ impl ProviderAdapter for AntigravityAdapter {
 
     fn usage_limits_fresh_for(&self) -> Duration {
         USAGE_LIMITS_FRESH_FOR
+    }
+
+    /// A personal account signs in with `agy acp --login`, which shows a code to paste back;
+    /// Gemini Enterprise through ACP `authenticate`, on a page `agy` serves.
+    fn start_sign_in(&self) -> Result<Box<dyn PendingSignIn>, ProviderSignInFailure> {
+        let access = self.profile.access();
+        let unready = match access.method {
+            AntigravitySignInMethod::GoogleAccount => false,
+            AntigravitySignInMethod::GeminiEnterprise => access.gcp().is_none(),
+            _ => true,
+        };
+        if unready {
+            return Err(ProviderSignInFailure::Rejected { detail: None });
+        }
+        let binary = self
+            .runnable()
+            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
+        self.profile
+            .prepare()
+            .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
+        *lock(&self.models) = None;
+        let command = self.command(&binary);
+        Ok(match access.method {
+            AntigravitySignInMethod::GeminiEnterprise => Box::new(loopback::start(
+                command,
+                self.browser.as_deref(),
+                self.profile.clone(),
+                access.id(),
+            )?),
+            _ => Box::new(login::start(command)?),
+        })
+    }
+
+    fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
+        let binary = self
+            .runnable()
+            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
+        self.profile
+            .prepare()
+            .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
+        login::sign_out(self.command(&binary))?;
+        self.profile.forget_sign_in();
+        self.profile.forget_usage_sign_in();
+        *lock(&self.models) = None;
+        Ok(())
     }
 
     fn forget_version(&self) {
@@ -538,13 +556,23 @@ impl Agent {
         incoming: impl FnMut(Incoming) + Send + 'static,
         ended: impl FnOnce() + Send + 'static,
     ) -> Connection {
+        self.connect_with_lines(incoming, |_| {}, ended)
+    }
+
+    /// [`Agent::connect`], handing `other` each line of stdout that is not JSON.
+    fn connect_with_lines(
+        &mut self,
+        incoming: impl FnMut(Incoming) + Send + 'static,
+        other: impl FnMut(&str) + Send + 'static,
+        ended: impl FnOnce() + Send + 'static,
+    ) -> Connection {
         if let Some(mut stderr) = self.stderr.take() {
             thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
         }
         let (stdin, stdout) = self.pipes.take().expect("connected once");
         let (child, exited) = (self.child.clone(), self.exited.clone());
         let noted = self.noted.take();
-        Connection::start(stdin, stdout, incoming, move || {
+        Connection::start_with_lines(stdin, stdout, incoming, other, move || {
             let _ = lock(&child).wait();
             if let Some(identity) = noted.as_ref().and_then(agent_processes::Noted::identity) {
                 agent_processes::end_left_behind(identity);

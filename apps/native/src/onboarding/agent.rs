@@ -562,7 +562,7 @@ impl Onboarding {
                 ]
             }
             AgentState::SignedOut => match sign_in {
-                ProviderSignIn::Waiting { url } => vec![
+                ProviderSignIn::Waiting { url, .. } => vec![
                     waiting(m::codex_sign_in_waiting(), colors).into_any_element(),
                     actions()
                         .child(
@@ -751,12 +751,17 @@ impl Onboarding {
                     .into_any_element(),
             ],
             AgentState::SignedOut => match sign_in {
-                ProviderSignIn::Waiting { url } => {
+                ProviderSignIn::Waiting { url, asks_for_code } => {
                     let submitting = self.antigravity_submitting;
                     let empty = self.antigravity_code.read(cx).value().trim().is_empty();
+                    let waiting_text = if asks_for_code {
+                        m::antigravity_sign_in_waiting()
+                    } else {
+                        m::antigravity_sign_in_waiting_browser()
+                    };
                     [
-                        Some(waiting(m::antigravity_sign_in_waiting(), colors).into_any_element()),
-                        Some(
+                        Some(waiting(waiting_text, colors).into_any_element()),
+                        asks_for_code.then(|| {
                             actions()
                                 .child(
                                     div()
@@ -774,9 +779,9 @@ impl Onboarding {
                                             this.submit_antigravity_code(cx)
                                         })),
                                 )
-                                .into_any_element(),
-                        ),
-                        self.antigravity_code_rejected
+                                .into_any_element()
+                        }),
+                        (asks_for_code && self.antigravity_code_rejected)
                             .then(|| error(m::antigravity_sign_in_code_rejected())),
                         Some(
                             actions()
