@@ -431,6 +431,23 @@ fn a_key_read_that_began_before_a_write_is_dropped(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn no_key_read_starts_while_a_write_runs(cx: &mut TestAppContext) {
+    use hoshi_core::AntigravitySignInMethod;
+    let mut h = harness(cx, Section::Providers);
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.settings.providers.antigravity.sign_in = AntigravitySignInMethod::GeminiApiKey;
+    });
+    h.view.update(&mut h.cx, |view, cx| {
+        view.antigravity.saving_key = true;
+        view.load_antigravity_api_key(cx);
+    });
+    h.cx.run_until_parked();
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.key_saved, None)
+    });
+}
+
+#[gpui_kit::test]
 fn hoshis_copy_can_be_installed_again_or_removed_but_never_the_users(cx: &mut TestAppContext) {
     use hoshi_core::{
         ProviderAccountStatus, ProviderCopy, ProviderUpdate, ProviderVersion, UpdateStep,

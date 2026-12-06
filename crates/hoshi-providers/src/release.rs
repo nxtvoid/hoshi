@@ -100,7 +100,7 @@ fn download_with(
     }
     let (sender, received) = mpsc::sync_channel(4);
     let url = url.to_owned();
-    thread::spawn(move || fetch(&url, &sender));
+    thread::spawn(move || fetch(&url, &sender, stall));
     let mut file = None;
     let mut hash = Sha512::new();
     let (mut downloaded, mut shown, mut total) = (0u64, None, None);
@@ -153,10 +153,12 @@ enum Chunk {
     Failed,
 }
 
-/// Reads `url` into `chunks` until it ends, fails or nobody takes them any more.
-fn fetch(url: &str, chunks: &mpsc::SyncSender<Chunk>) {
+/// Reads `url` into `chunks` until it ends, fails, goes `stall` without a byte or nobody takes
+/// them any more.
+fn fetch(url: &str, chunks: &mpsc::SyncSender<Chunk>, stall: Duration) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(stall))
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .build()
         .into();
@@ -288,5 +290,15 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(10));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_thread_reading_a_stalled_download_ends_once_it_stalls() {
+        let url = hanging_server();
+        let (sender, received) = mpsc::sync_channel(4);
+        let started = Instant::now();
+        fetch(&url, &sender, Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(matches!(received.try_iter().last(), Some(Chunk::Failed)));
     }
 }

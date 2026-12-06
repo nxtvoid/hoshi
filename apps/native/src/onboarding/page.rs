@@ -12,7 +12,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hoshi_core::ProviderAccountStatus;
+use hoshi_core::{ProviderAccountStatus, ProviderSignIn};
 use hoshi_engine::RecentFolder;
 use hoshi_ui::assets::brand;
 use hoshi_ui::prelude::*;
@@ -48,7 +48,8 @@ pub struct Onboarding {
     pub(super) setup: Option<Setup>,
     /// The code Google's page shows, pasted to finish Antigravity's sign-in.
     pub(super) antigravity_code: Entity<InputState>,
-    pub(super) antigravity_submitting: bool,
+    /// The page of the sign-in the pasted code went to, while it is handed over.
+    pub(super) antigravity_submitted: Option<String>,
     pub(super) antigravity_code_rejected: bool,
     /// The folders offered as projects; `None` while the agents' history is read.
     pub(super) folders: Option<Vec<RecentFolder>>,
@@ -105,7 +106,7 @@ impl Onboarding {
             codex_cli: false,
             setup: None,
             antigravity_code,
-            antigravity_submitting: false,
+            antigravity_submitted: None,
             antigravity_code_rejected: false,
             folders: None,
             selected: HashSet::new(),
@@ -237,7 +238,7 @@ impl Onboarding {
 
     pub(super) fn sign_in_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.antigravity_code_rejected = false;
-        self.antigravity_submitting = false;
+        self.antigravity_submitted = None;
         self.antigravity_code
             .update(cx, |code, cx| code.set_value("", window, cx));
         let engine = self.workspace.read(cx).engine.clone();
@@ -254,13 +255,27 @@ impl Onboarding {
         .detach();
     }
 
+    fn antigravity_waiting_url(&self, cx: &App) -> Option<String> {
+        match self.workspace.read(cx).providers.sign_ins.get(ANTIGRAVITY) {
+            Some(ProviderSignIn::Waiting { url, .. }) => Some(url.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the pasted code is being handed to the sign-in that still waits for it.
+    pub(super) fn antigravity_submitting(&self, cx: &App) -> bool {
+        self.antigravity_submitted
+            .as_ref()
+            .is_some_and(|submitted| self.antigravity_waiting_url(cx).as_ref() == Some(submitted))
+    }
+
     /// Hands `agy` the code pasted in the field.
     pub(super) fn submit_antigravity_code(&mut self, cx: &mut Context<Self>) {
         let code = self.antigravity_code.read(cx).value().trim().to_owned();
-        if code.is_empty() || self.antigravity_submitting {
+        if code.is_empty() || self.antigravity_submitting(cx) {
             return;
         }
-        self.antigravity_submitting = true;
+        self.antigravity_submitted = self.antigravity_waiting_url(cx);
         self.antigravity_code_rejected = false;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
@@ -270,7 +285,7 @@ impl Onboarding {
                 .await;
             this.update(cx, |this, cx| {
                 if submitted.is_err() {
-                    this.antigravity_submitting = false;
+                    this.antigravity_submitted = None;
                     this.antigravity_code_rejected = true;
                 }
                 cx.notify();
@@ -281,7 +296,7 @@ impl Onboarding {
     }
 
     pub(super) fn cancel_antigravity_sign_in(&mut self, cx: &mut Context<Self>) {
-        self.antigravity_submitting = false;
+        self.antigravity_submitted = None;
         self.antigravity_code_rejected = false;
         let engine = self.workspace.read(cx).engine.clone();
         cx.background_spawn(async move { engine.cancel_sign_in(ANTIGRAVITY) })
@@ -293,10 +308,15 @@ impl Onboarding {
         !none_ready(self.agents(cx).into_iter().map(|(_, state)| state))
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        let in_code = self
+            .antigravity_code
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         match event.keystroke.key.as_str() {
             "escape" if !self.adding => self.exit(None, cx),
-            "enter" if self.agent_ready(cx) => self.start(None, cx),
+            "enter" if !in_code && self.agent_ready(cx) => self.start(None, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -468,7 +488,7 @@ impl Render for Onboarding {
             .id("onboarding")
             .track_focus(&self.focus)
             .key_context("Onboarding")
-            .on_key_down(cx.listener(|this, event, _, cx| this.on_key(event, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| this.on_key(event, window, cx)))
             .size_full()
             .overflow_y_scroll()
             .child(

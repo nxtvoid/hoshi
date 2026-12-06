@@ -267,6 +267,7 @@ impl Engine {
                         state.codex_account = account;
                     }
                     if state.adapter_for(&provider).is_some() {
+                        state.next_account_check(&provider);
                         state
                             .provider_accounts
                             .insert(provider.clone(), ProviderAccountStatus::Ready);
@@ -319,14 +320,21 @@ impl Engine {
         adapter.sign_out()?;
         adapter.forget_version();
         let mut state = lock(&self.state);
+        let current = state
+            .adapter_for(provider)
+            .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
+        if !current {
+            drop(state);
+            self.check_provider_account(provider);
+            return Ok(());
+        }
         if provider == CODEX {
             state.codex_account = None;
         }
-        if state.adapter_for(provider).is_some() {
-            state
-                .provider_accounts
-                .insert(provider.to_owned(), ProviderAccountStatus::SignedOut);
-        }
+        state.next_account_check(provider);
+        state
+            .provider_accounts
+            .insert(provider.to_owned(), ProviderAccountStatus::SignedOut);
         state.set_sign_in(provider, ProviderSignIn::Idle);
         state.close_waiting_lingering(Some(provider));
         Ok(())
@@ -354,43 +362,10 @@ impl Engine {
     }
 
     /// Checks again, in the background, whether `provider` is installed and signed in, as
-    /// after its sign-in settings changed. Only the latest check counts, and none runs while
-    /// the provider's CLI is updated, which reads the account once it ends.
+    /// after its sign-in settings changed. Only the latest check counts; one asked for while
+    /// the provider's CLI is updated runs once the update ends.
     pub fn check_provider_account(&self, provider: &str) {
-        let (adapter, check) = {
-            let mut state = lock(&self.state);
-            if state.updating.contains(provider) {
-                return;
-            }
-            let Some(adapter) = state.adapter_for(provider) else {
-                return;
-            };
-            let check = state.account_checks.entry(provider.to_owned()).or_default();
-            *check += 1;
-            (adapter, *check)
-        };
-        let state = Arc::downgrade(&self.state);
-        let provider = provider.to_owned();
-        thread::spawn(move || {
-            adapter.forget_version();
-            let status = adapter.account_status();
-            let Some(state) = state.upgrade() else {
-                return;
-            };
-            let mut state = lock(&state);
-            let current = state.account_checks.get(&provider) == Some(&check)
-                && !state.updating.contains(&provider)
-                && state
-                    .adapter_for(&provider)
-                    .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
-            if current {
-                if status == ProviderAccountStatus::Ready {
-                    state.usage_failed_at.remove(&provider);
-                }
-                state.provider_accounts.insert(provider, status);
-                state.notify_providers();
-            }
-        });
+        check_provider_account(&self.state, provider);
     }
 
     /// Updates the default provider's CLI in the background; its progress arrives as

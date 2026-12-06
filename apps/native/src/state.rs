@@ -872,7 +872,7 @@ impl Workspace {
                     providers
                         .into_iter()
                         .filter(|provider| reporting.iter().any(|id| id == provider))
-                        .filter(|provider| engine.usage_limits_of(provider, false).is_none())
+                        .filter(|provider| engine.usage_limits_of(provider, retry).is_none())
                         .count()
                         > 0
                 })

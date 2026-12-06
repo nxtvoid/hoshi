@@ -323,6 +323,8 @@ struct State {
     sign_in_generations: HashMap<String, u64>,
     /// Counts each provider's account checks, so only the latest one is kept.
     account_checks: HashMap<String, u64>,
+    /// The providers whose account check an update held back, checked once it ends.
+    held_account_checks: HashSet<String>,
     /// Where each thread's agent last moved its session, until git confirmed it.
     session_moves: HashMap<String, String>,
     /// What each thread its agent moved to a worktree goes on with there, once its turn ends.
@@ -714,6 +716,7 @@ impl Engine {
             waiting_sign_ins: HashMap::new(),
             sign_in_generations: HashMap::new(),
             account_checks: HashMap::new(),
+            held_account_checks: HashSet::new(),
             session_moves: HashMap::new(),
             continuations: HashMap::new(),
             queued: HashMap::new(),
@@ -1671,30 +1674,81 @@ pub(crate) enum Upkeep {
 }
 
 #[cfg(test)]
-fn update_provider(state: &Mutex<State>, maintenance: &Mutex<()>, provider: &str) {
+fn update_provider(state: &Arc<Mutex<State>>, maintenance: &Mutex<()>, provider: &str) {
     keep_provider(state, maintenance, provider, Upkeep::Update);
 }
 
 /// Updates a provider [`State::begin_update`] marked, then lets its turns start again. The mark
 /// goes before the end is told, so whoever reads the models then reads the updated CLI's.
-fn keep_provider(state: &Mutex<State>, maintenance: &Mutex<()>, provider: &str, upkeep: Upkeep) {
+fn keep_provider(
+    state: &Arc<Mutex<State>>,
+    maintenance: &Mutex<()>,
+    provider: &str,
+    upkeep: Upkeep,
+) {
     let end = run_provider_update(state, maintenance, provider, upkeep);
-    let mut state = lock(state);
-    state.updating.remove(provider);
-    if let Some(end) = end {
-        match end.installation {
-            Some(installation) => state.keep_provider_version(provider, &installation, end.update),
-            None => state.set_provider_update(provider, end.update),
+    let held_check = {
+        let mut state = lock(state);
+        state.updating.remove(provider);
+        if let Some(end) = end {
+            match end.installation {
+                Some(installation) => {
+                    state.keep_provider_version(provider, &installation, end.update)
+                }
+                None => state.set_provider_update(provider, end.update),
+            }
+            if let Some(account) = end.account
+                && state.adapter_for(provider).is_some()
+            {
+                state.usage_failed_at.remove(provider);
+                state.provider_accounts.insert(provider.to_owned(), account);
+                state.notify_providers();
+            }
         }
-        if let Some(account) = end.account
-            && state.adapter_for(provider).is_some()
-        {
-            state.usage_failed_at.remove(provider);
-            state.provider_accounts.insert(provider.to_owned(), account);
+        state.start_parked(provider);
+        state.held_account_checks.remove(provider)
+    };
+    if held_check {
+        check_provider_account(state, provider);
+    }
+}
+
+/// Checks again, in the background, whether `provider` is installed and signed in. Only the
+/// latest check counts; one asked for while the provider's CLI is updated runs once it ends.
+fn check_provider_account(state: &Arc<Mutex<State>>, provider: &str) {
+    let (adapter, check) = {
+        let mut state = lock(state);
+        if state.updating.contains(provider) {
+            state.held_account_checks.insert(provider.to_owned());
+            return;
+        }
+        let Some(adapter) = state.adapter_for(provider) else {
+            return;
+        };
+        (adapter, state.next_account_check(provider))
+    };
+    let state = Arc::downgrade(state);
+    let provider = provider.to_owned();
+    thread::spawn(move || {
+        adapter.forget_version();
+        let status = adapter.account_status();
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let mut state = lock(&state);
+        let current = state.account_checks.get(&provider) == Some(&check)
+            && !state.updating.contains(&provider)
+            && state
+                .adapter_for(&provider)
+                .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
+        if current {
+            if status == ProviderAccountStatus::Ready {
+                state.usage_failed_at.remove(&provider);
+            }
+            state.provider_accounts.insert(provider, status);
             state.notify_providers();
         }
-    }
-    state.start_parked(provider);
+    });
 }
 
 /// Turns spawn the CLI the update replaces, so it refuses while any runs.
@@ -1884,6 +1938,12 @@ fn check_usage_limits(
     };
     let limits = adapter.usage_limits();
     let mut state = lock(state);
+    if !state
+        .adapter_for(provider)
+        .is_some_and(|current| Arc::ptr_eq(&current, &adapter))
+    {
+        return limits;
+    }
     let Some(limits) = limits else {
         state
             .usage_failed_at

@@ -50,6 +50,65 @@ fn limits_that_failed_to_read_are_tried_again_only_once_stale_or_asked_for() {
     assert_eq!(asks(), 3, "a new setup reads them again");
 }
 
+/// Fails to read its plan's limits once `gate` lets it.
+struct GatedLimits {
+    gate: Mutex<Receiver<()>>,
+    asked: AtomicUsize,
+}
+
+impl ProviderAdapter for GatedLimits {
+    fn provider(&self) -> &'static str {
+        DEFAULT_PROVIDER
+    }
+
+    fn models(&self) -> hoshi_core::ProviderModels {
+        hoshi_core::ProviderModels::default()
+    }
+
+    fn usage_limits(&self) -> Option<UsageLimits> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .gate
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        None
+    }
+
+    fn start_turn(
+        &self,
+        _request: TurnRequest,
+        _sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        Err(TurnFailure::ProviderDisabled)
+    }
+}
+
+#[test]
+fn a_replaced_adapters_failed_read_holds_back_no_read_of_its_replacement() {
+    let dir = scratch_dir("usage-replaced");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let replaced = Arc::new(GatedLimits {
+        gate: Mutex::new(gate),
+        asked: AtomicUsize::new(0),
+    });
+    engine.set_adapter(Some(replaced.clone()));
+    let replacement = Arc::new(UnreadLimits::default());
+
+    thread::scope(|scope| {
+        let reading = scope.spawn(|| engine.usage_limits(false));
+        wait_until(|| replaced.asked.load(Ordering::SeqCst) == 1);
+        engine.set_adapter(Some(replacement.clone()));
+        release.send(()).unwrap();
+        assert_eq!(reading.join().unwrap(), None);
+    });
+
+    assert_eq!(engine.usage_limits(false), None);
+    assert_eq!(replacement.asks.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn another_providers_turn_holds_no_update_back() {
     let harness = Harness::in_memory("update-beside-a-turn", Vec::new());
@@ -94,7 +153,11 @@ impl ProviderAdapter for GatedAccount {
 
     fn account_status(&self) -> ProviderAccountStatus {
         let first = self.checks.fetch_add(1, Ordering::SeqCst) == 0;
-        let gate = self.gate.lock().unwrap().take().filter(|_| first);
+        let gate = if first {
+            self.gate.lock().unwrap().take()
+        } else {
+            None
+        };
         let status = match gate {
             Some(gate) => {
                 let _ = gate.recv_timeout(Duration::from_secs(10));
@@ -148,6 +211,114 @@ fn only_the_latest_account_check_counts_and_none_runs_during_an_update() {
     engine.check_provider_account(DEFAULT_PROVIDER);
     thread::sleep(Duration::from_millis(200));
     assert_eq!(adapter.checks.load(Ordering::SeqCst), 2);
+
+    keep_provider(
+        &engine.state,
+        &engine.maintenance,
+        DEFAULT_PROVIDER,
+        Upkeep::Update,
+    );
+    wait_until(|| adapter.answered.load(Ordering::SeqCst) == 3);
+}
+
+/// Signed in to every account check; a check or a sign-out waits for its gate when one is set.
+#[derive(Default)]
+struct HeldAccount {
+    check_gate: Mutex<Option<Receiver<()>>>,
+    sign_out_gate: Mutex<Option<Receiver<()>>>,
+    checks: AtomicUsize,
+    answered: AtomicUsize,
+    sign_outs: AtomicUsize,
+}
+
+impl ProviderAdapter for HeldAccount {
+    fn provider(&self) -> &'static str {
+        DEFAULT_PROVIDER
+    }
+
+    fn models(&self) -> hoshi_core::ProviderModels {
+        hoshi_core::ProviderModels::default()
+    }
+
+    fn account_status(&self) -> ProviderAccountStatus {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = self.check_gate.lock().unwrap().take() {
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }
+        self.answered.fetch_add(1, Ordering::SeqCst);
+        ProviderAccountStatus::Ready
+    }
+
+    fn sign_out(&self) -> Result<(), hoshi_core::ProviderSignInFailure> {
+        self.sign_outs.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = self.sign_out_gate.lock().unwrap().take() {
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }
+        Ok(())
+    }
+
+    fn start_turn(
+        &self,
+        _request: TurnRequest,
+        _sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        Err(TurnFailure::ProviderDisabled)
+    }
+}
+
+fn account_of(engine: &Engine) -> Option<ProviderAccountStatus> {
+    engine
+        .providers_status()
+        .accounts
+        .get(DEFAULT_PROVIDER)
+        .copied()
+}
+
+#[test]
+fn an_account_check_from_before_a_sign_out_doesnt_sign_back_in() {
+    let dir = scratch_dir("account-check-sign-out");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let adapter = Arc::new(HeldAccount {
+        check_gate: Mutex::new(Some(gate)),
+        ..HeldAccount::default()
+    });
+    engine.set_adapter(Some(adapter.clone()));
+
+    engine.check_provider_account(DEFAULT_PROVIDER);
+    wait_until(|| adapter.checks.load(Ordering::SeqCst) == 1);
+    engine.sign_out(DEFAULT_PROVIDER).unwrap();
+    release.send(()).unwrap();
+    wait_until(|| adapter.answered.load(Ordering::SeqCst) == 1);
+    thread::sleep(Duration::from_millis(200));
+
+    assert_eq!(account_of(&engine), Some(ProviderAccountStatus::SignedOut));
+}
+
+#[test]
+fn a_replaced_adapters_sign_out_checks_its_replacement_instead() {
+    let dir = scratch_dir("sign-out-replaced");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let replaced = Arc::new(HeldAccount {
+        sign_out_gate: Mutex::new(Some(gate)),
+        ..HeldAccount::default()
+    });
+    engine.set_adapter(Some(replaced.clone()));
+    let replacement = Arc::new(HeldAccount::default());
+
+    thread::scope(|scope| {
+        let signing_out = scope.spawn(|| engine.sign_out(DEFAULT_PROVIDER));
+        wait_until(|| replaced.sign_outs.load(Ordering::SeqCst) == 1);
+        engine.set_adapter(Some(replacement.clone()));
+        release.send(()).unwrap();
+        signing_out.join().unwrap().unwrap();
+    });
+
+    wait_until(|| account_of(&engine) == Some(ProviderAccountStatus::Ready));
+    assert_eq!(replacement.answered.load(Ordering::SeqCst), 1);
 }
 
 /// Reports 1.0.0 against a 1.1.0 release; its update takes a couple of seconds.
@@ -193,7 +364,7 @@ impl ProviderAdapter for SlowUpdate {
 }
 
 #[test]
-fn cancelling_an_update_stops_the_install_it_runs() {
+fn a_cancel_reaches_only_the_running_updates_options() {
     let dir = scratch_dir("update-cancel");
     let engine =
         Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
