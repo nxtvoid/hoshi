@@ -57,6 +57,7 @@ pub(super) fn catalog(session: &Value, levels: &Levels) -> ProviderModels {
                 name,
                 slug,
                 legacy: false,
+                secondary: false,
                 is_new: false,
                 update_required: false,
                 fast_mode: false,
@@ -66,7 +67,7 @@ pub(super) fn catalog(session: &Value, levels: &Levels) -> ProviderModels {
         .collect();
     if models.iter().any(is_gemini) {
         for model in &mut models {
-            model.legacy = !is_gemini(model);
+            model.secondary = !is_gemini(model);
         }
     }
     ProviderModels {
@@ -91,7 +92,8 @@ fn current_model(session: &Value) -> Option<&str> {
 }
 
 /// The models the session offers by slug and name, each slug once and each name told apart
-/// from an earlier one it repeats.
+/// from an earlier one it repeats. Without a `model` option, only the one it runs, as no other
+/// can be selected.
 pub(super) fn models_of(session: &Value) -> Vec<(String, String)> {
     let listed: Vec<(&str, Option<&str>)> = match config_option(session, "model") {
         Some(option) => choices(option)
@@ -102,6 +104,7 @@ pub(super) fn models_of(session: &Value) -> Vec<(String, String)> {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|model| model["modelId"] == session["models"]["currentModelId"])
             .filter_map(|model| Some((model["modelId"].as_str()?, model["name"].as_str())))
             .collect(),
     };
@@ -109,18 +112,18 @@ pub(super) fn models_of(session: &Value) -> Vec<(String, String)> {
     listed
         .into_iter()
         .filter_map(|(slug, name)| {
-            let slug = slug.trim();
-            if slug.is_empty() || !slugs.insert(slug.to_owned()) {
+            let trimmed = slug.trim();
+            if trimmed.is_empty() || !slugs.insert(slug) {
                 return None;
             }
             let name = name
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
-                .unwrap_or(slug);
+                .unwrap_or(trimmed);
             let shown = if names.insert(name.to_owned()) {
                 name.to_owned()
             } else {
-                format!("{name} ({slug})")
+                format!("{name} ({trimmed})")
             };
             Some((slug.to_owned(), shown))
         })
@@ -349,7 +352,7 @@ mod tests {
         let shown: Vec<(&str, bool)> = listed
             .models
             .iter()
-            .map(|model| (model.slug.as_str(), model.legacy))
+            .map(|model| (model.slug.as_str(), model.listed_later()))
             .collect();
         assert_eq!(
             shown,
@@ -359,6 +362,7 @@ mod tests {
                 ("claude-sonnet-5-5", true),
             ]
         );
+        assert!(listed.models.iter().all(|model| !model.legacy));
 
         let others = json!({
             "configOptions": [{
@@ -367,7 +371,7 @@ mod tests {
                 "options": [{ "value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5" }],
             }],
         });
-        assert!(!catalog(&others, &Levels::new()).models[0].legacy);
+        assert!(!catalog(&others, &Levels::new()).models[0].listed_later());
     }
 
     #[test]
@@ -390,11 +394,17 @@ mod tests {
 
         assert!(offers(&session, "model", "pro-preview"));
         assert!(offers(&session, "model", "flash"));
+        let listed = models_of(&session);
+        assert!(
+            listed
+                .iter()
+                .all(|(slug, _)| offers(&session, "model", slug))
+        );
         assert_eq!(
-            models_of(&session),
+            listed,
             [
                 ("flash".to_owned(), "Gemini Flash".to_owned()),
-                ("pro".to_owned(), "Gemini Pro".to_owned()),
+                (" pro ".to_owned(), "Gemini Pro".to_owned()),
                 (
                     "pro-preview".to_owned(),
                     "Gemini Pro (pro-preview)".to_owned()
@@ -404,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn without_a_model_option_the_available_models_are_the_catalog() {
+    fn without_a_model_option_only_the_model_the_session_runs_is_listed() {
         let session = json!({
             "models": {
                 "availableModels": [
@@ -423,13 +433,7 @@ mod tests {
             .iter()
             .map(|model| (model.slug.as_str(), model.name.as_str()))
             .collect();
-        assert_eq!(
-            models,
-            [
-                ("gemini-flash", "Gemini Flash"),
-                ("gemini-pro", "gemini-pro")
-            ]
-        );
+        assert_eq!(models, [("gemini-pro", "gemini-pro")]);
     }
 
     #[test]

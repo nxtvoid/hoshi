@@ -1021,6 +1021,7 @@ mod tests {
             name: name.into(),
             short_name: name.into(),
             legacy,
+            secondary: false,
             is_new: false,
             update_required: false,
             efforts: Vec::new(),

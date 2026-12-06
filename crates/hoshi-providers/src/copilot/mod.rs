@@ -430,6 +430,7 @@ fn catalog(
                     name,
                     slug,
                     legacy: false,
+                    secondary: false,
                     is_new: false,
                     update_required: false,
                     efforts: efforts.clone(),

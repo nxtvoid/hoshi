@@ -80,8 +80,28 @@ pub struct AntigravityAdapter {
     models: Mutex<Option<ProviderModels>>,
     /// Held while a session is opened to read the models, so only one is.
     probing: Mutex<()>,
-    /// `None` until asked; then `Some(None)` when the CLI can't be run.
-    version: Mutex<Option<Option<Version>>>,
+    /// `None` until asked; then the executable it was read from, and `None` for a CLI that
+    /// can't be run.
+    version: Mutex<Option<(Option<Executable>, Option<Version>)>>,
+}
+
+/// An executable as it is on disk: replaced, it is another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Executable {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Executable {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_owned(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
 }
 
 impl AntigravityAdapter {
@@ -184,11 +204,19 @@ impl AntigravityAdapter {
     }
 
     fn version(&self) -> Option<Version> {
-        let mut version = lock(&self.version);
-        *version.get_or_insert_with(|| {
-            let output = version_output(&self.binary()?, VERSION_TIMEOUT)?;
-            parse_version(output.trim())
-        })
+        let binary = self.binary();
+        let executable = binary.as_deref().and_then(Executable::of);
+        let mut cached = lock(&self.version);
+        if let Some((read_from, version)) = cached.as_ref()
+            && *read_from == executable
+        {
+            return *version;
+        }
+        let version = binary
+            .and_then(|binary| version_output(&binary, VERSION_TIMEOUT))
+            .and_then(|output| parse_version(output.trim()));
+        *cached = Some((executable, version));
+        version
     }
 
     /// The CLI to run, when it answers with a version recent enough to serve hoshi.
@@ -820,6 +848,49 @@ mod tests {
         });
 
         assert!(agent.wait_exit(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn an_agy_replaced_in_place_is_asked_its_version_again() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-version-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
+        let install = |version: &str| {
+            #[cfg(windows)]
+            std::fs::write(
+                &binary,
+                format!(
+                    "@echo {version}
+"
+                ),
+            )
+            .unwrap();
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(
+                    &binary,
+                    format!(
+                        "#!/bin/sh
+echo {version}
+"
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        install("1.5.21");
+        let adapter = AntigravityAdapter::new(
+            Some(binary.to_string_lossy().into_owned()),
+            dir.join("profile"),
+        );
+        assert_eq!(adapter.runnable().ok(), Some(binary.clone()));
+
+        install("1.5.0");
+
+        assert!(adapter.runnable().is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

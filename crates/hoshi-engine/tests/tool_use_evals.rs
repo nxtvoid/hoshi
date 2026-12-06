@@ -168,6 +168,7 @@ impl ProviderAdapter for StandInCodex {
                 name: "GPT-5.5".into(),
                 short_name: "5.5".into(),
                 legacy: false,
+                secondary: false,
                 is_new: false,
                 update_required: false,
                 efforts: vec![Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh],

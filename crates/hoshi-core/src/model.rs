@@ -30,6 +30,9 @@ pub struct ModelInfo {
     pub short_name: String,
     /// Superseded; still offered for threads that use it.
     pub legacy: bool,
+    /// Listed behind the model picker's "Show more", yet offered everywhere else.
+    #[serde(default)]
+    pub secondary: bool,
     /// Released in the last few days.
     pub is_new: bool,
     /// Needs a newer CLI than the one installed.
@@ -38,4 +41,11 @@ pub struct ModelInfo {
     pub default_effort: Option<Effort>,
     pub fast_mode: bool,
     pub ultracode: bool,
+}
+
+impl ModelInfo {
+    /// Whether the model picker lists it behind "Show more".
+    pub fn listed_later(&self) -> bool {
+        self.legacy || self.secondary
+    }
 }

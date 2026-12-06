@@ -5,6 +5,7 @@
 
 use super::{Agent, HANDSHAKE_TIMEOUT, initialize_params, lock};
 use crate::PendingSignIn;
+use crate::agent_processes::{self, Identity};
 use crate::process::kill_tree;
 use hoshi_core::ProviderSignInFailure;
 use serde_json::{Value, json};
@@ -42,6 +43,8 @@ struct Inner {
     state: String,
     child: Mutex<Child>,
     pid: u32,
+    /// `None` when it couldn't be read as the process started.
+    identity: Option<Identity>,
     /// Lets hoshi end it as it quits.
     _noted: crate::agent_processes::Noted,
     stdin: Mutex<Option<ChildStdin>>,
@@ -63,7 +66,8 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
         .spawn()
         .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
     let pid = child.id();
-    let noted = crate::agent_processes::Noted::new(pid);
+    let noted = agent_processes::Noted::new(pid);
+    let identity = noted.identity();
     let stdin = child.stdin.take();
     let output = Arc::new(Mutex::new(String::new()));
     let (links, link) = mpsc::channel();
@@ -90,7 +94,7 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
     let url = match link.recv_timeout(LINK_TIMEOUT) {
         Ok(url) => url,
         Err(_) => {
-            kill_tree(pid, &child);
+            end_tree(identity, pid, &child);
             reap(&mut lock(&child));
             settle(readers);
             return Err(ProviderSignInFailure::Rejected {
@@ -105,6 +109,7 @@ pub(super) fn start(mut command: Command) -> Result<AntigravitySignIn, ProviderS
         state,
         child,
         pid,
+        identity,
         _noted: noted,
         stdin: Mutex::new(stdin),
         ended: Mutex::new(ended),
@@ -195,18 +200,29 @@ impl PendingSignIn for AntigravitySignIn {
 impl AntigravitySignIn {
     fn end(&self) {
         lock(&self.inner.stdin).take();
-        kill_tree(self.inner.pid, &self.inner.child);
+        end_tree(self.inner.identity, self.inner.pid, &self.inner.child);
     }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        kill_tree(self.pid, &self.child);
+        end_tree(self.identity, self.pid, &self.child);
         reap(
             self.child
                 .get_mut()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
+    }
+}
+
+/// Ends `agy` and what it started: by the identity it started with, else by its id while it
+/// still runs, as an id it no longer holds may name another process.
+fn end_tree(identity: Option<Identity>, pid: u32, child: &Mutex<Child>) {
+    if identity.is_some_and(agent_processes::end) {
+        return;
+    }
+    if matches!(lock(child).try_wait(), Ok(None)) {
+        kill_tree(pid, child);
     }
 }
 
