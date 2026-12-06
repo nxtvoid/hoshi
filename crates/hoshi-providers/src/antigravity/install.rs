@@ -20,6 +20,8 @@ const ACTIVE_FILE: &str = "active.json";
 const COMPLETE_FILE: &str = ".install-complete.json";
 const STAGING_PREFIX: &str = ".install-";
 const POINTER_PREFIX: &str = ".active-";
+/// Where an install sets aside the release it replaces, inside its staging folder.
+const DISPLACED: &str = "displaced";
 /// How old what an install left behind must be before another removes it: by then no install
 /// still runs on it.
 const STAGING_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -277,14 +279,20 @@ impl AntigravityInstall {
         if !options.reinstall && completed(&destination, &release) {
             step(UpdateStep::Verifying);
             if verify(&destination.join(platform.executable()), &release.version) {
+                cancelled(&options.cancel)?;
                 return self.activate(&release.version).map(|()| release.version);
             }
         }
         let staging = self.dir.join(format!("{STAGING_PREFIX}{}", unique()));
         fs::create_dir(&staging).map_err(write_failed)?;
-        let placed = stage(&platform, &release, &staging, &options.cancel, &mut step)
-            .and_then(|runtime| replace(&runtime, &destination, &staging));
-        let _ = fs::remove_dir_all(&staging);
+        let placed =
+            stage(&platform, &release, &staging, &options.cancel, &mut step).and_then(|runtime| {
+                cancelled(&options.cancel)?;
+                replace(&runtime, &destination, &staging)
+            });
+        if placed.is_ok() || !staging.join(DISPLACED).exists() {
+            let _ = fs::remove_dir_all(&staging);
+        }
         placed?;
         self.activate(&release.version)?;
         Ok(release.version)
@@ -396,9 +404,10 @@ fn stage(
 }
 
 /// Puts the release staged in `runtime` at `destination`, the one there until then set aside
-/// in `staging` and put back when the new one can't take its place.
+/// in `staging` and put back when the new one can't take its place; left there when it can't
+/// be put back either.
 fn replace(runtime: &Path, destination: &Path, staging: &Path) -> Result<(), UpdateFailure> {
-    let displaced = staging.join("displaced");
+    let displaced = staging.join(DISPLACED);
     let held = destination.exists();
     if held {
         rename_with_retries(destination, &displaced).map_err(write_failed)?;
