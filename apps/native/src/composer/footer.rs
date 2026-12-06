@@ -652,6 +652,7 @@ mod tests {
             name: "Model".into(),
             short_name: "M".into(),
             legacy: false,
+            secondary: false,
             is_new: false,
             update_required: false,
             efforts,

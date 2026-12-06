@@ -126,7 +126,7 @@ pub(crate) fn listing(
                 .filter(|row| &row.provider == provider)
                 .partition(starred);
             let (legacy, current): (Vec<_>, Vec<_>) =
-                rest.into_iter().partition(|row| row.model.legacy);
+                rest.into_iter().partition(|row| row.model.listed_later());
             Listing {
                 hidden_legacy: legacy.len(),
                 rows: first
@@ -276,7 +276,7 @@ impl Composer {
                 self.workspace
                     .read(cx)
                     .chosen_model(&target.choice.provider, target.choice.model.as_deref())
-                    .is_some_and(|model| model.legacy)
+                    .is_some_and(|model| model.listed_later())
             });
             self.show_legacy = legacy;
         }
@@ -563,7 +563,8 @@ fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel], tab: &M
         0 => EMPTY,
         count => count as f32 * ROW,
     };
-    let has_legacy = shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.legacy);
+    let has_legacy =
+        shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.listed_later());
     px((PADDING + HEADING + rows + if has_legacy { TOGGLE } else { 0. }).min(MAX))
 }
 
@@ -817,6 +818,7 @@ mod tests {
             name: format!("Claude {slug}"),
             short_name: slug.into(),
             legacy,
+            secondary: false,
             is_new: false,
             update_required: false,
             efforts: Vec::new(),
@@ -974,6 +976,7 @@ mod startup_tests {
                 name: format!("Claude {short_name}"),
                 short_name: short_name.into(),
                 legacy: false,
+                secondary: false,
                 is_new: false,
                 update_required: false,
                 efforts: Vec::new(),

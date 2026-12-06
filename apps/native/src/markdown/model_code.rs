@@ -164,6 +164,7 @@ mod tests {
                     name: (*slug).into(),
                     short_name: (*slug).into(),
                     legacy: false,
+                    secondary: false,
                     is_new: false,
                     update_required: false,
                     efforts: Vec::new(),

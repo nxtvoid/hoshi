@@ -1143,6 +1143,7 @@ fn an_answer_shows_a_model_chip_once_the_attached_workspace_lists_the_model(
             name: "Claude Opus 5.5".into(),
             short_name: "Opus 5.5".into(),
             legacy: false,
+            secondary: false,
             is_new: false,
             update_required: false,
             efforts: Vec::new(),

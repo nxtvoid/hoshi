@@ -7687,6 +7687,7 @@ fn catalog_of(provider: &str, slugs: &[&str]) -> hoshi_core::ProviderModels {
                 name: format!("Model {slug}"),
                 short_name: (*slug).into(),
                 legacy: false,
+                secondary: false,
                 is_new: false,
                 update_required: false,
                 efforts: Vec::new(),
