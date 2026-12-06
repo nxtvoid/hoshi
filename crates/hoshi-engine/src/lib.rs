@@ -92,9 +92,8 @@ use hoshi_forge::{
 };
 pub use hoshi_providers::MCP_SERVER_NAME;
 use hoshi_providers::{
-    AntigravityAdapter, AntigravitySignIn, CodexSetup, Installation, ProviderAdapter, RunningTurn,
-    TitleRequest, TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater,
-    codex_account, codex_sign_out, run_update, start_codex_sign_in,
+    CodexSetup, Installation, PendingSignIn, ProviderAdapter, RunningTurn, TitleRequest,
+    TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater, codex_account, run_update,
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
@@ -317,15 +316,11 @@ struct State {
     /// The account each provider that reports one that way is signed in as.
     provider_logins: HashMap<String, String>,
     codex_account: Option<CodexAccount>,
-    /// Stops the Codex sign-in that waits for the user.
-    codex_sign_in: Option<Arc<AtomicBool>>,
-    /// Signs Antigravity in and out; `None` while it isn't enabled.
-    antigravity: Option<Arc<AntigravityAdapter>>,
-    /// The Antigravity sign-in that waits for the user's code, and what stops it.
-    antigravity_sign_in: Option<(AntigravitySignIn, Arc<AtomicBool>)>,
-    /// Counts the Antigravity sign-ins started and ended, so one that started before another,
+    /// The sign-ins that wait for the user, by provider id.
+    waiting_sign_ins: HashMap<String, WaitingSignIn>,
+    /// Counts each provider's sign-ins started and ended, so one that started before another,
     /// a cancel or a change of adapter is let go once it is ready.
-    antigravity_sign_ins: u64,
+    sign_in_generations: HashMap<String, u64>,
     /// Counts each provider's account checks, so only the latest one is kept.
     account_checks: HashMap<String, u64>,
     /// Where each thread's agent last moved its session, until git confirmed it.
@@ -381,6 +376,12 @@ struct State {
     streamed: Vec<String>,
     recovery: recovery::Recovery,
     merged_worktrees: merged_worktrees::MergedWorktrees,
+}
+
+/// A sign-in that waits for the user, and what stops it.
+struct WaitingSignIn {
+    sign_in: Arc<dyn PendingSignIn>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// A message waiting for the thread's running turn to end.
@@ -710,10 +711,8 @@ impl Engine {
             provider_sign_ins: HashMap::new(),
             provider_logins: HashMap::new(),
             codex_account: None,
-            codex_sign_in: None,
-            antigravity: None,
-            antigravity_sign_in: None,
-            antigravity_sign_ins: 0,
+            waiting_sign_ins: HashMap::new(),
+            sign_in_generations: HashMap::new(),
             account_checks: HashMap::new(),
             session_moves: HashMap::new(),
             continuations: HashMap::new(),

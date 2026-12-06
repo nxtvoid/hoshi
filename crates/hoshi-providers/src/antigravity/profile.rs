@@ -33,6 +33,11 @@ const REMOVED_ENVIRONMENT: [&str; 16] = [
 /// Where `agy` keeps its data, beneath the profile.
 const APP_DATA_DIR: &str = "antigravity-acp";
 const SIGN_IN_FILES: [&str; 2] = ["antigravity-oauth-token", "acp_token.json"];
+/// Names the method hoshi last signed in with over ACP, whose sign-in `agy` may keep where
+/// the profile can't see it.
+const SIGNED_IN_WITH: &str = "hoshi-signed-in-with";
+/// Where the browser hoshi gives `agy` writes the sign-in page's address.
+const SIGN_IN_LINK: &str = "sign-in-link";
 /// The home `agy usage` runs in, beneath the profile: it reads the sign-in from there.
 const USAGE_HOME: &str = "usage-home";
 const MAX_PLAN_BYTES: u64 = 1024 * 1024;
@@ -179,11 +184,29 @@ impl Profile {
         let _ = std::fs::remove_file(self.usage_sign_in());
     }
 
-    /// Whether `agy` holds a Google sign-in here, under the name its release keeps it.
+    /// Whether `agy` holds a Google sign-in here, under the name its release keeps it, or
+    /// hoshi signed the profile's method in itself.
     pub(super) fn signed_in(&self) -> bool {
         SIGN_IN_FILES
             .iter()
             .any(|name| self.data_dir().join(name).is_file())
+            || std::fs::read_to_string(self.data_dir().join(SIGNED_IN_WITH))
+                .is_ok_and(|method| method.trim() == self.access.id())
+    }
+
+    /// Notes that the profile's method signed in.
+    pub(super) fn remember_sign_in(&self) {
+        let _ = std::fs::write(self.data_dir().join(SIGNED_IN_WITH), self.access.id());
+    }
+
+    /// Forgets what [`Profile::remember_sign_in`] noted, as signing out does.
+    pub(super) fn forget_sign_in(&self) {
+        let _ = std::fs::remove_file(self.data_dir().join(SIGNED_IN_WITH));
+    }
+
+    /// Where the browser hoshi gives `agy` writes the sign-in page's address.
+    pub(super) fn sign_in_link(&self) -> PathBuf {
+        self.dir.join(SIGN_IN_LINK)
     }
 
     /// The database a conversation's steps are in; `None` for an id that names no file of
@@ -268,8 +291,8 @@ impl Profile {
 
     /// `agy acp` on this profile, in its folder, with an environment of its own: `extra`
     /// added, nothing that signs it in otherwise than `api_key`, no update of itself, and a
-    /// Google sign-in kept in the profile's files instead of the system keyring all profiles
-    /// share, which `agy` skips over SSH only.
+    /// personal Google sign-in kept in the profile's files instead of the system keyring all
+    /// profiles share, which `agy` skips over SSH only.
     pub(super) fn command(
         &self,
         binary: &Path,
@@ -295,7 +318,8 @@ impl Profile {
         if let Some((variable, key)) = self.access.key_variable().zip(api_key) {
             command.env(variable, key);
         }
-        if self.access.method.uses_google_sign_in() && std::env::var_os("SSH_CONNECTION").is_none()
+        if self.access.method == AntigravitySignInMethod::GoogleAccount
+            && std::env::var_os("SSH_CONNECTION").is_none()
         {
             command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
         }
@@ -426,6 +450,47 @@ mod tests {
             env(AntigravitySignInMethod::AgentPlatform),
             ["GOOGLE_API_KEY"]
         );
+    }
+
+    #[test]
+    fn only_the_personal_google_account_passes_for_ssh() {
+        let ssh = |method| {
+            let profile = Profile::new("/home/dev/.hoshi/providers/antigravity".into())
+                .with_access(Access {
+                    method,
+                    ..Access::default()
+                });
+            profile
+                .command(Path::new("agy"), None, &[])
+                .get_envs()
+                .any(|(key, value)| key == "SSH_CONNECTION" && value.is_some())
+        };
+        if std::env::var_os("SSH_CONNECTION").is_none() {
+            assert!(ssh(AntigravitySignInMethod::GoogleAccount));
+        }
+        assert!(!ssh(AntigravitySignInMethod::GeminiEnterprise));
+        assert!(!ssh(AntigravitySignInMethod::GeminiApiKey));
+        assert!(!ssh(AntigravitySignInMethod::AgentPlatform));
+    }
+
+    #[test]
+    fn a_sign_in_hoshi_ran_counts_only_for_its_method() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-signed-in-{}", std::process::id()));
+        let enterprise = Profile::new(dir.clone()).with_access(Access {
+            method: AntigravitySignInMethod::GeminiEnterprise,
+            ..Access::default()
+        });
+        let personal = Profile::new(dir.clone());
+        enterprise.prepare().unwrap();
+        assert!(!enterprise.signed_in());
+
+        enterprise.remember_sign_in();
+        assert!(enterprise.signed_in());
+        assert!(!personal.signed_in());
+
+        enterprise.forget_sign_in();
+        assert!(!enterprise.signed_in());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

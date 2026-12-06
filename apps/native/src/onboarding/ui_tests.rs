@@ -507,6 +507,7 @@ fn antigravity_signs_in_with_google_in_its_own_row(cx: &mut TestAppContext) {
             "antigravity".to_owned(),
             ProviderSignIn::Waiting {
                 url: "https://accounts.google.com/".to_owned(),
+                asks_for_code: true,
             },
         );
         cx.notify();

@@ -929,6 +929,7 @@
   "antigravity_sign_in": "Sign in with Google",
   "antigravity_sign_in_starting": "Opening Google's sign-in page…",
   "antigravity_sign_in_waiting": "Sign in with Google, then paste the code the page shows.",
+  "antigravity_sign_in_waiting_browser": "Finish signing in with Google in your browser.",
   "antigravity_sign_in_code_placeholder": "Google code",
   "antigravity_sign_in_confirm": "Confirm",
   "antigravity_sign_in_code_rejected": "That isn't the code the page shows. Copy it again.",

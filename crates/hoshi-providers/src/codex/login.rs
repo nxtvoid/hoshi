@@ -2,6 +2,7 @@
 //! written.
 
 use super::install::CodexSetup;
+use crate::PendingSignIn;
 use crate::jsonrpc::{Connection, Incoming};
 use crate::process::{hide_console, kill_tree};
 use base64::Engine as _;
@@ -256,15 +257,15 @@ impl Drop for Session {
 }
 
 /// A ChatGPT sign-in waiting for the user to finish it in their browser.
-pub struct CodexSignIn {
+pub(crate) struct CodexSignIn {
     session: Session,
     url: String,
     login_id: String,
-    completions: Receiver<Completion>,
+    completions: Mutex<Receiver<Completion>>,
 }
 
-/// Starts signing Codex in with ChatGPT; the user then signs in on [`CodexSignIn::url`].
-pub fn start_sign_in(setup: &CodexSetup) -> Result<CodexSignIn, ProviderSignInFailure> {
+/// Starts signing Codex in with ChatGPT; the user then signs in on its page.
+pub(crate) fn start_sign_in(setup: &CodexSetup) -> Result<CodexSignIn, ProviderSignInFailure> {
     let (sender, completions) = mpsc::channel();
     let ended = sender.clone();
     let session = Session::open(
@@ -291,19 +292,21 @@ pub fn start_sign_in(setup: &CodexSetup) -> Result<CodexSignIn, ProviderSignInFa
         url: url.to_owned(),
         login_id: login_id.to_owned(),
         session,
-        completions,
+        completions: Mutex::new(completions),
     })
 }
 
-impl CodexSignIn {
-    pub fn url(&self) -> &str {
+impl PendingSignIn for CodexSignIn {
+    fn url(&self) -> &str {
         &self.url
     }
 
-    /// Waits for the user to finish signing in, for `cancel` to turn true, or for the time to
-    /// run out.
-    pub fn wait(self, cancel: &AtomicBool) -> Result<(), ProviderSignInFailure> {
+    fn wait(&self, cancel: &AtomicBool) -> Result<(), ProviderSignInFailure> {
         let deadline = Instant::now() + SIGN_IN_TIMEOUT;
+        let completions = self
+            .completions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if cancel.load(Ordering::SeqCst) {
                 self.cancel();
@@ -313,7 +316,7 @@ impl CodexSignIn {
                 self.cancel();
                 return Err(ProviderSignInFailure::TimedOut);
             }
-            match self.completions.recv_timeout(POLL) {
+            match completions.recv_timeout(POLL) {
                 Ok(completion) => {
                     if let Some(result) = outcome(&completion, &self.login_id) {
                         return result;
@@ -324,7 +327,9 @@ impl CodexSignIn {
             }
         }
     }
+}
 
+impl CodexSignIn {
     fn cancel(&self) {
         let _ = self.session.connection.call(
             "account/login/cancel",
@@ -350,7 +355,7 @@ fn outcome(completion: &Completion, login_id: &str) -> Option<Result<(), Provide
 }
 
 /// Signs Codex out, through Codex itself.
-pub fn sign_out(setup: &CodexSetup) -> Result<(), ProviderSignInFailure> {
+pub(crate) fn sign_out(setup: &CodexSetup) -> Result<(), ProviderSignInFailure> {
     let session = Session::open(setup, |_| {}, || {})?;
     session.call("account/logout", json!({}))?;
     Ok(())

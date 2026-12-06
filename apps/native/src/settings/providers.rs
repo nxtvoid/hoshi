@@ -517,7 +517,7 @@ impl SettingsView {
                 ),
                 Some(note(m::codex_sign_in_starting(), colors.muted_foreground)),
             ),
-            (ProviderSignIn::Waiting { url }, _) => {
+            (ProviderSignIn::Waiting { url, .. }, _) => {
                 let url = url.clone();
                 let waiting = div()
                     .mt_2()
@@ -591,9 +591,11 @@ impl SettingsView {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let started = cx
-                .background_spawn(async move { engine.sign_in_codex() })
+                .background_spawn(async move { engine.sign_in(CODEX) })
                 .await;
-            if let Ok(url) = started {
+            if let Ok(url) = started
+                && !url.is_empty()
+            {
                 this.update(cx, |_, cx| cx.open_url(&url)).ok();
             }
         })
@@ -602,7 +604,7 @@ impl SettingsView {
 
     fn cancel_codex_sign_in(&mut self, cx: &mut Context<Self>) {
         let engine = self.workspace.read(cx).engine.clone();
-        cx.background_spawn(async move { engine.cancel_codex_sign_in() })
+        cx.background_spawn(async move { engine.cancel_sign_in(CODEX) })
             .detach();
     }
 
@@ -616,7 +618,7 @@ impl SettingsView {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let signed_out = cx
-                .background_spawn(async move { engine.sign_out_codex() })
+                .background_spawn(async move { engine.sign_out(CODEX) })
                 .await;
             this.update(cx, |this, cx| {
                 this.codex.signing_out = false;

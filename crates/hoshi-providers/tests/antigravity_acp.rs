@@ -1,14 +1,18 @@
-//! Antigravity turns against a stand-in for `agy`: this program, run as `<program> acp`,
-//! plays the scenario its profile names and writes down what hoshi sent it.
+//! Antigravity turns and sign-ins against a stand-in for `agy`: this program, run as
+//! `<program> acp`, plays the scenario its profile names and writes down what hoshi sent it.
+//! Run as `<program> --sign-in-link`, it is the browser hoshi gives `agy`.
 
 use hoshi_core::{
     AccessMode, AntigravitySignInMethod, ApprovalDecision, ItemContent, ProviderOutput,
     RequestResponse, StartupPhase, SubagentEffort, TurnFailure, TurnOutcome,
 };
+use hoshi_core::{ProviderAccountStatus, ProviderSignInFailure};
 use hoshi_providers::{AntigravityAdapter, ProviderAdapter, RunningTurn, TurnRequest};
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -19,6 +23,10 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     match arguments.get(1).map(String::as_str) {
         Some("--version") => println!("1.5.21"),
+        Some("--sign-in-link") => {
+            std::process::exit(hoshi_providers::sign_in_link::serve().unwrap_or(1));
+        }
+        Some("acp") if arguments.iter().any(|argument| argument == "--login") => login(&arguments),
         Some("acp") => agent(&arguments),
         _ => {
             for (name, test) in TESTS {
@@ -29,7 +37,27 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 20] = [
+const TESTS: [(&str, fn()); 25] = [
+    (
+        "a_personal_account_signs_in_with_the_code_its_page_shows",
+        a_personal_account_signs_in_with_the_code_its_page_shows,
+    ),
+    (
+        "gemini_enterprise_signs_in_through_acp_on_a_page_of_this_machine",
+        gemini_enterprise_signs_in_through_acp_on_a_page_of_this_machine,
+    ),
+    (
+        "gemini_enterprise_takes_the_link_agy_prints_and_needs_no_paste",
+        gemini_enterprise_takes_the_link_agy_prints_and_needs_no_paste,
+    ),
+    (
+        "a_cancelled_enterprise_sign_in_ends_its_agy",
+        a_cancelled_enterprise_sign_in_ends_its_agy,
+    ),
+    (
+        "an_enterprise_profile_signed_in_already_needs_no_page",
+        an_enterprise_profile_signed_in_already_needs_no_page,
+    ),
     (
         "a_turn_authenticates_with_the_profiles_method_before_its_session",
         a_turn_authenticates_with_the_profiles_method_before_its_session,
@@ -112,14 +140,128 @@ const TESTS: [(&str, fn()); 20] = [
     ),
 ];
 
-/// The stand-in for `agy acp`.
-fn agent(arguments: &[String]) {
-    let profile = arguments
+fn profile_of(arguments: &[String]) -> PathBuf {
+    arguments
         .iter()
         .position(|argument| argument == "--gemini-dir")
         .and_then(|at| arguments.get(at + 1))
         .map(PathBuf::from)
-        .expect("a profile");
+        .expect("a profile")
+}
+
+/// Writes down how the stand-in was started for a sign-in.
+fn note_start(profile: &Path, kind: &str) {
+    let seen = json!({
+        "kind": kind,
+        "ssh": std::env::var_os("SSH_CONNECTION").is_some(),
+        "browser": std::env::var_os("BROWSER").is_some(),
+    });
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(profile.join("sign-ins.ndjson"))
+        .unwrap();
+    writeln!(log, "{seen}").unwrap();
+}
+
+/// The stand-in for `agy acp --login`: prints the link, then keeps the sign-in for the one
+/// code its page would show.
+fn login(arguments: &[String]) {
+    let profile = profile_of(arguments);
+    note_start(&profile, "login");
+    println!("Open this link in a browser to log in with Google:");
+    println!("{PERSONAL_LINK}");
+    let mut code = String::new();
+    std::io::stdin().read_line(&mut code).unwrap();
+    if code.trim() != "4/0-code" {
+        eprintln!("agy: that code is not valid");
+        std::process::exit(1);
+    }
+    let data = profile.join("antigravity-acp");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("antigravity-oauth-token"), "token").unwrap();
+}
+
+const PERSONAL_LINK: &str = "https://accounts.google.com/o/oauth2/auth?client_id=app&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid&state=p123";
+const BUSINESS_STATE: &str = "b123";
+
+/// What a POSIX shell makes of `line`, for the `BROWSER` hoshi sets: words, quotes joined.
+fn shell_words(line: &str) -> Vec<String> {
+    let (mut words, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
+    for c in line.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => (quote, started) = (Some(c), true),
+            (Some(open), c) if c == open => quote = None,
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                }
+                started = false;
+            }
+            (_, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// Authenticates the way `agy` does for Gemini Enterprise: Google's link goes to the browser,
+/// or is printed without one, and the answer comes back to a page on this machine.
+fn business_sign_in(profile: &Path, scenario: &str) -> Result<(), String> {
+    note_start(profile, "business");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let link = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=app&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&response_type=code&scope=openid&state={BUSINESS_STATE}"
+    );
+    match std::env::var("BROWSER") {
+        Ok(browser) if scenario != "business printed" => {
+            let words = shell_words(&browser);
+            let status = std::process::Command::new(&words[0])
+                .args(words[1..].iter().map(|word| word.replace("%s", &link)))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        _ => {
+            println!("Open the following link to authenticate the ACP server: {link}");
+            std::io::stdout().flush().unwrap();
+        }
+    }
+    loop {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+            request.push(byte[0]);
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let target = request.split_whitespace().nth(1).unwrap_or_default();
+        let answers = target.contains(&format!("state={BUSINESS_STATE}"));
+        let status = if answers { "200 OK" } else { "404 Not Found" };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        if !answers {
+            continue;
+        }
+        return if target.contains("code=") {
+            Ok(())
+        } else {
+            Err(format!("no code in {target}"))
+        };
+    }
+}
+
+/// The stand-in for `agy acp`.
+fn agent(arguments: &[String]) {
+    let profile = profile_of(arguments);
     let scenario = std::fs::read_to_string(profile.join("scenario")).unwrap_or_default();
     let plan = profile
         .join("antigravity-acp")
@@ -152,8 +294,26 @@ fn agent(arguments: &[String]) {
         match message["method"].as_str() {
             Some("initialize") => reply(
                 &id,
-                json!({ "protocolVersion": 1, "agentCapabilities": {} }),
+                json!({ "protocolVersion": 1, "agentCapabilities": { "auth": { "logout": {} } } }),
             ),
+            Some("logout") => {
+                let data = profile.join("antigravity-acp");
+                let _ = std::fs::remove_file(data.join("antigravity-oauth-token"));
+                reply(&id, json!({}));
+            }
+            Some("authenticate")
+                if message["params"]["methodId"] == "oauth-business"
+                    && scenario.trim().starts_with("business")
+                    && scenario.trim() != "business signed in" =>
+            {
+                match business_sign_in(&profile, scenario.trim()) {
+                    Ok(()) => reply(&id, json!({})),
+                    Err(error) => send(json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": { "code": -32000, "message": error },
+                    })),
+                }
+            }
             Some("authenticate") if scenario.trim() == "unauthenticated" => send(json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": { "code": -32000, "message": "Authentication required" },
@@ -937,6 +1097,162 @@ fn hoshis_own_sessions_authenticate_too() {
         received[1]["params"],
         json!({ "methodId": "agent-platform" })
     );
+}
+
+/// How the stand-in was started for each sign-in.
+fn sign_in_starts(run: &Run) -> Vec<Value> {
+    std::fs::read_to_string(run.profile.join("sign-ins.ndjson"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Where Google sends the browser back to, and the state it carries, as the link says.
+fn redirect_of(link: &str) -> (String, String) {
+    let query = |key: &str| {
+        link.split(['?', '&'])
+            .find_map(|pair| pair.strip_prefix(&format!("{key}=")))
+            .unwrap()
+            .replace("%3A", ":")
+            .replace("%2F", "/")
+    };
+    (query("redirect_uri"), query("state"))
+}
+
+/// Does what the browser does once Google sent it back: asks the page at `url` for itself.
+fn visit(url: &str) {
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_at(rest.find('/').unwrap());
+    let mut stream = TcpStream::connect(host).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+fn a_personal_account_signs_in_with_the_code_its_page_shows() {
+    let run = Run::new("personal-sign-in", "plain");
+    let sign_in = run.adapter.start_sign_in().unwrap();
+    assert_eq!(sign_in.url(), PERSONAL_LINK);
+    assert!(sign_in.asks_for_code());
+
+    sign_in.submit("4/0-code").unwrap();
+    sign_in.wait(&AtomicBool::new(false)).unwrap();
+
+    let starts = sign_in_starts(&run);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["kind"], "login");
+    assert_eq!(
+        starts[0]["ssh"], true,
+        "a personal account keeps its sign-in in files"
+    );
+    assert_eq!(run.adapter.account_status(), ProviderAccountStatus::Ready);
+    run.adapter.sign_out().unwrap();
+    assert_eq!(
+        run.adapter.account_status(),
+        ProviderAccountStatus::SignedOut
+    );
+}
+
+fn enterprise(run: &Run) -> AntigravityAdapter {
+    run.adapter_for(AntigravitySignInMethod::GeminiEnterprise)
+        .with_browser(std::env::current_exe().unwrap())
+}
+
+fn gemini_enterprise_signs_in_through_acp_on_a_page_of_this_machine() {
+    let run = Run::new("enterprise-sign-in", "business");
+    let adapter = enterprise(&run);
+    assert_eq!(adapter.account_status(), ProviderAccountStatus::SignedOut);
+    let sign_in = adapter.start_sign_in().unwrap();
+    assert!(!sign_in.asks_for_code());
+    assert!(
+        sign_in
+            .url()
+            .starts_with("https://accounts.google.com/o/oauth2/v2/auth?")
+    );
+    let (redirect, state) = redirect_of(sign_in.url());
+    assert!(redirect.starts_with("http://127.0.0.1:"), "{redirect}");
+    assert_eq!(state, BUSINESS_STATE);
+
+    let forged = format!("{redirect}?state=other&code=4/0Ab");
+    assert!(matches!(
+        sign_in.submit(&forged),
+        Err(ProviderSignInFailure::Rejected { .. })
+    ));
+    sign_in
+        .submit(&format!("{redirect}?state={state}&code=4/0Ab"))
+        .unwrap();
+    sign_in.wait(&AtomicBool::new(false)).unwrap();
+
+    let received = run.received();
+    assert_eq!(methods(&received)[..2], ["initialize", "authenticate"]);
+    assert_eq!(
+        received[1]["params"],
+        json!({ "methodId": "oauth-business" })
+    );
+    let starts = sign_in_starts(&run);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["kind"], "business", "no `--login`");
+    assert_eq!(starts[0]["browser"], true);
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        assert_eq!(starts[0]["ssh"], false);
+    }
+    assert_eq!(adapter.account_status(), ProviderAccountStatus::Ready);
+
+    adapter.sign_out().unwrap();
+    assert_eq!(adapter.account_status(), ProviderAccountStatus::SignedOut);
+}
+
+fn gemini_enterprise_takes_the_link_agy_prints_and_needs_no_paste() {
+    let run = Run::new("enterprise-printed", "business printed");
+    let adapter = run.adapter_for(AntigravitySignInMethod::GeminiEnterprise);
+    let sign_in = adapter.start_sign_in().unwrap();
+    assert!(!sign_in.asks_for_code());
+    let (redirect, state) = redirect_of(sign_in.url());
+
+    visit(&format!("{redirect}?state={state}&code=4/0Ab"));
+    sign_in.wait(&AtomicBool::new(false)).unwrap();
+    assert_eq!(sign_in_starts(&run)[0]["browser"], false);
+    assert_eq!(adapter.account_status(), ProviderAccountStatus::Ready);
+}
+
+fn a_cancelled_enterprise_sign_in_ends_its_agy() {
+    let run = Run::new("enterprise-cancel", "business");
+    let adapter = enterprise(&run);
+    let sign_in = adapter.start_sign_in().unwrap();
+    let (redirect, _) = redirect_of(sign_in.url());
+    let page = redirect
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+
+    assert_eq!(
+        sign_in.wait(&AtomicBool::new(true)),
+        Err(ProviderSignInFailure::Cancelled)
+    );
+    let deadline = std::time::Instant::now() + WAIT;
+    while TcpStream::connect(&page).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agy still serves its page"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(adapter.account_status(), ProviderAccountStatus::SignedOut);
+}
+
+fn an_enterprise_profile_signed_in_already_needs_no_page() {
+    let run = Run::new("enterprise-signed-in", "business signed in");
+    let adapter = enterprise(&run);
+    let sign_in = adapter.start_sign_in().unwrap();
+    assert_eq!(sign_in.url(), "");
+    sign_in.wait(&AtomicBool::new(false)).unwrap();
+    assert_eq!(adapter.account_status(), ProviderAccountStatus::Ready);
 }
 
 fn agy_ending_mid_turn_fails_it_with_what_it_printed() {

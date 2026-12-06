@@ -4,6 +4,7 @@ use super::agent::{Setup, none_ready};
 use crate::locale::{self, LANGUAGES, language_label};
 use crate::look;
 use crate::m;
+use crate::providers::{ANTIGRAVITY, CODEX};
 use crate::settings::appearance::{scheme_icon, scheme_label};
 use crate::state::Workspace;
 use crate::themes::appearance::ThemePreference;
@@ -217,9 +218,11 @@ impl Onboarding {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let started = cx
-                .background_spawn(async move { engine.sign_in_codex() })
+                .background_spawn(async move { engine.sign_in(CODEX) })
                 .await;
-            if let Ok(url) = started {
+            if let Ok(url) = started
+                && !url.is_empty()
+            {
                 this.update(cx, |_, cx| cx.open_url(&url)).ok();
             }
         })
@@ -228,7 +231,7 @@ impl Onboarding {
 
     pub(super) fn cancel_codex_sign_in(&mut self, cx: &mut Context<Self>) {
         let engine = self.workspace.read(cx).engine.clone();
-        cx.background_spawn(async move { engine.cancel_codex_sign_in() })
+        cx.background_spawn(async move { engine.cancel_sign_in(CODEX) })
             .detach();
     }
 
@@ -240,9 +243,11 @@ impl Onboarding {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let started = cx
-                .background_spawn(async move { engine.sign_in_antigravity() })
+                .background_spawn(async move { engine.sign_in(ANTIGRAVITY) })
                 .await;
-            if let Ok(url) = started {
+            if let Ok(url) = started
+                && !url.is_empty()
+            {
                 this.update(cx, |_, cx| cx.open_url(&url)).ok();
             }
         })
@@ -261,7 +266,7 @@ impl Onboarding {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let submitted = cx
-                .background_spawn(async move { engine.submit_antigravity_code(&code) })
+                .background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) })
                 .await;
             this.update(cx, |this, cx| {
                 if submitted.is_err() {
@@ -279,7 +284,7 @@ impl Onboarding {
         self.antigravity_submitting = false;
         self.antigravity_code_rejected = false;
         let engine = self.workspace.read(cx).engine.clone();
-        cx.background_spawn(async move { engine.cancel_antigravity_sign_in() })
+        cx.background_spawn(async move { engine.cancel_sign_in(ANTIGRAVITY) })
             .detach();
         cx.notify();
     }

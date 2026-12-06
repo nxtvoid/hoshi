@@ -14,30 +14,29 @@ pub mod mcp_bridge;
 mod packages;
 mod process;
 mod release;
+pub mod sign_in_link;
 mod titles;
 mod updater;
 mod version;
 mod writing;
 
-pub use antigravity::{AntigravityAdapter, AntigravityInstall, AntigravitySignIn, ApiKeySource};
+pub use antigravity::{AntigravityAdapter, AntigravityInstall, ApiKeySource};
 pub use claude::{ClaudeCodeAdapter, ClaudeParser};
 pub use codex::CodexAdapter;
 pub use codex::install::{
     CodexAdapterFactory, CodexBinary, CodexInstall, CodexSetup, ManagedCodex,
     latest_version as codex_latest_version,
 };
-pub use codex::login::{
-    CodexSignIn, account as codex_account, codex_home, sign_out as codex_sign_out,
-    start_sign_in as start_codex_sign_in,
-};
+pub use codex::login::{account as codex_account, codex_home};
 pub use copilot::CopilotAdapter;
 pub use history::SessionFolder;
 use hoshi_core::{
     AccessMode, BankedResetSpend, ContextHandoff, Effort, MessageAttachment, ProviderAccountStatus,
-    ProviderCopy, ProviderModels, ProviderOutput, ProviderUpdateFailure, RequestResponse,
-    SlashCommand, StartupPhase, SubagentEffort, TurnFailure, UsageLimits,
+    ProviderCopy, ProviderModels, ProviderOutput, ProviderSignInFailure, ProviderUpdateFailure,
+    RequestResponse, SlashCommand, StartupPhase, SubagentEffort, TurnFailure, UsageLimits,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 pub use updater::{
     UpdateFailure, UpdateOptions, UpdateProgress, Updater, run as run_update, shell_path,
@@ -210,6 +209,27 @@ impl Installation {
 /// it, and `ProviderOutput::ProcessEnded` once it is gone.
 pub type OutputSink = Box<dyn FnMut(ProviderOutput) + Send>;
 
+/// A sign-in [`ProviderAdapter::start_sign_in`] started, which the user finishes on a page in
+/// their browser.
+pub trait PendingSignIn: Send + Sync {
+    /// The page the user signs in on; empty when the provider was signed in already.
+    fn url(&self) -> &str;
+
+    /// Whether the page shows a code the user gives back with [`PendingSignIn::submit`].
+    fn asks_for_code(&self) -> bool {
+        false
+    }
+
+    /// Hands the sign-in what the user pasted: the code the page showed, or the address the
+    /// browser ended on.
+    fn submit(&self, _response: &str) -> Result<(), ProviderSignInFailure> {
+        Err(ProviderSignInFailure::Rejected { detail: None })
+    }
+
+    /// Waits for the sign-in to end, for `cancel` to turn true, or for the time to run out.
+    fn wait(&self, cancel: &AtomicBool) -> Result<(), ProviderSignInFailure>;
+}
+
 pub trait ProviderAdapter: Send + Sync {
     /// The provider's id, as threads and model choices name it.
     fn provider(&self) -> &'static str;
@@ -278,6 +298,17 @@ pub trait ProviderAdapter: Send + Sync {
     /// providers that report one that way.
     fn signed_in_as(&self) -> Option<String> {
         None
+    }
+
+    /// Starts signing the CLI in on a page the user opens in their browser. Runs the CLI, so
+    /// it can take a while. `Rejected` when the provider can't sign in that way.
+    fn start_sign_in(&self) -> Result<Box<dyn PendingSignIn>, ProviderSignInFailure> {
+        Err(ProviderSignInFailure::Rejected { detail: None })
+    }
+
+    /// Signs the CLI out, through the CLI itself.
+    fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
+        Err(ProviderSignInFailure::Rejected { detail: None })
     }
 
     /// What a prompt can start with in `cwd`, which may add its own; `None` when

@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 mod keep_awake;
 mod provider_upkeep;
+mod sign_ins;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Request {
