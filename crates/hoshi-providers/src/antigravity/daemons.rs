@@ -28,7 +28,7 @@ impl Daemons {
             return Vec::new();
         };
         let status = update["status"].as_str();
-        if matches!(status, Some("completed" | "failed")) {
+        if matches!(status, Some("completed" | "failed")) || is_daemon(update) {
             self.awaited.remove(id);
         } else if is_awaited(update) {
             self.awaited.insert(id.to_owned());
@@ -202,6 +202,18 @@ mod tests {
         assert!(daemons.awaits());
         daemons.update(&command("call-3", "completed", false));
         assert!(!daemons.awaits());
+    }
+
+    #[test]
+    fn a_command_later_told_a_daemon_is_no_longer_awaited() {
+        let mut daemons = Daemons::default();
+        daemons.update(&json!({
+            "toolCallId": "call-1", "kind": "execute", "status": "pending",
+        }));
+        assert!(daemons.awaits());
+        daemons.update(&command("call-1", "in_progress", true));
+        assert!(!daemons.awaits());
+        assert!(daemons.runs("call-1"));
     }
 
     #[test]

@@ -143,6 +143,15 @@ pub(super) fn config_option<'a>(session: &'a Value, id: &str) -> Option<&'a Valu
         .or_else(|| options.iter().find(|option| option["category"] == id))
 }
 
+/// The id `session/set_config_option` takes for the session's option `id`, or of that
+/// category.
+pub(super) fn config_id(session: &Value, id: &str) -> String {
+    config_option(session, id)
+        .and_then(|option| option["id"].as_str())
+        .unwrap_or(id)
+        .to_owned()
+}
+
 /// The choices of a select option, those of its groups among them.
 pub(super) fn choices(option: &Value) -> Vec<&Value> {
     option["options"]

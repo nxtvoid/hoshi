@@ -1,4 +1,4 @@
-use super::catalog::{config_option, offers};
+use super::catalog::{config_id, config_option, offers};
 use super::children::Children;
 use super::daemons::Daemons;
 use super::edits::Edits;
@@ -231,27 +231,35 @@ impl Turn {
             self.shut_down();
             return;
         }
-        let mut daemons = lock(&self.daemons);
-        let settled = daemons.settle();
-        let ids = daemons.ids();
-        drop(daemons);
-        let Some(report) = settled else {
-            self.lingering.store(true, Ordering::SeqCst);
-            self.finish(outcome);
-            return;
-        };
-        let mut outputs = Vec::new();
-        let mut translator = lock(&self.translator);
-        for id in ids {
-            outputs.extend(translator.update(&json!({
-                "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed",
-            })));
-        }
-        drop(translator);
-        outputs.push(report);
-        self.emit(outputs);
+        self.publish_daemons(|daemons| {
+            if self.is_finished() {
+                return Vec::new();
+            }
+            let Some(report) = daemons.settle() else {
+                return Vec::new();
+            };
+            let mut outputs = Vec::new();
+            let mut translator = lock(&self.translator);
+            for id in daemons.ids() {
+                outputs.extend(translator.update(&json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed",
+                })));
+            }
+            drop(translator);
+            outputs.push(report);
+            outputs
+        });
         self.lingering.store(true, Ordering::SeqCst);
         self.finish(outcome);
+    }
+
+    /// Changes the daemons and reports what `change` returns, in the order of the changes.
+    fn publish_daemons(&self, change: impl FnOnce(&mut Daemons) -> Vec<ProviderOutput>) {
+        let mut sink = lock(&self.sink);
+        let outputs = change(&mut lock(&self.daemons));
+        for output in outputs {
+            sink(output);
+        }
     }
 
     /// Readies the kept process for the thread's next turn; the connection to run it on, or
@@ -438,8 +446,8 @@ impl Turn {
     }
 
     pub(super) fn process_ended(&self, stderr: String) {
-        self.exited.store(true, Ordering::SeqCst);
         if self.is_finished() {
+            self.exited.store(true, Ordering::SeqCst);
             if self.lingering.swap(false, Ordering::SeqCst) {
                 self.emit_between(vec![ProviderOutput::ProcessEnded]);
             }
@@ -453,6 +461,7 @@ impl Turn {
             }
         };
         self.finish(outcome);
+        self.exited.store(true, Ordering::SeqCst);
     }
 
     fn connection(&self) -> Option<Connection> {
@@ -467,15 +476,12 @@ impl Turn {
                     return;
                 }
                 let update = &params["update"];
-                let ended = lock(&self.daemons).update(update);
+                self.publish_daemons(|daemons| daemons.update(update));
                 if self.is_finished() {
-                    self.emit_between(ended);
                     if !self.lingers() || !answers_unasked(update) {
                         return;
                     }
                     self.wake();
-                } else {
-                    self.emit(ended);
                 }
                 self.show(update);
                 if update["sessionUpdate"] == "usage_update"
@@ -720,6 +726,9 @@ impl Turn {
                 ..
             }
         );
+        if cancels {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
         match pending {
             Pending::Approval(permission) => {
                 let decision = match response {
@@ -846,19 +855,28 @@ impl Turn {
         fresh: bool,
     ) -> TurnOutcome {
         let capabilities = lock(&self.steering).capabilities;
-        let session = configure(request, session, |option, value| {
-            connection
-                .call(
-                    "session/set_config_option",
-                    json!({ "sessionId": session_id, "configId": option, "value": value }),
-                    SETTING_TIMEOUT,
-                )
-                .ok()
+        let configured = configure(request, session, |option, value| {
+            connection.call(
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": option, "value": value }),
+                SETTING_TIMEOUT,
+            )
         });
-        *lock(&self.session) = session.clone();
         if self.cancelled.load(Ordering::SeqCst) {
             return TurnOutcome::Interrupted;
         }
+        let session = match configured {
+            Ok(session) => session,
+            Err(Some(error)) => return self.failed_on(&error),
+            Err(None) => {
+                return TurnOutcome::Failed {
+                    reason: TurnFailure::ProviderError {
+                        detail: "agy offers no plan mode".into(),
+                    },
+                };
+            }
+        };
+        *lock(&self.session) = session.clone();
         let instructions = request
             .instructions
             .as_deref()
@@ -899,7 +917,11 @@ impl Turn {
                     if let Some(mode) = mode_offered(&session, working_mode(request.access_mode)) {
                         let _ = connection.call(
                             "session/set_config_option",
-                            json!({ "sessionId": session_id, "configId": "mode", "value": mode }),
+                            json!({
+                                "sessionId": session_id,
+                                "configId": config_id(&session, "mode"),
+                                "value": mode,
+                            }),
                             SETTING_TIMEOUT,
                         );
                     }
@@ -1239,42 +1261,44 @@ fn working_mode(access: AccessMode) -> &'static str {
 
 /// Sets the session's model, thinking level and mode as the turn asks, where it offers them,
 /// each checked against the options the one before left, as a model has thinking levels of its
-/// own. The session's options as they end.
+/// own. The session's options as they end; an error when the turn asks for a plan and the
+/// session is not in plan mode: what `agy` answered, or none when it offers no plan mode.
 fn configure(
     request: &TurnRequest,
     session: &Value,
-    mut set: impl FnMut(&'static str, &str) -> Option<Value>,
-) -> Value {
+    mut set: impl FnMut(&str, &str) -> Result<Value, RpcError>,
+) -> Result<Value, Option<RpcError>> {
     let mut session = session.clone();
-    let mut apply = |session: &mut Value, option: &'static str, value: &str| {
-        if let Some(answer) = set(option, value).filter(|answer| answer["configOptions"].is_array())
-        {
+    let mut apply = |session: &mut Value, option: &str, value: &str| {
+        let answer = set(&config_id(session, option), value)?;
+        if answer["configOptions"].is_array() {
             session["configOptions"] = answer["configOptions"].clone();
         }
+        Ok::<(), RpcError>(())
     };
     if let Some(model) = request
         .model
         .as_deref()
         .filter(|model| offers(&session, "model", model))
     {
-        apply(&mut session, "model", model);
+        let _ = apply(&mut session, "model", model);
     }
     if let Some(effort) = request
         .effort
         .map(|effort| effort.as_str())
         .filter(|effort| offers(&session, "thought_level", effort))
     {
-        apply(&mut session, "thought_level", effort);
+        let _ = apply(&mut session, "thought_level", effort);
     }
-    let mode = if request.plan_mode {
-        "plan"
-    } else {
-        working_mode(request.access_mode)
-    };
-    if let Some(mode) = mode_offered(&session, mode) {
-        apply(&mut session, "mode", mode);
+    if request.plan_mode {
+        if !offers(&session, "mode", "plan") {
+            return Err(None);
+        }
+        apply(&mut session, "mode", "plan").map_err(Some)?;
+    } else if let Some(mode) = mode_offered(&session, working_mode(request.access_mode)) {
+        let _ = apply(&mut session, "mode", mode);
     }
-    session
+    Ok(session)
 }
 
 /// The mode the session works in for `mode`: that one, or its default where it doesn't offer
@@ -1458,23 +1482,37 @@ mod tests {
         }
     }
 
+    fn pairs(sent: &[(&str, &str)]) -> Vec<(String, String)> {
+        sent.iter()
+            .map(|(option, value)| ((*option).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn rejected() -> RpcError {
+        RpcError {
+            code: -32602,
+            message: "unknown option".into(),
+            data: Value::Null,
+        }
+    }
+
     #[test]
     fn a_turn_sets_its_model_thinking_and_mode_where_the_session_offers_them() {
         let set = |request: TurnRequest| {
             let mut sent = Vec::new();
-            configure(&request, &session(), |option, value| {
-                sent.push((option, value.to_owned()));
-                None
+            let _ = configure(&request, &session(), |option, value| {
+                sent.push((option.to_owned(), value.to_owned()));
+                Ok(json!({}))
             });
             sent
         };
         assert_eq!(
             set(request()),
-            [
-                ("model", "gemini-4-neon".to_owned()),
-                ("thought_level", "high".to_owned()),
-                ("mode", "accept-edits".to_owned()),
-            ]
+            pairs(&[
+                ("model", "gemini-4-neon"),
+                ("thought_level", "high"),
+                ("mode", "accept-edits"),
+            ])
         );
         assert_eq!(
             set(TurnRequest {
@@ -1483,7 +1521,7 @@ mod tests {
                 access_mode: AccessMode::Auto,
                 ..request()
             }),
-            [("mode", "default".to_owned())]
+            pairs(&[("mode", "default")])
         );
         assert_eq!(
             set(TurnRequest {
@@ -1491,8 +1529,58 @@ mod tests {
                 ..request()
             })
             .last(),
-            Some(&("mode", "plan".to_owned()))
+            pairs(&[("mode", "plan")]).last()
         );
+    }
+
+    #[test]
+    fn options_are_set_by_the_id_the_session_gives_them() {
+        let session = json!({
+            "configOptions": [
+                { "id": "agent_model", "category": "model",
+                  "options": [{ "value": "gemini-4-neon" }] },
+                { "id": "agent_mode", "category": "mode",
+                  "options": [{ "value": "default" }, { "value": "accept-edits" }] },
+            ],
+        });
+        let mut sent = Vec::new();
+        let _ = configure(&request(), &session, |option, value| {
+            sent.push((option.to_owned(), value.to_owned()));
+            Ok(json!({}))
+        });
+        assert_eq!(
+            sent,
+            pairs(&[
+                ("agent_model", "gemini-4-neon"),
+                ("agent_mode", "accept-edits")
+            ])
+        );
+    }
+
+    #[test]
+    fn a_plan_is_asked_for_only_once_the_session_is_in_plan_mode() {
+        let planning = TurnRequest {
+            plan_mode: true,
+            ..request()
+        };
+        let refused = configure(&planning, &session(), |option, _| {
+            if option == "mode" {
+                Err(rejected())
+            } else {
+                Ok(json!({}))
+            }
+        });
+        assert_eq!(refused, Err(Some(rejected())));
+        let mut without_plan = session();
+        without_plan["configOptions"][2]["options"] = json!([{ "value": "default" }]);
+        let mut sent = Vec::new();
+        let unoffered = configure(&planning, &without_plan, |option, value| {
+            sent.push((option.to_owned(), value.to_owned()));
+            Ok(json!({}))
+        });
+        assert_eq!(unoffered, Err(None));
+        assert!(sent.iter().all(|(option, _)| option != "mode"));
+        assert!(configure(&planning, &session(), |_, _| Ok(json!({}))).is_ok());
     }
 
     #[test]
@@ -1506,23 +1594,26 @@ mod tests {
         let mut session = session();
         session["configOptions"][0]["options"] = json!([{ "value": "claude-sonnet" }]);
         let ended = configure(&request, &session, |option, value| {
-            sent.push((option, value.to_owned()));
-            (option == "model").then(|| {
+            sent.push((option.to_owned(), value.to_owned()));
+            Ok(if option == "model" {
                 json!({ "configOptions": [
                     { "id": "model", "currentValue": "claude-sonnet",
                       "options": [{ "value": "claude-sonnet" }] },
                     { "id": "thought_level", "options": [{ "value": "medium" }] },
                     { "id": "mode", "options": [{ "value": "default" }, { "value": "plan" }] },
                 ] })
+            } else {
+                json!({})
             })
-        });
+        })
+        .unwrap();
         assert_eq!(
             sent,
-            [
-                ("model", "claude-sonnet".to_owned()),
-                ("thought_level", "medium".to_owned()),
-                ("mode", "default".to_owned()),
-            ]
+            pairs(&[
+                ("model", "claude-sonnet"),
+                ("thought_level", "medium"),
+                ("mode", "default"),
+            ])
         );
         assert_eq!(ended["configOptions"][0]["currentValue"], "claude-sonnet");
     }
@@ -1733,6 +1824,66 @@ mod tests {
         assert!(!turn.stop_woken());
         turn.receive(update(said("Again.")));
         assert_ne!(turn.turn_number(), woken, "a later turn tells apart");
+    }
+
+    #[test]
+    fn the_last_daemon_report_tells_the_daemons_as_they_ended() {
+        let (turn, seen) = recorded_turn();
+        let turn = std::sync::Arc::new(turn);
+        turn.receive(update(json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call_1", "kind": "execute",
+            "status": "in_progress", "rawInput": { "CommandLine": "serve", "IsDaemon": true },
+        })));
+        let held = lock(&turn.sink);
+        let ending = {
+            let turn = turn.clone();
+            std::thread::spawn(move || turn.end(TurnOutcome::Completed))
+        };
+        let stopping = {
+            let turn = turn.clone();
+            std::thread::spawn(move || {
+                turn.receive(update(json!({
+                    "sessionUpdate": "tool_call_update", "toolCallId": "call_1",
+                    "status": "completed",
+                })));
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        ending.join().unwrap();
+        stopping.join().unwrap();
+        let last = lock(&seen).iter().rev().find_map(|output| match output {
+            ProviderOutput::BackgroundTasks { tasks, .. } => Some(tasks.len()),
+            _ => None,
+        });
+        assert!(last.is_none_or(|running| running == 0), "{last:?}");
+    }
+
+    #[test]
+    fn agys_end_settles_the_turn_before_its_prompt_stops_waiting() {
+        let (turn, seen) = recorded_turn();
+        let turn = std::sync::Arc::new(turn);
+        let exit = {
+            let turn = turn.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                turn.process_ended("fatal: config unreadable".into());
+            })
+        };
+        let outcome = turn.failed_on(&RpcError::gone());
+        assert!(turn.is_finished());
+        turn.end(outcome);
+        exit.join().unwrap();
+        assert_eq!(
+            lock(&seen).last(),
+            Some(&ProviderOutput::TurnCompleted {
+                outcome: TurnOutcome::Failed {
+                    reason: TurnFailure::ProcessExited {
+                        detail: "fatal: config unreadable".into()
+                    }
+                }
+            })
+        );
     }
 
     #[test]

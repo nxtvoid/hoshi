@@ -1,7 +1,7 @@
 //! Sessions hoshi opens for itself, never shown as a thread: to read what the account offers,
 //! and to write a title, commit message or pull request without tools.
 
-use super::catalog::{Levels, config_option, models_of, offers};
+use super::catalog::{Levels, config_id, config_option, models_of, offers};
 use super::{
     Agent, AntigravityAdapter, HANDSHAKE_TIMEOUT, SETTING_TIMEOUT, initialize_params, lock,
 };
@@ -227,13 +227,14 @@ fn levels(connection: &Connection, session_id: &str, session: &Value) -> Levels 
         return levels;
     };
     let current = option["currentValue"].as_str();
+    let model = config_id(session, "model");
     for (slug, _) in models_of(session) {
         if current == Some(slug.as_str()) {
             continue;
         }
         let Ok(answer) = connection.call(
             "session/set_config_option",
-            json!({ "sessionId": session_id, "configId": "model", "value": slug }),
+            json!({ "sessionId": session_id, "configId": model, "value": slug }),
             SETTING_TIMEOUT,
         ) else {
             break;
@@ -380,7 +381,11 @@ impl AntigravityAdapter {
                 for (option, value) in options {
                     let _ = connection.call(
                         "session/set_config_option",
-                        json!({ "sessionId": session_id, "configId": option, "value": value }),
+                        json!({
+                            "sessionId": session_id,
+                            "configId": config_id(session, option),
+                            "value": value,
+                        }),
                         SETTING_TIMEOUT,
                     );
                 }

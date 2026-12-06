@@ -246,6 +246,7 @@ impl Form {
                         content.insert(other.to_owned(), json!(text));
                     }
                 }
+                (None, Some(_)) if field.required => return None,
                 (None, Some((text, other))) => {
                     content.insert(other.to_owned(), json!(text));
                 }
@@ -272,7 +273,7 @@ fn kind_of(property: &Value) -> Option<Kind> {
                 (_, Value::Array(entries)) => plain(entries)?,
                 _ => return None,
             };
-            Some(Kind::Choices(choices))
+            Some(Kind::Choices(apart(choices)?))
         }
         "boolean" => Some(Kind::Boolean),
         "integer" => Some(Kind::Number { integer: true }),
@@ -311,10 +312,24 @@ fn plain(entries: &[Value]) -> Option<Vec<(String, String)>> {
 
 fn distinct(choices: &[(String, String)]) -> bool {
     !choices.is_empty()
-        && choices
-            .iter()
-            .enumerate()
-            .all(|(at, (label, _))| choices[..at].iter().all(|(other, _)| other != label))
+        && choices.iter().enumerate().all(|(at, (label, _))| {
+            !label.is_empty() && choices[..at].iter().all(|(other, _)| other != label)
+        })
+}
+
+/// A multiple choice's labels with no `", "` of their own, so that the answer that joins them
+/// with it tells which were picked.
+fn apart(choices: Vec<(String, String)>) -> Option<Vec<(String, String)>> {
+    let choices: Vec<(String, String)> = choices
+        .into_iter()
+        .map(|(mut label, value)| {
+            while label.contains(", ") {
+                label = label.replace(", ", ",");
+            }
+            (label, value)
+        })
+        .collect();
+    distinct(&choices).then_some(choices)
 }
 
 fn value_of<'a>(choices: &'a [(String, String)], answer: &str) -> Option<&'a str> {
@@ -328,7 +343,7 @@ fn value_of<'a>(choices: &'a [(String, String)], answer: &str) -> Option<&'a str
 fn values_of<'a>(choices: &[(String, String)], answer: &'a str) -> (Vec<String>, &'a str) {
     let mut picked = Vec::new();
     let mut rest = answer;
-    loop {
+    while !rest.is_empty() {
         let found = choices
             .iter()
             .filter(|(label, _)| {
@@ -443,6 +458,62 @@ mod tests {
         .unwrap();
         assert_eq!(form.content(&["three".into()]), None);
         assert_eq!(form.content(&["3".into()]), Some(json!({ "count": 3 })));
+    }
+
+    #[test]
+    fn an_answer_of_ones_own_leaves_a_required_choice_unanswered() {
+        let (_, form) = form(&json!({
+            "mode": "form",
+            "requestedSchema": { "type": "object", "required": ["q1"], "properties": {
+                "q1": { "type": "string", "oneOf": [{ "const": "1", "title": "Red" }] },
+                "q1_other": { "type": "string" },
+            } },
+        }))
+        .unwrap();
+        assert_eq!(form.content(&["Purple".into()]), None);
+        assert_eq!(form.content(&["Red".into()]), Some(json!({ "q1": "1" })));
+    }
+
+    #[test]
+    fn picks_of_a_multiple_choice_never_read_as_another_label() {
+        let (questions, form) = form(&json!({
+            "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {
+                "q1": { "type": "array", "items": { "anyOf": [
+                    { "const": "1", "title": "A" }, { "const": "2", "title": "B" },
+                    { "const": "3", "title": "A, B" },
+                ] } },
+            } },
+        }))
+        .unwrap();
+        let labels: Vec<&str> = questions[0]
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        assert_eq!(labels, ["A", "B", "A,B"]);
+        assert_eq!(
+            form.content(&["A, B".into()]),
+            Some(json!({ "q1": ["1", "2"] }))
+        );
+        assert_eq!(form.content(&["A,B".into()]), Some(json!({ "q1": ["3"] })));
+    }
+
+    #[test]
+    fn a_blank_label_is_not_asked_and_never_stalls_an_answer() {
+        assert!(
+            form(
+                &json!({ "mode": "form", "requestedSchema": { "properties": {
+                "q1": { "type": "array", "items": { "enum": ["", "A"] } },
+            } } })
+            )
+            .is_none()
+        );
+        let choices = vec![
+            (String::new(), "0".to_owned()),
+            ("A".to_owned(), "1".to_owned()),
+        ];
+        assert_eq!(values_of(&choices, "A"), (vec!["1".to_owned()], ""));
     }
 
     #[test]
