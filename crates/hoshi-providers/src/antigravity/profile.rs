@@ -38,6 +38,9 @@ const SIGN_IN_FILES: [&str; 2] = ["antigravity-oauth-token", "acp_token.json"];
 const SIGNED_IN_WITH: &str = "hoshi-signed-in-with";
 /// Where the browser hoshi gives `agy` writes the sign-in page's address.
 const SIGN_IN_LINK: &str = "sign-in-link";
+/// What `SSH_CONNECTION` says when hoshi sets it, so `agy` keeps a personal sign-in in the
+/// profile's files.
+const LOCAL_SSH_CONNECTION: &str = "127.0.0.1 0 127.0.0.1 0";
 /// The home `agy usage` runs in, beneath the profile: it reads the sign-in from there.
 const USAGE_HOME: &str = "usage-home";
 const MAX_PLAN_BYTES: u64 = 1024 * 1024;
@@ -173,7 +176,7 @@ impl Profile {
             .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         if std::env::var_os("SSH_CONNECTION").is_none() {
-            command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
+            command.env("SSH_CONNECTION", LOCAL_SSH_CONNECTION);
         }
         hide_console(&mut command);
         Some(command)
@@ -184,12 +187,14 @@ impl Profile {
         let _ = std::fs::remove_file(self.usage_sign_in());
     }
 
-    /// Whether `agy` holds a Google sign-in here, under the name its release keeps it, or
-    /// hoshi signed the profile's method in itself.
+    /// Whether `agy` holds a personal Google sign-in here, under the name its release keeps
+    /// it, for that method, or hoshi signed the profile's method in itself.
     pub(super) fn signed_in(&self) -> bool {
-        SIGN_IN_FILES
-            .iter()
-            .any(|name| self.data_dir().join(name).is_file())
+        let personal = self.access.method == AntigravitySignInMethod::GoogleAccount
+            && SIGN_IN_FILES
+                .iter()
+                .any(|name| self.data_dir().join(name).is_file());
+        personal
             || std::fs::read_to_string(self.data_dir().join(SIGNED_IN_WITH))
                 .is_ok_and(|method| method.trim() == self.access.id())
     }
@@ -321,7 +326,7 @@ impl Profile {
         if self.access.method == AntigravitySignInMethod::GoogleAccount
             && std::env::var_os("SSH_CONNECTION").is_none()
         {
-            command.env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0");
+            command.env("SSH_CONNECTION", LOCAL_SSH_CONNECTION);
         }
         hide_console(&mut command);
         command
@@ -437,7 +442,7 @@ mod tests {
             command
                 .get_envs()
                 .filter_map(|(key, value)| Some((key.to_str()?.to_owned(), value?.to_owned())))
-                .filter(|(key, _)| key.ends_with("_API_KEY"))
+                .filter(|(key, _)| ["GEMINI_API_KEY", "GOOGLE_API_KEY"].contains(&key.as_str()))
                 .map(|(key, _)| key)
                 .collect::<Vec<_>>()
         };
@@ -463,7 +468,9 @@ mod tests {
             profile
                 .command(Path::new("agy"), None, &[])
                 .get_envs()
-                .any(|(key, value)| key == "SSH_CONNECTION" && value.is_some())
+                .any(|(key, value)| {
+                    key == "SSH_CONNECTION" && value == Some(OsStr::new(LOCAL_SSH_CONNECTION))
+                })
         };
         if std::env::var_os("SSH_CONNECTION").is_none() {
             assert!(ssh(AntigravitySignInMethod::GoogleAccount));
@@ -489,6 +496,9 @@ mod tests {
         assert!(!personal.signed_in());
 
         enterprise.forget_sign_in();
+        assert!(!enterprise.signed_in());
+        std::fs::write(dir.join(APP_DATA_DIR).join(SIGN_IN_FILES[0]), "token").unwrap();
+        assert!(personal.signed_in());
         assert!(!enterprise.signed_in());
         let _ = std::fs::remove_dir_all(dir);
     }
