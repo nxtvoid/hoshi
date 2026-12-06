@@ -361,23 +361,32 @@ impl AntigravityInstall {
         }
     }
 
-    /// Puts back the release an install set aside in `staging` and couldn't restore, when no
-    /// release took its place since; false when it is still there.
+    /// Puts back the release an install set aside in `staging` and couldn't restore, unless a
+    /// whole release took its place since; false when it is still there. One that never got
+    /// its completion record was never used, so it isn't kept.
     fn restore_displaced(&self, staging: &Path) -> bool {
         let displaced = staging.join(DISPLACED);
         if !displaced.is_dir() {
             return true;
         }
-        let version = fs::read_to_string(displaced.join(COMPLETE_FILE))
+        let record = match fs::read_to_string(displaced.join(COMPLETE_FILE)) {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        let version = serde_json::from_str::<Value>(&record)
             .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|record| record["version"].as_str().map(str::to_owned))
             .filter(|version| is_version(version));
         let Some(version) = version else {
-            return true;
+            return false;
         };
         let destination = self.dir.join(version);
-        destination.exists() || rename_with_retries(&displaced, &destination).is_ok()
+        if destination.join(COMPLETE_FILE).is_file() {
+            return true;
+        }
+        (!destination.exists() || remove_release(&destination).is_ok())
+            && rename_with_retries(&displaced, &destination).is_ok()
     }
 }
 
@@ -682,27 +691,34 @@ mod tests {
     fn a_release_an_install_could_not_put_back_is_restored_not_swept() {
         let home = std::env::temp_dir().join(format!("hoshi-agy-displaced-{}", unique()));
         let install = AntigravityInstall::new(&home);
-        let failed = |name: &str, version: &str| {
+        let failed = |name: &str, record: Option<String>| {
             let staging = install.dir.join(format!("{STAGING_PREFIX}{name}"));
             let displaced = staging.join(DISPLACED);
             fs::create_dir_all(&displaced).unwrap();
-            fs::write(
-                displaced.join(COMPLETE_FILE),
-                json!({ "version": version }).to_string(),
-            )
-            .unwrap();
+            if let Some(record) = record {
+                fs::write(displaced.join(COMPLETE_FILE), record).unwrap();
+            }
             staging
         };
-        let lost = failed("lost", "1.5.23");
-        let replaced = failed("replaced", "1.6.0");
+        let whole = |version: &str| Some(json!({ "version": version }).to_string());
+        let lost = failed("lost", whole("1.5.23"));
+        let replaced = failed("replaced", whole("1.6.0"));
         fs::create_dir_all(install.dir.join("1.6.0")).unwrap();
+        fs::write(install.dir.join("1.6.0").join(COMPLETE_FILE), "{}").unwrap();
+        let over_partial = failed("over-partial", whole("1.7.0"));
+        fs::create_dir_all(install.dir.join("1.7.0")).unwrap();
+        let never_whole = failed("never-whole", None);
+        let unreadable = failed("unreadable", Some("not json".into()));
 
         install.sweep_older_than(Duration::ZERO);
 
         assert!(install.dir.join("1.5.23").join(COMPLETE_FILE).is_file());
-        assert!(!lost.exists());
-        assert!(!replaced.exists());
-        assert!(install.dir.join("1.6.0").is_dir());
+        assert!(install.dir.join("1.7.0").join(COMPLETE_FILE).is_file());
+        assert!(install.dir.join("1.6.0").join(COMPLETE_FILE).is_file());
+        for swept in [lost, replaced, over_partial, never_whole] {
+            assert!(!swept.exists(), "{}", swept.display());
+        }
+        assert!(unreadable.join(DISPLACED).join(COMPLETE_FILE).is_file());
         let _ = fs::remove_dir_all(home);
     }
 
