@@ -26,6 +26,10 @@ impl Brain {
 
     /// A conversation `id` that `sender`'s call `call` started.
     fn started(&self, id: &str, sender: &str, call: &str) {
+        self.started_by(id, sender, call, LAUNCH_TOOL);
+    }
+
+    fn started_by(&self, id: &str, sender: &str, call: &str, tool: &str) {
         let messages = self.dir.join(id).join(".system_generated").join("messages");
         fs::create_dir_all(&messages).unwrap();
         fs::write(messages.join("read.json"), "{}").unwrap();
@@ -35,7 +39,7 @@ impl Brain {
             "content": "Read notes.txt",
             "sourceMetadata": { "tool": {
                 "conversationId": sender,
-                "toolCall": { "id": call, "name": LAUNCH_TOOL },
+                "toolCall": { "id": call, "name": tool },
             } },
         });
         fs::write(messages.join("m1.json"), message.to_string()).unwrap();
@@ -252,7 +256,7 @@ fn a_swarm_worker_is_done_once_it_reported_on_the_board_and_waits() {
     let brain = Brain::new("worker");
     let mut children = brain.children();
     launch(&mut children, "call-1");
-    brain.started("worker-1", PARENT, "call-1");
+    brain.started_by("worker-1", PARENT, "call-1", "swarm");
     brain.step(
         "worker-1",
         json!({
@@ -371,10 +375,10 @@ fn a_swarm_call_waits_for_every_worker_it_adds() {
         "toolCallId": "call-1", "name": "swarm", "status": "pending",
         "rawInput": { "action": "add", "n": 2 },
     })));
-    brain.started("worker-1", PARENT, "call-1");
+    brain.started_by("worker-1", PARENT, "call-1", "swarm");
     brain.step("worker-1", last_words(1, "First part done."));
     assert!(!ended(&children.poll(), "call-1"));
-    brain.started("worker-2", PARENT, "call-1");
+    brain.started_by("worker-2", PARENT, "call-1", "swarm");
     brain.step("worker-2", last_words(1, "Second part done."));
     let outputs = children.poll();
     assert!(ended(&outputs, "call-1"), "{outputs:?}");
@@ -461,7 +465,7 @@ fn a_swarm_worker_killed_on_the_board_ends_its_call() {
     let brain = Brain::new("board-killed");
     let mut children = brain.children();
     launch(&mut children, "call-1");
-    brain.started("worker-1", PARENT, "call-1");
+    brain.started_by("worker-1", PARENT, "call-1", "swarm");
     brain.step("worker-1", planner(1, &["run_command"]));
     assert!(!ended(&children.poll(), "call-1"));
     brain.parent_record(
@@ -572,4 +576,47 @@ fn a_child_shows_its_thinking_and_a_failed_tool_tells_its_error() {
         ProviderOutput::ToolCallCompleted { output, is_error: true, .. } if output == "No such file."
     )));
     assert_eq!(kind_of("edit_file"), "edit");
+}
+
+#[test]
+fn a_canceled_response_keeps_the_error_before_it() {
+    let brain = Brain::new("canceled");
+    let mut children = brain.children();
+    launch(&mut children, "call-1");
+    brain.started("child-1", PARENT, "call-1");
+    brain.step(
+        "child-1",
+        json!({
+            "step_index": 1, "type": "ERROR_MESSAGE", "status": "DONE",
+            "error": "The listing failed.",
+        }),
+    );
+    brain.step(
+        "child-1",
+        json!({ "step_index": 2, "type": "PLANNER_RESPONSE", "status": "CANCELLED" }),
+    );
+    let outputs = children.poll();
+    assert!(
+        matches!(
+            outputs.last(),
+            Some(ProviderOutput::ToolCallCompleted { is_error: true, .. })
+        ),
+        "{outputs:?}"
+    );
+}
+
+#[test]
+fn discovery_admits_no_more_children_than_there_is_room_for() {
+    let brain = Brain::new("room");
+    let mut children = brain.children();
+    launch(&mut children, "call-1");
+    for n in 0..MAX_CHILDREN - 1 {
+        brain.started(&format!("child-{n}"), PARENT, "call-1");
+    }
+    children.poll();
+    assert_eq!(children.children.len(), MAX_CHILDREN - 1);
+    brain.started("extra-1", PARENT, "call-1");
+    brain.started("extra-2", PARENT, "call-1");
+    children.poll();
+    assert_eq!(children.children.len(), MAX_CHILDREN);
 }

@@ -270,7 +270,7 @@ pub(super) fn changed_paths(call: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-fn arguments(update: &Value) -> Value {
+pub(super) fn arguments(update: &Value) -> Value {
     match &update["rawInput"] {
         Value::Object(_) => update["rawInput"].clone(),
         _ => update["args"].clone(),
@@ -287,12 +287,12 @@ fn location(update: &Value) -> Option<String> {
     update["locations"][0]["path"].as_str().map(native_path)
 }
 
+pub(super) const CHUNK_KEYS: [&str; 4] =
+    ["ReplacementChunks", "replacement_chunks", "Edits", "edits"];
+
 /// The text an edit replaced and what it put instead, its chunks one after another.
 fn replacements(raw: &Value) -> (Option<String>, Option<String>) {
-    let chunks: Vec<&Value> = match ["ReplacementChunks", "replacement_chunks", "Edits", "edits"]
-        .iter()
-        .find_map(|key| raw.get(*key))
-    {
+    let chunks: Vec<&Value> = match CHUNK_KEYS.iter().find_map(|key| raw.get(*key)) {
         Some(Value::Array(chunks)) => chunks.iter().collect(),
         _ => vec![raw],
     };

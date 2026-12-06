@@ -1,7 +1,7 @@
 //! The change each edit `agy` makes, as a diff at the lines it touched. `agy` reports old and
 //! new text without a place, so where each part goes is read from the file before the edit.
 
-use super::protocol::native_path;
+use super::protocol::{CHUNK_KEYS, arguments, native_path};
 use hoshi_core::{ProviderOutput, ToolDetail};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -76,13 +76,16 @@ impl Edits {
     }
 }
 
+const TARGET_KEYS: [&str; 3] = ["TargetContent", "target_content", "Target"];
+const REPLACEMENT_KEYS: [&str; 3] = ["ReplacementContent", "replacement_content", "Replacement"];
+
 /// A chunk of an edit: the text it replaces, what it puts instead and the lines `agy` searches.
 type Chunk = (String, String, Option<usize>, Option<usize>);
 
 /// The parts an edit's arguments replace, each placed in the file as it is now; `None` when
 /// any can't be told apart.
 fn placed(update: &Value, cwd: &str) -> Option<Vec<Part>> {
-    let input = &update["rawInput"];
+    let input = &arguments(update);
     let path = PATH_KEYS
         .iter()
         .find_map(|key| input[key].as_str())
@@ -101,27 +104,21 @@ fn placed(update: &Value, cwd: &str) -> Option<Vec<Part>> {
     };
     let start_line = |part: &Value| line(part, &["StartLine", "start_line"]);
     let end_line = |part: &Value| line(part, &["EndLine", "end_line"]);
-    let chunks: Vec<Chunk> = match input["ReplacementChunks"]
-        .as_array()
-        .or_else(|| input["replacement_chunks"].as_array())
-    {
+    let chunks: Vec<Chunk> = match CHUNK_KEYS.iter().find_map(|key| input[key].as_array()) {
         Some(chunks) => chunks
             .iter()
             .map(|chunk| {
                 Some((
-                    field(chunk, &["TargetContent", "target_content"])?,
-                    field(chunk, &["ReplacementContent", "replacement_content"])?,
+                    field(chunk, &TARGET_KEYS)?,
+                    field(chunk, &REPLACEMENT_KEYS)?,
                     start_line(chunk),
                     end_line(chunk),
                 ))
             })
             .collect::<Option<_>>()?,
         None => vec![(
-            field(input, &["Target", "TargetContent", "target_content"])?,
-            field(
-                input,
-                &["Replacement", "ReplacementContent", "replacement_content"],
-            )?,
+            field(input, &TARGET_KEYS)?,
+            field(input, &REPLACEMENT_KEYS)?,
             start_line(input).or_else(|| line(&update["locations"][0], &["line"])),
             end_line(input),
         )],
@@ -189,7 +186,7 @@ fn line_of(text: &str, target: &str, from: Option<usize>, to: Option<usize>) -> 
 }
 
 /// The change a completed edit made: its placed parts, else the old and new text it reports,
-/// placed where the new text now is.
+/// placed where the new text now is when that is one whole line; otherwise only counted.
 fn file_change(update: &Value, cwd: &str, parts: Option<&[Part]>) -> Option<ToolDetail> {
     if update["status"] != "completed" || update["kind"] != "edit" {
         return None;
@@ -211,12 +208,18 @@ fn file_change(update: &Value, cwd: &str, parts: Option<&[Part]>) -> Option<Tool
                 .as_str()
                 .unwrap_or_default()
                 .replace("\r\n", "\n");
-            let line = read(&resolve(cwd, &path))
-                .and_then(|now| {
-                    let at = now.find(&new).filter(|_| !new.is_empty())?;
-                    Some(now[..at].matches('\n').count() + 1)
-                })
-                .unwrap_or(1);
+            let line = match read(&resolve(cwd, &path)) {
+                Some(now) if now != new => line_of(&now, &new, None, None),
+                _ => (old.is_empty() && !new.is_empty()).then_some(1),
+            };
+            let Some(line) = line else {
+                return Some(ToolDetail::FileChange {
+                    path,
+                    additions: new.lines().count() as u32,
+                    deletions: old.lines().count() as u32,
+                    diff: None,
+                });
+            };
             reported = [Part { line, old, new }];
             &reported
         }
@@ -416,6 +419,64 @@ mod tests {
             "rawInput": { "TargetContent": "b\n", "ReplacementContent": "c\n" },
         });
         assert_eq!(placed(&update, CWD).map(|parts| parts[0].line), Some(2));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_edit_with_an_unknown_place_keeps_its_counts_without_a_position() {
+        let path = file(
+            "unknown", "a
+b
+b
+c
+",
+        );
+        let update = json!({
+            "status": "completed", "kind": "edit",
+            "content": [{
+                "type": "diff", "path": path.to_string_lossy(),
+                "oldText": "x
+y
+", "newText": "",
+            }],
+        });
+        let Some(ToolDetail::FileChange {
+            diff,
+            additions,
+            deletions,
+            ..
+        }) = file_change(&update, CWD, None)
+        else {
+            panic!("a change");
+        };
+        assert_eq!((diff, additions, deletions), (None, 0, 2));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn arguments_and_chunks_place_as_the_tool_shows_them() {
+        let path = file(
+            "args", "a
+b
+a
+",
+        );
+        let update = json!({ "args": {
+            "Path": path.to_string_lossy(),
+            "Edits": [
+                { "Target": "b
+", "Replacement": "a
+" },
+                { "Target": "a
+", "Replacement": "c
+", "StartLine": 3 },
+            ],
+        } });
+        assert_eq!(
+            placed(&update, CWD)
+                .map(|parts| parts.iter().map(|part| part.line).collect::<Vec<_>>()),
+            Some(vec![2, 3])
+        );
         let _ = std::fs::remove_file(path);
     }
 }

@@ -322,7 +322,9 @@ impl Children {
 
     /// Finds the folders of children this session's open calls started; whether it found one.
     fn discover(&mut self) -> bool {
-        if self.children.values().filter(|child| !child.done).count() >= MAX_CHILDREN {
+        let mut room =
+            MAX_CHILDREN.saturating_sub(self.children.values().filter(|child| !child.done).count());
+        if room == 0 {
             return false;
         }
         let Ok(entries) = fs::read_dir(&self.brain) else {
@@ -335,6 +337,9 @@ impl Children {
         let mut found = false;
         for entry in entries.flatten() {
             let id = entry.file_name().to_string_lossy().into_owned();
+            if room == 0 {
+                break;
+            }
             if id == self.parent || self.children.contains_key(&id) || self.strangers.contains(&id)
             {
                 continue;
@@ -352,6 +357,7 @@ impl Children {
             match launch_of(&self.brain, &id, &self.parent) {
                 Launch::By(call) if self.calls.contains_key(&call) => {
                     self.children.insert(id, Child::new(call));
+                    room -= 1;
                     found = true;
                 }
                 Launch::By(call) if self.retired.contains(&call) => {
@@ -606,11 +612,11 @@ fn updates(id: &str, parent: &str, index: i64, step: &Value, child: &mut Child) 
         }
         "PLANNER_RESPONSE" => {
             let calls = step["tool_calls"].as_array().cloned().unwrap_or_default();
-            child.error = if step["status"] == "ERROR" {
-                Some(error_text(step).unwrap_or_default())
-            } else {
-                None
-            };
+            match step["status"].as_str() {
+                Some("ERROR") => child.error = Some(error_text(step).unwrap_or_default()),
+                Some("DONE") => child.error = None,
+                _ => {}
+            }
             if let Some(thinking) = step["thinking"]
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
