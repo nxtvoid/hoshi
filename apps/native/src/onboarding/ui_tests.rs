@@ -614,6 +614,37 @@ fn a_code_handed_over_waits_only_while_its_sign_in_does(cx: &mut TestAppContext)
     );
 }
 
+#[gpui_kit::test]
+fn a_refused_code_is_forgotten_once_settings_starts_another_sign_in(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    submit_antigravity_code(&mut h, "4/0-code");
+    h.cx.run_until_parked();
+    assert!(
+        h.view
+            .read_with(&h.cx, |view, _| view.antigravity_code_rejected)
+    );
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".to_owned(),
+            ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/a".to_owned(),
+                asks_for_code: true,
+                attempt: 2,
+            },
+        );
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+
+    assert!(
+        !h.view
+            .read_with(&h.cx, |view, _| view.antigravity_code_rejected),
+        "the sign-in Settings started has had no code yet"
+    );
+}
+
 fn submit_antigravity_code(h: &mut Harness, code: &str) {
     h.cx.update(|window, cx| {
         let field = h.view.read(cx).antigravity_code.clone();

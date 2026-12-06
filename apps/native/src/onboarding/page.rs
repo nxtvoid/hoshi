@@ -52,7 +52,7 @@ pub struct Onboarding {
     /// touches the sign-in it went to.
     pub(super) antigravity_attempt: u64,
     /// The page of the sign-in last seen waiting.
-    antigravity_waiting: Option<String>,
+    antigravity_waiting: Option<(String, u64)>,
     /// The attempt the pasted code went to, while it is handed over.
     pub(super) antigravity_submitted: Option<u64>,
     pub(super) antigravity_code_rejected: bool,
@@ -264,33 +264,28 @@ impl Onboarding {
         .detach();
     }
 
-    fn antigravity_waiting_url(&self, cx: &App) -> Option<String> {
+    /// The page and attempt of the sign-in that waits, if one does.
+    fn antigravity_waiting(&self, cx: &App) -> Option<(String, u64)> {
         match self.workspace.read(cx).providers.sign_ins.get(ANTIGRAVITY) {
-            Some(ProviderSignIn::Waiting { url, .. }) => Some(url.clone()),
-            _ => None,
-        }
-    }
-
-    fn antigravity_waiting_attempt(&self, cx: &App) -> Option<u64> {
-        match self.workspace.read(cx).providers.sign_ins.get(ANTIGRAVITY) {
-            Some(ProviderSignIn::Waiting { attempt, .. }) => Some(*attempt),
+            Some(ProviderSignIn::Waiting { url, attempt, .. }) => Some((url.clone(), *attempt)),
             _ => None,
         }
     }
 
     /// Starts a new attempt once the sign-in stops waiting or another one waits.
     fn see_antigravity_sign_in(&mut self, cx: &App) {
-        let waiting = self.antigravity_waiting_url(cx);
+        let waiting = self.antigravity_waiting(cx);
         if waiting.is_none() || waiting != self.antigravity_waiting {
             self.antigravity_attempt += 1;
             self.antigravity_waiting = waiting;
+            self.antigravity_code_rejected = false;
         }
     }
 
     /// Whether the pasted code is being handed to the sign-in that still waits for it.
     pub(super) fn antigravity_submitting(&self, cx: &App) -> bool {
         self.antigravity_submitted == Some(self.antigravity_attempt)
-            && self.antigravity_waiting_url(cx).is_some()
+            && self.antigravity_waiting(cx).is_some()
     }
 
     /// Hands `agy` the code pasted in the field.
@@ -300,7 +295,7 @@ impl Onboarding {
             return;
         }
         self.see_antigravity_sign_in(cx);
-        let Some(sign_in) = self.antigravity_waiting_attempt(cx) else {
+        let Some((_, sign_in)) = self.antigravity_waiting(cx) else {
             return;
         };
         let attempt = self.antigravity_attempt;
