@@ -273,11 +273,11 @@ fn output_of(mut child: Child, timeout: Duration, limit: u64) -> Option<String> 
     let child = Mutex::new(child);
     let (sender, output) = mpsc::channel();
     thread::spawn(move || {
-        let mut text = Vec::new();
-        if let Some(stdout) = stdout {
-            let _ = stdout.take(limit).read_to_end(&mut text);
-        }
-        let _ = sender.send(String::from_utf8_lossy(&text).into_owned());
+        let (text, whole) = stdout.map_or_else(
+            || (Vec::new(), true),
+            |stdout| read_until(stdout, limit, deadline),
+        );
+        let _ = sender.send((String::from_utf8_lossy(&text).into_owned(), whole));
     });
     let status = || {
         child
@@ -304,13 +304,66 @@ fn output_of(mut child: Child, timeout: Duration, limit: u64) -> Option<String> 
     let left = deadline
         .saturating_duration_since(std::time::Instant::now())
         .max(Duration::from_millis(200));
-    let Ok(text) = output.recv_timeout(left) else {
-        if let Some(identity) = noted.identity() {
-            agent_processes::end_left_behind(identity);
+    match output.recv_timeout(left) {
+        Ok((text, true)) => succeeded.then_some(text),
+        _ => {
+            if let Some(identity) = noted.identity() {
+                agent_processes::end_left_behind(identity);
+            }
+            None
         }
-        return None;
-    };
-    succeeded.then_some(text)
+    }
+}
+
+/// What `source` gives, up to `limit` bytes, and whether it ended by `deadline`; past it the
+/// pipe is let go, so what still holds its other end can't keep this reading.
+#[cfg(unix)]
+fn read_until(
+    mut source: std::process::ChildStdout,
+    limit: u64,
+    deadline: std::time::Instant,
+) -> (Vec<u8>, bool) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut text = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return (text, false);
+        }
+        let Ok(timeout) = Timespec::try_from(left) else {
+            return (text, false);
+        };
+        let polled = poll(&mut [PollFd::new(&source, PollFlags::IN)], Some(&timeout));
+        match polled {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(_) => return (text, true),
+        }
+        let room = usize::try_from(limit.saturating_sub(text.len() as u64)).unwrap_or(usize::MAX);
+        match source.read(&mut buffer) {
+            Ok(0) => return (text, true),
+            Ok(read) => {
+                text.extend_from_slice(&buffer[..read.min(room)]);
+                if read >= room {
+                    return (text, true);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (text, true),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_until(
+    source: std::process::ChildStdout,
+    limit: u64,
+    _: std::time::Instant,
+) -> (Vec<u8>, bool) {
+    let mut text = Vec::new();
+    let _ = source.take(limit).read_to_end(&mut text);
+    (text, true)
 }
 
 /// Agents start their own tools (shells, servers), so stopping a turn kills the whole tree.
@@ -593,6 +646,25 @@ mod output_tests {
         wait_until("what it started ended", || {
             children.iter().all(|child| !runs(*child))
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_that_outlives_the_cleanup_stops_holding_up_the_read() {
+        let _noting = noting();
+        let dir = std::env::temp_dir().join(format!("hoshi-escaped-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrote = dir.join("wrote");
+        let child = spawned(shell(&format!(
+            "(setsid sh -c 'sleep 3; echo late && touch {}' &); echo early",
+            wrote.display()
+        )));
+
+        assert_eq!(output_of(child, Duration::from_secs(1), 1024), None);
+        std::thread::sleep(Duration::from_secs(4));
+
+        assert!(!wrote.exists(), "the read still held the pipe");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

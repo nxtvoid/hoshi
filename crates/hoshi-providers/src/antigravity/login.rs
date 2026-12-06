@@ -6,7 +6,6 @@
 use super::{Agent, HANDSHAKE_TIMEOUT, initialize_params, lock};
 use crate::PendingSignIn;
 use crate::agent_processes::{self, Identity};
-use crate::process::kill_tree;
 use hoshi_core::ProviderSignInFailure;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -216,13 +215,15 @@ impl Drop for Inner {
 }
 
 /// Ends `agy` and what it started: by the identity it started with, else by its id while it
-/// still runs, as an id it no longer holds may name another process.
+/// still runs, as an id it no longer holds may name another process. `child` stays locked
+/// meanwhile, so nothing reaps it and its id can't be handed to another process.
 fn end_tree(identity: Option<Identity>, pid: u32, child: &Mutex<Child>) {
     if identity.is_some_and(agent_processes::end) {
         return;
     }
-    if matches!(lock(child).try_wait(), Ok(None)) {
-        kill_tree(pid, child);
+    let mut child = lock(child);
+    if matches!(child.try_wait(), Ok(None)) && !agent_processes::end_tree(pid) {
+        let _ = child.kill();
     }
 }
 
