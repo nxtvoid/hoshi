@@ -535,6 +535,65 @@ fn antigravity_signs_in_with_google_in_its_own_row(cx: &mut TestAppContext) {
     );
 }
 
+fn antigravity_waits_for_a_code(h: &mut Harness, url: &str) {
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let antigravity = &mut workspace.settings.providers.antigravity;
+        (antigravity.added, antigravity.enabled) = (true, true);
+        workspace.providers.sign_ins.insert(
+            "antigravity".to_owned(),
+            ProviderSignIn::Waiting {
+                url: url.to_owned(),
+                asks_for_code: true,
+            },
+        );
+        cx.notify();
+    });
+    set_accounts(h, &[("antigravity", ProviderAccountStatus::SignedOut)]);
+    h.view.update(&mut h.cx, |view, cx| {
+        view.open = Some("antigravity");
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn enter_in_the_antigravity_code_doesnt_start(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    set_accounts(&mut h, &[("claudeCode", ProviderAccountStatus::Ready)]);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    h.cx.update(|window, cx| {
+        let code = h.view.read(cx).antigravity_code.clone();
+        code.update(cx, |code, cx| {
+            code.set_value("4/0-code", window, cx);
+            code.focus(window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+
+    let exits = h.host.read_with(&h.cx, |host, _| host.exits.clone());
+    assert!(exits.is_empty(), "Enter hands the code over instead");
+}
+
+#[gpui_kit::test]
+fn a_code_handed_over_waits_only_while_its_sign_in_does(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    let submitting = |h: &mut Harness| {
+        h.view
+            .read_with(&h.cx, |view, cx| view.antigravity_submitting(cx))
+    };
+    h.view.update(&mut h.cx, |view, _| {
+        view.antigravity_submitted = Some("https://accounts.google.com/a".to_owned());
+    });
+    assert!(submitting(&mut h));
+
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/b");
+    assert!(!submitting(&mut h), "a new sign-in takes a new code");
+}
+
 #[gpui_kit::test]
 fn antigravity_with_a_key_finishes_in_settings(cx: &mut TestAppContext) {
     let mut h = harness(cx);

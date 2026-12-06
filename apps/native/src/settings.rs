@@ -345,6 +345,7 @@ impl SettingsView {
                 key_error: None,
                 key_op: 0,
                 starting_sign_in: false,
+                sign_in_attempt: 0,
                 submitting: false,
                 code_rejected: false,
                 signing_out: false,

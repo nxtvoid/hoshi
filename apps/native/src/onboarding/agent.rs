@@ -752,7 +752,7 @@ impl Onboarding {
             ],
             AgentState::SignedOut => match sign_in {
                 ProviderSignIn::Waiting { url, asks_for_code } => {
-                    let submitting = self.antigravity_submitting;
+                    let submitting = self.antigravity_submitting(cx);
                     let empty = self.antigravity_code.read(cx).value().trim().is_empty();
                     let waiting_text = if asks_for_code {
                         m::antigravity_sign_in_waiting()
