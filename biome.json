@@ -89,6 +89,13 @@
   ],
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!node_modules", "!dist", "!target", "!vendor"]
+    "includes": [
+      "**",
+      "!node_modules",
+      "!dist",
+      "!target",
+      "!vendor",
+      "!crates/hoshi-ui/assets/syntaxes"
+    ]
   }
 }

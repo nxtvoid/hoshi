@@ -437,7 +437,8 @@ impl TranscriptView {
         cx.notify();
     }
 
-    /// Scrolls to the row that shows `item_id`, opening the fold, the run and the call it is in.
+    /// Scrolls to the row that shows `item_id`, opening the fold, the run and the call it is in,
+    /// the call read whole.
     pub fn reveal(&mut self, item_id: &str, cx: &mut Context<Self>) {
         let items = &self.thread.read(cx).items;
         let Some(index) = items.iter().position(|item| item.id == item_id) else {
@@ -447,6 +448,8 @@ impl TranscriptView {
             return;
         };
         Rc::make_mut(&mut self.open).extend(keys);
+        self.thread
+            .update(cx, |thread, cx| thread.read_whole(item_id, cx));
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_item(row, cx));
         cx.notify();
@@ -1334,10 +1337,10 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
             tool_call_id,
             failed,
         } => turn_status::task_ended_row(
+            &item.id,
             tool_call_id.as_deref(),
             *failed,
-            &ctx.thread.items,
-            ctx.thread.cwd.as_deref(),
+            ctx.thread,
             ctx.view.clone(),
             colors,
             cx,

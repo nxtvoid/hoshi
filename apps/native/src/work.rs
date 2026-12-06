@@ -11,9 +11,12 @@ use crate::transcript::TranscriptView;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::*;
 use hoshi_core::{Command, ItemContent, ThreadItem, ToolDetail};
+use hoshi_ui::CodePart;
 use hoshi_ui::assets::brand;
 use hoshi_ui::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const OUTPUT_MAX_LINES: usize = 400;
 const OUTPUT_MAX_CHARS: usize = 40_000;
@@ -107,7 +110,11 @@ fn label(text: impl Into<SharedString>, running: bool, colors: &Colors) -> AnyEl
 
 /// What a call acted on, after a dot that sets it apart from the call's name.
 pub fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
-    let text = text.replace(['\n', '\r'], " ");
+    let shown = text
+        .char_indices()
+        .nth(1_000)
+        .map_or(text.len(), |(end, _)| end);
+    let text = text[..shown].replace(['\n', '\r'], " ");
     div()
         .min_w_0()
         .flex_shrink(1.)
@@ -498,7 +505,7 @@ fn call_body(
     };
     let id = &item.id;
     let syntax = if tool_action(name) == ToolAction::Command && !target_text.is_empty() {
-        command_syntax(name, target_text)
+        syntax_of(id, name, target_text)
     } else {
         Vec::new()
     };
@@ -509,9 +516,11 @@ fn call_body(
     };
     let has_input = shown_input.is_some();
     let input_block = shown_input.map(|text| {
-        CodeBlock::new(SharedString::from(format!("{id}:input")), text)
+        let (shown, hidden) = head_lines(&text, OUTPUT_MAX_LINES, OUTPUT_MAX_CHARS);
+        CodeBlock::new(SharedString::from(format!("{id}:input")), shown.to_owned())
             .max_height(px(160.))
             .syntax(syntax)
+            .footer((hidden > 0).then(|| crate::m::tool_output_more_lines(hidden).into()))
     });
     let diff = match detail {
         Some(ToolDetail::FileChange { diff, path, .. }) if !is_error => Some((diff, path)),
@@ -552,6 +561,49 @@ fn call_body(
         }),
     };
     div().children(input_block).children(rest)
+}
+
+/// A command's parts read lately, by call: an open call draws on every frame, and a long
+/// command takes a while to read. A command is told from another of its call by its length and
+/// its ends, a call's input only growing as it streams.
+type ReadSyntax = VecDeque<(String, String, u64, Vec<CodePart>)>;
+
+thread_local! {
+    static READ_SYNTAX: RefCell<ReadSyntax> = RefCell::default();
+}
+
+const READ_SYNTAX_KEPT: usize = 16;
+
+fn syntax_of(id: &str, name: &str, command: &str) -> Vec<CodePart> {
+    let mut hasher = DefaultHasher::new();
+    let bytes = command.as_bytes();
+    let ends = 256.min(bytes.len());
+    (bytes.len(), &bytes[..ends], &bytes[bytes.len() - ends..]).hash(&mut hasher);
+    let print = hasher.finish();
+    READ_SYNTAX.with(|read| {
+        let mut read = read.borrow_mut();
+        let found = read.iter().position(|(read_id, read_name, read_print, _)| {
+            read_id == id && read_name == name && *read_print == print
+        });
+        if let Some(entry) = found.and_then(|at| read.remove(at)) {
+            let parts = entry.3.clone();
+            read.push_back(entry);
+            return parts;
+        }
+        let raw_input = command.trim_start().starts_with('{')
+            && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(command).is_ok();
+        let parts = if raw_input {
+            Vec::new()
+        } else {
+            command_syntax(name, command)
+        };
+        read.retain(|(read_id, _, _, _)| read_id != id);
+        if read.len() >= READ_SYNTAX_KEPT {
+            read.pop_front();
+        }
+        read.push_back((id.to_owned(), name.to_owned(), print, parts.clone()));
+        parts
+    })
 }
 
 fn tail(text: &str) -> String {

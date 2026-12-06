@@ -1,6 +1,9 @@
 //! How a tool call reads in the transcript: its action, a verb and its target, and what a
 //! run of calls did, from the call's name and JSON input.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use hoshi_ui::CodePart;
 use serde_json::{Map, Value};
 
@@ -354,12 +357,29 @@ pub fn is_empty_input(input: &str) -> bool {
 
 /// The one argument that says what a call did, with paths made relative to `cwd`.
 pub fn tool_target(name: &str, input: &str, cwd: Option<&str>) -> String {
-    if name == "ToolSearch" || is_empty_input(input) {
+    target_in(name, input, parse_input(input).as_ref(), cwd)
+}
+
+/// [`tool_target`] with the input already parsed as `value`.
+fn target_in(
+    name: &str,
+    input: &str,
+    value: Option<&Map<String, Value>>,
+    cwd: Option<&str>,
+) -> String {
+    if name == "ToolSearch" || input.trim().is_empty() {
         return String::new();
     }
-    let Some(value) = parse_input(input) else {
-        return input.to_owned();
+    let Some(value) = value else {
+        return if is_empty_input(input) {
+            String::new()
+        } else {
+            input.to_owned()
+        };
     };
+    if value.is_empty() {
+        return String::new();
+    }
     for key in TARGET_KEYS {
         if let Some(Value::String(target)) = value.get(key) {
             return if PATH_KEYS.contains(&key) {
@@ -403,20 +423,33 @@ pub fn input_lines(input: &str) -> String {
 /// What a call that ran on its own reads as: the description its agent gave it, else its
 /// target, a command as [`command_preview`] shows it. `true` when it is a command's text.
 pub fn task_title(name: &str, input: &str, cwd: Option<&str>) -> (String, bool) {
-    let description = parse_input(input)
+    let value = parse_input(input);
+    let description = value
+        .as_ref()
         .and_then(|value| value.get("description")?.as_str().map(one_line))
         .filter(|description| !description.is_empty());
     if let Some(description) = description {
-        return (description, false);
+        return (capped(description), false);
     }
-    let target = tool_target(name, input, cwd);
+    let target = target_in(name, input, value.as_ref(), cwd);
     if target.is_empty() {
         (tool_name(name).label, false)
     } else if tool_action(name) == ToolAction::Command {
-        (command_preview(&target), true)
+        (command_preview(name, &target), true)
     } else {
-        (one_line(&target), false)
+        (capped(one_line(&target)), false)
     }
+}
+
+/// How long a one-line title gets; a row shows less, and a longer text costs every frame.
+const MAX_TITLE_CHARS: usize = 300;
+
+fn capped(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_TITLE_CHARS) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
 }
 
 fn one_line(text: &str) -> String {
@@ -426,139 +459,577 @@ fn one_line(text: &str) -> String {
 const HIDDEN_BODY: &str = "…";
 
 /// A command on one line: its lines joined as the shell runs them, the body of a heredoc or a
-/// PowerShell here-string left out as `…`.
-pub fn command_preview(command: &str) -> String {
-    let command = command
-        .replace("\r\n", "\n")
-        .replace("\\\n", " ")
-        .replace("`\n", " ");
+/// PowerShell here-string left out as `…`, cut at 300 characters.
+pub fn command_preview(name: &str, command: &str) -> String {
+    let command = CommandLines::read(name, command);
+    let reading = &command.reading;
     let mut preview = String::new();
-    let mut lines = command.lines();
-    while let Some(line) = lines.next() {
+    let mut bodies = reading.bodies.iter().peekable();
+    let mut index = 0;
+    while index < command.lines.len() {
+        if let Some(body) = bodies.next_if(|body| body.lines.start == index) {
+            if !preview.ends_with(HIDDEN_BODY) {
+                preview.push(' ');
+                preview.push_str(HIDDEN_BODY);
+            }
+            index = body.lines.end + 1;
+            let rest = command
+                .lines
+                .get(body.lines.end)
+                .filter(|_| command.powershell)
+                .and_then(|closing| closing.get(2..))
+                .map(one_line)
+                .unwrap_or_default();
+            if !rest.is_empty() {
+                preview.push(' ');
+                preview.push_str(&rest);
+            }
+            continue;
+        }
+        let joined = reading.joined[index];
+        let mut line = command.lines[index].trim_end();
+        if reading.continued[index] {
+            let continuation = if command.powershell { '`' } else { '\\' };
+            line = line.strip_suffix(continuation).unwrap_or(line);
+        }
+        index += 1;
         let line = one_line(line);
         if line.is_empty() {
             continue;
         }
         if !preview.is_empty() {
-            preview.push_str(if continues(&preview) { " " } else { "; " });
+            let together = joined || continues(&preview) || line.starts_with(')');
+            preview.push_str(if together { " " } else { "; " });
         }
         preview.push_str(&line);
-        let Some(end) = body_end(&line) else {
-            continue;
-        };
-        preview.push(' ');
-        preview.push_str(HIDDEN_BODY);
-        for body in lines.by_ref() {
-            let body = body.trim();
-            let rest = match &end {
-                BodyEnd::Line(delimiter) if body == delimiter => "",
-                BodyEnd::HereString if body.starts_with("'@") || body.starts_with("\"@") => {
-                    body[2..].trim()
-                }
-                _ => continue,
-            };
-            if !rest.is_empty() {
-                preview.push(' ');
-                preview.push_str(&one_line(rest));
-            }
+        if preview.len() > MAX_TITLE_CHARS * 4 {
             break;
         }
     }
-    preview
+    capped(preview)
 }
 
 /// The parts of a command to color: all of it as shell, and each heredoc's body in the language
-/// it feeds, by the file it writes or the program it goes to. PowerShell reads whole as itself.
+/// it feeds, by the program it goes to or the file it writes. PowerShell reads whole as itself.
 pub fn command_syntax(name: &str, command: &str) -> Vec<CodePart> {
-    let lines: Vec<&str> = command.split('\n').collect();
-    if name == "PowerShell" || is_powershell(command) {
-        return vec![(0..lines.len(), "ps1".to_owned())];
+    let command = CommandLines::read(name, command);
+    let all = 0..command.lines.len();
+    if command.powershell {
+        return vec![(all, "ps1".to_owned())];
     }
-    let mut parts = vec![(0..lines.len(), "sh".to_owned())];
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index].trim_end_matches('\r');
-        index += 1;
-        let Some(BodyEnd::Line(delimiter)) = body_end(line) else {
-            continue;
-        };
-        let start = index;
-        while index < lines.len() && lines[index].trim() != delimiter {
-            index += 1;
-        }
-        parts.push((start..index, body_language(line)));
-        index += 1;
+    let mut parts = vec![(all, "sh".to_owned())];
+    for body in &command.reading.bodies {
+        let (line, at) = body.opened_at;
+        parts.push((body.lines.clone(), body_language(command.lines[line], at)));
     }
     parts
 }
 
-fn is_powershell(command: &str) -> bool {
-    command.lines().any(|line| {
-        let line = line.trim();
-        let word = line.split_whitespace().next().unwrap_or_default();
-        let cmdlet = word.split_once('-').is_some_and(|(verb, noun)| {
-            verb.len() > 1
-                && verb.starts_with(|char: char| char.is_ascii_uppercase())
-                && verb.chars().skip(1).all(|char| char.is_ascii_lowercase())
-                && noun.starts_with(|char: char| char.is_ascii_uppercase())
-                && noun.chars().all(|char| char.is_ascii_alphanumeric())
-        });
-        let assigns = line.strip_prefix('$').is_some_and(|rest| {
-            rest.to_ascii_lowercase().starts_with("env:")
-                || rest.split_once('=').is_some_and(|(name, _)| {
-                    name.trim()
-                        .chars()
-                        .all(|char| char.is_alphanumeric() || char == '_')
-                })
-        });
-        cmdlet || assigns || line.ends_with("@'") || line.ends_with("@\"")
-    })
+/// A command's lines, without their line ends, and how they read.
+struct CommandLines<'a> {
+    lines: Vec<&'a str>,
+    powershell: bool,
+    reading: Reading,
 }
 
-/// The language of the body a heredoc's line opens: the extension of the file it writes, else
-/// the program it feeds; empty when neither tells.
-fn body_language(line: &str) -> String {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    for (at, token) in tokens.iter().enumerate() {
+/// Which lines of a command are the bodies of its heredocs or here-strings, and which go on
+/// from the line before.
+#[derive(Default)]
+struct Reading {
+    /// In order; a body's closing line is the one at its end.
+    bodies: Vec<Body>,
+    /// Lines that go on from the one before, after a continuation or inside a quote.
+    joined: Vec<bool>,
+    /// Lines that end in a continuation, `\` in a shell and `` ` `` in PowerShell.
+    continued: Vec<bool>,
+}
+
+struct Body {
+    /// The line that opens it and where on that line, at its `<<`.
+    opened_at: (usize, usize),
+    lines: Range<usize>,
+}
+
+impl<'a> CommandLines<'a> {
+    /// Reads a call's command, as PowerShell when the tool is PowerShell or its command lines
+    /// look like it, else as a POSIX shell.
+    fn read(name: &str, command: &'a str) -> Self {
+        let lines: Vec<&str> = command
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect();
+        let mut closings = Closings::new(&lines);
+        if name != "PowerShell" {
+            let reading = read_shell(&lines, &mut closings);
+            let mut body = vec![false; lines.len()];
+            for line in reading
+                .bodies
+                .iter()
+                .flat_map(|body| body.lines.start..=body.lines.end)
+            {
+                body[line] = true;
+            }
+            let powershell = (0..lines.len())
+                .filter(|&line| !reading.joined[line] && !body[line])
+                .any(|line| looks_powershell(lines[line], line + 1, &mut closings));
+            if !powershell {
+                return Self {
+                    lines,
+                    powershell,
+                    reading,
+                };
+            }
+        }
+        let reading = read_powershell(&lines, &mut closings);
+        Self {
+            lines,
+            powershell: true,
+            reading,
+        }
+    }
+}
+
+/// Where the lines that can close a body are. The first heredoc looks line by line; from the
+/// second on, lines are indexed by their text, so that looking from each of many openers stays
+/// fast.
+struct Closings<'a> {
+    lines: &'a [&'a str],
+    looked: bool,
+    /// Lines by their trimmed text, for heredoc delimiters.
+    trimmed: Option<HashMap<&'a str, Vec<usize>>>,
+    /// Lines that start with `'@` and with `"@`.
+    here_strings: Option<[Vec<usize>; 2]>,
+}
+
+impl<'a> Closings<'a> {
+    fn new(lines: &'a [&'a str]) -> Self {
+        Self {
+            lines,
+            looked: false,
+            trimmed: None,
+            here_strings: None,
+        }
+    }
+
+    /// The first line from `from` on whose trimmed text is `delimiter`.
+    fn heredoc(&mut self, delimiter: &str, from: usize) -> Option<usize> {
+        if !self.looked {
+            self.looked = true;
+            let lines = self.lines.get(from..)?;
+            return lines
+                .iter()
+                .position(|line| line.trim() == delimiter)
+                .map(|at| from + at);
+        }
+        let lines = self.lines;
+        let trimmed = self.trimmed.get_or_insert_with(|| {
+            let mut trimmed: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (at, line) in lines.iter().enumerate() {
+                trimmed.entry(line.trim()).or_default().push(at);
+            }
+            trimmed
+        });
+        first_from(trimmed.get(delimiter)?, from)
+    }
+
+    /// The first line from `from` on that starts with `close`, `'@` or `"@`, as PowerShell
+    /// wants it: at the start of the line.
+    fn here_string(&mut self, close: &str, from: usize) -> Option<usize> {
+        let lines = self.lines;
+        let here_strings = self.here_strings.get_or_insert_with(|| {
+            let mut here_strings = [Vec::new(), Vec::new()];
+            for (at, line) in lines.iter().enumerate() {
+                match line.get(..2) {
+                    Some("'@") => here_strings[0].push(at),
+                    Some("\"@") => here_strings[1].push(at),
+                    _ => {}
+                }
+            }
+            here_strings
+        });
+        first_from(&here_strings[usize::from(close != "'@")], from)
+    }
+}
+
+fn first_from(lines: &[usize], from: usize) -> Option<usize> {
+    lines
+        .get(lines.partition_point(|line| *line < from))
+        .copied()
+}
+
+#[derive(Clone, Copy)]
+enum Quote {
+    Single,
+    Double,
+    Backtick,
+    /// `$(…)`, with how many of its own parentheses are open.
+    Substitution(u32),
+    /// `$((…))` or `((…))`, where `<<` shifts.
+    Arithmetic(u32),
+}
+
+/// The heredoc bodies of a POSIX shell command and the lines that go on from the one before. A
+/// heredoc whose delimiter never comes has no body: its lines read as commands.
+fn read_shell(lines: &[&str], closings: &mut Closings) -> Reading {
+    let mut quotes = Vec::new();
+    let mut pending = Vec::new();
+    let mut reading = Reading {
+        bodies: Vec::new(),
+        joined: vec![false; lines.len()],
+        continued: vec![false; lines.len()],
+    };
+    let mut continued = false;
+    let mut index = 0;
+    while index < lines.len() {
+        reading.joined[index] = continued
+            || matches!(
+                quotes.last(),
+                Some(Quote::Single | Quote::Double | Quote::Backtick | Quote::Arithmetic(_))
+            );
+        let opened = pending.len();
+        continued = scan_shell(lines[index], &mut quotes, &mut pending);
+        reading.continued[index] = continued;
+        for heredoc in &mut pending[opened..] {
+            heredoc.1.0 = index;
+        }
+        index += 1;
+        if continued {
+            continue;
+        }
+        for (delimiter, opened_at) in pending.drain(..) {
+            if let Some(closing) = closings.heredoc(&delimiter, index) {
+                reading.bodies.push(Body {
+                    opened_at,
+                    lines: index..closing,
+                });
+                index = closing + 1;
+            }
+        }
+    }
+    reading
+}
+
+/// A heredoc's delimiter and where it opens: the line, left for the caller to fill in, and the
+/// byte of its `<<`.
+type Heredoc = (String, (usize, usize));
+
+/// Reads a line of shell, keeping track of quotes across lines and adding the heredocs it opens;
+/// `true` when it ends in a `\` that joins the next line to it.
+fn scan_shell(line: &str, quotes: &mut Vec<Quote>, heredocs: &mut Vec<Heredoc>) -> bool {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        match (quotes.last_mut(), bytes[at]) {
+            (Some(Quote::Single), b'\'') | (Some(Quote::Double), b'"') => {
+                quotes.pop();
+            }
+            (Some(Quote::Backtick), b'`') => {
+                quotes.pop();
+            }
+            (Some(Quote::Single), _) => {}
+            (Some(Quote::Double | Quote::Backtick), b'\\') => at += 1,
+            (Some(Quote::Arithmetic(open)), b'(') => *open += 1,
+            (Some(Quote::Arithmetic(0)), b')') if rest.starts_with(b"))") => {
+                quotes.pop();
+                at += 1;
+            }
+            (Some(Quote::Arithmetic(open)), b')') => *open = open.saturating_sub(1),
+            (Some(Quote::Arithmetic(_)), _) => {}
+            (_, b'$') if rest.starts_with(b"$((") => {
+                quotes.push(Quote::Arithmetic(0));
+                at += 2;
+            }
+            (_, b'$') if rest.starts_with(b"$(") => {
+                quotes.push(Quote::Substitution(0));
+                at += 1;
+            }
+            (Some(Quote::Double), b'`') => quotes.push(Quote::Backtick),
+            (Some(Quote::Double | Quote::Backtick), _) => {}
+            (_, b'\\') if at + 1 == bytes.len() => return true,
+            (_, b'\\') => at += 1,
+            (_, b'\'') => quotes.push(Quote::Single),
+            (_, b'"') => quotes.push(Quote::Double),
+            (_, b'`') => quotes.push(Quote::Backtick),
+            (_, b'#') if at == 0 || b" \t;&|(".contains(&bytes[at - 1]) => return false,
+            (_, b'(') if rest.starts_with(b"((") => {
+                quotes.push(Quote::Arithmetic(0));
+                at += 1;
+            }
+            (Some(Quote::Substitution(open)), b'(') => *open += 1,
+            (Some(Quote::Substitution(0)), b')') => {
+                quotes.pop();
+            }
+            (Some(Quote::Substitution(open)), b')') => *open -= 1,
+            (_, b'<') if rest.starts_with(b"<<<") => at += 2,
+            (_, b'<') if rest.starts_with(b"<<") => {
+                at += 1;
+                if let Some((delimiter, length)) = heredoc_delimiter(&line[at + 1..]) {
+                    heredocs.push((delimiter, (0, at - 1)));
+                    at += length;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The delimiter of the heredoc whose `<<` comes right before `after`, its quotes removed, and
+/// how many bytes of `after` it takes.
+fn heredoc_delimiter(after: &str) -> Option<(String, usize)> {
+    let start = after.len() - after.strip_prefix('-').unwrap_or(after).trim_start().len();
+    let mut delimiter = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut end = after.len();
+    for (at, char) in after[start..].char_indices() {
+        match (quote, char) {
+            _ if escaped => {
+                delimiter.push(char);
+                escaped = false;
+            }
+            (Some(open), _) if char == open => quote = None,
+            (Some(_), _) => delimiter.push(char),
+            (None, '\'' | '"') => quote = Some(char),
+            (None, '\\') => escaped = true,
+            (None, _) if char.is_whitespace() || ";&|<>()".contains(char) => {
+                end = start + at;
+                break;
+            }
+            (None, _) => delimiter.push(char),
+        }
+    }
+    delimiter
+        .starts_with(|char: char| char.is_alphanumeric() || char == '_')
+        .then_some((delimiter, end))
+}
+
+/// The here-string bodies of a PowerShell command and the lines a trailing `` ` `` joins to the
+/// one before. A here-string that never closes has no body.
+fn read_powershell(lines: &[&str], closings: &mut Closings) -> Reading {
+    let continued: Vec<bool> = lines
+        .iter()
+        .map(|line| line.trim_end().ends_with('`'))
+        .collect();
+    let mut reading = Reading {
+        bodies: Vec::new(),
+        joined: vec![false; lines.len()],
+        continued,
+    };
+    let mut opener = 0;
+    let mut index = 0;
+    while index < lines.len() {
+        reading.joined[index] = index > 0 && reading.continued[index - 1];
+        if !reading.joined[index] {
+            opener = index;
+        }
+        let line = lines[index];
+        index += 1;
+        let Some(closing) = here_string(line).and_then(|close| closings.here_string(close, index))
+        else {
+            continue;
+        };
+        reading.bodies.push(Body {
+            opened_at: (opener, 0),
+            lines: index..closing,
+        });
+        index = closing + 1;
+    }
+    reading
+}
+
+/// The start of the line that closes the here-string `line` opens, `'@` or `"@`.
+fn here_string(line: &str) -> Option<&'static str> {
+    let line = line.trim_end();
+    let (before, close) = if let Some(before) = line.strip_suffix("@'") {
+        (before, "'@")
+    } else {
+        (line.strip_suffix("@\"")?, "\"@")
+    };
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|char| char.is_whitespace() || "=(,+".contains(char))
+        .then_some(close)
+}
+
+const POWERSHELL_VERBS: &[&str] = &[
+    "Add",
+    "Clear",
+    "Close",
+    "Copy",
+    "Enter",
+    "Exit",
+    "Find",
+    "Format",
+    "Get",
+    "Hide",
+    "Join",
+    "Move",
+    "New",
+    "Open",
+    "Pop",
+    "Push",
+    "Remove",
+    "Rename",
+    "Reset",
+    "Resize",
+    "Search",
+    "Select",
+    "Set",
+    "Show",
+    "Skip",
+    "Split",
+    "Switch",
+    "Connect",
+    "Disconnect",
+    "Read",
+    "Receive",
+    "Send",
+    "Write",
+    "Compare",
+    "Compress",
+    "ConvertFrom",
+    "ConvertTo",
+    "Expand",
+    "Export",
+    "Group",
+    "Import",
+    "Measure",
+    "Out",
+    "Save",
+    "Update",
+    "Disable",
+    "Enable",
+    "Install",
+    "Invoke",
+    "Register",
+    "Restart",
+    "Resume",
+    "Start",
+    "Stop",
+    "Uninstall",
+    "Unregister",
+    "Wait",
+    "Resolve",
+    "Test",
+    "Trace",
+    "ForEach",
+    "Where",
+    "Sort",
+    "Tee",
+];
+
+/// Whether a line that starts a command reads as PowerShell: it runs a cmdlet, sets a variable
+/// or opens a here-string that a line from `next` on closes.
+fn looks_powershell(line: &str, next: usize, closings: &mut Closings) -> bool {
+    let line = line.trim();
+    let word = line.split_whitespace().next().unwrap_or_default();
+    let cmdlet = word.split_once('-').is_some_and(|(verb, noun)| {
+        POWERSHELL_VERBS.contains(&verb)
+            && noun.starts_with(|char: char| char.is_ascii_uppercase())
+            && noun.chars().all(|char| char.is_ascii_alphanumeric())
+    });
+    let assigns = line.strip_prefix('$').is_some_and(|rest| {
+        rest.get(..4)
+            .is_some_and(|scope| scope.eq_ignore_ascii_case("env:"))
+            || rest.split_once('=').is_some_and(|(name, _)| {
+                let name = name.trim();
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|char| char.is_alphanumeric() || char == '_')
+            })
+    });
+    cmdlet
+        || assigns
+        || here_string(line).is_some_and(|close| closings.here_string(close, next).is_some())
+}
+
+/// The language of the body a heredoc's command opens: the program it feeds, else the extension
+/// of the file it writes; empty when neither tells.
+fn body_language(line: &str, at: usize) -> String {
+    let start = line[..at]
+        .rfind(['&', '|', ';', '(', '`'])
+        .map_or(0, |separator| separator + 1);
+    let rest = &line[at..];
+    let end = [rest.find("&&"), rest.find("||"), rest.find(';')]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(line.len(), |separator| at + separator);
+    let command = &line[start..end];
+    let language = match feeding_program(command).as_str() {
+        "python" | "py" | "pypy" | "uv" => "py",
+        "node" | "nodejs" => "js",
+        "deno" | "bun" | "tsx" | "ts-node" => "ts",
+        "ruby" | "irb" => "rb",
+        "perl" => "pl",
+        "php" => "php",
+        "lua" | "luajit" => "lua",
+        "psql" | "mysql" | "sqlite" | "duckdb" => "sql",
+        "bash" | "sh" | "zsh" | "dash" | "ksh" => "sh",
+        "pwsh" | "powershell" => "ps1",
+        _ => "",
+    };
+    if language.is_empty() {
+        written_extension(command).unwrap_or_default()
+    } else {
+        language.to_owned()
+    }
+}
+
+/// The name of the program a heredoc's `<<` feeds, without its path, `.exe` or version.
+fn feeding_program(command: &str) -> String {
+    let before = &command[..command.find("<<").unwrap_or(command.len())];
+    let segment = before
+        .rsplit(['&', '|', ';', '(', '`'])
+        .next()
+        .unwrap_or_default();
+    let program = segment
+        .split_whitespace()
+        .find(|word| {
+            let assigns = word.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|char| char.is_alphanumeric() || char == '_')
+            });
+            !assigns
+                && !matches!(
+                    *word,
+                    "sudo" | "env" | "exec" | "time" | "command" | "nohup"
+                )
+        })
+        .unwrap_or_default();
+    let program = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    let program = program.strip_suffix(".exe").unwrap_or(program);
+    program
+        .trim_end_matches(|char: char| char.is_ascii_digit() || char == '.')
+        .to_owned()
+}
+
+/// The extension of the file a command writes with `>`, `>>` or `tee`.
+fn written_extension(command: &str) -> Option<String> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    tokens.iter().enumerate().find_map(|(at, token)| {
+        let token = token.trim_start_matches('1');
         let target = match token.strip_prefix(">>").or_else(|| token.strip_prefix('>')) {
             Some("") => tokens.get(at + 1).copied(),
             Some(rest) => Some(rest),
-            None if *token == "tee" => tokens[at + 1..]
+            None if token == "tee" => tokens[at + 1..]
                 .iter()
                 .find(|token| !token.starts_with('-'))
                 .copied(),
             None => None,
-        };
-        let extension = target
-            .map(|target| target.trim_matches(['\'', '"']))
-            .and_then(|target| target.rsplit_once('.'))
-            .map(|(_, extension)| extension)
-            .filter(|extension| !extension.is_empty() && !extension.contains('/'));
-        if let Some(extension) = extension {
-            return extension.to_owned();
-        }
-    }
-    let before = &line[..line.find("<<").unwrap_or(line.len())];
-    let command = before
-        .rsplit(['&', '|', ';', '('])
-        .next()
-        .unwrap_or_default();
-    let program = command.split_whitespace().next().unwrap_or_default();
-    let program = program.rsplit(['/', '\\']).next().unwrap_or_default();
-    let program = program.strip_suffix(".exe").unwrap_or(program);
-    match program {
-        "python" | "python3" | "py" | "uv" => "py",
-        "node" | "nodejs" => "js",
-        "deno" | "bun" | "tsx" | "ts-node" => "ts",
-        "ruby" => "rb",
-        "perl" => "pl",
-        "php" => "php",
-        "lua" => "lua",
-        "psql" | "mysql" | "sqlite3" | "duckdb" => "sql",
-        "bash" | "sh" | "zsh" => "sh",
-        _ => "",
-    }
-    .to_owned()
+        }?;
+        let target = target.trim_end_matches([';', '|', '&', ')']);
+        let target = target.trim_matches(['\'', '"']);
+        let (_, extension) = target.rsplit_once('.')?;
+        (!extension.is_empty() && !extension.contains(['/', '\\'])).then(|| extension.to_owned())
+    })
 }
 
 /// Whether a command's next line goes on as part of `preview`'s last, rather than as a
@@ -566,40 +1037,9 @@ fn body_language(line: &str) -> String {
 fn continues(preview: &str) -> bool {
     let last_word = preview.rsplit(' ').next().unwrap_or_default();
     matches!(last_word, "do" | "then" | "else")
-        || ["|", "&&", "{", "(", ","]
+        || ["|", "&&", "||", "{", "(", ","]
             .iter()
             .any(|end| preview.ends_with(end))
-}
-
-enum BodyEnd {
-    Line(String),
-    HereString,
-}
-
-/// How the body a line opens ends: the heredoc's delimiter, or a here-string's `'@`.
-fn body_end(line: &str) -> Option<BodyEnd> {
-    if line.ends_with("@'") || line.ends_with("@\"") {
-        return Some(BodyEnd::HereString);
-    }
-    let mut rest = line;
-    while let Some(at) = rest.find("<<") {
-        let after = &rest[at + 2..];
-        rest = after;
-        if after.starts_with('<') {
-            rest = after.trim_start_matches('<');
-            continue;
-        }
-        let word = after.trim_start_matches(['-', '~']).trim_start();
-        let word = word.trim_start_matches(['\'', '"']);
-        let delimiter: String = word
-            .chars()
-            .take_while(|char| char.is_ascii_alphanumeric() || *char == '_')
-            .collect();
-        if delimiter.starts_with(|char: char| char.is_ascii_alphabetic() || char == '_') {
-            return Some(BodyEnd::Line(delimiter));
-        }
-    }
-    None
 }
 
 pub fn relative_path(path: &str, cwd: Option<&str>) -> String {
@@ -818,28 +1258,96 @@ mod tests {
     #[test]
     fn a_command_reads_as_one_line_without_the_body_it_feeds_itself() {
         assert_eq!(
-            command_preview("python3 - <<'EOF'\np = 'build.gradle'\nprint(p)\nEOF"),
+            command_preview(
+                "Bash",
+                "python3 - <<'EOF'\np = 'build.gradle'\nprint(p)\nEOF"
+            ),
             "python3 - <<'EOF' …"
         );
         assert_eq!(
-            command_preview("cat > notes.txt <<-EOF\n  hello\n  EOF\n\ncargo test"),
+            command_preview(
+                "Bash",
+                "cat > notes.txt <<-EOF\n  hello\n  EOF\n\ncargo test"
+            ),
             "cat > notes.txt <<-EOF …; cargo test"
         );
         assert_eq!(
-            command_preview("$text = @'\nline one\n'@ | Set-Content notes.txt\nGet-Item notes.txt"),
+            command_preview(
+                "Bash",
+                "$text = @'\nline one\n'@ | Set-Content notes.txt\nGet-Item notes.txt"
+            ),
             "$text = @' … | Set-Content notes.txt; Get-Item notes.txt"
         );
         assert_eq!(
-            command_preview("cd /home/dev/project &&\n  cargo build \\\n    --release"),
+            command_preview(
+                "Bash",
+                "cd /home/dev/project &&\n  cargo build \\\n    --release"
+            ),
             "cd /home/dev/project && cargo build --release"
         );
         assert_eq!(
-            command_preview("for file in a b; do\n  echo $file\ndone"),
+            command_preview("Bash", "for file in a b; do\n  echo $file\ndone"),
             "for file in a b; do echo $file; done"
         );
         assert_eq!(
-            command_preview("python -c \"print(1<<2)\" <<< input"),
+            command_preview("Bash", "python -c \"print(1<<2)\" <<< input"),
             "python -c \"print(1<<2)\" <<< input"
+        );
+        assert_eq!(
+            command_preview(
+                "Bash",
+                "git commit -m \"$(cat <<'EOF'\nfix: the build\nEOF\n)\"\ngit log"
+            ),
+            "git commit -m \"$(cat <<'EOF' … )\"; git log"
+        );
+        assert_eq!(
+            command_preview("Bash", "cat > a.sh <<'EOF'\necho a \\\nEOF\nls"),
+            "cat > a.sh <<'EOF' …; ls"
+        );
+        assert_eq!(
+            command_preview("Bash", "paste /dev/fd/3 <<A 3<<'B'\na\nA\nb\nB\nls"),
+            "paste /dev/fd/3 <<A 3<<'B' …; ls"
+        );
+        assert_eq!(
+            command_preview("Bash", "cat <<END-OF-FILE > notes.md\n# Notes\nEND-OF-FILE"),
+            "cat <<END-OF-FILE > notes.md …"
+        );
+        assert_eq!(
+            command_preview("Bash", "cat <<\\EOF\n$HOME\nEOF"),
+            "cat <<\\EOF …"
+        );
+    }
+
+    #[test]
+    fn a_double_less_than_that_opens_no_body_reads_as_a_command() {
+        assert_eq!(
+            command_preview("Bash", "grep -n \"<<EOF\" notes.md\nls"),
+            "grep -n \"<<EOF\" notes.md; ls"
+        );
+        assert_eq!(
+            command_preview("Bash", "echo $((1<<2))\nawk 'BEGIN { print 1<<2 }'\nls"),
+            "echo $((1<<2)); awk 'BEGIN { print 1<<2 }'; ls"
+        );
+        assert_eq!(
+            command_preview("Bash", "cat <<EOF\necho hi"),
+            "cat <<EOF; echo hi"
+        );
+    }
+
+    #[test]
+    fn a_continuation_joins_lines_only_in_its_own_shell() {
+        assert_eq!(
+            command_preview("PowerShell", "dotnet build `\n  --no-restore\nls"),
+            "dotnet build --no-restore; ls"
+        );
+        assert_eq!(command_preview("Bash", "echo 'a\\\nb'"), "echo 'a\\ b'");
+        let long = format!("echo {}", "word ".repeat(200));
+        let preview = command_preview("Bash", &long);
+        assert_eq!(preview.chars().count(), 301);
+        assert!(preview.ends_with('…'));
+        assert_eq!(
+            command_syntax("Bash", "cat <<EOF\necho hi"),
+            [(0..2, "sh".to_owned())]
         );
     }
 
@@ -863,6 +1371,30 @@ mod tests {
             [(0..4, "sh".to_owned()), (1..2, String::new())]
         );
         assert_eq!(parts("ls -la"), [(0..1, "sh".to_owned())]);
+        assert_eq!(
+            parts("python3 - <<'EOF' > report.md\nprint(1)\nEOF"),
+            [(0..3, "sh".to_owned()), (1..2, "py".to_owned())]
+        );
+        assert_eq!(
+            parts("cat <<'EOF' || echo failed > error.json\nfn a() {}\nEOF"),
+            [(0..3, "sh".to_owned()), (1..2, String::new())]
+        );
+        assert_eq!(
+            parts("python3.12 - <<EOF\nprint(1)\nEOF"),
+            [(0..3, "sh".to_owned()), (1..2, "py".to_owned())]
+        );
+        assert_eq!(
+            parts("cat <<'EOF' >notes.md;\n# Notes\nEOF"),
+            [(0..3, "sh".to_owned()), (1..2, "md".to_owned())]
+        );
+        assert_eq!(
+            parts("cat > a.json <<A && cat > b.toml <<B\n{}\nA\nx = 1\nB"),
+            [
+                (0..5, "sh".to_owned()),
+                (1..2, "json".to_owned()),
+                (3..4, "toml".to_owned())
+            ]
+        );
     }
 
     #[test]
@@ -882,6 +1414,43 @@ mod tests {
         );
         assert_eq!(language("Bash", "echo $HOME"), "sh");
         assert_eq!(language("Bash", "git log --format=%H -n 1"), "sh");
+        assert_eq!(language("Bash", "Sign-In now"), "sh");
+        assert_eq!(language("Bash", "echo log @'\nmore\n'@"), "ps1");
+        assert_eq!(language("Bash", "echo log @'\nmore\n  '@"), "sh");
+    }
+
+    #[test]
+    fn what_a_body_or_a_quote_holds_does_not_make_a_command_powershell() {
+        let languages = |command: &str| {
+            command_syntax("Bash", command)
+                .into_iter()
+                .map(|(_, language)| language)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            languages("cat > run.sh <<'EOF'\n#!/bin/sh\nexec tool \"$@\"\nEOF\nchmod +x run.sh"),
+            ["sh", "sh"]
+        );
+        assert_eq!(
+            command_preview(
+                "Bash",
+                "cat > run.sh <<'EOF'\nexec tool \"$@\"\nEOF\nchmod +x run.sh"
+            ),
+            "cat > run.sh <<'EOF' …; chmod +x run.sh"
+        );
+        assert_eq!(languages("echo \"user@'\"\nls"), ["sh"]);
+        assert_eq!(
+            languages("cat > a.php <<'EOF'\n<?php $name = 'x';\nEOF"),
+            ["sh", "php"]
+        );
+        assert_eq!(
+            languages("git commit -F - <<'EOF'\nfix: login\n\nSign-In now works\nEOF"),
+            ["sh", ""]
+        );
+        assert_eq!(
+            languages("git commit -m \"fix: login\n\nRemove-Item no longer runs\""),
+            ["sh"]
+        );
     }
 
     #[test]

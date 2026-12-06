@@ -14,6 +14,8 @@ use hoshi_core::{
 use hoshi_engine::Engine;
 use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -199,7 +201,7 @@ pub fn background_rows(
         let title: SharedString = if task.description.is_empty() {
             m::background_task().into()
         } else {
-            command_preview(&task.description).into()
+            running_title(&task.task_id, &task.description)
         };
         let icon = Icon::new(if waiting {
             IconName::LoaderCircle
@@ -268,31 +270,108 @@ pub fn background_rows(
         .into_any_element()
 }
 
+/// How many titles the rows of background tasks keep: a row draws on every frame, and finding
+/// its call and reading its command takes a while.
+const TITLES_KEPT: usize = 32;
+
+thread_local! {
+    static RUNNING_TITLES: RefCell<VecDeque<(String, usize, SharedString)>> = RefCell::default();
+    static ENDED_TASKS: RefCell<VecDeque<EndedTask>> = RefCell::default();
+}
+
+fn running_title(task_id: &str, command: &str) -> SharedString {
+    RUNNING_TITLES.with(|titles| {
+        let mut titles = titles.borrow_mut();
+        if let Some((_, _, title)) = titles
+            .iter()
+            .find(|(id, length, _)| id == task_id && *length == command.len())
+        {
+            return title.clone();
+        }
+        let title = SharedString::from(command_preview("", command));
+        titles.retain(|(id, _, _)| id != task_id);
+        if titles.len() >= TITLES_KEPT {
+            titles.pop_front();
+        }
+        titles.push_back((task_id.to_owned(), command.len(), title.clone()));
+        title
+    })
+}
+
+/// The call a background task ran and how its row reads, with where the call was among the
+/// thread's items and how long its input was, to tell when that changes.
+#[derive(Clone)]
+struct EndedTask {
+    call_id: String,
+    at: usize,
+    input_len: usize,
+    cwd: Option<String>,
+    subagent: bool,
+    title: SharedString,
+    command: bool,
+}
+
+fn ended_task(call_id: &str, items: &[ThreadItem], cwd: Option<&str>) -> Option<EndedTask> {
+    let input_at = |at: usize| match items.get(at) {
+        Some(ThreadItem {
+            id,
+            content: ItemContent::ToolCall { input, .. },
+            ..
+        }) if id == call_id => Some(input.len()),
+        _ => None,
+    };
+    ENDED_TASKS.with(|ended| {
+        let mut ended = ended.borrow_mut();
+        let kept = ended.iter().find(|task| {
+            task.call_id == call_id
+                && task.cwd.as_deref() == cwd
+                && input_at(task.at) == Some(task.input_len)
+        });
+        if let Some(task) = kept {
+            return Some(task.clone());
+        }
+        let at = items.iter().position(|item| item.id == call_id)?;
+        let ItemContent::ToolCall { name, input, .. } = &items[at].content else {
+            return None;
+        };
+        let (title, command) = task_title(name, input, cwd);
+        let task = EndedTask {
+            call_id: call_id.to_owned(),
+            at,
+            input_len: input.len(),
+            cwd: cwd.map(str::to_owned),
+            subagent: is_subagent(name),
+            title: title.into(),
+            command,
+        };
+        ended.retain(|kept| kept.call_id != call_id);
+        if ended.len() >= TITLES_KEPT {
+            ended.pop_front();
+        }
+        ended.push_back(task.clone());
+        Some(task)
+    })
+}
+
 /// The command or subagent a background task ran, and whether it finished or failed.
 pub fn task_ended_row(
+    item_id: &str,
     tool_call_id: Option<&str>,
     failed: bool,
-    items: &[ThreadItem],
-    cwd: Option<&str>,
+    thread: &crate::state::ThreadState,
     view: WeakEntity<crate::transcript::TranscriptView>,
     colors: &Colors,
     cx: &App,
 ) -> AnyElement {
-    let call = tool_call_id.and_then(|id| items.iter().find(|item| item.id == id));
-    let (subagent, title, command) = match call.map(|call| &call.content) {
-        Some(ItemContent::ToolCall { name, input, .. }) => {
-            let (title, command) = task_title(name, input, cwd);
-            (is_subagent(name), title, command)
-        }
-        _ => (false, m::background_task().to_string(), false),
+    let ended = tool_call_id.and_then(|id| ended_task(id, &thread.items, thread.cwd.as_deref()));
+    let found = ended.as_ref().map(|ended| ended.call_id.clone());
+    let (subagent, title, command) = match ended {
+        Some(ended) => (ended.subagent, ended.title, ended.command),
+        None => (false, m::background_task().into(), false),
     };
-    let found = call.map(|call| call.id.clone());
     let foreground = colors.foreground;
     div()
-        .id(SharedString::from(format!(
-            "task-ended-{}",
-            tool_call_id.unwrap_or_default()
-        )))
+        .id(SharedString::from(format!("task-ended-{item_id}")))
         .min_h_6()
         .flex()
         .min_w_0()
