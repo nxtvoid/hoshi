@@ -22,7 +22,7 @@ pub(super) fn catalog(session: &Value, levels: &Levels) -> ProviderModels {
         .filter_map(|model| model["modelId"].as_str())
         .collect();
     let selected_variant = session["models"]["currentModelId"].as_str();
-    let models = models_of(session)
+    let mut models: Vec<ModelInfo> = models_of(session)
         .into_iter()
         .map(|(slug, name)| {
             let level = if current == Some(slug.as_str()) {
@@ -64,12 +64,22 @@ pub(super) fn catalog(session: &Value, levels: &Levels) -> ProviderModels {
             }
         })
         .collect();
+    if models.iter().any(is_gemini) {
+        for model in &mut models {
+            model.legacy = !is_gemini(model);
+        }
+    }
     ProviderModels {
         provider: PROVIDER.into(),
         default_model: current.map(str::to_owned),
         models,
         compacts_idle_threads: false,
     }
+}
+
+/// Google's own models, listed first; the rest wait behind the picker's "Show more".
+fn is_gemini(model: &ModelInfo) -> bool {
+    model.name.starts_with("Gemini ")
 }
 
 /// The model the session runs.
@@ -322,6 +332,33 @@ mod tests {
             )
         );
         assert_eq!(of("gemini-pro-orchestrator"), (vec![], None));
+    }
+
+    #[test]
+    fn only_gemini_models_are_listed_before_show_more() {
+        let listed = catalog(&session(), &Levels::new());
+        let shown: Vec<(&str, bool)> = listed
+            .models
+            .iter()
+            .map(|model| (model.slug.as_str(), model.legacy))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("gemini-4-neon", false),
+                ("gemini-pro-orchestrator", true),
+                ("claude-sonnet-5-5", true),
+            ]
+        );
+
+        let others = json!({
+            "configOptions": [{
+                "id": "model",
+                "currentValue": "claude-sonnet-5-5",
+                "options": [{ "value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5" }],
+            }],
+        });
+        assert!(!catalog(&others, &Levels::new()).models[0].legacy);
     }
 
     #[test]
