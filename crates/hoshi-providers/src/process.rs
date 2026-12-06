@@ -260,10 +260,15 @@ pub(crate) fn output_within(mut command: Command, timeout: Duration, limit: u64)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    output_of(command.spawn().ok()?, timeout, limit)
+}
+
+/// [`output_within`] for `child`, just started with its stdout piped. What it started and
+/// still holds its stdout at the deadline is ended too.
+fn output_of(mut child: Child, timeout: Duration, limit: u64) -> Option<String> {
     let deadline = std::time::Instant::now() + timeout;
-    let mut child = command.spawn().ok()?;
     let pid = child.id();
-    let _noted = Noted::new(pid);
+    let noted = Noted::new(pid);
     let stdout = child.stdout.take();
     let child = Mutex::new(child);
     let (sender, output) = mpsc::channel();
@@ -299,7 +304,13 @@ pub(crate) fn output_within(mut command: Command, timeout: Duration, limit: u64)
     let left = deadline
         .saturating_duration_since(std::time::Instant::now())
         .max(Duration::from_millis(200));
-    output.recv_timeout(left).ok().filter(|_| succeeded)
+    let Ok(text) = output.recv_timeout(left) else {
+        if let Some(identity) = noted.identity() {
+            agent_processes::end_left_behind(identity);
+        }
+        return None;
+    };
+    succeeded.then_some(text)
 }
 
 /// Agents start their own tools (shells, servers), so stopping a turn kills the whole tree.
@@ -529,7 +540,7 @@ mod tests {
 #[cfg(test)]
 mod output_tests {
     use super::*;
-    use crate::agent_processes::tests::{long_running, noting};
+    use crate::agent_processes::tests::{children_of, long_running, noting, runs, wait_until};
     use std::time::Instant;
 
     fn shell(script: &str) -> Command {
@@ -546,18 +557,42 @@ mod output_tests {
         command
     }
 
+    fn spawned(mut command: Command) -> Child {
+        hide_console(&mut command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
     #[test]
     fn a_program_that_hangs_is_ended_at_the_deadline() {
         let _noting = noting();
         let started = Instant::now();
-        let mut command = long_running();
-        hide_console(&mut command);
+        let child = spawned(long_running());
+        let process = Identity::of(child.id()).unwrap();
 
-        assert_eq!(
-            output_within(command, Duration::from_millis(300), 1024),
-            None
-        );
+        assert_eq!(output_of(child, Duration::from_millis(300), 1024), None);
         assert!(started.elapsed() < Duration::from_secs(10));
+        wait_until("it ended", || !runs(process));
+    }
+
+    #[test]
+    fn what_holds_the_output_of_a_program_that_exited_is_ended_at_the_deadline() {
+        let _noting = noting();
+        let child = spawned(shell(if cfg!(windows) {
+            "start /B ping -n 60 127.0.0.1 & ping -n 3 127.0.0.1 >NUL"
+        } else {
+            "sleep 60 & sleep 2"
+        }));
+        let children = children_of(child.id());
+
+        assert_eq!(output_of(child, Duration::from_secs(6), 1024), None);
+        wait_until("what it started ended", || {
+            children.iter().all(|child| !runs(*child))
+        });
     }
 
     #[test]
