@@ -217,6 +217,13 @@ impl State {
     }
 
     /// Which of `provider`'s sign-ins is the latest.
+    /// Starts a new account check of `provider`, which lets every earlier one go.
+    pub(crate) fn next_account_check(&mut self, provider: &str) -> u64 {
+        let check = self.account_checks.entry(provider.to_owned()).or_default();
+        *check += 1;
+        *check
+    }
+
     pub(crate) fn sign_in_generation(&self, provider: &str) -> u64 {
         self.sign_in_generations
             .get(provider)

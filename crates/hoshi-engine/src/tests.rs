@@ -443,7 +443,7 @@ fn hoshis_copy_is_installed_again_or_removed_on_request() {
             .find(|version| !matches!(version.update, ProviderUpdate::Running { .. }))
             .unwrap()
     };
-    let checked = engine.check_provider_version().unwrap();
+    let checked = checked_version(&engine);
     assert_eq!(checked.copy, Some(ProviderCopy::Hoshi));
     assert!(!checked.update_available);
 
