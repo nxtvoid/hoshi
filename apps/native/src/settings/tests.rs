@@ -465,6 +465,20 @@ fn a_code_still_checked_for_an_earlier_sign_in_leaves_the_next_one_free(cx: &mut
 }
 
 #[gpui_kit::test]
+fn a_late_refusal_leaves_the_code_sent_to_a_later_sign_in_checking(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.view
+        .update(&mut h.cx, |view, _| view.antigravity.submitting = Some(2));
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, Some(1));
+        assert_eq!(view.antigravity.submitting, Some(2));
+    });
+}
+
+#[gpui_kit::test]
 fn a_code_answered_after_its_sign_in_was_cancelled_leaves_the_next_alone(cx: &mut TestAppContext) {
     let mut h = harness(cx, Section::Providers);
     submit_antigravity_code(&mut h);

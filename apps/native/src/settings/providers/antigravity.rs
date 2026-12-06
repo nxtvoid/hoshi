@@ -527,7 +527,9 @@ impl SettingsView {
                     return;
                 }
                 if submitted.is_err() {
-                    this.antigravity.submitting = None;
+                    if this.antigravity.submitting == Some(sign_in) {
+                        this.antigravity.submitting = None;
+                    }
                     this.antigravity.code_rejected = Some(sign_in);
                 }
                 cx.notify();
