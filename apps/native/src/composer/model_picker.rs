@@ -7,6 +7,7 @@ use crate::m;
 use crate::state::{ModelChoice, Workspace};
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::*;
 use hoshi_core::{FavoriteModel, ModelInfo, ProviderModels};
 use hoshi_ui::assets::brand;
@@ -437,7 +438,7 @@ impl PickerList {
         } = self;
         let searching = !query.trim().is_empty();
         let listing = listing(catalogs, favorites, tab, query, *show_legacy);
-        let rows_height = rows_height(catalogs, favorites, *show_legacy);
+        let rows_height = rows_height(catalogs, favorites);
         let rail = rail(catalogs, tab, searching, this.clone(), colors);
         let heading = if searching {
             m::search_results()
@@ -528,7 +529,6 @@ impl PickerList {
                 div()
                     .id("model-rows")
                     .h(rows_height)
-                    .overflow_y_scroll()
                     .p_1()
                     .child(
                         div()
@@ -542,19 +542,16 @@ impl PickerList {
                     )
                     .children(empty)
                     .children(rows)
-                    .children(toggle_legacy),
+                    .children(toggle_legacy)
+                    .overflow_y_scrollbar(),
             );
         div().flex().child(rail).child(list)
     }
 }
 
-/// The list's height: what its fullest tab needs, up to a cap, so switching tabs or
-/// searching never resizes the picker.
-fn rows_height(
-    catalogs: &[ProviderModels],
-    favorites: &[FavoriteModel],
-    show_legacy: bool,
-) -> Pixels {
+/// The list's height: what its fullest tab needs with older models hidden, up to a cap, so
+/// switching tabs, searching or showing more never resizes the picker.
+fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel]) -> Pixels {
     const PADDING: f32 = 8.;
     const HEADING: f32 = 26.;
     const ROW: f32 = 40.;
@@ -568,7 +565,7 @@ fn rows_height(
     );
     let tallest = tabs
         .map(|tab| {
-            let shown = listing(catalogs, favorites, &tab, "", show_legacy);
+            let shown = listing(catalogs, favorites, &tab, "", false);
             let rows = match shown.rows.len() {
                 0 => EMPTY,
                 count => count as f32 * ROW,
@@ -822,7 +819,7 @@ fn model_row<H: PickerHost>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Listing, ModelTab, default_tab, listing};
+    use super::{Listing, ModelTab, default_tab, listing, rows_height};
     use hoshi_core::{FavoriteModel, ModelInfo, ProviderModels};
 
     fn model(slug: &str, legacy: bool) -> ModelInfo {
@@ -852,6 +849,15 @@ mod tests {
             default_model: Some("opus".into()),
             ..ProviderModels::default()
         }
+    }
+
+    #[test]
+    fn older_models_never_make_the_list_taller() {
+        let short = catalog();
+        let mut long = catalog();
+        long.models
+            .extend((0..8).map(|index| model(&format!("old-{index}"), true)));
+        assert_eq!(rows_height(&[short], &[]), rows_height(&[long], &[]));
     }
 
     fn star(slug: &str) -> FavoriteModel {
