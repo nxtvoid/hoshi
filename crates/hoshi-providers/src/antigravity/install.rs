@@ -336,6 +336,10 @@ impl AntigravityInstall {
     /// Removes what installs that never ended left behind, once it is old enough that none of
     /// them still runs.
     fn sweep_staging(&self) {
+        self.sweep_older_than(STAGING_STALE_AFTER);
+    }
+
+    fn sweep_older_than(&self, cutoff: Duration) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
@@ -349,12 +353,31 @@ impl AntigravityInstall {
                 .and_then(|metadata| metadata.modified())
                 .ok()
                 .and_then(|modified| modified.elapsed().ok())
-                .is_none_or(|age| age >= STAGING_STALE_AFTER);
-            if stale {
+                .is_none_or(|age| age >= cutoff);
+            if stale && self.restore_displaced(&entry.path()) {
                 let path = entry.path();
                 let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
             }
         }
+    }
+
+    /// Puts back the release an install set aside in `staging` and couldn't restore, when no
+    /// release took its place since; false when it is still there.
+    fn restore_displaced(&self, staging: &Path) -> bool {
+        let displaced = staging.join(DISPLACED);
+        if !displaced.is_dir() {
+            return true;
+        }
+        let version = fs::read_to_string(displaced.join(COMPLETE_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|record| record["version"].as_str().map(str::to_owned))
+            .filter(|version| is_version(version));
+        let Some(version) = version else {
+            return true;
+        };
+        let destination = self.dir.join(version);
+        destination.exists() || rename_with_retries(&displaced, &destination).is_ok()
     }
 }
 
@@ -652,6 +675,34 @@ mod tests {
         assert!(running.is_dir());
         assert!(fresh.is_file());
         assert!(!old.exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_release_an_install_could_not_put_back_is_restored_not_swept() {
+        let home = std::env::temp_dir().join(format!("hoshi-agy-displaced-{}", unique()));
+        let install = AntigravityInstall::new(&home);
+        let failed = |name: &str, version: &str| {
+            let staging = install.dir.join(format!("{STAGING_PREFIX}{name}"));
+            let displaced = staging.join(DISPLACED);
+            fs::create_dir_all(&displaced).unwrap();
+            fs::write(
+                displaced.join(COMPLETE_FILE),
+                json!({ "version": version }).to_string(),
+            )
+            .unwrap();
+            staging
+        };
+        let lost = failed("lost", "1.5.23");
+        let replaced = failed("replaced", "1.6.0");
+        fs::create_dir_all(install.dir.join("1.6.0")).unwrap();
+
+        install.sweep_older_than(Duration::ZERO);
+
+        assert!(install.dir.join("1.5.23").join(COMPLETE_FILE).is_file());
+        assert!(!lost.exists());
+        assert!(!replaced.exists());
+        assert!(install.dir.join("1.6.0").is_dir());
         let _ = fs::remove_dir_all(home);
     }
 

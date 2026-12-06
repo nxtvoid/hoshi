@@ -3700,6 +3700,7 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "winapi-util",
  "windows-registry 0.6.1",
 ]
 

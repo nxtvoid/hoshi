@@ -89,6 +89,9 @@ pub struct AntigravityAdapter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Executable {
     path: PathBuf,
+    /// The file's own id on its volume, which a file moved or written in its place doesn't
+    /// keep.
+    file: Option<(u64, u64)>,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
@@ -98,10 +101,24 @@ impl Executable {
         let metadata = std::fs::metadata(path).ok()?;
         Some(Self {
             path: path.to_owned(),
+            file: file_id(path, &metadata),
             len: metadata.len(),
             modified: metadata.modified().ok(),
         })
     }
+}
+
+#[cfg(unix)]
+fn file_id(_: &Path, metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(path: &Path, _: &std::fs::Metadata) -> Option<(u64, u64)> {
+    let file = std::fs::File::open(path).ok()?;
+    let information = winapi_util::file::information(&file).ok()?;
+    Some((information.volume_serial_number(), information.file_index()))
 }
 
 impl AntigravityAdapter {
@@ -855,10 +872,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hoshi-agy-version-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let binary = dir.join(if cfg!(windows) { "agy.cmd" } else { "agy" });
+        let written = dir.join("written");
+        let built =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let install = |version: &str| {
             #[cfg(windows)]
             std::fs::write(
-                &binary,
+                &written,
                 format!(
                     "@echo {version}
 "
@@ -869,7 +889,7 @@ mod tests {
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::write(
-                    &binary,
+                    &written,
                     format!(
                         "#!/bin/sh
 echo {version}
@@ -877,8 +897,14 @@ echo {version}
                     ),
                 )
                 .unwrap();
-                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::set_permissions(&written, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            std::fs::File::options()
+                .write(true)
+                .open(&written)
+                .and_then(|file| file.set_modified(built))
+                .unwrap();
+            std::fs::rename(&written, &binary).unwrap();
         };
         install("1.5.21");
         let adapter = AntigravityAdapter::new(
@@ -887,8 +913,12 @@ echo {version}
         );
         assert_eq!(adapter.runnable().ok(), Some(binary.clone()));
 
-        install("1.5.0");
+        let before = Executable::of(&binary).unwrap();
 
+        install("1.4.99");
+
+        let after = Executable::of(&binary).unwrap();
+        assert_eq!((after.len, after.modified), (before.len, before.modified));
         assert!(adapter.runnable().is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
