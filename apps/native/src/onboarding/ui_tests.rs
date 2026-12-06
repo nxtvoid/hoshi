@@ -585,13 +585,68 @@ fn a_code_handed_over_waits_only_while_its_sign_in_does(cx: &mut TestAppContext)
         h.view
             .read_with(&h.cx, |view, cx| view.antigravity_submitting(cx))
     };
-    h.view.update(&mut h.cx, |view, _| {
-        view.antigravity_submitted = Some("https://accounts.google.com/a".to_owned());
-    });
+    let submit = |h: &mut Harness| {
+        h.view.update(&mut h.cx, |view, _| {
+            view.antigravity_submitted = Some(view.antigravity_attempt);
+        });
+    };
+    submit(&mut h);
     assert!(submitting(&mut h));
 
     antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/b");
     assert!(!submitting(&mut h), "a new sign-in takes a new code");
+
+    submit(&mut h);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .providers
+            .sign_ins
+            .insert("antigravity".to_owned(), ProviderSignIn::Starting);
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/b");
+    assert!(
+        !submitting(&mut h),
+        "a new sign-in on the same page takes a new code"
+    );
+}
+
+fn submit_antigravity_code(h: &mut Harness, code: &str) {
+    h.cx.update(|window, cx| {
+        let field = h.view.read(cx).antigravity_code.clone();
+        field.update(cx, |field, cx| field.set_value(code, window, cx));
+        h.view
+            .update(cx, |view, cx| view.submit_antigravity_code(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_code_shows_on_its_own_sign_in(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    submit_antigravity_code(&mut h, "4/0-code");
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, cx| {
+        assert!(view.antigravity_code_rejected);
+        assert!(!view.antigravity_submitting(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_code_answered_after_its_sign_in_was_cancelled_leaves_the_next_alone(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    submit_antigravity_code(&mut h, "4/0-code");
+    h.view
+        .update(&mut h.cx, |view, cx| view.cancel_antigravity_sign_in(cx));
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+
+    h.view.read_with(&h.cx, |view, cx| {
+        assert!(!view.antigravity_code_rejected);
+        assert!(!view.antigravity_submitting(cx));
+    });
 }
 
 #[gpui_kit::test]

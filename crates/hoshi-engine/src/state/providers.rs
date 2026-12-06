@@ -111,15 +111,17 @@ impl State {
         provider_cache::hydrate(adapter.offline_models(), kept)
     }
 
+    /// Keeps what `adapter` found of its CLI, unless another adapter took its place.
     pub(crate) fn keep_provider_version(
         &mut self,
-        provider: &str,
+        adapter: &Arc<dyn ProviderAdapter>,
         installation: &Installation,
         update: ProviderUpdate,
     ) {
-        if self.adapter_for(provider).is_none() {
+        if !self.is_current_adapter(adapter) {
             return;
         }
+        let provider = adapter.provider();
         let version = ProviderVersion {
             installed: installation.installed.clone(),
             latest: installation.latest.clone(),

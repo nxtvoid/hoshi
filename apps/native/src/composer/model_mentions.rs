@@ -402,6 +402,22 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_model_is_read_back_from_its_mention() {
+        for slug in ["flash", "pro", "gemini-4-neon"] {
+            let text = format!("ask {} now", model_mention_source("antigravity", slug));
+            let found = written_model_at(&text, 4).unwrap();
+            assert_eq!(
+                (found.provider.as_str(), found.model.as_str()),
+                ("antigravity", slug)
+            );
+            assert_eq!(
+                &text[found.range],
+                model_mention_source("antigravity", slug)
+            );
+        }
+    }
+
+    #[test]
     fn only_a_provider_hoshi_runs_makes_a_written_model() {
         for text in [
             "model:meta-llama/Llama-3.1-8B",

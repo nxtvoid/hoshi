@@ -37,7 +37,8 @@ pub(in crate::settings) struct AntigravityFields {
     pub key_op: u64,
     /// The sign-in was asked for and hasn't started yet.
     pub starting_sign_in: bool,
-    /// Counts sign-ins asked for and cancelled, so a cancelled one opens no page.
+    /// Counts sign-ins asked for and cancelled, so a cancelled one opens no page and a code's
+    /// answer only touches the sign-in it went to.
     pub sign_in_attempt: u64,
     /// The code went to `agy`, which is checking it.
     pub submitting: bool,
@@ -495,12 +496,16 @@ impl SettingsView {
         self.antigravity.submitting = true;
         self.antigravity.code_rejected = false;
         cx.notify();
+        let attempt = self.antigravity.sign_in_attempt;
         let engine = self.workspace.read(cx).engine.clone();
+        let submitted =
+            cx.background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) });
         cx.spawn(async move |this, cx| {
-            let submitted = cx
-                .background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) })
-                .await;
+            let submitted = submitted.await;
             this.update(cx, |this, cx| {
+                if this.antigravity.sign_in_attempt != attempt {
+                    return;
+                }
                 if submitted.is_err() {
                     this.antigravity.submitting = false;
                     this.antigravity.code_rejected = true;

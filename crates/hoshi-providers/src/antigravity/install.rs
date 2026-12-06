@@ -280,17 +280,38 @@ impl AntigravityInstall {
         }
         let staging = self.dir.join(format!("{STAGING_PREFIX}{}", unique()));
         fs::create_dir(&staging).map_err(write_failed)?;
-        let placed =
+        let installed =
             stage(&platform, &release, &staging, &options.cancel, &mut step).and_then(|runtime| {
                 cancelled(&options.cancel)?;
-                replace(&runtime, &destination, &staging)
+                self.place(&runtime, &destination, &staging, &release.version)
             });
-        if placed.is_ok() || !staging.join(DISPLACED).exists() {
+        if installed.is_ok() || !staging.join(DISPLACED).exists() {
             let _ = fs::remove_dir_all(&staging);
         }
-        placed?;
-        self.activate(&release.version)?;
+        installed?;
         Ok(release.version)
+    }
+
+    /// Puts the release staged in `runtime` at `destination` and switches to it. The release
+    /// there until then stays in `staging` until the switch is made, and goes back when it
+    /// fails; left there when it can't go back either.
+    fn place(
+        &self,
+        runtime: &Path,
+        destination: &Path,
+        staging: &Path,
+        version: &str,
+    ) -> Result<(), UpdateFailure> {
+        replace(runtime, destination, staging)?;
+        let activated = self.activate(version);
+        let displaced = staging.join(DISPLACED);
+        if activated.is_err()
+            && displaced.exists()
+            && rename_with_retries(destination, &staging.join("failed")).is_ok()
+        {
+            let _ = rename_with_retries(&displaced, destination);
+        }
+        activated
     }
 
     /// Removes every release hoshi installed, the pointer to the one in use first, so what a
@@ -740,6 +761,30 @@ mod tests {
             assert!(!swept.exists(), "{}", swept.display());
         }
         assert!(unreadable.join(DISPLACED).join(COMPLETE_FILE).is_file());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_release_is_put_back_when_the_switch_to_its_replacement_fails() {
+        let home = std::env::temp_dir().join(format!("hoshi-agy-place-{}", unique()));
+        let install = AntigravityInstall::new(&home);
+        let staging = install.dir.join(format!("{STAGING_PREFIX}place"));
+        let runtime = staging.join("runtime");
+        let destination = install.dir.join("1.5.23");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(runtime.join("new"), "").unwrap();
+        fs::write(destination.join("old"), "").unwrap();
+        let pointer = install.dir.join(ACTIVE_FILE);
+        fs::create_dir_all(&pointer).unwrap();
+        fs::write(pointer.join("blocker"), "").unwrap();
+
+        let placed = install.place(&runtime, &destination, &staging, "1.5.23");
+
+        assert!(placed.is_err());
+        assert!(destination.join("old").is_file());
+        assert!(!destination.join("new").exists());
+        assert!(!staging.join(DISPLACED).exists());
         let _ = fs::remove_dir_all(home);
     }
 

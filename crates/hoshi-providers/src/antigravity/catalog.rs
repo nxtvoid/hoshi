@@ -83,17 +83,19 @@ fn is_gemini(model: &ModelInfo) -> bool {
     model.name.starts_with("Gemini ")
 }
 
-/// The model the session runs.
+/// The slug of the model the session runs.
 fn current_model(session: &Value) -> Option<&str> {
     match config_option(session, "model") {
         Some(option) => option["currentValue"].as_str(),
         None => session["models"]["currentModelId"].as_str(),
     }
+    .map(str::trim)
 }
 
 /// The models the session offers by slug and name, each slug once and each name told apart
-/// from an earlier one it repeats. Without a `model` option, only the one it runs, as no other
-/// can be selected.
+/// from an earlier one it repeats. A slug is its value trimmed, as a `model:` mention has no
+/// spaces; [`offered`] gives the value back. Without a `model` option, only the one it runs, as
+/// no other can be selected.
 pub(super) fn models_of(session: &Value) -> Vec<(String, String)> {
     let listed: Vec<(&str, Option<&str>)> = match config_option(session, "model") {
         Some(option) => choices(option)
@@ -113,7 +115,7 @@ pub(super) fn models_of(session: &Value) -> Vec<(String, String)> {
         .into_iter()
         .filter_map(|(slug, name)| {
             let trimmed = slug.trim();
-            if trimmed.is_empty() || !slugs.insert(slug) {
+            if trimmed.is_empty() || !slugs.insert(trimmed) {
                 return None;
             }
             let name = name
@@ -125,7 +127,7 @@ pub(super) fn models_of(session: &Value) -> Vec<(String, String)> {
             } else {
                 format!("{name} ({trimmed})")
             };
-            Some((slug.to_owned(), shown))
+            Some((trimmed.to_owned(), shown))
         })
         .collect()
 }
@@ -170,11 +172,25 @@ pub(super) fn choices(option: &Value) -> Vec<&Value> {
 
 /// Whether the session's option `id` offers `value`.
 pub(super) fn offers(session: &Value, id: &str, value: &str) -> bool {
-    config_option(session, id).is_some_and(|option| {
-        choices(option)
-            .iter()
-            .any(|choice| choice["value"] == value)
-    })
+    offered(session, id, value).is_some()
+}
+
+/// The value the session's option `id` takes for `value`, which may be a slug: the choice
+/// written so, else the first that trims to it.
+pub(super) fn offered<'a>(session: &'a Value, id: &str, value: &str) -> Option<&'a str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let values: Vec<&str> = choices(config_option(session, id)?)
+        .into_iter()
+        .filter_map(|choice| choice["value"].as_str())
+        .collect();
+    values
+        .iter()
+        .find(|offered| **offered == value)
+        .or_else(|| values.iter().find(|offered| offered.trim() == value))
+        .copied()
 }
 
 pub(super) fn effort(value: &str) -> Option<Effort> {
@@ -404,13 +420,42 @@ mod tests {
             listed,
             [
                 ("flash".to_owned(), "Gemini Flash".to_owned()),
-                (" pro ".to_owned(), "Gemini Pro".to_owned()),
+                ("pro".to_owned(), "Gemini Pro".to_owned()),
                 (
                     "pro-preview".to_owned(),
                     "Gemini Pro (pro-preview)".to_owned()
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_slug_is_its_value_trimmed_and_gives_the_value_back() {
+        let session = json!({
+            "configOptions": [{
+                "id": "model",
+                "currentValue": " pro ",
+                "options": [
+                    { "value": "flash", "name": "Gemini Flash" },
+                    { "value": " pro ", "name": "Gemini Pro" },
+                    { "value": " flash", "name": "Gemini Flash Again" },
+                ],
+            }],
+        });
+
+        let catalog = catalog(&session, &Levels::new());
+
+        assert_eq!(catalog.default_model.as_deref(), Some("pro"));
+        let slugs: Vec<&str> = catalog
+            .models
+            .iter()
+            .map(|model| model.slug.as_str())
+            .collect();
+        assert_eq!(slugs, ["flash", "pro"]);
+        assert_eq!(offered(&session, "model", "pro"), Some(" pro "));
+        assert_eq!(offered(&session, "model", "flash"), Some("flash"));
+        assert_eq!(offered(&session, "model", " "), None);
+        assert_eq!(offered(&session, "model", "gone"), None);
     }
 
     #[test]

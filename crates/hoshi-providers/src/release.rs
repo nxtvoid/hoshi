@@ -294,11 +294,26 @@ mod tests {
 
     #[test]
     fn the_thread_reading_a_stalled_download_ends_once_it_stalls() {
-        let url = hanging_server();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/release", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                thread::spawn(move || {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\npart");
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_secs(30));
+                });
+            }
+        });
         let (sender, received) = mpsc::sync_channel(4);
         let started = Instant::now();
         fetch(&url, &sender, Duration::from_millis(500));
         assert!(started.elapsed() < Duration::from_secs(10));
-        assert!(matches!(received.try_iter().last(), Some(Chunk::Failed)));
+        let chunks: Vec<Chunk> = received.try_iter().collect();
+        assert!(matches!(chunks.first(), Some(Chunk::Started { .. })));
+        assert!(matches!(chunks.last(), Some(Chunk::Failed)));
     }
 }

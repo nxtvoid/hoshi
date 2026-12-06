@@ -1,7 +1,7 @@
 //! Sessions hoshi opens for itself, never shown as a thread: to read what the account offers,
 //! and to write a title, commit message or pull request without tools.
 
-use super::catalog::{Levels, config_id, config_option, models_of, offers};
+use super::catalog::{Levels, config_id, config_option, models_of, offered};
 use super::{
     Agent, AntigravityAdapter, HANDSHAKE_TIMEOUT, SETTING_TIMEOUT, initialize_params, lock,
 };
@@ -226,15 +226,18 @@ fn levels(connection: &Connection, session_id: &str, session: &Value) -> Levels 
     let Some(option) = config_option(session, "model") else {
         return levels;
     };
-    let current = option["currentValue"].as_str();
+    let current = option["currentValue"].as_str().map(str::trim);
     let model = config_id(session, "model");
     for (slug, _) in models_of(session) {
         if current == Some(slug.as_str()) {
             continue;
         }
+        let Some(value) = offered(session, "model", &slug) else {
+            continue;
+        };
         let Ok(answer) = connection.call(
             "session/set_config_option",
-            json!({ "sessionId": session_id, "configId": model, "value": slug }),
+            json!({ "sessionId": session_id, "configId": model, "value": value }),
             SETTING_TIMEOUT,
         ) else {
             break;
@@ -375,7 +378,7 @@ impl AntigravityAdapter {
             |connection, session_id, session| {
                 *lock(&writing.session_id) = Some(session_id.to_owned());
                 let mut options = vec![("mode", "default")];
-                if let Some(model) = model.filter(|model| offers(session, "model", model)) {
+                if let Some(model) = model.and_then(|model| offered(session, "model", model)) {
                     options.push(("model", model));
                 }
                 for (option, value) in options {

@@ -48,8 +48,13 @@ pub struct Onboarding {
     pub(super) setup: Option<Setup>,
     /// The code Google's page shows, pasted to finish Antigravity's sign-in.
     pub(super) antigravity_code: Entity<InputState>,
-    /// The page of the sign-in the pasted code went to, while it is handed over.
-    pub(super) antigravity_submitted: Option<String>,
+    /// Counts the sign-ins asked for, cancelled or seen to change, so a code's answer only
+    /// touches the sign-in it went to.
+    pub(super) antigravity_attempt: u64,
+    /// The page of the sign-in last seen waiting.
+    antigravity_waiting: Option<String>,
+    /// The attempt the pasted code went to, while it is handed over.
+    pub(super) antigravity_submitted: Option<u64>,
     pub(super) antigravity_code_rejected: bool,
     /// The folders offered as projects; `None` while the agents' history is read.
     pub(super) folders: Option<Vec<RecentFolder>>,
@@ -81,6 +86,7 @@ impl Onboarding {
                 this.scan(cx);
             }
             this.installed = installed;
+            this.see_antigravity_sign_in(cx);
             cx.notify();
         });
         let antigravity_code =
@@ -106,6 +112,8 @@ impl Onboarding {
             codex_cli: false,
             setup: None,
             antigravity_code,
+            antigravity_attempt: 0,
+            antigravity_waiting: None,
             antigravity_submitted: None,
             antigravity_code_rejected: false,
             folders: None,
@@ -237,6 +245,7 @@ impl Onboarding {
     }
 
     pub(super) fn sign_in_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.antigravity_attempt += 1;
         self.antigravity_code_rejected = false;
         self.antigravity_submitted = None;
         self.antigravity_code
@@ -262,11 +271,19 @@ impl Onboarding {
         }
     }
 
+    /// Starts a new attempt once the sign-in stops waiting or another one waits.
+    fn see_antigravity_sign_in(&mut self, cx: &App) {
+        let waiting = self.antigravity_waiting_url(cx);
+        if waiting.is_none() || waiting != self.antigravity_waiting {
+            self.antigravity_attempt += 1;
+            self.antigravity_waiting = waiting;
+        }
+    }
+
     /// Whether the pasted code is being handed to the sign-in that still waits for it.
     pub(super) fn antigravity_submitting(&self, cx: &App) -> bool {
-        self.antigravity_submitted
-            .as_ref()
-            .is_some_and(|submitted| self.antigravity_waiting_url(cx).as_ref() == Some(submitted))
+        self.antigravity_submitted == Some(self.antigravity_attempt)
+            && self.antigravity_waiting_url(cx).is_some()
     }
 
     /// Hands `agy` the code pasted in the field.
@@ -275,15 +292,23 @@ impl Onboarding {
         if code.is_empty() || self.antigravity_submitting(cx) {
             return;
         }
-        self.antigravity_submitted = self.antigravity_waiting_url(cx);
+        self.see_antigravity_sign_in(cx);
+        if self.antigravity_waiting.is_none() {
+            return;
+        }
+        let attempt = self.antigravity_attempt;
+        self.antigravity_submitted = Some(attempt);
         self.antigravity_code_rejected = false;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
+        let submitted =
+            cx.background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) });
         cx.spawn(async move |this, cx| {
-            let submitted = cx
-                .background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) })
-                .await;
+            let submitted = submitted.await;
             this.update(cx, |this, cx| {
+                if this.antigravity_attempt != attempt {
+                    return;
+                }
                 if submitted.is_err() {
                     this.antigravity_submitted = None;
                     this.antigravity_code_rejected = true;
@@ -296,6 +321,7 @@ impl Onboarding {
     }
 
     pub(super) fn cancel_antigravity_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.antigravity_attempt += 1;
         self.antigravity_submitted = None;
         self.antigravity_code_rejected = false;
         let engine = self.workspace.read(cx).engine.clone();

@@ -220,9 +220,8 @@ impl AntigravityAdapter {
         self.profile.command(binary, self.api_key().as_deref(), &[])
     }
 
-    fn version(&self) -> Option<Version> {
-        let binary = self.binary();
-        let executable = binary.as_deref().and_then(Executable::of);
+    fn version(&self, binary: Option<&Path>) -> Option<Version> {
+        let executable = binary.and_then(Executable::of);
         let mut cached = lock(&self.version);
         if let Some((read_from, version)) = cached.as_ref()
             && *read_from == executable
@@ -230,7 +229,7 @@ impl AntigravityAdapter {
             return *version;
         }
         let version = binary
-            .and_then(|binary| version_output(&binary, VERSION_TIMEOUT))
+            .and_then(|binary| version_output(binary, VERSION_TIMEOUT))
             .and_then(|output| parse_version(output.trim()));
         *cached = Some((executable, version));
         version
@@ -241,7 +240,7 @@ impl AntigravityAdapter {
         let binary = self.binary().ok_or_else(|| TurnFailure::SpawnFailed {
             detail: "agy was not found".into(),
         })?;
-        match self.version() {
+        match self.version(Some(&binary)) {
             Some(version) if version < MIN_VERSION => Err(TurnFailure::SpawnFailed {
                 detail: format!(
                     "agy {}.{}.{} is too old; hoshi needs {}.{}.{} or later",
@@ -286,7 +285,7 @@ impl ProviderAdapter for AntigravityAdapter {
 
     fn installation(&self) -> Option<Installation> {
         let installed = self
-            .version()
+            .version(self.binary().as_deref())
             .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"));
         let updater = self
             .install
@@ -336,7 +335,7 @@ impl ProviderAdapter for AntigravityAdapter {
         }
         let binary = self.runnable().ok()?;
         if self
-            .version()
+            .version(Some(&binary))
             .is_some_and(|version| version < usage::MIN_VERSION)
         {
             return None;

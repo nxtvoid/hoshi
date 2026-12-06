@@ -413,6 +413,43 @@ fn a_second_sign_in_click_waits_for_the_first_to_start(cx: &mut TestAppContext) 
     });
 }
 
+fn submit_antigravity_code(h: &mut Harness) {
+    h.view.update_in(&mut h.cx, |view, window, cx| {
+        view.antigravity
+            .code
+            .update(cx, |code, cx| code.set_value("4/0-code", window, cx));
+        view.submit_antigravity_code(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_code_shows_on_its_own_sign_in(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert!(view.antigravity.code_rejected);
+        assert!(!view.antigravity.submitting);
+    });
+}
+
+#[gpui_kit::test]
+fn a_code_answered_after_its_sign_in_was_cancelled_leaves_the_next_alone(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.view.update(&mut h.cx, |view, cx| {
+        view.cancel_antigravity_sign_in(cx);
+        view.antigravity.submitting = true;
+    });
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert!(!view.antigravity.code_rejected);
+        assert!(view.antigravity.submitting);
+    });
+}
+
 #[gpui_kit::test]
 fn a_key_read_that_began_before_a_write_is_dropped(cx: &mut TestAppContext) {
     use hoshi_core::AntigravitySignInMethod;

@@ -1,4 +1,4 @@
-use super::catalog::{config_id, config_option, offers};
+use super::catalog::{config_id, config_option, offered, offers};
 use super::children::Children;
 use super::daemons::Daemons;
 use super::edits::Edits;
@@ -1279,9 +1279,10 @@ fn configure(
     if let Some(model) = request
         .model
         .as_deref()
-        .filter(|model| offers(&session, "model", model))
+        .and_then(|model| offered(&session, "model", model))
+        .map(str::to_owned)
     {
-        let _ = apply(&mut session, "model", model);
+        let _ = apply(&mut session, "model", &model);
     }
     if let Some(effort) = request
         .effort
@@ -1531,6 +1532,25 @@ mod tests {
             .last(),
             pairs(&[("mode", "plan")]).last()
         );
+    }
+
+    #[test]
+    fn a_models_slug_is_set_as_the_value_the_session_offers() {
+        let mut session = session();
+        session["configOptions"][0]["options"] = json!([{ "value": " pro " }]);
+        let mut sent = Vec::new();
+        let _ = configure(
+            &TurnRequest {
+                model: Some("pro".into()),
+                ..request()
+            },
+            &session,
+            |option, value| {
+                sent.push((option.to_owned(), value.to_owned()));
+                Ok(json!({}))
+            },
+        );
+        assert_eq!(sent.first(), pairs(&[("model", " pro ")]).first());
     }
 
     #[test]

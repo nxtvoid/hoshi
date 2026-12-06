@@ -391,3 +391,201 @@ fn a_cancel_reaches_only_the_running_updates_options() {
     wait_until_updated(&engine);
     assert!(lock(&engine.state).update_options.is_empty());
 }
+
+/// Hoshi's copy of version 1.0.0 until it is removed. Its first account check, answering as
+/// the CLI stood when it started, and its removal each wait for their gate when one is set.
+#[derive(Default)]
+struct Removable {
+    check_gate: Mutex<Option<Receiver<()>>>,
+    removal_gate: Mutex<Option<Receiver<()>>>,
+    removed: AtomicBool,
+    removals: AtomicUsize,
+    checks: AtomicUsize,
+    answered: AtomicUsize,
+}
+
+impl ProviderAdapter for Removable {
+    fn provider(&self) -> &'static str {
+        DEFAULT_PROVIDER
+    }
+
+    fn models(&self) -> hoshi_core::ProviderModels {
+        hoshi_core::ProviderModels::default()
+    }
+
+    fn installation(&self) -> Option<Installation> {
+        let removed = self.removed.load(Ordering::SeqCst);
+        Some(Installation {
+            installed: (!removed).then(|| "1.0.0".into()),
+            latest: Some("1.0.0".into()),
+            updater: None,
+            copy: (!removed).then_some(ProviderCopy::Hoshi),
+        })
+    }
+
+    fn remove_installation(&self) -> Result<(), hoshi_providers::UpdateFailure> {
+        let gate = self.removal_gate.lock().unwrap().take();
+        self.removals.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }
+        self.removed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn account_status(&self) -> ProviderAccountStatus {
+        let status = if self.removed.load(Ordering::SeqCst) {
+            ProviderAccountStatus::NotInstalled
+        } else {
+            ProviderAccountStatus::Ready
+        };
+        let gate = self.check_gate.lock().unwrap().take();
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }
+        self.answered.fetch_add(1, Ordering::SeqCst);
+        status
+    }
+
+    fn start_turn(
+        &self,
+        _request: TurnRequest,
+        _sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        Err(TurnFailure::ProviderDisabled)
+    }
+}
+
+#[test]
+fn an_upkeep_keeps_nothing_of_an_adapter_replaced_while_it_ran_and_checks_its_replacement() {
+    let dir = scratch_dir("upkeep-replaced");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let replaced = Arc::new(Removable {
+        removal_gate: Mutex::new(Some(gate)),
+        ..Removable::default()
+    });
+    engine.set_adapter(Some(replaced.clone()));
+    let replacement = Arc::new(CopyAdapter::new(&dir.join("replacement"), DEFAULT_PROVIDER));
+
+    engine.remove_provider_copy_of(DEFAULT_PROVIDER);
+    wait_until(|| replaced.removals.load(Ordering::SeqCst) == 1);
+    engine.set_adapter(Some(replacement.clone()));
+    release.send(()).unwrap();
+    wait_until_updated(&engine);
+
+    wait_until(|| account_of(&engine) == Some(ProviderAccountStatus::Ready));
+    wait_until(|| {
+        engine
+            .provider_version()
+            .and_then(|version| version.installed)
+            .as_deref()
+            == Some("1.1.0")
+    });
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(account_of(&engine), Some(ProviderAccountStatus::Ready));
+}
+
+#[test]
+fn an_account_check_from_before_a_removal_doesnt_bring_the_cli_back() {
+    let dir = scratch_dir("account-check-removal");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let adapter = Arc::new(Removable {
+        check_gate: Mutex::new(Some(gate)),
+        ..Removable::default()
+    });
+    engine.set_adapter(Some(adapter.clone()));
+
+    engine.check_provider_account(DEFAULT_PROVIDER);
+    wait_until(|| adapter.checks.load(Ordering::SeqCst) == 1);
+    assert!(lock(&engine.state).begin_update(DEFAULT_PROVIDER));
+    keep_provider(
+        &engine.state,
+        &engine.maintenance,
+        DEFAULT_PROVIDER,
+        Upkeep::Remove,
+    );
+    assert_eq!(
+        account_of(&engine),
+        Some(ProviderAccountStatus::NotInstalled)
+    );
+    release.send(()).unwrap();
+    wait_until(|| adapter.answered.load(Ordering::SeqCst) == 2);
+    thread::sleep(Duration::from_millis(200));
+
+    assert_eq!(
+        account_of(&engine),
+        Some(ProviderAccountStatus::NotInstalled)
+    );
+}
+
+#[test]
+fn an_account_check_held_during_a_removal_still_runs_once_it_ends() {
+    let dir = scratch_dir("account-check-held-removal");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let adapter = Arc::new(Removable::default());
+    engine.set_adapter(Some(adapter.clone()));
+
+    assert!(lock(&engine.state).begin_update(DEFAULT_PROVIDER));
+    engine.check_provider_account(DEFAULT_PROVIDER);
+    keep_provider(
+        &engine.state,
+        &engine.maintenance,
+        DEFAULT_PROVIDER,
+        Upkeep::Remove,
+    );
+
+    wait_until(|| adapter.answered.load(Ordering::SeqCst) == 2);
+    assert_eq!(
+        account_of(&engine),
+        Some(ProviderAccountStatus::NotInstalled)
+    );
+}
+
+#[test]
+fn a_held_account_check_gives_way_to_one_asked_for_as_the_update_ends() {
+    let dir = scratch_dir("account-check-held-gap");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let adapter = Arc::new(HeldAccount::default());
+    engine.set_adapter(Some(adapter.clone()));
+
+    assert!(lock(&engine.state).begin_update(DEFAULT_PROVIDER));
+    engine.check_provider_account(DEFAULT_PROVIDER);
+    let after = end_upkeep(&engine.state, DEFAULT_PROVIDER, None);
+    assert!(matches!(after, AfterUpkeep::HeldCheck(_)));
+    engine.check_provider_account(DEFAULT_PROVIDER);
+    after.run(&engine.state, &engine.maintenance, DEFAULT_PROVIDER);
+
+    wait_until(|| adapter.answered.load(Ordering::SeqCst) == 1);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(adapter.checks.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_sign_out_during_an_update_lets_the_account_check_it_held_go() {
+    let dir = scratch_dir("account-check-held-sign-out");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let adapter = Arc::new(HeldAccount::default());
+    engine.set_adapter(Some(adapter.clone()));
+
+    assert!(lock(&engine.state).begin_update(DEFAULT_PROVIDER));
+    engine.check_provider_account(DEFAULT_PROVIDER);
+    engine.sign_out(DEFAULT_PROVIDER).unwrap();
+    keep_provider(
+        &engine.state,
+        &engine.maintenance,
+        DEFAULT_PROVIDER,
+        Upkeep::Update,
+    );
+    thread::sleep(Duration::from_millis(200));
+
+    assert_eq!(adapter.checks.load(Ordering::SeqCst), 0);
+    assert_eq!(account_of(&engine), Some(ProviderAccountStatus::SignedOut));
+}
