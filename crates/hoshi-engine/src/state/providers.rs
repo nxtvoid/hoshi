@@ -196,6 +196,21 @@ impl State {
         (self.notify)(Notification::Providers(self.providers_status()));
     }
 
+    /// Ends the Antigravity sign-in that waits for the user or is still starting; whether one
+    /// was going.
+    pub(crate) fn end_antigravity_sign_in(&mut self) -> bool {
+        self.antigravity_sign_ins += 1;
+        let waiting = self.antigravity_sign_in.take();
+        if let Some((_, cancel)) = &waiting {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        waiting.is_some()
+            || matches!(
+                self.provider_sign_ins.get(ANTIGRAVITY),
+                Some(ProviderSignIn::Starting)
+            )
+    }
+
     pub(crate) fn set_sign_in(&mut self, provider: &str, sign_in: ProviderSignIn) {
         self.provider_sign_ins.insert(provider.to_owned(), sign_in);
         self.notify_providers();

@@ -45,6 +45,7 @@ impl Engine {
             }
             state.adapter = adapter;
             state.adapters = adapters;
+            state.usage_failed_at.clear();
             state.close_waiting_lingering(None);
             for provider in gone {
                 state.forget_provider(provider);
@@ -211,6 +212,7 @@ impl Engine {
             state.codex_sign_in = None;
             match result {
                 Ok(()) => {
+                    state.usage_failed_at.remove(CODEX);
                     state.keep_codex_account(account, ProviderAccountStatus::Ready);
                     state.set_sign_in(CODEX, ProviderSignIn::Succeeded);
                     state.close_waiting_lingering(Some(CODEX));
@@ -244,16 +246,26 @@ impl Engine {
         Ok(())
     }
 
-    /// What signs Antigravity in and out; `None` while it isn't enabled.
+    /// What signs Antigravity in and out; `None` while it isn't enabled. Another adapter ends
+    /// the sign-in that runs on the one before.
     pub fn set_antigravity(&self, adapter: Option<Arc<AntigravityAdapter>>) {
         let mut state = lock(&self.state);
+        let same = match (&state.antigravity, &adapter) {
+            (Some(current), Some(next)) => Arc::ptr_eq(current, next),
+            (current, next) => current.is_none() && next.is_none(),
+        };
+        if !same && state.end_antigravity_sign_in() && adapter.is_some() {
+            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
+        }
         if adapter.is_none() {
-            if let Some((_, cancel)) = state.antigravity_sign_in.take() {
-                cancel.store(true, Ordering::SeqCst);
-            }
             state.provider_sign_ins.remove(ANTIGRAVITY);
         }
         state.antigravity = adapter;
+    }
+
+    /// What signs Antigravity in and out now; `None` while it isn't enabled.
+    pub fn antigravity(&self) -> Option<Arc<AntigravityAdapter>> {
+        lock(&self.state).antigravity.clone()
     }
 
     /// Starts signing Antigravity in with Google and returns the page the user signs in on,
@@ -261,37 +273,43 @@ impl Engine {
     /// [`Engine::submit_antigravity_code`] hands on; how the sign-in ends arrives as
     /// `Notification::Providers`. Runs the CLI.
     pub fn sign_in_antigravity(&self) -> Result<String, ProviderSignInFailure> {
-        let adapter = {
+        let (adapter, started) = {
             let mut state = lock(&self.state);
             let adapter = state
                 .antigravity
                 .clone()
                 .ok_or(ProviderSignInFailure::NotInstalled)?;
-            if let Some((_, cancel)) = state.antigravity_sign_in.take() {
-                cancel.store(true, Ordering::SeqCst);
-            }
+            state.end_antigravity_sign_in();
             state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Starting);
-            adapter
+            (adapter, state.antigravity_sign_ins)
         };
-        let sign_in = match adapter.start_sign_in() {
-            Ok(sign_in) => sign_in,
-            Err(reason) => {
-                lock(&self.state).set_sign_in(
-                    ANTIGRAVITY,
-                    ProviderSignIn::Failed {
-                        reason: reason.clone(),
-                    },
-                );
+        let sign_in = adapter.start_sign_in();
+        let mut state = lock(&self.state);
+        let current = state.antigravity_sign_ins == started
+            && state
+                .antigravity
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &adapter));
+        let sign_in = match (sign_in, current) {
+            (Ok(sign_in), true) => sign_in,
+            (Ok(_), false) => return Err(ProviderSignInFailure::Cancelled),
+            (Err(reason), current) => {
+                if current {
+                    state.set_sign_in(
+                        ANTIGRAVITY,
+                        ProviderSignIn::Failed {
+                            reason: reason.clone(),
+                        },
+                    );
+                }
                 return Err(reason);
             }
         };
         let url = sign_in.url().to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut state = lock(&self.state);
-            state.antigravity_sign_in = Some((sign_in.clone(), cancel.clone()));
-            state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Waiting { url: url.clone() });
-        }
+        state.antigravity_sign_in = Some((sign_in.clone(), cancel.clone()));
+        state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Waiting { url: url.clone() });
+        drop(state);
         let state = Arc::downgrade(&self.state);
         thread::spawn(move || {
             let result = sign_in.wait(&cancel);
@@ -311,6 +329,7 @@ impl Engine {
                 Ok(()) => {
                     if let Some(adapter) = state.adapter_for(ANTIGRAVITY) {
                         adapter.forget_version();
+                        state.usage_failed_at.remove(ANTIGRAVITY);
                         state
                             .provider_accounts
                             .insert(ANTIGRAVITY.to_owned(), ProviderAccountStatus::Ready);
@@ -335,11 +354,10 @@ impl Engine {
         sign_in.submit(code)
     }
 
-    /// Stops the Antigravity sign-in that waits for the user.
+    /// Stops the Antigravity sign-in that waits for the user, or that is still starting.
     pub fn cancel_antigravity_sign_in(&self) {
         let mut state = lock(&self.state);
-        if let Some((_, cancel)) = state.antigravity_sign_in.take() {
-            cancel.store(true, Ordering::SeqCst);
+        if state.end_antigravity_sign_in() {
             state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
         }
     }
@@ -351,7 +369,11 @@ impl Engine {
             Some(key) => secrets::write(SecretKey::AntigravityApiKey, key)?,
             None => secrets::delete(SecretKey::AntigravityApiKey)?,
         }
-        lock(&self.state).close_waiting_lingering(Some(ANTIGRAVITY));
+        {
+            let mut state = lock(&self.state);
+            state.usage_failed_at.remove(ANTIGRAVITY);
+            state.close_waiting_lingering(Some(ANTIGRAVITY));
+        }
         self.check_provider_account(ANTIGRAVITY);
         Ok(())
     }
@@ -362,10 +384,20 @@ impl Engine {
     }
 
     /// Checks again, in the background, whether `provider` is installed and signed in, as
-    /// after its sign-in settings changed.
+    /// after its sign-in settings changed. Only the latest check counts, and none runs while
+    /// the provider's CLI is updated, which reads the account once it ends.
     pub fn check_provider_account(&self, provider: &str) {
-        let Some(adapter) = lock(&self.state).adapter_for(provider) else {
-            return;
+        let (adapter, check) = {
+            let mut state = lock(&self.state);
+            if state.updating.contains(provider) {
+                return;
+            }
+            let Some(adapter) = state.adapter_for(provider) else {
+                return;
+            };
+            let check = state.account_checks.entry(provider.to_owned()).or_default();
+            *check += 1;
+            (adapter, *check)
         };
         let state = Arc::downgrade(&self.state);
         let provider = provider.to_owned();
@@ -376,10 +408,15 @@ impl Engine {
                 return;
             };
             let mut state = lock(&state);
-            let current = state
-                .adapter_for(&provider)
-                .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
+            let current = state.account_checks.get(&provider) == Some(&check)
+                && !state.updating.contains(&provider)
+                && state
+                    .adapter_for(&provider)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
             if current {
+                if status == ProviderAccountStatus::Ready {
+                    state.usage_failed_at.remove(&provider);
+                }
                 state.provider_accounts.insert(provider, status);
                 state.notify_providers();
             }
@@ -392,6 +429,12 @@ impl Engine {
             .antigravity
             .clone()
             .ok_or(ProviderSignInFailure::NotInstalled)?;
+        {
+            let mut state = lock(&self.state);
+            if state.end_antigravity_sign_in() {
+                state.set_sign_in(ANTIGRAVITY, ProviderSignIn::Idle);
+            }
+        }
         adapter.sign_out()?;
         let mut state = lock(&self.state);
         if let Some(adapter) = state.adapter_for(ANTIGRAVITY) {

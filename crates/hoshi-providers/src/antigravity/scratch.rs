@@ -1,7 +1,7 @@
 //! Sessions hoshi opens for itself, never shown as a thread: to read what the account offers,
 //! and to write a title, commit message or pull request without tools.
 
-use super::catalog::offers;
+use super::catalog::{Levels, config_option, models_of, offers};
 use super::{
     Agent, AntigravityAdapter, HANDSHAKE_TIMEOUT, SETTING_TIMEOUT, initialize_params, lock,
 };
@@ -219,6 +219,33 @@ fn made_since(files: &[PathBuf], since: SystemTime) -> bool {
         })
 }
 
+/// Selects each model the session doesn't run in turn and keeps the `thought_level` option it
+/// shows; stops at the first the session doesn't answer.
+fn levels(connection: &Connection, session_id: &str, session: &Value) -> Levels {
+    let mut levels = Levels::new();
+    let Some(option) = config_option(session, "model") else {
+        return levels;
+    };
+    let current = option["currentValue"].as_str();
+    for (slug, _) in models_of(session) {
+        if current == Some(slug.as_str()) {
+            continue;
+        }
+        let Ok(answer) = connection.call(
+            "session/set_config_option",
+            json!({ "sessionId": session_id, "configId": "model", "value": slug }),
+            SETTING_TIMEOUT,
+        ) else {
+            break;
+        };
+        if answer["configOptions"].is_array() {
+            let level = config_option(&answer, "thought_level").cloned();
+            levels.insert(slug, level.unwrap_or(Value::Null));
+        }
+    }
+    levels
+}
+
 impl AntigravityAdapter {
     /// Opens a session in `cwd`, else in a folder of its own, and runs `work` on it, then ends
     /// the session and removes its conversation and the folder it made.
@@ -288,9 +315,17 @@ impl AntigravityAdapter {
         result
     }
 
-    /// What a new session offers: its models, thinking levels and modes.
-    pub(super) fn probe(&self) -> Option<Value> {
-        self.scratch(None, |_| {}, |_| {}, |_, _, session| Some(session.clone()))
+    /// What a new session offers: its models, thinking levels and modes, and the thinking
+    /// levels each of its other models shows once selected.
+    pub(super) fn probe(&self) -> Option<(Value, Levels)> {
+        self.scratch(
+            None,
+            |_| {},
+            |_| {},
+            |connection, session_id, session| {
+                Some((session.clone(), levels(connection, session_id, session)))
+            },
+        )
     }
 
     /// The commands a session in `cwd` lists, its workspace's own among them.

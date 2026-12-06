@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const MANIFESTS: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
@@ -19,7 +19,13 @@ const DOWNLOADS: &str = "https://storage.googleapis.com/antigravity-public/antig
 const ACTIVE_FILE: &str = "active.json";
 const COMPLETE_FILE: &str = ".install-complete.json";
 const STAGING_PREFIX: &str = ".install-";
+const POINTER_PREFIX: &str = ".active-";
+/// How old what an install left behind must be before another removes it: by then no install
+/// still runs on it.
+const STAGING_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+/// How long a release just unpacked may take to say its version: the first run unpacks it.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A platform Google builds `agy` for, as its manifests and downloads name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,10 +52,12 @@ impl Platform {
     }
 }
 
-const PLATFORMS: [(&str, &str, Platform); 6] = [
+/// Each platform by system, processor and whether its C library is musl.
+const PLATFORMS: [(&str, &str, bool, Platform); 8] = [
     platform(
         "windows",
         "x86_64",
+        false,
         "windows_amd64",
         "windows-x64",
         "cli_windows_x64.exe",
@@ -57,6 +65,7 @@ const PLATFORMS: [(&str, &str, Platform); 6] = [
     platform(
         "windows",
         "aarch64",
+        false,
         "windows_arm64",
         "windows-arm",
         "cli_windows_arm64.exe",
@@ -64,6 +73,7 @@ const PLATFORMS: [(&str, &str, Platform); 6] = [
     platform(
         "linux",
         "x86_64",
+        false,
         "linux_amd64",
         "linux-x64",
         "cli_linux_x64.tar.gz",
@@ -71,13 +81,31 @@ const PLATFORMS: [(&str, &str, Platform); 6] = [
     platform(
         "linux",
         "aarch64",
+        false,
         "linux_arm64",
         "linux-arm",
         "cli_linux_arm64.tar.gz",
     ),
     platform(
+        "linux",
+        "x86_64",
+        true,
+        "linux_amd64_musl",
+        "linux-x64-musl",
+        "cli_linux_x64_musl.tar.gz",
+    ),
+    platform(
+        "linux",
+        "aarch64",
+        true,
+        "linux_arm64_musl",
+        "linux-arm-musl",
+        "cli_linux_arm64_musl.tar.gz",
+    ),
+    platform(
         "macos",
         "x86_64",
+        false,
         "darwin_amd64",
         "darwin-x64",
         "cli_mac_x64.tar.gz",
@@ -85,6 +113,7 @@ const PLATFORMS: [(&str, &str, Platform); 6] = [
     platform(
         "macos",
         "aarch64",
+        false,
         "darwin_arm64",
         "darwin-arm",
         "cli_mac_arm64.tar.gz",
@@ -94,13 +123,15 @@ const PLATFORMS: [(&str, &str, Platform); 6] = [
 const fn platform(
     os: &'static str,
     arch: &'static str,
+    musl: bool,
     target: &'static str,
     folder: &'static str,
     file: &'static str,
-) -> (&'static str, &'static str, Platform) {
+) -> (&'static str, &'static str, bool, Platform) {
     (
         os,
         arch,
+        musl,
         Platform {
             target,
             folder,
@@ -109,11 +140,24 @@ const fn platform(
     )
 }
 
-fn current_platform() -> Option<Platform> {
+fn platform_for(os: &str, arch: &str, musl: bool) -> Option<Platform> {
     PLATFORMS
         .iter()
-        .find(|(os, arch, _)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
-        .map(|(_, _, platform)| *platform)
+        .find(|(each_os, each_arch, each_musl, _)| {
+            *each_os == os && *each_arch == arch && *each_musl == musl
+        })
+        .map(|(_, _, _, platform)| *platform)
+}
+
+fn current_platform() -> Option<Platform> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    platform_for(os, arch, os == "linux" && musl_libc(arch))
+}
+
+/// Whether this Linux runs on musl, as Alpine does, by the loader it keeps.
+fn musl_libc(arch: &str) -> bool {
+    Path::new(&format!("/lib/ld-musl-{arch}.so.1")).exists()
+        || Path::new(&format!("/lib/libc.musl-{arch}.so.1")).exists()
 }
 
 /// A release the manifest names.
@@ -223,11 +267,10 @@ impl AntigravityInstall {
         let platform =
             current_platform().ok_or_else(|| failure(ProviderUpdateFailure::Unsupported))?;
         step(UpdateStep::Downloading { percent: None });
+        cancelled(&options.cancel)?;
         let release = latest_release(&platform)
             .ok_or_else(|| failure(ProviderUpdateFailure::DownloadFailed))?;
-        if options.cancel.load(Ordering::SeqCst) {
-            return Err(failure(ProviderUpdateFailure::Cancelled));
-        }
+        cancelled(&options.cancel)?;
         fs::create_dir_all(&self.dir).map_err(write_failed)?;
         self.sweep_staging();
         let destination = self.dir.join(&release.version);
@@ -265,7 +308,7 @@ impl AntigravityInstall {
     /// Points `active.json` at `version` in one rename, then drops the releases no longer in
     /// use, as far as nothing holds them.
     fn activate(&self, version: &str) -> Result<(), UpdateFailure> {
-        let pointer = self.dir.join(format!(".active-{}.json", unique()));
+        let pointer = self.dir.join(format!("{POINTER_PREFIX}{}.json", unique()));
         fs::write(&pointer, json!({ "version": version }).to_string()).map_err(write_failed)?;
         if let Err(error) = rename_with_retries(&pointer, &self.dir.join(ACTIVE_FILE)) {
             let _ = fs::remove_file(&pointer);
@@ -282,19 +325,36 @@ impl AntigravityInstall {
         Ok(())
     }
 
+    /// Removes what installs that never ended left behind, once it is old enough that none of
+    /// them still runs.
     fn sweep_staging(&self) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
         for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(STAGING_PREFIX)
-            {
-                let _ = fs::remove_dir_all(entry.path());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(STAGING_PREFIX) && !name.starts_with(POINTER_PREFIX) {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_none_or(|age| age >= STAGING_STALE_AFTER);
+            if stale {
+                let path = entry.path();
+                let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
             }
         }
+    }
+}
+
+fn cancelled(cancel: &AtomicBool) -> Result<(), UpdateFailure> {
+    if cancel.load(Ordering::SeqCst) {
+        Err(failure(ProviderUpdateFailure::Cancelled))
+    } else {
+        Ok(())
     }
 }
 
@@ -312,17 +372,20 @@ fn stage(
     if platform.archived() {
         let archive = staging.join("download.tar.gz");
         download(&release.url, &release.sha512, &archive, cancel, step)?;
+        cancelled(cancel)?;
         step(UpdateStep::Extracting);
         extract(&archive, platform.executable(), &executable)?;
+        let _ = fs::remove_file(&archive);
     } else {
         download(&release.url, &release.sha512, &executable, cancel, step)?;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555))
             .map_err(write_failed)?;
     }
+    cancelled(cancel)?;
     step(UpdateStep::Verifying);
     if !verify(&executable, &release.version) {
         return Err(failure(ProviderUpdateFailure::VerifyFailed));
@@ -348,12 +411,20 @@ fn replace(runtime: &Path, destination: &Path, staging: &Path) -> Result<(), Upd
     })
 }
 
-/// Writes the archive's one entry, the executable named `name`, to `to`.
+/// Writes the archive's one entry, the executable named `name`, to `to`. Headers that only
+/// describe the archive, as a pax global header does, are no entries.
 fn extract(archive: &Path, name: &str, to: &Path) -> Result<(), UpdateFailure> {
     let unpack_failed = || failure(ProviderUpdateFailure::VerifyFailed);
     let file = fs::File::open(archive).map_err(write_failed)?;
     let mut entries = tar::Archive::new(GzDecoder::new(file));
-    let mut entries = entries.entries().map_err(|_| unpack_failed())?;
+    let mut entries = entries
+        .entries()
+        .map_err(|_| unpack_failed())?
+        .filter(|entry| {
+            !entry
+                .as_ref()
+                .is_ok_and(|entry| entry.header().entry_type().is_pax_global_extensions())
+        });
     let mut entry = entries
         .next()
         .ok_or_else(unpack_failed)?
@@ -376,15 +447,8 @@ fn extract(archive: &Path, name: &str, to: &Path) -> Result<(), UpdateFailure> {
 
 /// Whether `binary` runs and says it is `version`.
 fn verify(binary: &Path, version: &str) -> bool {
-    let mut command = Command::new(binary);
-    command
-        .arg("--version")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    crate::process::hide_console(&mut command);
-    command.output().is_ok_and(|output| {
-        String::from_utf8_lossy(&output.stdout)
+    super::version_output(binary, VERIFY_TIMEOUT).is_some_and(|output| {
+        output
             .split_whitespace()
             .any(|word| word.trim_start_matches('v') == version)
     })
@@ -416,7 +480,7 @@ mod tests {
     use super::*;
 
     fn windows() -> Platform {
-        PLATFORMS[0].2
+        PLATFORMS[0].3
     }
 
     fn manifest(url: &str) -> Value {
@@ -504,6 +568,82 @@ mod tests {
         let archive = pack(&[("other", b"binary")]);
         assert!(extract(&archive, "antigravity", &to).is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_musl_linux_takes_googles_musl_release() {
+        let musl = platform_for("linux", "x86_64", true).unwrap();
+        assert_eq!(musl.target, "linux_amd64_musl");
+        let url = format!("{DOWNLOADS}1.5.23-12/linux-x64-musl/cli_linux_x64_musl.tar.gz");
+        assert!(release_of(&manifest(&url), &musl).is_some());
+        let glibc = platform_for("linux", "x86_64", false).unwrap();
+        assert_eq!(release_of(&manifest(&url), &glibc), None);
+        assert_eq!(
+            platform_for("linux", "aarch64", true).map(|platform| platform.file),
+            Some("cli_linux_arm64_musl.tar.gz")
+        );
+        assert_eq!(platform_for("windows", "x86_64", true), None);
+    }
+
+    #[test]
+    fn a_pax_global_header_is_no_entry_of_the_archive() {
+        let dir = std::env::temp_dir().join(format!("hoshi-agy-pax-{}", unique()));
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("cli.tar.gz");
+        let file = fs::File::create(&archive).unwrap();
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            file,
+            flate2::Compression::fast(),
+        ));
+        let global = b"52 comment=0123456789abcdef0123456789abcdef01234567\n";
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_size(global.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "pax_global_header", &global[..])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_size(6);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "antigravity", &b"binary"[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let to = dir.join("antigravity");
+        extract(&archive, "antigravity", &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"binary");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_what_an_install_left_long_ago_is_swept() {
+        let home = std::env::temp_dir().join(format!("hoshi-agy-sweep-{}", unique()));
+        let install = AntigravityInstall::new(&home);
+        let running = install.dir.join(format!("{STAGING_PREFIX}running"));
+        fs::create_dir_all(&running).unwrap();
+        let (fresh, old) = (
+            install.dir.join(format!("{POINTER_PREFIX}fresh.json")),
+            install.dir.join(format!("{POINTER_PREFIX}old.json")),
+        );
+        fs::write(&fresh, "{}").unwrap();
+        fs::write(&old, "{}").unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * STAGING_STALE_AFTER;
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        install.sweep_staging();
+
+        assert!(running.is_dir());
+        assert!(fresh.is_file());
+        assert!(!old.exists());
+        let _ = fs::remove_dir_all(home);
     }
 
     #[test]

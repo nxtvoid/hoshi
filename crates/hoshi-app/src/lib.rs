@@ -22,7 +22,12 @@ pub fn open_engine(home: &Path, notify: Notify) -> Result<Engine, StoreError> {
     let engine = Engine::open(home, notify)?;
     home::forget_prompt_history(home);
     let settings = settings::load(&home::settings_path(home));
-    engine.set_adapters(adapters_for(&settings, home));
+    set_providers(
+        &engine,
+        &settings,
+        home,
+        antigravity_adapter(&settings, home),
+    );
     configure(&engine, &settings, home);
     engine.set_forges(hoshi_engine::default_forges());
     engine.continue_cut_threads();
@@ -47,7 +52,12 @@ pub fn apply_settings(
             || before.codex != after.codex
             || before.antigravity != after.antigravity
         {
-            engine.set_adapters(adapters_for(settings, home));
+            let antigravity = if before.antigravity == after.antigravity {
+                engine.antigravity()
+            } else {
+                antigravity_adapter(settings, home)
+            };
+            set_providers(engine, settings, home, antigravity);
         }
         configure(engine, settings, home);
         if before.antigravity != after.antigravity {
@@ -67,7 +77,18 @@ fn configure(engine: &Engine, settings: &AppSettings, home: &Path) {
     engine.set_delete_merged_worktrees(settings.general.delete_merged_worktrees);
     engine.set_keep_awake(settings.general.keep_awake_while_agents_work);
     engine.set_codex(codex_setup(settings, home));
-    engine.set_antigravity(antigravity_adapter(settings, home));
+}
+
+/// Hands the engine the enabled providers' adapters, `antigravity` both among them and as what
+/// signs Antigravity in and out, so the two never disagree.
+fn set_providers(
+    engine: &Engine,
+    settings: &AppSettings,
+    home: &Path,
+    antigravity: Option<Arc<AntigravityAdapter>>,
+) {
+    engine.set_adapters(adapters_with(settings, home, antigravity.clone()));
+    engine.set_antigravity(antigravity);
 }
 
 /// Antigravity on its own profile in `home`, while the settings add and enable it.
@@ -127,6 +148,15 @@ fn expand_home(path: &str) -> Option<PathBuf> {
 /// The adapters of the providers the settings add and enable; hoshi's home holds the Codex
 /// it installs.
 pub fn adapters_for(settings: &AppSettings, home: &Path) -> Vec<Arc<dyn ProviderAdapter>> {
+    adapters_with(settings, home, antigravity_adapter(settings, home))
+}
+
+/// [`adapters_for`], with `antigravity` as Antigravity's.
+fn adapters_with(
+    settings: &AppSettings,
+    home: &Path,
+    antigravity: Option<Arc<AntigravityAdapter>>,
+) -> Vec<Arc<dyn ProviderAdapter>> {
     let (claude, copilot) = (&settings.providers.claude_code, &settings.providers.copilot);
     let mut adapters: Vec<Arc<dyn ProviderAdapter>> = Vec::new();
     if claude.added && claude.enabled {
@@ -144,7 +174,7 @@ pub fn adapters_for(settings: &AppSettings, home: &Path) -> Vec<Arc<dyn Provider
             Box::new(|binary, codex_home| Arc::new(CodexAdapter::new(binary, codex_home))),
         )));
     }
-    if let Some(antigravity) = antigravity_adapter(settings, home) {
+    if let Some(antigravity) = antigravity {
         adapters.push(antigravity);
     }
     adapters

@@ -299,6 +299,8 @@ struct State {
     usage_limits: HashMap<String, UsageLimits>,
     /// When each provider last answered for its limits in this run.
     usage_checked_at: HashMap<String, Instant>,
+    /// When each provider last failed to read its limits, until it reads them again.
+    usage_failed_at: HashMap<String, Instant>,
     /// Each enabled provider's CLI, once checked, by provider id.
     provider_versions: HashMap<String, ProviderVersion>,
     /// When the default provider's CLI was last checked.
@@ -321,6 +323,11 @@ struct State {
     antigravity: Option<Arc<AntigravityAdapter>>,
     /// The Antigravity sign-in that waits for the user's code, and what stops it.
     antigravity_sign_in: Option<(AntigravitySignIn, Arc<AtomicBool>)>,
+    /// Counts the Antigravity sign-ins started and ended, so one that started before another,
+    /// a cancel or a change of adapter is let go once it is ready.
+    antigravity_sign_ins: u64,
+    /// Counts each provider's account checks, so only the latest one is kept.
+    account_checks: HashMap<String, u64>,
     /// Where each thread's agent last moved its session, until git confirmed it.
     session_moves: HashMap<String, String>,
     /// What each thread its agent moved to a worktree goes on with there, once its turn ends.
@@ -693,6 +700,7 @@ impl Engine {
             context_usages,
             usage_limits,
             usage_checked_at: HashMap::new(),
+            usage_failed_at: HashMap::new(),
             provider_versions: HashMap::new(),
             provider_version_checked_at: None,
             provider_accounts: HashMap::new(),
@@ -705,6 +713,8 @@ impl Engine {
             codex_sign_in: None,
             antigravity: None,
             antigravity_sign_in: None,
+            antigravity_sign_ins: 0,
+            account_checks: HashMap::new(),
             session_moves: HashMap::new(),
             continuations: HashMap::new(),
             queued: HashMap::new(),
@@ -1680,6 +1690,7 @@ fn keep_provider(state: &Mutex<State>, maintenance: &Mutex<()>, provider: &str, 
         if let Some(account) = end.account
             && state.adapter_for(provider).is_some()
         {
+            state.usage_failed_at.remove(provider);
             state.provider_accounts.insert(provider.to_owned(), account);
             state.notify_providers();
         }
@@ -1699,7 +1710,12 @@ fn run_provider_update(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (adapter, turns_running) = {
         let state = lock(state);
-        let busy = !state.turns.is_empty() || state.keeps_agents_busy(provider);
+        let busy = state.turns.keys().any(|thread_id| {
+            state
+                .model
+                .thread(thread_id)
+                .is_none_or(|thread| thread.provider == provider)
+        }) || state.keeps_agents_busy(provider);
         (state.adapter_for(provider), busy)
     };
     let adapter = adapter?;
@@ -1717,19 +1733,24 @@ fn run_provider_update(
     if turns_running {
         return ended(None, failed(ProviderUpdateFailure::TurnsRunning));
     }
-    let Some(before) = adapter.installation() else {
-        return ended(None, failed(ProviderUpdateFailure::Unsupported));
+    let before = if upkeep == Upkeep::Remove {
+        None
+    } else {
+        let Some(before) = adapter.installation() else {
+            return ended(None, failed(ProviderUpdateFailure::Unsupported));
+        };
+        let Some(updater) = before.updater.clone() else {
+            return ended(Some(before), failed(ProviderUpdateFailure::Unsupported));
+        };
+        if upkeep == Upkeep::Update
+            && before.installed.is_some()
+            && before.latest.is_some()
+            && !before.update_available()
+        {
+            return ended(Some(before), ProviderUpdate::Idle);
+        }
+        Some((before, updater))
     };
-    let Some(updater) = before.updater.clone() else {
-        return ended(Some(before), failed(ProviderUpdateFailure::Unsupported));
-    };
-    if upkeep == Upkeep::Update
-        && before.installed.is_some()
-        && before.latest.is_some()
-        && !before.update_available()
-    {
-        return ended(Some(before), ProviderUpdate::Idle);
-    }
     let leaving = {
         let mut state = lock(state);
         state.close_lingering_of(provider);
@@ -1737,24 +1758,30 @@ fn run_provider_update(
     };
     adapter.end_idle_processes();
     leaving.wait(&[]);
-    let result = if upkeep == Upkeep::Remove {
-        adapter.remove_installation()
-    } else {
-        let options = Arc::new(UpdateOptions {
-            reinstall: upkeep == Upkeep::Reinstall,
-            ..UpdateOptions::default()
-        });
-        lock(state)
-            .update_options
-            .insert(provider.to_owned(), options.clone());
-        let result = install(state, provider, &updater, &options);
-        lock(state).update_options.remove(provider);
-        result
+    let result = match &before {
+        None => adapter.remove_installation(),
+        Some((_, updater)) => {
+            let options = Arc::new(UpdateOptions {
+                reinstall: upkeep == Upkeep::Reinstall,
+                ..UpdateOptions::default()
+            });
+            lock(state)
+                .update_options
+                .insert(provider.to_owned(), options.clone());
+            let result = install(state, provider, updater, &options);
+            lock(state).update_options.remove(provider);
+            result
+        }
     };
     adapter.forget_version();
-    let after = adapter.installation().unwrap_or(before.clone());
-    let moved =
-        before.installed.is_some() != after.installed.is_some() || before.copy != after.copy;
+    let before = before.map(|(before, _)| before);
+    let after = adapter.installation().or_else(|| before.clone());
+    let moved = before
+        .as_ref()
+        .zip(after.as_ref())
+        .is_some_and(|(before, after)| {
+            before.installed.is_some() != after.installed.is_some() || before.copy != after.copy
+        });
     let account = (moved || upkeep == Upkeep::Remove).then(|| adapter.account_status());
     let update = match result {
         Err(failure) => ProviderUpdate::Failed {
@@ -1762,13 +1789,17 @@ fn run_provider_update(
             output: failure.output,
         },
         Ok(()) if upkeep == Upkeep::Remove => ProviderUpdate::Idle,
-        Ok(()) if after.update_available() || after.installed.is_none() => {
+        Ok(())
+            if after
+                .as_ref()
+                .is_none_or(|after| after.update_available() || after.installed.is_none()) =>
+        {
             ProviderUpdate::Unchanged
         }
         Ok(()) => ProviderUpdate::Succeeded,
     };
     Some(UpdateEnd {
-        installation: Some(after),
+        installation: after,
         update,
         account,
     })
@@ -1827,26 +1858,40 @@ fn check_usage_limits(
     let _probing = hold(&probe);
     let adapter = {
         let state = lock(state);
-        let fresh = state
-            .usage_checked_at
-            .get(provider)
-            .is_some_and(|checked_at| {
-                if force {
-                    *checked_at >= requested_at
-                } else {
-                    checked_at.elapsed() < USAGE_LIMITS_FRESH_FOR
-                }
+        let fresh_for = state
+            .adapter_for(provider)
+            .map_or(USAGE_LIMITS_FRESH_FOR, |adapter| {
+                adapter.usage_limits_fresh_for()
             });
-        if fresh {
+        let fresh = |at: Option<&Instant>| {
+            at.is_some_and(|at| {
+                if force {
+                    *at >= requested_at
+                } else {
+                    at.elapsed() < fresh_for
+                }
+            })
+        };
+        if fresh(state.usage_checked_at.get(provider)) {
             return state.usage_limits.get(provider).cloned();
+        }
+        if fresh(state.usage_failed_at.get(provider)) {
+            return None;
         }
         if state.updating.contains(provider) {
             return state.usage_limits.get(provider).cloned();
         }
         state.adapter_for(provider)?
     };
-    let limits = adapter.usage_limits()?;
+    let limits = adapter.usage_limits();
     let mut state = lock(state);
+    let Some(limits) = limits else {
+        state
+            .usage_failed_at
+            .insert(provider.to_owned(), Instant::now());
+        return None;
+    };
+    state.usage_failed_at.remove(provider);
     state
         .usage_checked_at
         .insert(provider.to_owned(), Instant::now());

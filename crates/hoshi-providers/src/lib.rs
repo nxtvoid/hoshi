@@ -38,6 +38,7 @@ use hoshi_core::{
     SlashCommand, StartupPhase, SubagentEffort, TurnFailure, UsageLimits,
 };
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 pub use updater::{
     UpdateFailure, UpdateOptions, UpdateProgress, Updater, run as run_update, shell_path,
 };
@@ -229,6 +230,12 @@ pub trait ProviderAdapter: Send + Sync {
     /// Whether [`ProviderAdapter::usage_limits`] can read the plan's limits at all.
     fn reports_usage_limits(&self) -> bool {
         false
+    }
+
+    /// How long the limits last read, or a failure to read them, stand before they are read
+    /// again.
+    fn usage_limits_fresh_for(&self) -> Duration {
+        Duration::from_secs(60)
     }
 
     /// Removes the copy of the CLI hoshi installed; the user's own stays. Stop its processes

@@ -1,15 +1,10 @@
 //! The plan's limits, as `agy usage --json` reads them. Each group of models, such as Gemini or
 //! Claude and GPT, has a 5-hour and a weekly limit of its own.
 
-use super::lock;
-use crate::process::kill_tree;
 use crate::version::Version;
 use hoshi_core::{UsageLimits, UsageWindow, UsageWindowKind};
 use serde_json::Value;
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, mpsc};
-use std::thread;
+use std::process::Command;
 use std::time::Duration;
 
 /// The first release with `agy usage`.
@@ -18,27 +13,12 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_LIMIT: u64 = 256 * 1024;
 
 /// Runs `command`, an `agy usage --json`, and reads the limits it prints.
-pub(super) fn read(mut command: Command) -> Option<UsageLimits> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let pid = child.id();
-    let child = Mutex::new(child);
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut output = String::new();
-        let _ = stdout.take(OUTPUT_LIMIT).read_to_string(&mut output);
-        let _ = sender.send(output);
-    });
-    let output = receiver.recv_timeout(TIMEOUT).ok();
-    if output.is_none() {
-        kill_tree(pid, &child);
-    }
-    let succeeded = lock(&child).wait().is_ok_and(|status| status.success());
-    parse(&output.filter(|_| succeeded)?)
+pub(super) fn read(command: Command) -> Option<UsageLimits> {
+    parse(&crate::process::output_within(
+        command,
+        TIMEOUT,
+        OUTPUT_LIMIT,
+    )?)
 }
 
 /// The limits in `agy usage --json`'s output; `None` when it reports none.
