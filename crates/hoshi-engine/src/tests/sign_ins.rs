@@ -145,10 +145,16 @@ fn a_sign_in_waits_for_its_page_and_takes_the_code_it_shows() {
         Some(ProviderSignIn::Waiting {
             url,
             asks_for_code: true,
+            attempt: 1,
         })
     );
+    assert_eq!(
+        engine.submit_sign_in_code(DEFAULT_PROVIDER, 0, "4/0-stale"),
+        Err(ProviderSignInFailure::Ended),
+        "a code for an earlier sign-in never reaches this one"
+    );
     engine
-        .submit_sign_in_code(DEFAULT_PROVIDER, "4/0-code")
+        .submit_sign_in_code(DEFAULT_PROVIDER, 1, "4/0-code")
         .unwrap();
     assert_eq!(*adapter.codes.lock().unwrap(), ["4/0-code"]);
 
@@ -163,7 +169,7 @@ fn a_sign_in_waits_for_its_page_and_takes_the_code_it_shows() {
         Some(ProviderAccountStatus::Ready)
     );
     assert_eq!(
-        engine.submit_sign_in_code(DEFAULT_PROVIDER, "again"),
+        engine.submit_sign_in_code(DEFAULT_PROVIDER, 1, "again"),
         Err(ProviderSignInFailure::Ended),
         "no sign-in waits any more"
     );

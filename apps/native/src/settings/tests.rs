@@ -320,6 +320,7 @@ fn antigravity_signs_in_with_the_code_its_page_shows(cx: &mut TestAppContext) {
             ProviderSignIn::Waiting {
                 url: "https://accounts.google.com/o/oauth2/auth?state=s".into(),
                 asks_for_code: true,
+                attempt: 1,
             },
         );
         cx.notify();
@@ -334,6 +335,7 @@ fn antigravity_signs_in_with_the_code_its_page_shows(cx: &mut TestAppContext) {
             ProviderSignIn::Waiting {
                 url: "https://accounts.google.com/o/oauth2/v2/auth?state=s".into(),
                 asks_for_code: false,
+                attempt: 1,
             },
         );
         cx.notify();
@@ -414,6 +416,16 @@ fn a_second_sign_in_click_waits_for_the_first_to_start(cx: &mut TestAppContext) 
 }
 
 fn submit_antigravity_code(h: &mut Harness) {
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".into(),
+            hoshi_core::ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/o/oauth2/auth?state=s".into(),
+                asks_for_code: true,
+                attempt: 1,
+            },
+        );
+    });
     h.view.update_in(&mut h.cx, |view, window, cx| {
         view.antigravity
             .code

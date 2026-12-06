@@ -337,7 +337,12 @@ impl SettingsView {
                     colors.muted_foreground,
                 )],
             ),
-            (ProviderSignIn::Waiting { url, asks_for_code }, _) => {
+            (
+                ProviderSignIn::Waiting {
+                    url, asks_for_code, ..
+                },
+                _,
+            ) => {
                 let (url, asks_for_code) = (url.clone(), *asks_for_code);
                 let waiting = div()
                     .mt_2()
@@ -493,13 +498,22 @@ impl SettingsView {
         if code.is_empty() || self.antigravity.submitting {
             return;
         }
+        let Some(ProviderSignIn::Waiting {
+            attempt: sign_in, ..
+        }) = self.workspace.read(cx).providers.sign_ins.get(ANTIGRAVITY)
+        else {
+            return;
+        };
+        let sign_in = *sign_in;
         self.antigravity.submitting = true;
         self.antigravity.code_rejected = false;
         cx.notify();
         let attempt = self.antigravity.sign_in_attempt;
         let engine = self.workspace.read(cx).engine.clone();
         let submitted =
-            cx.background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) });
+            cx.background_spawn(
+                async move { engine.submit_sign_in_code(ANTIGRAVITY, sign_in, &code) },
+            );
         cx.spawn(async move |this, cx| {
             let submitted = submitted.await;
             this.update(cx, |this, cx| {

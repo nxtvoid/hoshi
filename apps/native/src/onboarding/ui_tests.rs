@@ -508,6 +508,7 @@ fn antigravity_signs_in_with_google_in_its_own_row(cx: &mut TestAppContext) {
             ProviderSignIn::Waiting {
                 url: "https://accounts.google.com/".to_owned(),
                 asks_for_code: true,
+                attempt: 1,
             },
         );
         cx.notify();
@@ -544,6 +545,7 @@ fn antigravity_waits_for_a_code(h: &mut Harness, url: &str) {
             ProviderSignIn::Waiting {
                 url: url.to_owned(),
                 asks_for_code: true,
+                attempt: 1,
             },
         );
         cx.notify();

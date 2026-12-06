@@ -236,6 +236,7 @@ impl Engine {
                 ProviderSignIn::Waiting {
                     url: url.clone(),
                     asks_for_code: sign_in.asks_for_code(),
+                    attempt: started,
                 },
             );
         }
@@ -281,20 +282,24 @@ impl Engine {
         Ok(url)
     }
 
-    /// Hands `provider`'s sign-in that waits what the user pasted: the code its page showed,
-    /// or the address the browser ended on. Fails when the sign-in takes neither, or when none
-    /// waits.
+    /// Hands `provider`'s sign-in `attempt`, as `ProviderSignIn::Waiting` names it, what the
+    /// user pasted: the code its page showed, or the address the browser ended on. Fails when
+    /// the sign-in takes neither, or when that one no longer waits.
     pub fn submit_sign_in_code(
         &self,
         provider: &str,
+        attempt: u64,
         code: &str,
     ) -> Result<(), ProviderSignInFailure> {
-        let sign_in = lock(&self.state)
-            .waiting_sign_ins
-            .get(provider)
-            .map(|waiting| waiting.sign_in.clone())
-            .ok_or(ProviderSignInFailure::Ended)?;
-        sign_in.submit(code)
+        let sign_in = {
+            let state = lock(&self.state);
+            state
+                .waiting_sign_ins
+                .get(provider)
+                .filter(|_| state.sign_in_generation(provider) == attempt)
+                .map(|waiting| waiting.sign_in.clone())
+        };
+        sign_in.ok_or(ProviderSignInFailure::Ended)?.submit(code)
     }
 
     /// Stops `provider`'s sign-in that waits for the user, or that is still starting.

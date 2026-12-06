@@ -271,6 +271,13 @@ impl Onboarding {
         }
     }
 
+    fn antigravity_waiting_attempt(&self, cx: &App) -> Option<u64> {
+        match self.workspace.read(cx).providers.sign_ins.get(ANTIGRAVITY) {
+            Some(ProviderSignIn::Waiting { attempt, .. }) => Some(*attempt),
+            _ => None,
+        }
+    }
+
     /// Starts a new attempt once the sign-in stops waiting or another one waits.
     fn see_antigravity_sign_in(&mut self, cx: &App) {
         let waiting = self.antigravity_waiting_url(cx);
@@ -293,16 +300,18 @@ impl Onboarding {
             return;
         }
         self.see_antigravity_sign_in(cx);
-        if self.antigravity_waiting.is_none() {
+        let Some(sign_in) = self.antigravity_waiting_attempt(cx) else {
             return;
-        }
+        };
         let attempt = self.antigravity_attempt;
         self.antigravity_submitted = Some(attempt);
         self.antigravity_code_rejected = false;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
         let submitted =
-            cx.background_spawn(async move { engine.submit_sign_in_code(ANTIGRAVITY, &code) });
+            cx.background_spawn(
+                async move { engine.submit_sign_in_code(ANTIGRAVITY, sign_in, &code) },
+            );
         cx.spawn(async move |this, cx| {
             let submitted = submitted.await;
             this.update(cx, |this, cx| {
