@@ -238,12 +238,7 @@ impl AntigravityInstall {
 
     /// The executable of the release in use; `None` until one was installed.
     pub fn binary(&self) -> Option<PathBuf> {
-        let platform = current_platform()?;
-        let version = self.active()?;
-        let dir = self.dir.join(&version);
-        dir.join(COMPLETE_FILE).is_file().then_some(())?;
-        let binary = dir.join(platform.executable());
-        binary.is_file().then_some(binary)
+        whole(&self.dir.join(self.active()?))
     }
 
     fn active(&self) -> Option<String> {
@@ -382,12 +377,19 @@ impl AntigravityInstall {
             return false;
         };
         let destination = self.dir.join(version);
-        if destination.join(COMPLETE_FILE).is_file() {
+        if whole(&destination).is_some() {
             return true;
         }
         (!destination.exists() || remove_release(&destination).is_ok())
             && rename_with_retries(&displaced, &destination).is_ok()
     }
+}
+
+/// The executable of the release in `dir`, when it is whole.
+fn whole(dir: &Path) -> Option<PathBuf> {
+    dir.join(COMPLETE_FILE).is_file().then_some(())?;
+    let binary = dir.join(current_platform()?.executable());
+    binary.is_file().then_some(binary)
 }
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), UpdateFailure> {
@@ -700,13 +702,22 @@ mod tests {
             }
             staging
         };
-        let whole = |version: &str| Some(json!({ "version": version }).to_string());
-        let lost = failed("lost", whole("1.5.23"));
-        let replaced = failed("replaced", whole("1.6.0"));
-        fs::create_dir_all(install.dir.join("1.6.0")).unwrap();
-        fs::write(install.dir.join("1.6.0").join(COMPLETE_FILE), "{}").unwrap();
-        let over_partial = failed("over-partial", whole("1.7.0"));
-        fs::create_dir_all(install.dir.join("1.7.0")).unwrap();
+        let record = |version: &str| Some(json!({ "version": version }).to_string());
+        let lost = failed("lost", record("1.5.23"));
+        let replaced = failed("replaced", record("1.6.0"));
+        let executable = current_platform().unwrap().executable();
+        let release = |version: &str, files: &[&str]| {
+            let dir = install.dir.join(version);
+            fs::create_dir_all(&dir).unwrap();
+            for file in files {
+                fs::write(dir.join(file), "{}").unwrap();
+            }
+        };
+        release("1.6.0", &[COMPLETE_FILE, executable]);
+        let over_partial = failed("over-partial", record("1.7.0"));
+        release("1.7.0", &[]);
+        let over_no_executable = failed("over-no-executable", record("1.8.0"));
+        release("1.8.0", &[COMPLETE_FILE]);
         let never_whole = failed("never-whole", None);
         let unreadable = failed("unreadable", Some("not json".into()));
 
@@ -714,8 +725,18 @@ mod tests {
 
         assert!(install.dir.join("1.5.23").join(COMPLETE_FILE).is_file());
         assert!(install.dir.join("1.7.0").join(COMPLETE_FILE).is_file());
-        assert!(install.dir.join("1.6.0").join(COMPLETE_FILE).is_file());
-        for swept in [lost, replaced, over_partial, never_whole] {
+        assert!(install.dir.join("1.6.0").join(executable).is_file());
+        assert_eq!(
+            fs::read_to_string(install.dir.join("1.8.0").join(COMPLETE_FILE)).unwrap(),
+            record("1.8.0").unwrap()
+        );
+        for swept in [
+            lost,
+            replaced,
+            over_partial,
+            over_no_executable,
+            never_whole,
+        ] {
             assert!(!swept.exists(), "{}", swept.display());
         }
         assert!(unreadable.join(DISPLACED).join(COMPLETE_FILE).is_file());
