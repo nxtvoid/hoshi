@@ -724,9 +724,9 @@ mod tests {
     #[test]
     fn an_agent_whose_errors_nobody_reads_still_ends() {
         let _noting = crate::agent_processes::tests::noting();
-        let command = if cfg!(windows) {
+        #[cfg(windows)]
+        let command = {
             let mut command = Command::new("cmd");
-            #[cfg(windows)]
             std::os::windows::process::CommandExt::raw_arg(
                 &mut command,
                 format!(
@@ -735,7 +735,9 @@ mod tests {
                 ),
             );
             command
-        } else {
+        };
+        #[cfg(not(windows))]
+        let command = {
             let mut command = Command::new("sh");
             command.args(["-c", "head -c 300000 /dev/zero >&2"]);
             command
