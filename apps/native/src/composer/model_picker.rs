@@ -438,7 +438,7 @@ impl PickerList {
         } = self;
         let searching = !query.trim().is_empty();
         let listing = listing(catalogs, favorites, tab, query, *show_legacy);
-        let rows_height = rows_height(catalogs, favorites);
+        let rows_height = rows_height(catalogs, favorites, tab);
         let rail = rail(catalogs, tab, searching, this.clone(), colors);
         let heading = if searching {
             m::search_results()
@@ -549,33 +549,22 @@ impl PickerList {
     }
 }
 
-/// The list's height: what its fullest tab needs with older models hidden, up to a cap, so
-/// switching tabs, searching or showing more never resizes the picker.
-fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel]) -> Pixels {
+/// The list's height: what `tab` needs with older models hidden, up to a cap; showing more or
+/// searching scrolls inside it.
+fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel], tab: &ModelTab) -> Pixels {
     const PADDING: f32 = 8.;
     const HEADING: f32 = 26.;
     const ROW: f32 = 40.;
     const EMPTY: f32 = 64.;
     const TOGGLE: f32 = 28.;
     const MAX: f32 = 320.;
-    let tabs = std::iter::once(ModelTab::Favorites).chain(
-        catalogs
-            .iter()
-            .map(|catalog| ModelTab::Provider(catalog.provider.clone())),
-    );
-    let tallest = tabs
-        .map(|tab| {
-            let shown = listing(catalogs, favorites, &tab, "", false);
-            let rows = match shown.rows.len() {
-                0 => EMPTY,
-                count => count as f32 * ROW,
-            };
-            let has_legacy =
-                shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.legacy);
-            PADDING + HEADING + rows + if has_legacy { TOGGLE } else { 0. }
-        })
-        .fold(0., f32::max);
-    px(tallest.min(MAX))
+    let shown = listing(catalogs, favorites, tab, "", false);
+    let rows = match shown.rows.len() {
+        0 => EMPTY,
+        count => count as f32 * ROW,
+    };
+    let has_legacy = shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.legacy);
+    px((PADDING + HEADING + rows + if has_legacy { TOGGLE } else { 0. }).min(MAX))
 }
 
 fn rail<H: PickerHost>(
@@ -852,12 +841,26 @@ mod tests {
     }
 
     #[test]
-    fn older_models_never_make_the_list_taller() {
+    fn the_list_fits_its_own_tab_and_older_models_never_make_it_taller() {
+        let claude = ModelTab::Provider("claudeCode".into());
         let short = catalog();
         let mut long = catalog();
         long.models
             .extend((0..8).map(|index| model(&format!("old-{index}"), true)));
-        assert_eq!(rows_height(&[short], &[]), rows_height(&[long], &[]));
+        assert_eq!(
+            rows_height(std::slice::from_ref(&short), &[], &claude),
+            rows_height(&[long], &[], &claude)
+        );
+
+        let mut other = catalog();
+        other.provider = "antigravity".into();
+        other.models.truncate(1);
+        let shorter = rows_height(
+            &[short.clone(), other],
+            &[],
+            &ModelTab::Provider("antigravity".into()),
+        );
+        assert!(shorter < rows_height(&[short], &[], &claude));
     }
 
     fn star(slug: &str) -> FavoriteModel {
