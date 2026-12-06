@@ -473,8 +473,24 @@ fn a_late_refusal_leaves_the_code_sent_to_a_later_sign_in_checking(cx: &mut Test
     h.cx.run_until_parked();
 
     h.view.read_with(&h.cx, |view, _| {
-        assert_eq!(view.antigravity.code_rejected, Some(1));
+        assert_eq!(view.antigravity.code_rejected, None);
         assert_eq!(view.antigravity.submitting, Some(2));
+    });
+}
+
+#[gpui_kit::test]
+fn a_late_refusal_leaves_a_later_sign_in_s_refusal_showing(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.view.update(&mut h.cx, |view, _| {
+        view.antigravity.submitting = None;
+        view.antigravity.code_rejected = Some(2);
+    });
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, Some(2));
+        assert_eq!(view.antigravity.submitting, None);
     });
 }
 
