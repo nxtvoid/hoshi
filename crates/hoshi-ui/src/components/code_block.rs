@@ -1,3 +1,7 @@
+use std::ops::Range;
+use std::rc::Rc;
+
+use super::diff_syntax::{CodePart, highlight_code};
 use crate::theme::ActiveTheme;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,6 +17,7 @@ pub struct CodeBlock {
     max_height: Pixels,
     muted: bool,
     divided: bool,
+    syntax: Vec<CodePart>,
 }
 
 impl CodeBlock {
@@ -24,7 +29,15 @@ impl CodeBlock {
             max_height: px(320.),
             muted: false,
             divided: false,
+            syntax: Vec::new(),
         }
+    }
+
+    /// Colors the text by the language of each part, as [`highlight_code`] reads them: plain
+    /// at first, then colored once read in the background.
+    pub fn syntax(mut self, parts: Vec<CodePart>) -> Self {
+        self.syntax = parts;
+        self
     }
 
     pub fn footer(mut self, footer: Option<SharedString>) -> Self {
@@ -49,8 +62,79 @@ impl CodeBlock {
     }
 }
 
+type Highlights = Rc<Vec<(Range<usize>, &'static str)>>;
+
+/// A text's highlight names: none at first, then what [`highlight_code`] read.
+struct HighlightedCode {
+    text: SharedString,
+    parts: Vec<CodePart>,
+    names: Highlights,
+    _task: Task<()>,
+}
+
+impl HighlightedCode {
+    fn new(text: SharedString, parts: Vec<CodePart>, cx: &mut Context<Self>) -> Self {
+        let (read_text, read_parts) = (text.clone(), parts.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let names = cx
+                .background_spawn(async move { highlight_code(&read_text, &read_parts) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.names = Rc::new(names);
+                cx.notify();
+            })
+            .ok();
+        });
+        Self {
+            text,
+            parts,
+            names: Rc::default(),
+            _task: task,
+        }
+    }
+}
+
+fn highlights(
+    id: &ElementId,
+    text: &SharedString,
+    parts: Vec<CodePart>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Highlights {
+    let key = ElementId::from((id.clone(), "syntax"));
+    let state = window.use_keyed_state(key, cx, |_, cx| {
+        HighlightedCode::new(text.clone(), parts.clone(), cx)
+    });
+    let stale = {
+        let current = state.read(cx);
+        current.text != *text || current.parts != parts
+    };
+    if stale {
+        let text = text.clone();
+        state.update(cx, |state, cx| {
+            *state = HighlightedCode::new(text, parts, cx)
+        });
+    }
+    state.read(cx).names.clone()
+}
+
 impl RenderOnce for CodeBlock {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let names = (!self.syntax.is_empty())
+            .then(|| highlights(&self.id, &self.text, self.syntax, window, cx));
+        let text = match names {
+            Some(names) => {
+                let syntax = &cx.theme().highlight_theme;
+                let styles = names
+                    .iter()
+                    .filter_map(|(range, name)| Some((range.clone(), syntax.style(name)?)))
+                    .collect::<Vec<_>>();
+                StyledText::new(self.text)
+                    .with_highlights(styles)
+                    .into_any_element()
+            }
+            None => self.text.into_any_element(),
+        };
         let mono = cx.theme().mono_font_family.clone();
         let colors = cx.hoshi();
         let selector = format!("code-block-{}", self.id);
@@ -75,7 +159,7 @@ impl RenderOnce for CodeBlock {
             .when(self.divided, |block| {
                 block.border_t_1().border_color(colors.border.opacity(0.6))
             })
-            .child(self.text)
+            .child(text)
             .when_some(self.footer, |block, footer| {
                 block.child(
                     div()

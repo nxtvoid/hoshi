@@ -4,9 +4,9 @@
 
 use crate::format::format_duration;
 use crate::m;
-use crate::tool_calls::{is_subagent, tool_name, tool_target};
+use crate::tool_calls::{command_preview, is_subagent, task_title};
 use chrono::{DateTime, Utc};
-use gpui_kit::component::Icon;
+use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::*;
 use hoshi_core::{
     Command, ItemContent, StartupPhase, ThreadBackgroundTasks, ThreadItem, TurnRetry,
@@ -199,7 +199,7 @@ pub fn background_rows(
         let title: SharedString = if task.description.is_empty() {
             m::background_task().into()
         } else {
-            task.description.clone().into()
+            command_preview(&task.description).into()
         };
         let icon = Icon::new(if waiting {
             IconName::LoaderCircle
@@ -276,19 +276,15 @@ pub fn task_ended_row(
     cwd: Option<&str>,
     view: WeakEntity<crate::transcript::TranscriptView>,
     colors: &Colors,
+    cx: &App,
 ) -> AnyElement {
     let call = tool_call_id.and_then(|id| items.iter().find(|item| item.id == id));
-    let (subagent, title) = match call.map(|call| &call.content) {
+    let (subagent, title, command) = match call.map(|call| &call.content) {
         Some(ItemContent::ToolCall { name, input, .. }) => {
-            let target = tool_target(name, input, cwd);
-            let title = if target.is_empty() {
-                tool_name(name).label
-            } else {
-                target
-            };
-            (is_subagent(name), title)
+            let (title, command) = task_title(name, input, cwd);
+            (is_subagent(name), title, command)
         }
-        _ => (false, m::background_task().to_string()),
+        _ => (false, m::background_task().to_string(), false),
     };
     let found = call.map(|call| call.id.clone());
     let foreground = colors.foreground;
@@ -326,12 +322,20 @@ pub fn task_ended_row(
             div()
                 .min_w_0()
                 .truncate()
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(colors.foreground.opacity(0.8))
+                .map(|text| {
+                    if command {
+                        text.font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                    } else {
+                        text.font_weight(FontWeight::MEDIUM)
+                    }
+                })
                 .child(title),
         )
         .child(
             div()
+                .ml_auto()
                 .flex()
                 .flex_none()
                 .items_center()

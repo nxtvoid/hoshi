@@ -134,6 +134,56 @@ fn the_task_list_compaction_and_task_answers_show_and_the_compact_command_does_n
 }
 
 #[gpui_kit::test]
+fn revealing_a_call_opens_its_run_and_the_call(cx: &mut TestAppContext) {
+    let items = vec![
+        user("u1", "Run the checks", None),
+        call(
+            "c1",
+            "Bash",
+            r#"{"command":"cat > a.txt <<'EOF'\nhi\nEOF"}"#,
+            Some("Running in the background"),
+        ),
+        call("c2", "Bash", r#"{"command":"ls"}"#, Some("a.txt")),
+        item(
+            "e1",
+            ItemContent::BackgroundTaskEnded {
+                tool_call_id: Some("c1".into()),
+                failed: false,
+            },
+        ),
+        answer("a1"),
+    ];
+    let (mut cx, view) = open(cx, items, false);
+    view.update(&mut cx, |view, cx| view.reveal("c1", cx));
+    redraw(&mut cx);
+    view.read_with(&cx, |view, _| {
+        assert!(view.open.contains("work:c1"));
+        assert!(view.open.contains("c1"));
+        assert!(!view.open.contains("c2"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_long_command_opens_in_a_block_that_scrolls(cx: &mut TestAppContext) {
+    let body: Vec<String> = (0..80).map(|line| format!("print({line})")).collect();
+    let input = serde_json::json!({
+        "command": format!("python3 - <<'EOF'\n{}\nEOF", body.join("\n")),
+    });
+    let items = vec![
+        user("u1", "Run it", None),
+        call("c1", "Bash", &input.to_string(), Some("done")),
+        answer("a1"),
+    ];
+    let (mut cx, view) = open(cx, items, false);
+    view.update(&mut cx, |view, cx| view.reveal("c1", cx));
+    redraw(&mut cx);
+    let block = cx
+        .debug_bounds("code-block-c1:input")
+        .expect("the command shows");
+    assert!(block.size.height <= px(160.), "{:?}", block.size.height);
+}
+
+#[gpui_kit::test]
 fn each_agent_in_a_card_shows_the_mark_of_its_own_provider(cx: &mut TestAppContext) {
     let items = vec![
         user("u1", "Review it on each", None),

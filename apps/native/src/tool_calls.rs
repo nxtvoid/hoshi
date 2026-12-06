@@ -1,6 +1,7 @@
 //! How a tool call reads in the transcript: its action, a verb and its target, and what a
 //! run of calls did, from the call's name and JSON input.
 
+use hoshi_ui::CodePart;
 use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -399,6 +400,208 @@ pub fn input_lines(input: &str) -> String {
         .join("\n")
 }
 
+/// What a call that ran on its own reads as: the description its agent gave it, else its
+/// target, a command as [`command_preview`] shows it. `true` when it is a command's text.
+pub fn task_title(name: &str, input: &str, cwd: Option<&str>) -> (String, bool) {
+    let description = parse_input(input)
+        .and_then(|value| value.get("description")?.as_str().map(one_line))
+        .filter(|description| !description.is_empty());
+    if let Some(description) = description {
+        return (description, false);
+    }
+    let target = tool_target(name, input, cwd);
+    if target.is_empty() {
+        (tool_name(name).label, false)
+    } else if tool_action(name) == ToolAction::Command {
+        (command_preview(&target), true)
+    } else {
+        (one_line(&target), false)
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const HIDDEN_BODY: &str = "…";
+
+/// A command on one line: its lines joined as the shell runs them, the body of a heredoc or a
+/// PowerShell here-string left out as `…`.
+pub fn command_preview(command: &str) -> String {
+    let command = command
+        .replace("\r\n", "\n")
+        .replace("\\\n", " ")
+        .replace("`\n", " ");
+    let mut preview = String::new();
+    let mut lines = command.lines();
+    while let Some(line) = lines.next() {
+        let line = one_line(line);
+        if line.is_empty() {
+            continue;
+        }
+        if !preview.is_empty() {
+            preview.push_str(if continues(&preview) { " " } else { "; " });
+        }
+        preview.push_str(&line);
+        let Some(end) = body_end(&line) else {
+            continue;
+        };
+        preview.push(' ');
+        preview.push_str(HIDDEN_BODY);
+        for body in lines.by_ref() {
+            let body = body.trim();
+            let rest = match &end {
+                BodyEnd::Line(delimiter) if body == delimiter => "",
+                BodyEnd::HereString if body.starts_with("'@") || body.starts_with("\"@") => {
+                    body[2..].trim()
+                }
+                _ => continue,
+            };
+            if !rest.is_empty() {
+                preview.push(' ');
+                preview.push_str(&one_line(rest));
+            }
+            break;
+        }
+    }
+    preview
+}
+
+/// The parts of a command to color: all of it as shell, and each heredoc's body in the language
+/// it feeds, by the file it writes or the program it goes to. PowerShell reads whole as itself.
+pub fn command_syntax(name: &str, command: &str) -> Vec<CodePart> {
+    let lines: Vec<&str> = command.split('\n').collect();
+    if name == "PowerShell" || is_powershell(command) {
+        return vec![(0..lines.len(), "ps1".to_owned())];
+    }
+    let mut parts = vec![(0..lines.len(), "sh".to_owned())];
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index].trim_end_matches('\r');
+        index += 1;
+        let Some(BodyEnd::Line(delimiter)) = body_end(line) else {
+            continue;
+        };
+        let start = index;
+        while index < lines.len() && lines[index].trim() != delimiter {
+            index += 1;
+        }
+        parts.push((start..index, body_language(line)));
+        index += 1;
+    }
+    parts
+}
+
+fn is_powershell(command: &str) -> bool {
+    command.lines().any(|line| {
+        let line = line.trim();
+        let word = line.split_whitespace().next().unwrap_or_default();
+        let cmdlet = word.split_once('-').is_some_and(|(verb, noun)| {
+            verb.len() > 1
+                && verb.starts_with(|char: char| char.is_ascii_uppercase())
+                && verb.chars().skip(1).all(|char| char.is_ascii_lowercase())
+                && noun.starts_with(|char: char| char.is_ascii_uppercase())
+                && noun.chars().all(|char| char.is_ascii_alphanumeric())
+        });
+        let assigns = line.strip_prefix('$').is_some_and(|rest| {
+            rest.to_ascii_lowercase().starts_with("env:")
+                || rest.split_once('=').is_some_and(|(name, _)| {
+                    name.trim()
+                        .chars()
+                        .all(|char| char.is_alphanumeric() || char == '_')
+                })
+        });
+        cmdlet || assigns || line.ends_with("@'") || line.ends_with("@\"")
+    })
+}
+
+/// The language of the body a heredoc's line opens: the extension of the file it writes, else
+/// the program it feeds; empty when neither tells.
+fn body_language(line: &str) -> String {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    for (at, token) in tokens.iter().enumerate() {
+        let target = match token.strip_prefix(">>").or_else(|| token.strip_prefix('>')) {
+            Some("") => tokens.get(at + 1).copied(),
+            Some(rest) => Some(rest),
+            None if *token == "tee" => tokens[at + 1..]
+                .iter()
+                .find(|token| !token.starts_with('-'))
+                .copied(),
+            None => None,
+        };
+        let extension = target
+            .map(|target| target.trim_matches(['\'', '"']))
+            .and_then(|target| target.rsplit_once('.'))
+            .map(|(_, extension)| extension)
+            .filter(|extension| !extension.is_empty() && !extension.contains('/'));
+        if let Some(extension) = extension {
+            return extension.to_owned();
+        }
+    }
+    let before = &line[..line.find("<<").unwrap_or(line.len())];
+    let command = before
+        .rsplit(['&', '|', ';', '('])
+        .next()
+        .unwrap_or_default();
+    let program = command.split_whitespace().next().unwrap_or_default();
+    let program = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    let program = program.strip_suffix(".exe").unwrap_or(program);
+    match program {
+        "python" | "python3" | "py" | "uv" => "py",
+        "node" | "nodejs" => "js",
+        "deno" | "bun" | "tsx" | "ts-node" => "ts",
+        "ruby" => "rb",
+        "perl" => "pl",
+        "php" => "php",
+        "lua" => "lua",
+        "psql" | "mysql" | "sqlite3" | "duckdb" => "sql",
+        "bash" | "sh" | "zsh" => "sh",
+        _ => "",
+    }
+    .to_owned()
+}
+
+/// Whether a command's next line goes on as part of `preview`'s last, rather than as a
+/// command of its own.
+fn continues(preview: &str) -> bool {
+    let last_word = preview.rsplit(' ').next().unwrap_or_default();
+    matches!(last_word, "do" | "then" | "else")
+        || ["|", "&&", "{", "(", ","]
+            .iter()
+            .any(|end| preview.ends_with(end))
+}
+
+enum BodyEnd {
+    Line(String),
+    HereString,
+}
+
+/// How the body a line opens ends: the heredoc's delimiter, or a here-string's `'@`.
+fn body_end(line: &str) -> Option<BodyEnd> {
+    if line.ends_with("@'") || line.ends_with("@\"") {
+        return Some(BodyEnd::HereString);
+    }
+    let mut rest = line;
+    while let Some(at) = rest.find("<<") {
+        let after = &rest[at + 2..];
+        rest = after;
+        if after.starts_with('<') {
+            rest = after.trim_start_matches('<');
+            continue;
+        }
+        let word = after.trim_start_matches(['-', '~']).trim_start();
+        let word = word.trim_start_matches(['\'', '"']);
+        let delimiter: String = word
+            .chars()
+            .take_while(|char| char.is_ascii_alphanumeric() || *char == '_')
+            .collect();
+        if delimiter.starts_with(|char: char| char.is_ascii_alphabetic() || char == '_') {
+            return Some(BodyEnd::Line(delimiter));
+        }
+    }
+    None
+}
+
 pub fn relative_path(path: &str, cwd: Option<&str>) -> String {
     let Some(cwd) = cwd else {
         return path.to_owned();
@@ -606,10 +809,101 @@ pub fn thought_line(thought: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallStatus, HoshiTool, SummaryPart, ToolAction, ToolName, call_status, hoshi_label,
-        input_lines, is_empty_input, reasoning_preview, relative_path, summarize, summary_text,
-        thought_line, tool_action, tool_name, tool_target, verb,
+        CallStatus, HoshiTool, SummaryPart, ToolAction, ToolName, call_status, command_preview,
+        command_syntax, hoshi_label, input_lines, is_empty_input, reasoning_preview, relative_path,
+        summarize, summary_text, task_title, thought_line, tool_action, tool_name, tool_target,
+        verb,
     };
+
+    #[test]
+    fn a_command_reads_as_one_line_without_the_body_it_feeds_itself() {
+        assert_eq!(
+            command_preview("python3 - <<'EOF'\np = 'build.gradle'\nprint(p)\nEOF"),
+            "python3 - <<'EOF' …"
+        );
+        assert_eq!(
+            command_preview("cat > notes.txt <<-EOF\n  hello\n  EOF\n\ncargo test"),
+            "cat > notes.txt <<-EOF …; cargo test"
+        );
+        assert_eq!(
+            command_preview("$text = @'\nline one\n'@ | Set-Content notes.txt\nGet-Item notes.txt"),
+            "$text = @' … | Set-Content notes.txt; Get-Item notes.txt"
+        );
+        assert_eq!(
+            command_preview("cd /home/dev/project &&\n  cargo build \\\n    --release"),
+            "cd /home/dev/project && cargo build --release"
+        );
+        assert_eq!(
+            command_preview("for file in a b; do\n  echo $file\ndone"),
+            "for file in a b; do echo $file; done"
+        );
+        assert_eq!(
+            command_preview("python -c \"print(1<<2)\" <<< input"),
+            "python -c \"print(1<<2)\" <<< input"
+        );
+    }
+
+    #[test]
+    fn a_heredoc_body_takes_the_language_of_its_file_or_program() {
+        let parts = |command: &str| command_syntax("Bash", command);
+        assert_eq!(
+            parts("cat >> crates/shop/tests.rs <<'EOF'\nfn a() {}\nEOF\ncargo test"),
+            [(0..4, "sh".to_owned()), (1..2, "rs".to_owned())]
+        );
+        assert_eq!(
+            parts("cat <<EOF > config.json\n{}\nEOF"),
+            [(0..3, "sh".to_owned()), (1..2, "json".to_owned())]
+        );
+        assert_eq!(
+            parts("cd /home/dev/project && python3 - <<'EOF'\nprint(1)\nEOF"),
+            [(0..3, "sh".to_owned()), (1..2, "py".to_owned())]
+        );
+        assert_eq!(
+            parts("git commit -m \"$(cat <<'EOF'\nfix: the build\nEOF\n)\""),
+            [(0..4, "sh".to_owned()), (1..2, String::new())]
+        );
+        assert_eq!(parts("ls -la"), [(0..1, "sh".to_owned())]);
+    }
+
+    #[test]
+    fn powershell_reads_whole_as_powershell() {
+        let language = |name: &str, command: &str| {
+            let parts = command_syntax(name, command);
+            assert_eq!(parts.len(), 1, "{parts:?}");
+            parts[0].1.clone()
+        };
+        assert_eq!(language("PowerShell", "ls"), "ps1");
+        assert_eq!(language("Bash", "Get-ChildItem -Recurse"), "ps1");
+        assert_eq!(language("Bash", "$text = 'hi'\nWrite-Output $text"), "ps1");
+        assert_eq!(language("Bash", "$env:PATH"), "ps1");
+        assert_eq!(
+            command_syntax("Bash", "$text = @'\nline\n'@ | Set-Content a.txt"),
+            [(0..3, "ps1".to_owned())]
+        );
+        assert_eq!(language("Bash", "echo $HOME"), "sh");
+        assert_eq!(language("Bash", "git log --format=%H -n 1"), "sh");
+    }
+
+    #[test]
+    fn a_task_reads_as_its_description_else_as_its_command() {
+        let described =
+            r#"{"command":"cat > a.txt <<'EOF'\nhi\nEOF","description":"Write\n a.txt"}"#;
+        assert_eq!(
+            task_title("Bash", described, None),
+            ("Write a.txt".into(), false)
+        );
+        let bare = r#"{"command":"cat > a.txt <<'EOF'\nhi\nEOF"}"#;
+        assert_eq!(
+            task_title("Bash", bare, None),
+            ("cat > a.txt <<'EOF' …".into(), true)
+        );
+        let blank = r#"{"command":"ls","description":"  "}"#;
+        assert_eq!(task_title("Bash", blank, None), ("ls".into(), true));
+        assert_eq!(
+            task_title("Agent", r#"{"prompt":"Look around"}"#, None),
+            ("Agent".into(), false)
+        );
+    }
 
     #[test]
     fn hoshi_tools_read_as_what_they_did() {

@@ -3,9 +3,9 @@
 use crate::request_rows::{CallApproval, approval_badge};
 use crate::state::ThreadState;
 use crate::tool_calls::{
-    CallStatus, HoshiTool, ToolAction, call_status, hoshi_label, input_lines, is_empty_input,
-    is_workflow, reasoning_preview, summarize, summary_text, thought_line, tool_action, tool_name,
-    tool_target, verb,
+    CallStatus, HoshiTool, ToolAction, call_status, command_syntax, hoshi_label, input_lines,
+    is_empty_input, is_workflow, reasoning_preview, summarize, summary_text, thought_line,
+    tool_action, tool_name, tool_target, verb,
 };
 use crate::transcript::TranscriptView;
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -48,7 +48,7 @@ impl WorkContext<'_> {
 }
 
 /// The key a run of work opens under: its first item's.
-fn group_key(first_item: &str) -> String {
+pub(crate) fn group_key(first_item: &str) -> String {
     format!("work:{first_item}")
 }
 
@@ -487,6 +487,7 @@ fn call_body(
     ctx: &WorkContext,
 ) -> Div {
     let ItemContent::ToolCall {
+        name,
         output,
         is_error,
         detail,
@@ -496,6 +497,11 @@ fn call_body(
         return div();
     };
     let id = &item.id;
+    let syntax = if tool_action(name) == ToolAction::Command && !target_text.is_empty() {
+        command_syntax(name, target_text)
+    } else {
+        Vec::new()
+    };
     let shown_input = if target_text.is_empty() {
         raw_input
     } else {
@@ -503,7 +509,9 @@ fn call_body(
     };
     let has_input = shown_input.is_some();
     let input_block = shown_input.map(|text| {
-        CodeBlock::new(SharedString::from(format!("{id}:input")), text).max_height(px(160.))
+        CodeBlock::new(SharedString::from(format!("{id}:input")), text)
+            .max_height(px(160.))
+            .syntax(syntax)
     });
     let diff = match detail {
         Some(ToolDetail::FileChange { diff, path, .. }) if !is_error => Some((diff, path)),
