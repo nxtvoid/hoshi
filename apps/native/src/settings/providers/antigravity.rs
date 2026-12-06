@@ -40,10 +40,10 @@ pub(in crate::settings) struct AntigravityFields {
     /// Counts sign-ins asked for and cancelled, so a cancelled one opens no page and a code's
     /// answer only touches the sign-in it went to.
     pub sign_in_attempt: u64,
-    /// The code went to `agy`, which is checking it.
-    pub submitting: bool,
-    /// The last code pasted wasn't one.
-    pub code_rejected: bool,
+    /// The engine's sign-in attempt a code went to, which `agy` is checking.
+    pub submitting: Option<u64>,
+    /// The engine's sign-in attempt that refused the last code pasted.
+    pub code_rejected: Option<u64>,
     pub signing_out: bool,
     pub sign_out_failed: bool,
 }
@@ -339,11 +339,14 @@ impl SettingsView {
             ),
             (
                 ProviderSignIn::Waiting {
-                    url, asks_for_code, ..
+                    url,
+                    asks_for_code,
+                    attempt,
                 },
                 _,
             ) => {
                 let (url, asks_for_code) = (url.clone(), *asks_for_code);
+                let submitting = fields.submitting == Some(*attempt);
                 let waiting = div()
                     .mt_2()
                     .flex()
@@ -382,9 +385,9 @@ impl SettingsView {
                                 Button::new("antigravity-sign-in-confirm")
                                     .label(m::antigravity_sign_in_confirm())
                                     .size(ButtonSize::Sm)
-                                    .loading(fields.submitting)
+                                    .loading(submitting)
                                     .disabled(
-                                        fields.submitting
+                                        submitting
                                             || fields.code.read(cx).value().trim().is_empty(),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -394,7 +397,7 @@ impl SettingsView {
                             .into_any_element(),
                     );
                 }
-                if asks_for_code && fields.code_rejected {
+                if asks_for_code && fields.code_rejected == Some(*attempt) {
                     notes.push(note(
                         m::antigravity_sign_in_code_rejected(),
                         colors.status_error,
@@ -467,8 +470,8 @@ impl SettingsView {
         self.antigravity.starting_sign_in = true;
         self.antigravity.sign_in_attempt += 1;
         let attempt = self.antigravity.sign_in_attempt;
-        self.antigravity.code_rejected = false;
-        self.antigravity.submitting = false;
+        self.antigravity.code_rejected = None;
+        self.antigravity.submitting = None;
         self.antigravity
             .code
             .update(cx, |code, cx| code.set_value("", window, cx));
@@ -495,7 +498,7 @@ impl SettingsView {
     /// Hands `agy` the code pasted in the field.
     pub(in crate::settings) fn submit_antigravity_code(&mut self, cx: &mut Context<Self>) {
         let code = self.antigravity.code.read(cx).value().trim().to_owned();
-        if code.is_empty() || self.antigravity.submitting {
+        if code.is_empty() {
             return;
         }
         let Some(ProviderSignIn::Waiting {
@@ -505,8 +508,11 @@ impl SettingsView {
             return;
         };
         let sign_in = *sign_in;
-        self.antigravity.submitting = true;
-        self.antigravity.code_rejected = false;
+        if self.antigravity.submitting == Some(sign_in) {
+            return;
+        }
+        self.antigravity.submitting = Some(sign_in);
+        self.antigravity.code_rejected = None;
         cx.notify();
         let attempt = self.antigravity.sign_in_attempt;
         let engine = self.workspace.read(cx).engine.clone();
@@ -521,8 +527,8 @@ impl SettingsView {
                     return;
                 }
                 if submitted.is_err() {
-                    this.antigravity.submitting = false;
-                    this.antigravity.code_rejected = true;
+                    this.antigravity.submitting = None;
+                    this.antigravity.code_rejected = Some(sign_in);
                 }
                 cx.notify();
             })
@@ -612,8 +618,8 @@ impl SettingsView {
 
     pub(in crate::settings) fn cancel_antigravity_sign_in(&mut self, cx: &mut Context<Self>) {
         self.antigravity.sign_in_attempt += 1;
-        self.antigravity.submitting = false;
-        self.antigravity.code_rejected = false;
+        self.antigravity.submitting = None;
+        self.antigravity.code_rejected = None;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
         cx.background_spawn(async move { engine.cancel_sign_in(ANTIGRAVITY) })

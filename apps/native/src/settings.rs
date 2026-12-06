@@ -227,7 +227,7 @@ impl SettingsView {
                 |this, _, event, _, cx| match event {
                     InputEvent::PressEnter { .. } => this.submit_antigravity_code(cx),
                     InputEvent::Change => {
-                        this.antigravity.code_rejected = false;
+                        this.antigravity.code_rejected = None;
                         cx.notify();
                     }
                     _ => {}
@@ -346,8 +346,8 @@ impl SettingsView {
                 key_op: 0,
                 starting_sign_in: false,
                 sign_in_attempt: 0,
-                submitting: false,
-                code_rejected: false,
+                submitting: None,
+                code_rejected: None,
                 signing_out: false,
                 sign_out_failed: false,
             },

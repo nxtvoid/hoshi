@@ -408,21 +408,25 @@ fn a_second_sign_in_click_waits_for_the_first_to_start(cx: &mut TestAppContext) 
     let mut h = harness(cx, Section::Providers);
     h.view.update_in(&mut h.cx, |view, window, cx| {
         view.antigravity.starting_sign_in = true;
-        view.antigravity.code_rejected = true;
+        view.antigravity.code_rejected = Some(1);
         view.sign_in_antigravity(window, cx);
         assert!(view.antigravity.starting_sign_in);
-        assert!(view.antigravity.code_rejected);
+        assert_eq!(view.antigravity.code_rejected, Some(1));
     });
 }
 
 fn submit_antigravity_code(h: &mut Harness) {
+    submit_antigravity_code_to(h, 1);
+}
+
+fn submit_antigravity_code_to(h: &mut Harness, attempt: u64) {
     h.workspace.update(&mut h.cx, |workspace, _| {
         workspace.providers.sign_ins.insert(
             "antigravity".into(),
             hoshi_core::ProviderSignIn::Waiting {
                 url: "https://accounts.google.com/o/oauth2/auth?state=s".into(),
                 asks_for_code: true,
-                attempt: 1,
+                attempt,
             },
         );
     });
@@ -441,8 +445,22 @@ fn a_refused_code_shows_on_its_own_sign_in(cx: &mut TestAppContext) {
     h.cx.run_until_parked();
 
     h.view.read_with(&h.cx, |view, _| {
-        assert!(view.antigravity.code_rejected);
-        assert!(!view.antigravity.submitting);
+        assert_eq!(view.antigravity.code_rejected, Some(1));
+        assert_eq!(view.antigravity.submitting, None);
+    });
+}
+
+#[gpui_kit::test]
+fn a_code_still_checked_for_an_earlier_sign_in_leaves_the_next_one_free(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    h.view
+        .update(&mut h.cx, |view, _| view.antigravity.submitting = Some(1));
+    submit_antigravity_code_to(&mut h, 2);
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, Some(2));
+        assert_eq!(view.antigravity.submitting, None);
     });
 }
 
@@ -452,13 +470,13 @@ fn a_code_answered_after_its_sign_in_was_cancelled_leaves_the_next_alone(cx: &mu
     submit_antigravity_code(&mut h);
     h.view.update(&mut h.cx, |view, cx| {
         view.cancel_antigravity_sign_in(cx);
-        view.antigravity.submitting = true;
+        view.antigravity.submitting = Some(2);
     });
     h.cx.run_until_parked();
 
     h.view.read_with(&h.cx, |view, _| {
-        assert!(!view.antigravity.code_rejected);
-        assert!(view.antigravity.submitting);
+        assert_eq!(view.antigravity.code_rejected, None);
+        assert_eq!(view.antigravity.submitting, Some(2));
     });
 }
 

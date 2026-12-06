@@ -175,22 +175,17 @@ pub(super) fn offers(session: &Value, id: &str, value: &str) -> bool {
     offered(session, id, value).is_some()
 }
 
-/// The value the session's option `id` takes for `value`, which may be a slug: the choice
-/// written so, else the first that trims to it.
+/// The value the session's option `id` takes for `value`, which may be a slug: the first
+/// choice that trims to it, as [`models_of`] lists.
 pub(super) fn offered<'a>(session: &'a Value, id: &str, value: &str) -> Option<&'a str> {
     let value = value.trim();
     if value.is_empty() {
         return None;
     }
-    let values: Vec<&str> = choices(config_option(session, id)?)
+    choices(config_option(session, id)?)
         .into_iter()
         .filter_map(|choice| choice["value"].as_str())
-        .collect();
-    values
-        .iter()
-        .find(|offered| **offered == value)
-        .or_else(|| values.iter().find(|offered| offered.trim() == value))
-        .copied()
+        .find(|offered| offered.trim() == value)
 }
 
 pub(super) fn effort(value: &str) -> Option<Effort> {
@@ -439,6 +434,7 @@ mod tests {
                     { "value": "flash", "name": "Gemini Flash" },
                     { "value": " pro ", "name": "Gemini Pro" },
                     { "value": " flash", "name": "Gemini Flash Again" },
+                    { "value": "pro", "name": "Gemini Pro Again" },
                 ],
             }],
         });

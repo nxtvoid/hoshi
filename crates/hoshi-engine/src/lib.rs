@@ -1755,27 +1755,48 @@ fn end_upkeep(state: &Mutex<State>, provider: &str, end: Option<UpdateEnd>) -> A
 /// Checks again, in the background, whether `provider` is installed and signed in. Only the
 /// latest check counts; one asked for while the provider's CLI is updated runs once it ends.
 fn check_provider_account(state: &Arc<Mutex<State>>, provider: &str) {
-    let check = lock(state).next_account_check(provider);
-    run_account_check(state, provider, check);
+    let started = {
+        let mut state = lock(state);
+        let check = state.next_account_check(provider);
+        start_account_check(&mut state, provider, check).map(|adapter| (check, adapter))
+    };
+    if let Some((check, adapter)) = started {
+        spawn_account_check(state, provider, check, adapter);
+    }
 }
 
 /// Runs account check `check` of `provider`, unless a later one took its place; held back
 /// while the provider's CLI is updated.
 fn run_account_check(state: &Arc<Mutex<State>>, provider: &str, check: u64) {
-    let adapter = {
-        let mut state = lock(state);
-        if state.account_checks.get(provider) != Some(&check) {
-            return;
-        }
-        if state.updating.contains(provider) {
-            state.held_account_checks.insert(provider.to_owned(), check);
-            return;
-        }
-        let Some(adapter) = state.adapter_for(provider) else {
-            return;
-        };
-        adapter
-    };
+    let adapter = start_account_check(&mut lock(state), provider, check);
+    if let Some(adapter) = adapter {
+        spawn_account_check(state, provider, check, adapter);
+    }
+}
+
+/// The adapter account check `check` of `provider` asks, if it is still the latest and the
+/// provider's CLI is not being updated; while it is, the check is held until the update ends.
+fn start_account_check(
+    state: &mut State,
+    provider: &str,
+    check: u64,
+) -> Option<Arc<dyn ProviderAdapter>> {
+    if state.account_checks.get(provider) != Some(&check) {
+        return None;
+    }
+    if state.updating.contains(provider) {
+        state.held_account_checks.insert(provider.to_owned(), check);
+        return None;
+    }
+    state.adapter_for(provider)
+}
+
+fn spawn_account_check(
+    state: &Arc<Mutex<State>>,
+    provider: &str,
+    check: u64,
+    adapter: Arc<dyn ProviderAdapter>,
+) {
     let state = Arc::downgrade(state);
     let provider = provider.to_owned();
     thread::spawn(move || {
