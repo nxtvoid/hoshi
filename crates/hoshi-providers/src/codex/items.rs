@@ -465,8 +465,11 @@ fn tasks(plan: &Value) -> Vec<Task> {
 }
 
 /// A shell command as the transcript names it: a file it only reads as `Read`, a search as
-/// `Grep`, anything else as `Bash` with the command the shell runs, without its wrapper.
+/// `Grep`, anything else as `Bash`, or `PowerShell` when PowerShell runs it, with the command
+/// the shell runs, without its wrapper.
 pub(crate) fn command_call(item: &Value) -> (String, Value) {
+    let (command, powershell) = split_shell(item["command"].as_str().unwrap_or_default());
+    let shell = if powershell { "PowerShell" } else { "Bash" };
     let actions = item["commandActions"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -483,18 +486,22 @@ pub(crate) fn command_call(item: &Value) -> (String, Value) {
             }
             _ => {
                 if let Some(command) = action["command"].as_str() {
-                    return ("Bash".into(), json!({ "command": command }));
+                    return (shell.into(), json!({ "command": command }));
                 }
             }
         }
     }
-    let command = item["command"].as_str().unwrap_or_default();
-    ("Bash".into(), json!({ "command": unwrap_shell(command) }))
+    (shell.into(), json!({ "command": command }))
 }
 
 /// The command a shell wrapper runs, as in `bash -lc "ls"` or `powershell.exe -Command 'ls'`;
 /// anything else as it is.
 pub(crate) fn unwrap_shell(command: &str) -> String {
+    split_shell(command).0
+}
+
+/// [`unwrap_shell`]'s command, and whether PowerShell is the wrapper that runs it.
+pub(crate) fn split_shell(command: &str) -> (String, bool) {
     let trimmed = command.trim();
     let (program, rest) = first_word(trimmed);
     let name = program
@@ -504,23 +511,24 @@ pub(crate) fn unwrap_shell(command: &str) -> String {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let powershell = matches!(name, "powershell" | "pwsh");
     let flags: &[&str] = match name {
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => &["-c", "-lc", "-ic"],
         "powershell" | "pwsh" => &["-command", "-c"],
         "cmd" => &["/c", "/s/c"],
-        _ => return trimmed.to_owned(),
+        _ => return (trimmed.to_owned(), false),
     };
     let mut rest = rest;
     loop {
         let (word, after) = first_word(rest);
         if word.is_empty() {
-            return trimmed.to_owned();
+            return (trimmed.to_owned(), powershell);
         }
         if flags.contains(&word.to_ascii_lowercase().as_str()) {
-            return unquote(after.trim());
+            return (unquote(after.trim()), powershell);
         }
         if !word.starts_with(['-', '/']) {
-            return trimmed.to_owned();
+            return (trimmed.to_owned(), powershell);
         }
         rest = after;
     }

@@ -203,6 +203,23 @@ fn shell_wrappers_come_off_the_command() {
 }
 
 #[test]
+fn a_command_powershell_runs_is_named_powershell() {
+    let call = |command: &str| command_call(&json!({ "command": command }));
+    assert_eq!(
+        call("pwsh -NoProfile -Command 'dotnet build'"),
+        ("PowerShell".into(), json!({ "command": "dotnet build" }))
+    );
+    assert_eq!(
+        call("/bin/bash -lc 'ls'"),
+        ("Bash".into(), json!({ "command": "ls" }))
+    );
+    assert_eq!(
+        call("cargo test"),
+        ("Bash".into(), json!({ "command": "cargo test" }))
+    );
+}
+
+#[test]
 fn a_new_file_writes_and_a_changed_one_edits_with_its_hunks() {
     let item: Value = serde_json::from_str(r#"{"type":"fileChange","id":"exec-8d299eb0","changes":[{"path":"C:\\work\\hello.txt","kind":{"type":"add"},"diff":"hello\nbye\n"},{"path":"C:\\work\\a.rs","kind":{"type":"update","move_path":null},"diff":"@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"}],"status":"completed"}"#).unwrap();
     let mut translator = Translator::default();

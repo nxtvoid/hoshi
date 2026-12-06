@@ -76,12 +76,15 @@ const MAX_CODE_BYTES: usize = 64 * 1024;
 
 /// Highlight names over `text`, each part read in its own language from its first line. Where
 /// parts cover the same line, the later one names it; a part in a language not known leaves its
-/// lines plain, as are lines no part covers and those past the first 64 KB read, top to bottom.
+/// lines plain, as are lines no part covers and those past the text's first 64 KB.
 /// Blocking: run it off the UI thread for long text.
 pub fn highlight_code(text: &str, parts: &[CodePart]) -> Vec<(Range<usize>, &'static str)> {
     let mut lines = Vec::new();
     let mut start = 0;
     for line in text.split('\n') {
+        if start + line.len() > MAX_CODE_BYTES {
+            break;
+        }
         lines.push((start, line.strip_suffix('\r').unwrap_or(line)));
         start += line.len() + 1;
     }
@@ -93,7 +96,6 @@ pub fn highlight_code(text: &str, parts: &[CodePart]) -> Vec<(Range<usize>, &'st
     }
     let mut sides: Vec<Option<Option<Side>>> = parts.iter().map(|_| None).collect();
     let mut names = HashMap::new();
-    let mut budget = MAX_CODE_BYTES;
     let mut highlights = Vec::new();
     for (&(start, text), part) in lines.iter().zip(owner) {
         let Some(part) = part else {
@@ -103,10 +105,6 @@ pub fn highlight_code(text: &str, parts: &[CodePart]) -> Vec<(Range<usize>, &'st
         let Some(side) = side else {
             continue;
         };
-        if text.len() + 1 > budget {
-            break;
-        }
-        budget -= text.len() + 1;
         highlights.extend(
             side.line(text, &mut names)
                 .into_iter()
@@ -477,6 +475,11 @@ mod tests {
             &names[..5]
         );
 
+        let text = format!("{shell}fn main() {{}}");
+        let lines = text.lines().count();
+        let names = code_names(&text, &[(lines - 1..lines, "rs".into())]);
+        assert!(names.is_empty(), "{names:?}");
+
         let names = code_names(
             "let a = 1;",
             &[
@@ -512,6 +515,13 @@ Get-Item a";
         let names = code_names(text, &[(0..5, "ps1".into())]);
         for cmdlet in ["Add-Type", "Get-Item"] {
             assert!(names.iter().any(|(text, _)| text == cmdlet), "{names:?}");
+        }
+
+        let text =
+            "function Show { 'x' }\nGet-Process |\nSelect-Object Name\n\"{0:N2}\" -f 1\nGet-Item a";
+        let names = code_names(text, &[(0..5, "ps1".into())]);
+        for cmdlet in ["Select-Object", "Get-Item"] {
+            assert!(names.contains(&(cmdlet.into(), "function")), "{names:?}");
         }
     }
 

@@ -2,6 +2,9 @@
 ---
 # http://www.sublimetext.com/docs/syntax.html
 # https://learn.microsoft.com/en-us/powershell/
+# Changed for syntect, which leaves one context per `pop`: a rule that left two now sets
+# its inner context in place of the outer one, and a pipe that ends a line leaves the
+# command at once.
 name: PowerShell
 scope: source.powershell
 version: 2
@@ -378,9 +381,7 @@ contexts:
       captures:
         1: keyword.operator.pipe.powershell
         2: keyword.operator.pipe.conditional.powershell
-      push:
-        - match: ^
-          pop: 2
+      pop: 1
     - match: \|\||&&
       scope: keyword.operator.pipe.conditional.powershell
       pop: 1
@@ -539,13 +540,13 @@ contexts:
     - meta_scope: meta.function.powershell
     - match: \{
       scope: punctuation.section.block.begin.powershell
-      push: inside-function-body
+      set: inside-function-body
     - include: else-pop
 
   inside-function-body:
     - match: \}
       scope: punctuation.section.block.end.powershell
-      pop: 2
+      pop: 1
 
     - include: param-block
 
@@ -566,27 +567,27 @@ contexts:
     - meta_scope: meta.block.powershell
     - match: \{
       scope: punctuation.section.block.begin.powershell
-      push: inside-function-context
+      set: inside-function-context
     - include: else-pop
 
   inside-function-context:
     - match: \}
       scope: punctuation.section.block.end.powershell
-      pop: 2
+      pop: 1
     - include: workflow-execution-contexts
     - include: statements
 
   expect-param-context:
     - match: \(
       scope: punctuation.section.block.begin.powershell
-      push: inside-param-context
+      set: inside-param-context
     - include: else-pop
 
   inside-param-context:
     - meta_scope: meta.block.parameters.powershell
     - match: \)
       scope: punctuation.section.block.end.powershell
-      pop: 2
+      pop: 1
     - include: comma-separators
     - include: attributes
     - include: types-without-members
@@ -639,7 +640,7 @@ contexts:
     - meta_scope: meta.function.powershell
     - match: \{
       scope: punctuation.section.block.begin.powershell
-      push: inside-workflow-body
+      set: inside-workflow-body
       with_prototype:
         - include: workflow-execution-contexts
     - include: else-pop
@@ -647,7 +648,7 @@ contexts:
   inside-workflow-body:
     - match: \}
       scope: punctuation.section.block.end.powershell
-      pop: 2
+      pop: 1
     - include: statements
 
   workflow-execution-contexts:
@@ -678,13 +679,13 @@ contexts:
     - meta_scope: meta.function.powershell
     - match: \{
       scope: punctuation.section.block.begin.powershell
-      push: inside-desired-state-configuration-body
+      set: inside-desired-state-configuration-body
     - include: else-pop
 
   inside-desired-state-configuration-body:
     - match: \}
       scope: punctuation.section.block.end.powershell
-      pop: 2
+      pop: 1
 
     - match: \b(?i:Param){{kebab_break}}
       scope: keyword.declaration.parameter.powershell  # This scope is not standard
@@ -699,14 +700,14 @@ contexts:
   expect-node-context:
     - match: \{
       scope: punctuation.section.block.begin.powershell
-      push: inside-node-context
+      set: inside-node-context
     - include: expressions
     - include: else-pop
 
   inside-node-context:
     - match: \}
       scope: punctuation.section.block.end.powershell
-      pop: 2
+      pop: 1
     - match: \b((?i:WindowsFeature))\s+({{identifier_csharp}})
       captures:
         1: keyword.other.powershell
@@ -993,13 +994,13 @@ contexts:
     - meta_scope: meta.block.data.powershell
     - match: \{
       scope: punctuation.section.block.begin.powershell
-      push: inside-data-block
+      set: inside-data-block
     - include: else-pop
 
   inside-data-block:
     - match: \}
       scope: punctuation.section.block.end.powershell
-      pop: 2
+      pop: 1
     # Data sections use a subset of Pwsh, but we don't distinguish yet.
     - include: statements
 
@@ -1174,7 +1175,7 @@ contexts:
       pop: 1
     - match: ':'
       scope: punctuation.separator.format-spec.powershell
-      push: inside-double-quoted-string-placeholder-formatspec
+      set: inside-double-quoted-string-placeholder-formatspec
     - include: string-placeholder-separators
     - include: string-placeholder-numbers
 
@@ -1183,11 +1184,11 @@ contexts:
     - meta_content_scope: meta.format-spec.powershell constant.other.format-spec.powershell
     - match: \}
       scope: punctuation.definition.placeholder.end.powershell
-      pop: 2
+      pop: 1
     - match: '{{double_quote}}{2}'
       scope: constant.character.escape.powershell
     - match: (?={{double_quote}})
-      pop: 2
+      pop: 1
     - include: escape-sequences
     - include: string-placeholder-separators
 
@@ -1210,7 +1211,7 @@ contexts:
       pop: 1
     - match: ':'
       scope: punctuation.separator.format-spec.powershell
-      push: inside-single-quoted-string-placeholder-formatspec
+      set: inside-single-quoted-string-placeholder-formatspec
     - include: string-placeholder-separators
     - include: string-placeholder-numbers
 
@@ -1219,11 +1220,11 @@ contexts:
     - meta_content_scope: meta.format-spec.powershell constant.other.format-spec.powershell
     - match: \}
       scope: punctuation.definition.placeholder.end.powershell
-      pop: 2
+      pop: 1
     - match: '{{single_quote}}{2}'
       scope: constant.character.escape.powershell
     - match: (?={{single_quote}})
-      pop: 2
+      pop: 1
     - include: escape-sequences
     - include: string-placeholder-separators
 

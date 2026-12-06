@@ -4,6 +4,7 @@
 
 use crate::format::format_duration;
 use crate::m;
+use crate::state::ThreadState;
 use crate::tool_calls::{command_preview, is_subagent, task_title};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -201,7 +202,7 @@ pub fn background_rows(
         let title: SharedString = if task.description.is_empty() {
             m::background_task().into()
         } else {
-            running_title(&task.task_id, &task.description)
+            running_title(&background.thread_id, &task.task_id, &task.description)
         };
         let icon = Icon::new(if waiting {
             IconName::LoaderCircle
@@ -275,25 +276,34 @@ pub fn background_rows(
 const TITLES_KEPT: usize = 32;
 
 thread_local! {
-    static RUNNING_TITLES: RefCell<VecDeque<(String, usize, SharedString)>> = RefCell::default();
+    static RUNNING_TITLES: RefCell<VecDeque<RunningTitle>> = RefCell::default();
     static ENDED_TASKS: RefCell<VecDeque<EndedTask>> = RefCell::default();
 }
 
-fn running_title(task_id: &str, command: &str) -> SharedString {
+/// A running task's title, by its thread, its id and its command's length.
+type RunningTitle = (String, String, usize, SharedString);
+
+fn running_title(thread_id: &str, task_id: &str, command: &str) -> SharedString {
+    let same = |(thread, task, _, _): &RunningTitle| thread == thread_id && task == task_id;
     RUNNING_TITLES.with(|titles| {
         let mut titles = titles.borrow_mut();
-        if let Some((_, _, title)) = titles
+        if let Some((_, _, _, title)) = titles
             .iter()
-            .find(|(id, length, _)| id == task_id && *length == command.len())
+            .find(|title| same(title) && title.2 == command.len())
         {
             return title.clone();
         }
         let title = SharedString::from(command_preview("", command));
-        titles.retain(|(id, _, _)| id != task_id);
+        titles.retain(|title| !same(title));
         if titles.len() >= TITLES_KEPT {
             titles.pop_front();
         }
-        titles.push_back((task_id.to_owned(), command.len(), title.clone()));
+        titles.push_back((
+            thread_id.to_owned(),
+            task_id.to_owned(),
+            command.len(),
+            title.clone(),
+        ));
         title
     })
 }
@@ -302,6 +312,7 @@ fn running_title(task_id: &str, command: &str) -> SharedString {
 /// thread's items and how long its input was, to tell when that changes.
 #[derive(Clone)]
 struct EndedTask {
+    thread_id: String,
     call_id: String,
     at: usize,
     input_len: usize,
@@ -311,7 +322,9 @@ struct EndedTask {
     command: bool,
 }
 
-fn ended_task(call_id: &str, items: &[ThreadItem], cwd: Option<&str>) -> Option<EndedTask> {
+fn ended_task(call_id: &str, thread: &ThreadState) -> Option<EndedTask> {
+    let (items, cwd) = (&thread.items, thread.cwd.as_deref());
+    let same = |task: &EndedTask| task.thread_id == thread.thread_id && task.call_id == call_id;
     let input_at = |at: usize| match items.get(at) {
         Some(ThreadItem {
             id,
@@ -323,9 +336,7 @@ fn ended_task(call_id: &str, items: &[ThreadItem], cwd: Option<&str>) -> Option<
     ENDED_TASKS.with(|ended| {
         let mut ended = ended.borrow_mut();
         let kept = ended.iter().find(|task| {
-            task.call_id == call_id
-                && task.cwd.as_deref() == cwd
-                && input_at(task.at) == Some(task.input_len)
+            same(task) && task.cwd.as_deref() == cwd && input_at(task.at) == Some(task.input_len)
         });
         if let Some(task) = kept {
             return Some(task.clone());
@@ -336,6 +347,7 @@ fn ended_task(call_id: &str, items: &[ThreadItem], cwd: Option<&str>) -> Option<
         };
         let (title, command) = task_title(name, input, cwd);
         let task = EndedTask {
+            thread_id: thread.thread_id.clone(),
             call_id: call_id.to_owned(),
             at,
             input_len: input.len(),
@@ -344,7 +356,7 @@ fn ended_task(call_id: &str, items: &[ThreadItem], cwd: Option<&str>) -> Option<
             title: title.into(),
             command,
         };
-        ended.retain(|kept| kept.call_id != call_id);
+        ended.retain(|kept| !same(kept));
         if ended.len() >= TITLES_KEPT {
             ended.pop_front();
         }
@@ -358,12 +370,12 @@ pub fn task_ended_row(
     item_id: &str,
     tool_call_id: Option<&str>,
     failed: bool,
-    thread: &crate::state::ThreadState,
+    thread: &ThreadState,
     view: WeakEntity<crate::transcript::TranscriptView>,
     colors: &Colors,
     cx: &App,
 ) -> AnyElement {
-    let ended = tool_call_id.and_then(|id| ended_task(id, &thread.items, thread.cwd.as_deref()));
+    let ended = tool_call_id.and_then(|id| ended_task(id, thread));
     let found = ended.as_ref().map(|ended| ended.call_id.clone());
     let (subagent, title, command) = match ended {
         Some(ended) => (ended.subagent, ended.title, ended.command),

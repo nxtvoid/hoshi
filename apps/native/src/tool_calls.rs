@@ -464,9 +464,11 @@ pub fn command_preview(name: &str, command: &str) -> String {
     let command = CommandLines::read(name, command);
     let reading = &command.reading;
     let mut preview = String::new();
+    let continuation = if command.powershell { '`' } else { '\\' };
     let mut bodies = reading.bodies.iter().peekable();
+    let mut logical: Option<(String, bool)> = None;
     let mut index = 0;
-    while index < command.lines.len() {
+    while index < command.lines.len() && preview.len() <= MAX_TITLE_CHARS * 4 {
         if let Some(body) = bodies.next_if(|body| body.lines.start == index) {
             if !preview.ends_with(HIDDEN_BODY) {
                 preview.push(' ');
@@ -486,27 +488,41 @@ pub fn command_preview(name: &str, command: &str) -> String {
             }
             continue;
         }
-        let joined = reading.joined[index];
-        let mut line = command.lines[index].trim_end();
-        if reading.continued[index] {
-            let continuation = if command.powershell { '`' } else { '\\' };
-            line = line.strip_suffix(continuation).unwrap_or(line);
+        let line = command.lines[index];
+        let continued = reading.continued[index];
+        let (text, _) = logical.get_or_insert_with(|| (String::new(), reading.joined[index]));
+        if continued {
+            let line = if command.powershell {
+                line.trim_end()
+            } else {
+                line
+            };
+            text.push_str(line.strip_suffix(continuation).unwrap_or(line));
+        } else {
+            text.push_str(line);
         }
         index += 1;
-        let line = one_line(line);
-        if line.is_empty() {
-            continue;
-        }
-        if !preview.is_empty() {
-            let together = joined || continues(&preview) || line.starts_with(')');
-            preview.push_str(if together { " " } else { "; " });
-        }
-        preview.push_str(&line);
-        if preview.len() > MAX_TITLE_CHARS * 4 {
-            break;
+        if !continued && let Some((text, joined)) = logical.take() {
+            push_command(&mut preview, &text, joined);
         }
     }
+    if let Some((text, joined)) = logical {
+        push_command(&mut preview, &text, joined);
+    }
     capped(preview)
+}
+
+/// Adds a command to a preview, after `; ` or, when it goes on from the one before, a space.
+fn push_command(preview: &mut String, text: &str, joined: bool) {
+    let line = one_line(text);
+    if line.is_empty() {
+        return;
+    }
+    if !preview.is_empty() {
+        let together = joined || continues(preview) || line.starts_with(')');
+        preview.push_str(if together { " " } else { "; " });
+    }
+    preview.push_str(&line);
 }
 
 /// The parts of a command to color: all of it as shell, and each heredoc's body in the language
@@ -520,7 +536,14 @@ pub fn command_syntax(name: &str, command: &str) -> Vec<CodePart> {
     let mut parts = vec![(all, "sh".to_owned())];
     for body in &command.reading.bodies {
         let (line, at) = body.opened_at;
-        parts.push((body.lines.clone(), body_language(command.lines[line], at)));
+        let mut text = String::new();
+        for before in &command.lines[body.command..line] {
+            text.push_str(before.strip_suffix('\\').unwrap_or(before));
+            text.push(' ');
+        }
+        let at = text.len() + at;
+        text.push_str(command.lines[line]);
+        parts.push((body.lines.clone(), body_language(&text, at)));
     }
     parts
 }
@@ -542,9 +565,13 @@ struct Reading {
     joined: Vec<bool>,
     /// Lines that end in a continuation, `\` in a shell and `` ` `` in PowerShell.
     continued: Vec<bool>,
+    /// The quote a shell's line ends inside, `'` or `"`.
+    open_quote: Vec<Option<char>>,
 }
 
 struct Body {
+    /// The first line of the command that opens it.
+    command: usize,
     /// The line that opens it and where on that line, at its `<<`.
     opened_at: (usize, usize),
     lines: Range<usize>,
@@ -571,7 +598,10 @@ impl<'a> CommandLines<'a> {
             }
             let powershell = (0..lines.len())
                 .filter(|&line| !reading.joined[line] && !body[line])
-                .any(|line| looks_powershell(lines[line], line + 1, &mut closings));
+                .any(|line| {
+                    let quote = reading.open_quote[line];
+                    looks_powershell(lines[line], line + 1, quote, &mut closings)
+                });
             if !powershell {
                 return Self {
                     lines,
@@ -595,8 +625,8 @@ impl<'a> CommandLines<'a> {
 struct Closings<'a> {
     lines: &'a [&'a str],
     looked: bool,
-    /// Lines by their trimmed text, for heredoc delimiters.
-    trimmed: Option<HashMap<&'a str, Vec<usize>>>,
+    /// Lines by their text, and by their text without leading tabs, for heredoc delimiters.
+    texts: [Option<HashMap<&'a str, Vec<usize>>>; 2],
     /// Lines that start with `'@` and with `"@`.
     here_strings: Option<[Vec<usize>; 2]>,
 }
@@ -606,30 +636,37 @@ impl<'a> Closings<'a> {
         Self {
             lines,
             looked: false,
-            trimmed: None,
+            texts: [None, None],
             here_strings: None,
         }
     }
 
-    /// The first line from `from` on whose trimmed text is `delimiter`.
-    fn heredoc(&mut self, delimiter: &str, from: usize) -> Option<usize> {
+    /// The first line from `from` on that is `delimiter`, after the tabs `<<-` allows.
+    fn heredoc(&mut self, delimiter: &str, tabs: bool, from: usize) -> Option<usize> {
+        let text = |line: &'a str| {
+            if tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            }
+        };
         if !self.looked {
             self.looked = true;
             let lines = self.lines.get(from..)?;
             return lines
                 .iter()
-                .position(|line| line.trim() == delimiter)
+                .position(|line| text(line) == delimiter)
                 .map(|at| from + at);
         }
         let lines = self.lines;
-        let trimmed = self.trimmed.get_or_insert_with(|| {
-            let mut trimmed: HashMap<&str, Vec<usize>> = HashMap::new();
+        let texts = self.texts[usize::from(tabs)].get_or_insert_with(|| {
+            let mut texts: HashMap<&str, Vec<usize>> = HashMap::new();
             for (at, line) in lines.iter().enumerate() {
-                trimmed.entry(line.trim()).or_default().push(at);
+                texts.entry(text(line)).or_default().push(at);
             }
-            trimmed
+            texts
         });
-        first_from(trimmed.get(delimiter)?, from)
+        first_from(texts.get(delimiter)?, from)
     }
 
     /// The first line from `from` on that starts with `close`, `'@` or `"@`, as PowerShell
@@ -672,34 +709,42 @@ enum Quote {
 /// heredoc whose delimiter never comes has no body: its lines read as commands.
 fn read_shell(lines: &[&str], closings: &mut Closings) -> Reading {
     let mut quotes = Vec::new();
-    let mut pending = Vec::new();
+    let mut pending: Vec<Heredoc> = Vec::new();
     let mut reading = Reading {
         bodies: Vec::new(),
         joined: vec![false; lines.len()],
         continued: vec![false; lines.len()],
+        open_quote: vec![None; lines.len()],
     };
     let mut continued = false;
+    let mut command = 0;
     let mut index = 0;
     while index < lines.len() {
-        reading.joined[index] = continued
-            || matches!(
-                quotes.last(),
-                Some(Quote::Single | Quote::Double | Quote::Backtick | Quote::Arithmetic(_))
-            );
+        reading.joined[index] = continued || in_word(&quotes);
+        if !reading.joined[index] {
+            command = index;
+        }
         let opened = pending.len();
         continued = scan_shell(lines[index], &mut quotes, &mut pending);
         reading.continued[index] = continued;
+        reading.open_quote[index] = match quotes.last() {
+            Some(Quote::Single) => Some('\''),
+            Some(Quote::Double) => Some('"'),
+            _ => None,
+        };
         for heredoc in &mut pending[opened..] {
-            heredoc.1.0 = index;
+            heredoc.command = command;
+            heredoc.line = index;
         }
         index += 1;
-        if continued {
+        if continued || in_word(&quotes) {
             continue;
         }
-        for (delimiter, opened_at) in pending.drain(..) {
-            if let Some(closing) = closings.heredoc(&delimiter, index) {
+        for heredoc in pending.drain(..) {
+            if let Some(closing) = closings.heredoc(&heredoc.delimiter, heredoc.tabs, index) {
                 reading.bodies.push(Body {
-                    opened_at,
+                    command: heredoc.command,
+                    opened_at: (heredoc.line, heredoc.at),
                     lines: index..closing,
                 });
                 index = closing + 1;
@@ -709,9 +754,25 @@ fn read_shell(lines: &[&str], closings: &mut Closings) -> Reading {
     reading
 }
 
-/// A heredoc's delimiter and where it opens: the line, left for the caller to fill in, and the
-/// byte of its `<<`.
-type Heredoc = (String, (usize, usize));
+/// Whether a line break here falls inside a word, in a quote or arithmetic, rather than ending
+/// a command line.
+fn in_word(quotes: &[Quote]) -> bool {
+    matches!(
+        quotes.last(),
+        Some(Quote::Single | Quote::Double | Quote::Backtick | Quote::Arithmetic(_))
+    )
+}
+
+/// A heredoc a line opens: its delimiter, whether `<<-` lets tabs indent it, and where it opens,
+/// the command and line left for the caller to fill in.
+struct Heredoc {
+    delimiter: String,
+    tabs: bool,
+    command: usize,
+    line: usize,
+    /// The byte of its `<<` on its line.
+    at: usize,
+}
 
 /// Reads a line of shell, keeping track of quotes across lines and adding the heredocs it opens;
 /// `true` when it ends in a `\` that joins the next line to it.
@@ -764,8 +825,15 @@ fn scan_shell(line: &str, quotes: &mut Vec<Quote>, heredocs: &mut Vec<Heredoc>) 
             (_, b'<') if rest.starts_with(b"<<<") => at += 2,
             (_, b'<') if rest.starts_with(b"<<") => {
                 at += 1;
-                if let Some((delimiter, length)) = heredoc_delimiter(&line[at + 1..]) {
-                    heredocs.push((delimiter, (0, at - 1)));
+                let after = &line[at + 1..];
+                if let Some((delimiter, length)) = heredoc_delimiter(after) {
+                    heredocs.push(Heredoc {
+                        delimiter,
+                        tabs: after.starts_with('-'),
+                        command: 0,
+                        line: 0,
+                        at: at - 1,
+                    });
                     at += length;
                 }
             }
@@ -783,6 +851,7 @@ fn heredoc_delimiter(after: &str) -> Option<(String, usize)> {
     let mut delimiter = String::new();
     let mut quote = None;
     let mut escaped = false;
+    let mut quoted = false;
     let mut end = after.len();
     for (at, char) in after[start..].char_indices() {
         match (quote, char) {
@@ -792,8 +861,14 @@ fn heredoc_delimiter(after: &str) -> Option<(String, usize)> {
             }
             (Some(open), _) if char == open => quote = None,
             (Some(_), _) => delimiter.push(char),
-            (None, '\'' | '"') => quote = Some(char),
-            (None, '\\') => escaped = true,
+            (None, '\'' | '"') => {
+                quote = Some(char);
+                quoted = true;
+            }
+            (None, '\\') => {
+                escaped = true;
+                quoted = true;
+            }
             (None, _) if char.is_whitespace() || ";&|<>()".contains(char) => {
                 end = start + at;
                 break;
@@ -801,9 +876,8 @@ fn heredoc_delimiter(after: &str) -> Option<(String, usize)> {
             (None, _) => delimiter.push(char),
         }
     }
-    delimiter
-        .starts_with(|char: char| char.is_alphanumeric() || char == '_')
-        .then_some((delimiter, end))
+    let word = delimiter.starts_with(|char: char| char.is_alphanumeric() || char == '_');
+    (word || quoted && !delimiter.is_empty()).then_some((delimiter, end))
 }
 
 /// The here-string bodies of a PowerShell command and the lines a trailing `` ` `` joins to the
@@ -817,6 +891,7 @@ fn read_powershell(lines: &[&str], closings: &mut Closings) -> Reading {
         bodies: Vec::new(),
         joined: vec![false; lines.len()],
         continued,
+        open_quote: vec![None; lines.len()],
     };
     let mut opener = 0;
     let mut index = 0;
@@ -832,6 +907,7 @@ fn read_powershell(lines: &[&str], closings: &mut Closings) -> Reading {
             continue;
         };
         reading.bodies.push(Body {
+            command: opener,
             opened_at: (opener, 0),
             lines: index..closing,
         });
@@ -923,8 +999,14 @@ const POWERSHELL_VERBS: &[&str] = &[
 ];
 
 /// Whether a line that starts a command reads as PowerShell: it runs a cmdlet, sets a variable
-/// or opens a here-string that a line from `next` on closes.
-fn looks_powershell(line: &str, next: usize, closings: &mut Closings) -> bool {
+/// or opens a here-string that a line from `next` on closes. A shell would read the opener's
+/// quote as one it opens, so the line must end inside that quote, `open_quote`.
+fn looks_powershell(
+    line: &str,
+    next: usize,
+    open_quote: Option<char>,
+    closings: &mut Closings,
+) -> bool {
     let line = line.trim();
     let word = line.split_whitespace().next().unwrap_or_default();
     let cmdlet = word.split_once('-').is_some_and(|(verb, noun)| {
@@ -945,7 +1027,9 @@ fn looks_powershell(line: &str, next: usize, closings: &mut Closings) -> bool {
     });
     cmdlet
         || assigns
-        || here_string(line).is_some_and(|close| closings.here_string(close, next).is_some())
+        || here_string(line).is_some_and(|close| {
+            open_quote == close.chars().next() && closings.here_string(close, next).is_some()
+        })
 }
 
 /// The language of the body a heredoc's command opens: the program it feeds, else the extension
@@ -1267,7 +1351,7 @@ mod tests {
         assert_eq!(
             command_preview(
                 "Bash",
-                "cat > notes.txt <<-EOF\n  hello\n  EOF\n\ncargo test"
+                "cat > notes.txt <<-EOF\n\thello\n\tEOF\n\ncargo test"
             ),
             "cat > notes.txt <<-EOF …; cargo test"
         );
@@ -1316,6 +1400,19 @@ mod tests {
             command_preview("Bash", "cat <<\\EOF\n$HOME\nEOF"),
             "cat <<\\EOF …"
         );
+        assert_eq!(
+            command_preview("Bash", "cat <<'---'\nbody\n---\nls"),
+            "cat <<'---' …; ls"
+        );
+        assert_eq!(
+            command_preview("Bash", "cat <<EOF\n  EOF\nEOF\nls"),
+            "cat <<EOF …; ls"
+        );
+        assert_eq!(
+            command_preview("Bash", "cat <<EOF \"first\nsecond\"\nbody\nEOF\nls"),
+            "cat <<EOF \"first second\" …; ls"
+        );
+        assert_eq!(command_preview("Bash", "ec\\\nho hi"), "echo hi");
     }
 
     #[test]
@@ -1380,6 +1477,10 @@ mod tests {
             [(0..3, "sh".to_owned()), (1..2, String::new())]
         );
         assert_eq!(
+            parts("python3 \\\n  - <<EOF\nprint(1)\nEOF"),
+            [(0..4, "sh".to_owned()), (2..3, "py".to_owned())]
+        );
+        assert_eq!(
             parts("python3.12 - <<EOF\nprint(1)\nEOF"),
             [(0..3, "sh".to_owned()), (1..2, "py".to_owned())]
         );
@@ -1439,6 +1540,11 @@ mod tests {
             "cat > run.sh <<'EOF' …; chmod +x run.sh"
         );
         assert_eq!(languages("echo \"user@'\"\nls"), ["sh"]);
+        assert_eq!(languages("printf \"log @'\npayload\n'@\""), ["sh"]);
+        assert_eq!(
+            command_preview("Bash", "printf \"log @'\npayload\n'@\""),
+            "printf \"log @' payload '@\""
+        );
         assert_eq!(
             languages("cat > a.php <<'EOF'\n<?php $name = 'x';\nEOF"),
             ["sh", "php"]
