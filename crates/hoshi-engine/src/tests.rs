@@ -5,9 +5,11 @@ use hoshi_core::{
     ProviderCopy, RequestResponse, RequestStatus, ThreadStatus, ToolDetail,
 };
 use hoshi_providers::OutputSink;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 mod keep_awake;
+mod provider_upkeep;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Request {
@@ -354,11 +356,24 @@ fn an_outdated_cli_is_updated_and_checked_again() {
 /// hoshi's own copy of an up-to-date CLI, leaving a file named after what was done to it.
 struct CopyAdapter {
     dir: PathBuf,
+    provider: &'static str,
+    /// How many times its installation was looked up.
+    lookups: AtomicUsize,
+}
+
+impl CopyAdapter {
+    fn new(dir: &Path, provider: &'static str) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            provider,
+            lookups: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl ProviderAdapter for CopyAdapter {
     fn provider(&self) -> &'static str {
-        DEFAULT_PROVIDER
+        self.provider
     }
 
     fn models(&self) -> hoshi_core::ProviderModels {
@@ -374,6 +389,7 @@ impl ProviderAdapter for CopyAdapter {
     }
 
     fn installation(&self) -> Option<Installation> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
         let removed = self.dir.join("removed").is_file();
         let marker = self.dir.join("reinstalled");
         let marker = marker.display();
@@ -417,7 +433,8 @@ fn hoshis_copy_is_installed_again_or_removed_on_request() {
     let dir = scratch_dir("provider-copy");
     std::fs::create_dir_all(&dir).unwrap();
     let engine = Engine::from_store(Store::open_in_memory().unwrap(), &dir, notify).unwrap();
-    engine.set_adapter(Some(Arc::new(CopyAdapter { dir: dir.clone() })));
+    let copy = Arc::new(CopyAdapter::new(&dir, DEFAULT_PROVIDER));
+    engine.set_adapter(Some(copy.clone()));
     let ended = || {
         updates
             .iter()
@@ -438,10 +455,20 @@ fn hoshis_copy_is_installed_again_or_removed_on_request() {
     );
 
     updates.try_iter().for_each(drop);
+    copy.lookups.store(0, Ordering::SeqCst);
     engine.remove_provider_copy_of(DEFAULT_PROVIDER);
     let removed = ended();
     assert_eq!(removed.update, ProviderUpdate::Idle);
     assert_eq!((removed.installed, removed.copy), (None, None));
+    assert_eq!(
+        copy.lookups.load(Ordering::SeqCst),
+        1,
+        "removing looks up no release before"
+    );
+    wait_until(|| {
+        engine.providers_status().accounts.get(DEFAULT_PROVIDER)
+            == Some(&ProviderAccountStatus::NotInstalled)
+    });
 }
 
 /// Runs `work` on an engine whose update waits for a check to end.
