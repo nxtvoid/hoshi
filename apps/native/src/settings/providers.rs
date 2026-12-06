@@ -1,6 +1,6 @@
 use super::SettingsView;
 use crate::m;
-use crate::providers::{CODEX, COPILOT, KNOWN_PROVIDERS, KnownProvider, known};
+use crate::providers::{ANTIGRAVITY, CODEX, COPILOT, KNOWN_PROVIDERS, KnownProvider, known};
 use crate::providers::{chatgpt_plan_label, sign_in_failure};
 use crate::updates::provider::{self, update_status, version_summary};
 use crate::usage::limits::plan_label;
@@ -12,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hoshi_core::{
     CodexAccount, DEFAULT_PROVIDER, IdleCompaction, ProviderAccount, ProviderAccountStatus,
-    ProviderSettings, ProviderSignIn, ProviderUpdate, ProviderVersion, SubagentEffort,
+    ProviderCopy, ProviderSettings, ProviderSignIn, ProviderUpdate, ProviderVersion,
+    SubagentEffort, UpdateStep,
 };
 use hoshi_ui::prelude::*;
 
@@ -82,8 +83,8 @@ pub(super) fn status_line(
     let status = match account {
         None => m::provider_status_checking(),
         Some(ProviderAccountStatus::Ready) => m::provider_status_signed_in(),
-        Some(ProviderAccountStatus::NotInstalled) if provider == CODEX => {
-            return (m::codex_not_installed(), Some(Status::Waiting));
+        Some(ProviderAccountStatus::NotInstalled) if matches!(provider, CODEX | ANTIGRAVITY) => {
+            return (m::provider_status_not_installed(), Some(Status::Waiting));
         }
         Some(ProviderAccountStatus::NotInstalled) => {
             return (m::provider_status_not_found(), Some(Status::Error));
@@ -191,7 +192,7 @@ pub(super) fn codex_status_detail(
                 m::provider_status_not_found_detail(binary),
                 Some(Status::Error),
             ),
-            None => (m::codex_not_installed(), Some(Status::Waiting)),
+            None => (m::provider_status_not_installed(), Some(Status::Waiting)),
         },
         Some(ProviderAccountStatus::SignedOut) => {
             (m::provider_status_signed_out(), Some(Status::Waiting))
@@ -210,7 +211,7 @@ pub(super) struct CodexFields {
     pub sign_out_failed: bool,
 }
 
-fn status_text(text: String, dot: Option<Status>) -> impl IntoElement {
+pub(super) fn status_text(text: String, dot: Option<Status>) -> impl IntoElement {
     div()
         .flex()
         .items_center()
@@ -385,35 +386,37 @@ impl SettingsView {
             );
         };
         let id = provider.id;
-        split = split
-            .heading(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        svg()
-                            .path(provider.mark)
-                            .size_4()
-                            .text_color((provider.tint)(&colors)),
-                    )
-                    .child(div().flex_1().child((provider.name)()))
-                    .child(
-                        Button::new("provider-remove")
-                            .label(m::provider_remove())
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Xs)
-                            .text_color(colors.destructive)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove_provider(id, cx)),
-                            ),
-                    ),
-            )
-            .child(self.status_row(id, cx));
+        split = split.heading(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    svg()
+                        .path(provider.mark)
+                        .size_4()
+                        .text_color((provider.tint)(&colors)),
+                )
+                .child(div().flex_1().child((provider.name)()))
+                .child(
+                    Button::new("provider-remove")
+                        .label(m::provider_remove())
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Xs)
+                        .text_color(colors.destructive)
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_provider(id, cx))),
+                ),
+        );
+        if id == ANTIGRAVITY {
+            for row in self.antigravity_sign_in_rows(cx) {
+                split = split.child(row);
+            }
+        }
+        split = split.child(self.status_row(id, cx));
         let version = match self.version_row(id, cx) {
             Some(row) => Some(row),
-            None if id == CODEX => self.install_row(cx),
+            None if id == CODEX || id == ANTIGRAVITY => self.install_row(id, cx),
             None => None,
         };
         if let Some(row) = version {
@@ -433,44 +436,46 @@ impl SettingsView {
         split
     }
 
-    /// Codex's Install button, while hoshi finds no Codex to run and can install one.
-    fn install_row(&mut self, cx: &mut Context<Self>) -> Option<SettingsRow> {
-        if !self.provider_enabled(CODEX, cx) {
+    /// The Install button of a provider hoshi can install, while it finds none to run.
+    fn install_row(&mut self, id: &'static str, cx: &mut Context<Self>) -> Option<SettingsRow> {
+        if !self.provider_enabled(id, cx) {
             return None;
         }
         let colors = cx.hoshi().clone();
         let workspace = self.workspace.read(cx);
-        let version = workspace.providers.versions.get(CODEX)?.clone();
+        let version = workspace.providers.versions.get(id)?.clone();
         if version.installed.is_some() || version.update_command.is_none() {
             return None;
         }
         let turns_running = provider::turns_running(workspace);
         let updating = provider::any_running(workspace);
         let running = matches!(version.update, ProviderUpdate::Running { .. });
-        let button = if running {
-            Button::new("codex-installing")
-                .loading(true)
-                .label(m::codex_installing())
-                .variant(ButtonVariant::Outline)
-                .size(ButtonSize::Sm)
-                .disabled(true)
-        } else {
-            Button::new("codex-install")
-                .label(m::codex_install())
-                .size(ButtonSize::Sm)
-                .disabled(turns_running || updating)
-                .when(turns_running, |this| {
-                    this.tooltip(m::provider_update_busy())
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    provider::start_update_of(&this.workspace, CODEX, cx)
-                }))
-        };
+        let button =
+            if running {
+                self.running_controls(id, &version, m::codex_installing(), cx)
+                    .into_any_element()
+            } else {
+                Button::new(SharedString::from(format!("{id}-install")))
+                    .label(m::codex_install())
+                    .size(ButtonSize::Sm)
+                    .disabled(turns_running || updating)
+                    .when(turns_running, |this| {
+                        this.tooltip(m::provider_update_busy())
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        provider::start_update_of(&this.workspace, id, cx)
+                    }))
+                    .into_any_element()
+            };
         let mono = cx.theme().mono_font_family.clone();
-        let status = update_status(CODEX, &version, &colors, mono);
+        let status = update_status(id, &version, &colors, mono);
         Some(
             SettingsRow::new(m::provider_version())
-                .description(m::codex_not_installed_description())
+                .description(if id == ANTIGRAVITY {
+                    m::antigravity_not_installed_description()
+                } else {
+                    m::codex_not_installed_description()
+                })
                 .control(button)
                 .children(status.map(|status| div().mt_3().child(status))),
         )
@@ -512,7 +517,7 @@ impl SettingsView {
                 ),
                 Some(note(m::codex_sign_in_starting(), colors.muted_foreground)),
             ),
-            (ProviderSignIn::Waiting { url }, _) => {
+            (ProviderSignIn::Waiting { url, .. }, _) => {
                 let url = url.clone();
                 let waiting = div()
                     .mt_2()
@@ -586,9 +591,11 @@ impl SettingsView {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let started = cx
-                .background_spawn(async move { engine.sign_in_codex() })
+                .background_spawn(async move { engine.sign_in(CODEX) })
                 .await;
-            if let Ok(url) = started {
+            if let Ok(url) = started
+                && !url.is_empty()
+            {
                 this.update(cx, |_, cx| cx.open_url(&url)).ok();
             }
         })
@@ -597,7 +604,7 @@ impl SettingsView {
 
     fn cancel_codex_sign_in(&mut self, cx: &mut Context<Self>) {
         let engine = self.workspace.read(cx).engine.clone();
-        cx.background_spawn(async move { engine.cancel_codex_sign_in() })
+        cx.background_spawn(async move { engine.cancel_sign_in(CODEX) })
             .detach();
     }
 
@@ -611,7 +618,7 @@ impl SettingsView {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let signed_out = cx
-                .background_spawn(async move { engine.sign_out_codex() })
+                .background_spawn(async move { engine.sign_out(CODEX) })
                 .await;
             this.update(cx, |this, cx| {
                 this.codex.signing_out = false;
@@ -690,6 +697,9 @@ impl SettingsView {
         if provider == CODEX {
             return self.codex_status_row(cx);
         }
+        if provider == ANTIGRAVITY {
+            return self.antigravity_status_row(cx);
+        }
         let workspace = self.workspace.read(cx);
         let settings = &self.settings(cx).providers;
         let binary = match provider {
@@ -743,6 +753,10 @@ impl SettingsView {
                 m::copilot_binary_path_description(),
             ),
             CODEX => (&self.codex.binary_path, m::codex_binary_path_description()),
+            ANTIGRAVITY => (
+                &self.antigravity_binary_path,
+                m::antigravity_binary_path_description(),
+            ),
             _ => (&self.binary_path, m::claude_code_binary_path_description()),
         };
         SettingsRow::new(m::binary_path())
@@ -866,33 +880,107 @@ impl SettingsView {
             .clone()
             .filter(|_| !running && version.update_available && version.update_command.is_some());
 
+        let busy = |button: Button| {
+            button
+                .disabled(turns_running || updating)
+                .when(turns_running, |this| {
+                    this.tooltip(m::provider_update_busy())
+                })
+        };
         let control = if running {
             Some(
-                Button::new("provider-updating")
-                    .loading(true)
-                    .label(m::provider_update_running())
-                    .variant(ButtonVariant::Outline)
-                    .size(ButtonSize::Sm)
-                    .disabled(true),
+                self.running_controls(provider, &version, m::provider_update_running(), cx)
+                    .into_any_element(),
             )
         } else {
-            update_to.map(|latest| {
-                Button::new("provider-update")
-                    .label(m::provider_update_to(latest))
+            let main = if let Some(latest) = update_to {
+                Some(tagged(
+                    "provider-update",
+                    busy(Button::new("provider-update").label(m::provider_update_to(latest)))
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            provider::start_update_of(&this.workspace, provider, cx)
+                        })),
+                ))
+            } else {
+                let label = match version.copy {
+                    Some(ProviderCopy::Hoshi) => Some(m::provider_reinstall()),
+                    Some(ProviderCopy::Path) if version.update_command.is_some() => {
+                        Some(m::provider_install_copy())
+                    }
+                    _ => None,
+                };
+                label.map(|label| {
+                    tagged(
+                        "provider-reinstall",
+                        busy(Button::new("provider-reinstall").label(label))
+                            .variant(ButtonVariant::Outline)
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                provider::start_reinstall_of(&this.workspace, provider, cx)
+                            })),
+                    )
+                })
+            };
+            let remove = (version.copy == Some(ProviderCopy::Hoshi)).then(|| {
+                let workspace = self.workspace.clone();
+                let name = known(provider)
+                    .map(|known| (known.name)())
+                    .unwrap_or_default();
+                Button::new("provider-remove-copy")
+                    .icon(IconName::Trash)
+                    .variant(ButtonVariant::Ghost)
                     .size(ButtonSize::Sm)
+                    .text_color(colors.muted_foreground)
                     .disabled(turns_running || updating)
-                    .when(turns_running, |this| {
-                        this.tooltip(m::provider_update_busy())
+                    .tooltip(if turns_running {
+                        m::provider_update_busy()
+                    } else {
+                        m::provider_remove_copy()
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        provider::start_update_of(&this.workspace, provider, cx)
-                    }))
+                    .on_click(move |_, window, cx| {
+                        let request = ConfirmRequest::new(
+                            m::provider_remove_copy_title(&name),
+                            m::provider_remove_copy_confirm(),
+                        )
+                        .description(m::provider_remove_copy_description())
+                        .cancel_label(m::cancel())
+                        .destructive()
+                        .icon(IconName::Trash);
+                        let confirmed = DialogLayer::confirm(request, window, cx);
+                        let workspace = workspace.clone();
+                        window
+                            .spawn(cx, async move |cx| {
+                                if confirmed.await {
+                                    cx.update(|_, cx| {
+                                        provider::start_remove_copy_of(&workspace, provider, cx)
+                                    })
+                                    .ok();
+                                }
+                            })
+                            .detach();
+                    })
+            });
+            (main.is_some() || remove.is_some()).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(remove.map(|remove| tagged("provider-remove-copy", remove)))
+                    .children(main)
+                    .into_any_element()
             })
         };
 
         let mono = cx.theme().mono_font_family.clone();
         let status = update_status(provider, &version, &colors, mono);
-        let row = SettingsRow::new(m::provider_version()).description(version_summary(&version));
+        let summary = version_summary(&version);
+        let description = match version.copy {
+            Some(ProviderCopy::Hoshi) => format!("{summary} · {}", m::provider_copy_hoshi()),
+            Some(ProviderCopy::Path) => format!("{summary} · {}", m::provider_copy_path()),
+            None => summary,
+        };
+        let row = SettingsRow::new(m::provider_version()).description(description);
         Some(
             match control {
                 Some(control) => row.control(control),
@@ -900,6 +988,47 @@ impl SettingsView {
             }
             .children(status.map(|status| div().mt_3().child(status))),
         )
+    }
+
+    /// The spinning button of an update under way, with Cancel while hoshi downloads it.
+    fn running_controls(
+        &self,
+        provider: &'static str,
+        version: &ProviderVersion,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let downloading = matches!(
+            version.update,
+            ProviderUpdate::Running {
+                step: Some(UpdateStep::Downloading { .. }),
+                ..
+            }
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(downloading, |this| {
+                this.child(tagged(
+                    "provider-install-cancel",
+                    Button::new(SharedString::from(format!("{provider}-install-cancel")))
+                        .label(m::cancel())
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            provider::cancel_update_of(&this.workspace, provider, cx)
+                        })),
+                ))
+            })
+            .child(
+                Button::new(SharedString::from(format!("{provider}-updating")))
+                    .loading(true)
+                    .label(label)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .disabled(true),
+            )
     }
 
     /// Checks the providers once, when they never were.
@@ -935,6 +1064,15 @@ impl SettingsView {
         })
         .detach();
     }
+}
+
+pub(super) mod antigravity;
+
+fn tagged(selector: &'static str, control: impl IntoElement) -> AnyElement {
+    div()
+        .debug_selector(move || selector.into())
+        .child(control)
+        .into_any_element()
 }
 
 #[cfg(test)]

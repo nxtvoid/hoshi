@@ -5,35 +5,34 @@
 use super::login;
 use crate::packages;
 use crate::process::{hide_console, kill_tree};
+use crate::release::{download, failure, get_json, hex, rename_with_retries, unique, write_failed};
 use crate::updater::{UpdateFailure, Updater, find_program};
 use crate::{
-    CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, ProviderAdapter,
-    PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest, TurnRequest,
+    CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, OutputSink, PendingSignIn,
+    ProviderAdapter, PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest,
+    TurnRequest,
 };
 use base64::Engine as _;
 use hoshi_core::{
-    BankedResetSpend, ProviderAccountStatus, ProviderModels, ProviderUpdateFailure, SlashCommand,
-    TurnFailure, UpdateStep, UsageLimits,
+    BankedResetSpend, ProviderAccountStatus, ProviderModels, ProviderSignInFailure,
+    ProviderUpdateFailure, SlashCommand, TurnFailure, UpdateStep, UsageLimits,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha512};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const PACKAGE: &str = "@openai/codex";
 const REGISTRY: &str = "https://registry.npmjs.org";
 const STANDALONE_LATEST: &str = "https://releases.openai.com/codex/channels/latest";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 /// A fresh binary can take long to start while the system scans it.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(90);
-/// Releases are about 200 MB packed.
-const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const STAGING_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const ACTIVE_FILE: &str = "active.json";
@@ -171,21 +170,6 @@ fn release_of(version: &str, package: &Value) -> Option<Release> {
     })
 }
 
-fn get_json(url: &str) -> Option<Value> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(LOOKUP_TIMEOUT))
-        .build()
-        .into();
-    let text = agent
-        .get(url)
-        .call()
-        .ok()?
-        .body_mut()
-        .read_to_string()
-        .ok()?;
-    serde_json::from_str(&text).ok()
-}
-
 fn latest_metadata() -> Option<Value> {
     get_json(&format!("{REGISTRY}/{PACKAGE}/latest"))
 }
@@ -201,17 +185,6 @@ fn latest_release(platform: &Platform) -> Option<Release> {
     let (name, package_version) = platform_package(&latest, platform)?;
     let package = get_json(&package_url(&name, &package_version))?;
     release_of(&version, &package)
-}
-
-fn failure(reason: ProviderUpdateFailure) -> UpdateFailure {
-    UpdateFailure {
-        reason,
-        output: None,
-    }
-}
-
-fn write_failed(_: io::Error) -> UpdateFailure {
-    failure(ProviderUpdateFailure::WriteFailed)
 }
 
 /// hoshi's own installs of Codex, under `<hoshi home>/tools/codex`.
@@ -251,13 +224,22 @@ impl CodexInstall {
 
     /// Installs npm's latest release unless it is the one in use, and switches to it once it
     /// is whole and starts. Returns the version now in use. Reaches the network.
-    pub fn install(&self, mut step: impl FnMut(UpdateStep)) -> Result<String, UpdateFailure> {
+    pub fn install(&self, step: impl FnMut(UpdateStep)) -> Result<String, UpdateFailure> {
+        self.install_with(&AtomicBool::new(false), step)
+    }
+
+    /// [`CodexInstall::install`], stopping its download once `cancel` is set.
+    pub fn install_with(
+        &self,
+        cancel: &AtomicBool,
+        mut step: impl FnMut(UpdateStep),
+    ) -> Result<String, UpdateFailure> {
         let platform =
             current_platform().ok_or_else(|| failure(ProviderUpdateFailure::Unsupported))?;
         step(UpdateStep::Downloading { percent: None });
         let release = latest_release(&platform)
             .ok_or_else(|| failure(ProviderUpdateFailure::DownloadFailed))?;
-        self.install_release(&platform, &release, &mut step)?;
+        self.install_release(&platform, &release, cancel, &mut step)?;
         Ok(release.version)
     }
 
@@ -265,6 +247,7 @@ impl CodexInstall {
         &self,
         platform: &Platform,
         release: &Release,
+        cancel: &AtomicBool,
         step: &mut impl FnMut(UpdateStep),
     ) -> Result<(), UpdateFailure> {
         fs::create_dir_all(&self.dir).map_err(write_failed)?;
@@ -281,7 +264,7 @@ impl CodexInstall {
         }
         let staging = self.dir.join(format!("{STAGING_PREFIX}{}", unique()));
         fs::create_dir(&staging).map_err(write_failed)?;
-        let result = self.stage(platform, release, &staging, &destination, step);
+        let result = self.stage(platform, release, &staging, &destination, cancel, step);
         let _ = fs::remove_dir_all(&staging);
         result?;
         self.activate(&release.version)
@@ -293,10 +276,11 @@ impl CodexInstall {
         release: &Release,
         staging: &Path,
         destination: &Path,
+        cancel: &AtomicBool,
         step: &mut impl FnMut(UpdateStep),
     ) -> Result<(), UpdateFailure> {
         let archive = staging.join("download.tgz");
-        download(release, &archive, step)?;
+        download(&release.tarball, &release.sha512, &archive, cancel, step)?;
         step(UpdateStep::Extracting);
         let runtime = staging.join("runtime");
         fs::create_dir(&runtime).map_err(write_failed)?;
@@ -383,86 +367,6 @@ fn completed(dir: &Path, platform: &Platform, release: &Release) -> bool {
     record["version"] == release.version.as_str()
         && record["target"] == platform.target
         && record["sha512"] == hex(&release.sha512).as_str()
-}
-
-fn unique() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|since| since.as_nanos())
-        .unwrap_or_default();
-    format!("{}-{nanos}", std::process::id())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The system can hold a binary that just ran for a moment after it exits.
-fn rename_with_retries(from: &Path, to: &Path) -> io::Result<()> {
-    let mut attempt = 0;
-    loop {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error) if attempt >= 20 => return Err(error),
-            Err(_) => {
-                attempt += 1;
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
-}
-
-fn download(
-    release: &Release,
-    archive: &Path,
-    step: &mut impl FnMut(UpdateStep),
-) -> Result<(), UpdateFailure> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_global(Some(DOWNLOAD_TIMEOUT))
-        .build()
-        .into();
-    let download_failed = |_| failure(ProviderUpdateFailure::DownloadFailed);
-    let mut response = agent
-        .get(&release.tarball)
-        .call()
-        .map_err(download_failed)?;
-    let total = response.body().content_length();
-    let mut reader = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_DOWNLOAD_BYTES)
-        .reader();
-    let mut file = fs::File::create(archive).map_err(write_failed)?;
-    let mut hash = Sha512::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    let (mut downloaded, mut shown) = (0u64, None);
-    loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(failure(ProviderUpdateFailure::DownloadFailed)),
-        };
-        hash.update(&buffer[..read]);
-        file.write_all(&buffer[..read]).map_err(write_failed)?;
-        downloaded += read as u64;
-        let percent = percent(downloaded, total);
-        if percent.is_some() && percent != shown {
-            shown = percent;
-            step(UpdateStep::Downloading { percent });
-        }
-    }
-    file.flush().map_err(write_failed)?;
-    if hash.finalize().as_slice() != release.sha512.as_slice() {
-        return Err(failure(ProviderUpdateFailure::VerifyFailed));
-    }
-    Ok(())
-}
-
-fn percent(done: u64, total: Option<u64>) -> Option<u8> {
-    let total = total.filter(|total| *total > 0)?;
-    Some((done.min(total) * 100 / total) as u8)
 }
 
 /// Where an entry of the package goes under the release folder: only the platform's vendor
@@ -800,6 +704,14 @@ impl ProviderAdapter for ManagedCodex {
         self.adapter().provider()
     }
 
+    fn start_sign_in(&self) -> Result<Box<dyn PendingSignIn>, ProviderSignInFailure> {
+        Ok(Box::new(login::start_sign_in(&self.setup)?))
+    }
+
+    fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
+        login::sign_out(&self.setup)
+    }
+
     fn models(&self) -> ProviderModels {
         self.adapter().models()
     }
@@ -834,6 +746,7 @@ impl ProviderAdapter for ManagedCodex {
             installed,
             latest,
             updater,
+            copy: None,
         })
     }
 

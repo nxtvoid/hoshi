@@ -1,16 +1,18 @@
 //! The first-run page: the theme and language, the agents and the first projects, then one button to start.
 
 use super::agent::{Setup, none_ready};
-use crate::locale::{LANGUAGES, language_label};
+use crate::locale::{self, LANGUAGES, language_label};
 use crate::look;
 use crate::m;
+use crate::providers::{ANTIGRAVITY, CODEX};
 use crate::settings::appearance::{scheme_icon, scheme_label};
 use crate::state::Workspace;
 use crate::themes::appearance::ThemePreference;
 use gpui_kit::component::Icon;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hoshi_core::ProviderAccountStatus;
+use hoshi_core::{ProviderAccountStatus, ProviderSignIn};
 use hoshi_engine::RecentFolder;
 use hoshi_ui::assets::brand;
 use hoshi_ui::prelude::*;
@@ -26,6 +28,8 @@ pub enum AfterExit {
 pub enum OnboardingEvent {
     Exit(Option<AfterExit>),
     ProjectAdded(String),
+    /// Opens the settings of a provider over the page.
+    OpenProviderSettings(&'static str),
 }
 
 pub struct Onboarding {
@@ -37,11 +41,21 @@ pub struct Onboarding {
     check_again: bool,
     /// The agents checked again on their own, as after turning one on.
     pub(super) rechecking: HashSet<&'static str>,
-    /// Codex's own setup shows under its row.
-    pub(super) codex_open: bool,
+    /// The agent whose own setup shows under its row.
+    pub(super) open: Option<&'static str>,
     /// Codex runs the user's own CLI rather than the one hoshi installs and signs in.
     pub(super) codex_cli: bool,
     pub(super) setup: Option<Setup>,
+    /// The code Google's page shows, pasted to finish Antigravity's sign-in.
+    pub(super) antigravity_code: Entity<InputState>,
+    /// Counts the sign-ins asked for, cancelled or seen to change, so a code's answer only
+    /// touches the sign-in it went to.
+    pub(super) antigravity_attempt: u64,
+    /// The page of the sign-in last seen waiting.
+    antigravity_waiting: Option<(String, u64)>,
+    /// The attempt the pasted code went to, while it is handed over.
+    pub(super) antigravity_submitted: Option<u64>,
+    pub(super) antigravity_code_rejected: bool,
     /// The folders offered as projects; `None` while the agents' history is read.
     pub(super) folders: Option<Vec<RecentFolder>>,
     /// The offered folders to add, by path.
@@ -59,29 +73,49 @@ pub struct Onboarding {
     installed: HashSet<String>,
     pub(super) scan: Option<Task<()>>,
     _observe: Subscription,
+    _code: Subscription,
 }
 
 impl EventEmitter<OnboardingEvent> for Onboarding {}
 
 impl Onboarding {
-    pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&workspace, |this: &mut Self, workspace, cx| {
             let installed = installed_agents(workspace.read(cx));
             if this.checked && !installed.is_subset(&this.installed) {
                 this.scan(cx);
             }
             this.installed = installed;
+            this.see_antigravity_sign_in(cx);
             cx.notify();
         });
+        let antigravity_code =
+            cx.new(|cx| locale::input(m::antigravity_sign_in_code_placeholder, window, cx));
+        let code = cx.subscribe(
+            &antigravity_code,
+            |this: &mut Self, _, event, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit_antigravity_code(cx),
+                InputEvent::Change => {
+                    this.antigravity_code_rejected = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         let mut this = Self {
             workspace,
             checked: false,
             checking: false,
             check_again: false,
             rechecking: HashSet::new(),
-            codex_open: false,
+            open: None,
             codex_cli: false,
             setup: None,
+            antigravity_code,
+            antigravity_attempt: 0,
+            antigravity_waiting: None,
+            antigravity_submitted: None,
+            antigravity_code_rejected: false,
             folders: None,
             selected: HashSet::new(),
             picked: false,
@@ -94,6 +128,7 @@ impl Onboarding {
             installed: HashSet::new(),
             scan: None,
             _observe: observe,
+            _code: code,
         };
         crate::updates::provider::load_version(&this.workspace, cx);
         this.check(cx);
@@ -192,9 +227,11 @@ impl Onboarding {
         let engine = self.workspace.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let started = cx
-                .background_spawn(async move { engine.sign_in_codex() })
+                .background_spawn(async move { engine.sign_in(CODEX) })
                 .await;
-            if let Ok(url) = started {
+            if let Ok(url) = started
+                && !url.is_empty()
+            {
                 this.update(cx, |_, cx| cx.open_url(&url)).ok();
             }
         })
@@ -203,18 +240,113 @@ impl Onboarding {
 
     pub(super) fn cancel_codex_sign_in(&mut self, cx: &mut Context<Self>) {
         let engine = self.workspace.read(cx).engine.clone();
-        cx.background_spawn(async move { engine.cancel_codex_sign_in() })
+        cx.background_spawn(async move { engine.cancel_sign_in(CODEX) })
             .detach();
+    }
+
+    pub(super) fn sign_in_antigravity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.antigravity_attempt += 1;
+        self.antigravity_code_rejected = false;
+        self.antigravity_submitted = None;
+        self.antigravity_code
+            .update(cx, |code, cx| code.set_value("", window, cx));
+        let engine = self.workspace.read(cx).engine.clone();
+        cx.spawn(async move |this, cx| {
+            let started = cx
+                .background_spawn(async move { engine.sign_in(ANTIGRAVITY) })
+                .await;
+            if let Ok(url) = started
+                && !url.is_empty()
+            {
+                this.update(cx, |_, cx| cx.open_url(&url)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The page and attempt of the sign-in that waits, if one does.
+    fn antigravity_waiting(&self, cx: &App) -> Option<(String, u64)> {
+        match self.workspace.read(cx).providers.sign_ins.get(ANTIGRAVITY) {
+            Some(ProviderSignIn::Waiting { url, attempt, .. }) => Some((url.clone(), *attempt)),
+            _ => None,
+        }
+    }
+
+    /// Starts a new attempt once the sign-in stops waiting or another one waits.
+    fn see_antigravity_sign_in(&mut self, cx: &App) {
+        let waiting = self.antigravity_waiting(cx);
+        if waiting.is_none() || waiting != self.antigravity_waiting {
+            self.antigravity_attempt += 1;
+            self.antigravity_waiting = waiting;
+            self.antigravity_code_rejected = false;
+        }
+    }
+
+    /// Whether the pasted code is being handed to the sign-in that still waits for it.
+    pub(super) fn antigravity_submitting(&self, cx: &App) -> bool {
+        self.antigravity_submitted == Some(self.antigravity_attempt)
+            && self.antigravity_waiting(cx).is_some()
+    }
+
+    /// Hands `agy` the code pasted in the field.
+    pub(super) fn submit_antigravity_code(&mut self, cx: &mut Context<Self>) {
+        let code = self.antigravity_code.read(cx).value().trim().to_owned();
+        if code.is_empty() || self.antigravity_submitting(cx) {
+            return;
+        }
+        self.see_antigravity_sign_in(cx);
+        let Some((_, sign_in)) = self.antigravity_waiting(cx) else {
+            return;
+        };
+        let attempt = self.antigravity_attempt;
+        self.antigravity_submitted = Some(attempt);
+        self.antigravity_code_rejected = false;
+        cx.notify();
+        let engine = self.workspace.read(cx).engine.clone();
+        let submitted =
+            cx.background_spawn(
+                async move { engine.submit_sign_in_code(ANTIGRAVITY, sign_in, &code) },
+            );
+        cx.spawn(async move |this, cx| {
+            let submitted = submitted.await;
+            this.update(cx, |this, cx| {
+                if this.antigravity_attempt != attempt {
+                    return;
+                }
+                if submitted.is_err() {
+                    this.antigravity_submitted = None;
+                    this.antigravity_code_rejected = true;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_antigravity_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.antigravity_attempt += 1;
+        self.antigravity_submitted = None;
+        self.antigravity_code_rejected = false;
+        let engine = self.workspace.read(cx).engine.clone();
+        cx.background_spawn(async move { engine.cancel_sign_in(ANTIGRAVITY) })
+            .detach();
+        cx.notify();
     }
 
     fn agent_ready(&self, cx: &App) -> bool {
         !none_ready(self.agents(cx).into_iter().map(|(_, state)| state))
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        let in_code = self
+            .antigravity_code
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         match event.keystroke.key.as_str() {
             "escape" if !self.adding => self.exit(None, cx),
-            "enter" if self.agent_ready(cx) => self.start(None, cx),
+            "enter" if !in_code && self.agent_ready(cx) => self.start(None, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -386,7 +518,7 @@ impl Render for Onboarding {
             .id("onboarding")
             .track_focus(&self.focus)
             .key_context("Onboarding")
-            .on_key_down(cx.listener(|this, event, _, cx| this.on_key(event, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| this.on_key(event, window, cx)))
             .size_full()
             .overflow_y_scroll()
             .child(

@@ -17,6 +17,7 @@ pub(super) fn installation(binary: Option<PathBuf>, installed: Option<String>) -
         installed,
         latest: npm_latest(PACKAGE),
         updater: updater_for(&path, &real),
+        copy: None,
     }
 }
 

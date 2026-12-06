@@ -4,7 +4,7 @@ use crate::m;
 use crate::usage::limits::{
     ExtraTexts, LimitTone, even_pace_left, extra_left_percent, extra_texts, format_span,
     limit_tone, moment_short, remaining_percent, reset_moment, reset_short, reset_when,
-    short_window_label, time_left_percent, time_to_reset, window_label,
+    short_window_labels, time_left_percent, time_to_reset, window_label,
 };
 use chrono::{DateTime, Local, TimeZone, Utc};
 use gpui_kit::*;
@@ -12,7 +12,7 @@ use hoshi_core::{ExtraUsage, SpendUnit, Thread, UsageLimits, UsageWindow, UsageW
 use hoshi_ui::prelude::*;
 
 /// The columns of the meters, in rems.
-const LABEL_WIDTH: f32 = 3.75;
+const LABEL_WIDTH: f32 = 5.;
 const VALUE_WIDTH: f32 = 2.;
 const NOTE_WIDTH: f32 = 2.625;
 
@@ -48,11 +48,14 @@ pub fn section(
         .flex()
         .flex_col()
         .children(limits.into_iter().flat_map(|limits| {
+            let labels = short_window_labels(&limits.windows);
             limits
                 .windows
                 .iter()
+                .zip(labels)
                 .enumerate()
-                .map(|(index, window)| usage_row(index, window, &now, colors))
+                .map(|(index, (window, label))| usage_row(index, window, label, &now, colors))
+                .collect::<Vec<_>>()
         }))
         .children(
             limits
@@ -165,6 +168,7 @@ fn meter(
 fn usage_row(
     index: usize,
     window: &UsageWindow,
+    label: String,
     now: &DateTime<Local>,
     colors: &Colors,
 ) -> impl IntoElement + use<> {
@@ -179,7 +183,7 @@ fn usage_row(
     meter(
         ("details-usage", index),
         window_icon(&window),
-        short_window_label(&window),
+        label,
         Some(f32::from(left) / 100.),
         pace,
         m::usage_percent(left),

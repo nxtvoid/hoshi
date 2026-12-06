@@ -85,7 +85,7 @@ fn limits_to_refresh(
     }
     crate::providers::KNOWN_PROVIDERS
         .iter()
-        .filter(|provider| matches!(provider.usage, crate::providers::UsageReport::Limits))
+        .filter(|provider| provider.reports_limits(&settings.providers))
         .filter(|provider| provider.enabled(&settings.providers))
         .filter(|provider| {
             accounts.get(provider.id) == Some(&hoshi_core::ProviderAccountStatus::Ready)
@@ -493,9 +493,11 @@ impl Workspace {
             Notification::ProviderVersion(_) | Notification::UsageLimits(_) => {}
             Notification::Providers(status) => {
                 let installed = status.accounts.iter().any(|(provider, account)| {
-                    *account != hoshi_core::ProviderAccountStatus::NotInstalled
-                        && self.providers.accounts.get(provider)
-                            == Some(&hoshi_core::ProviderAccountStatus::NotInstalled)
+                    let before = self.providers.accounts.get(provider);
+                    (*account != hoshi_core::ProviderAccountStatus::NotInstalled
+                        && before == Some(&hoshi_core::ProviderAccountStatus::NotInstalled))
+                        || (*account == hoshi_core::ProviderAccountStatus::Ready
+                            && before == Some(&hoshi_core::ProviderAccountStatus::SignedOut))
                 });
                 if self.set_providers(status) && installed {
                     self.reload_models(cx);
@@ -870,7 +872,7 @@ impl Workspace {
                     providers
                         .into_iter()
                         .filter(|provider| reporting.iter().any(|id| id == provider))
-                        .filter(|provider| engine.usage_limits_of(provider, false).is_none())
+                        .filter(|provider| engine.usage_limits_of(provider, retry).is_none())
                         .count()
                         > 0
                 })

@@ -292,7 +292,8 @@ pub fn reset_kind_description(kind: ResetKind) -> String {
 
 pub fn window_label(window: &UsageWindow) -> String {
     match (window.kind, &window.model) {
-        (UsageWindowKind::Session, _) => m::usage_session(),
+        (UsageWindowKind::Session, Some(model)) => m::usage_session_model(model),
+        (UsageWindowKind::Session, None) => m::usage_session(),
         (UsageWindowKind::Weekly, Some(model)) => m::usage_weekly_model(model),
         (UsageWindowKind::Weekly, None) if window.window_minutes >= MONTH_MINUTES => {
             m::usage_monthly()
@@ -304,9 +305,32 @@ pub fn window_label(window: &UsageWindow) -> String {
 /// A window's name where room is short: a model's own window goes by the model alone.
 pub fn short_window_label(window: &UsageWindow) -> String {
     match (window.kind, &window.model) {
-        (UsageWindowKind::Weekly, Some(model)) => model.clone(),
+        (_, Some(model)) => model.clone(),
         _ => window_label(window),
     }
+}
+
+/// The short names of `windows`, naming the span too where a model has more than one.
+pub fn short_window_labels(windows: &[UsageWindow]) -> Vec<String> {
+    windows
+        .iter()
+        .map(|window| {
+            let alone = windows
+                .iter()
+                .filter(|other| other.model == window.model)
+                .count()
+                == 1;
+            match (&window.model, window.kind) {
+                (Some(model), UsageWindowKind::Session) if !alone => {
+                    m::usage_session_model_short(model)
+                }
+                (Some(model), UsageWindowKind::Weekly) if !alone => {
+                    m::usage_weekly_model_short(model)
+                }
+                _ => short_window_label(window),
+            }
+        })
+        .collect()
 }
 
 /// When a window resets, in a few characters: the time left within a day, else the weekday

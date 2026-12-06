@@ -253,6 +253,119 @@ pub(crate) fn hide_console(command: &mut Command) {
     command.process_group(0);
 }
 
+/// What `command` prints to stdout, up to `limit` bytes, when it exits successfully within
+/// `timeout`; past it, the process and what it started are ended.
+pub(crate) fn output_within(mut command: Command, timeout: Duration, limit: u64) -> Option<String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    output_of(command.spawn().ok()?, timeout, limit)
+}
+
+/// [`output_within`] for `child`, just started with its stdout piped. What it started and
+/// still holds its stdout at the deadline is ended too.
+fn output_of(mut child: Child, timeout: Duration, limit: u64) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let pid = child.id();
+    let noted = Noted::new(pid);
+    let stdout = child.stdout.take();
+    let child = Mutex::new(child);
+    let (sender, output) = mpsc::channel();
+    thread::spawn(move || {
+        let (text, whole) = stdout.map_or_else(
+            || (Vec::new(), true),
+            |stdout| read_until(stdout, limit, deadline),
+        );
+        let _ = sender.send((String::from_utf8_lossy(&text).into_owned(), whole));
+    });
+    let status = || {
+        child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_wait()
+    };
+    let succeeded = loop {
+        match status() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                kill_tree(pid, &child);
+                let reaped = std::time::Instant::now() + ENDING_GRACE;
+                while matches!(status(), Ok(None)) && std::time::Instant::now() < reaped {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return None;
+            }
+        }
+    };
+    let left = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(Duration::from_millis(200));
+    match output.recv_timeout(left) {
+        Ok((text, true)) => succeeded.then_some(text),
+        _ => {
+            if let Some(identity) = noted.identity() {
+                agent_processes::end_left_behind(identity);
+            }
+            None
+        }
+    }
+}
+
+/// What `source` gives, up to `limit` bytes, and whether it ended by `deadline`; past it the
+/// pipe is let go, so what still holds its other end can't keep this reading.
+#[cfg(unix)]
+fn read_until(
+    mut source: std::process::ChildStdout,
+    limit: u64,
+    deadline: std::time::Instant,
+) -> (Vec<u8>, bool) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut text = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return (text, false);
+        }
+        let Ok(timeout) = Timespec::try_from(left) else {
+            return (text, false);
+        };
+        let polled = poll(&mut [PollFd::new(&source, PollFlags::IN)], Some(&timeout));
+        match polled {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(_) => return (text, true),
+        }
+        let room = usize::try_from(limit.saturating_sub(text.len() as u64)).unwrap_or(usize::MAX);
+        match source.read(&mut buffer) {
+            Ok(0) => return (text, true),
+            Ok(read) => {
+                text.extend_from_slice(&buffer[..read.min(room)]);
+                if read >= room {
+                    return (text, true);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (text, true),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_until(
+    source: std::process::ChildStdout,
+    limit: u64,
+    _: std::time::Instant,
+) -> (Vec<u8>, bool) {
+    let mut text = Vec::new();
+    let _ = source.take(limit).read_to_end(&mut text);
+    (text, true)
+}
+
 /// Agents start their own tools (shells, servers), so stopping a turn kills the whole tree.
 pub(crate) fn kill_tree(pid: u32, child: &Mutex<Child>) {
     if !agent_processes::end_tree(pid)
@@ -474,5 +587,106 @@ mod tests {
         wait_until("it is forgotten", || {
             !agent_processes::noted().contains(&identity)
         });
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use crate::agent_processes::tests::{children_of, long_running, noting, runs, wait_until};
+    use std::time::Instant;
+
+    fn shell(script: &str) -> Command {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.arg("/C");
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.arg("-c");
+            command
+        };
+        command.arg(script);
+        command
+    }
+
+    fn spawned(mut command: Command) -> Child {
+        hide_console(&mut command);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_ended_at_the_deadline() {
+        let _noting = noting();
+        let started = Instant::now();
+        let child = spawned(long_running());
+        let process = Identity::of(child.id()).unwrap();
+
+        assert_eq!(output_of(child, Duration::from_millis(300), 1024), None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        wait_until("it ended", || !runs(process));
+    }
+
+    #[test]
+    fn what_holds_the_output_of_a_program_that_exited_is_ended_at_the_deadline() {
+        let _noting = noting();
+        let child = spawned(shell(if cfg!(windows) {
+            "start /B ping -n 60 127.0.0.1 & ping -n 3 127.0.0.1 >NUL"
+        } else {
+            "sleep 60 & sleep 2"
+        }));
+        let children = children_of(child.id());
+
+        assert_eq!(output_of(child, Duration::from_secs(6), 1024), None);
+        wait_until("what it started ended", || {
+            children.iter().all(|child| !runs(*child))
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_that_outlives_the_cleanup_stops_holding_up_the_read() {
+        let _noting = noting();
+        let dir = std::env::temp_dir().join(format!("hoshi-escaped-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrote = dir.join("wrote");
+        let child = spawned(shell(&format!(
+            "(setsid sh -c 'sleep 3; echo late && touch {}' &); echo early",
+            wrote.display()
+        )));
+
+        assert_eq!(output_of(child, Duration::from_secs(1), 1024), None);
+        std::thread::sleep(Duration::from_secs(4));
+
+        assert!(!wrote.exists(), "the read still held the pipe");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_successful_exit_gives_its_output() {
+        let _noting = noting();
+        let output = output_within(shell("echo 1.5.23"), Duration::from_secs(30), 1024);
+        assert_eq!(output.as_deref().map(str::trim), Some("1.5.23"));
+        assert_eq!(
+            output_within(
+                shell("echo 1.5.23 && exit 3"),
+                Duration::from_secs(30),
+                1024
+            ),
+            None
+        );
+        assert_eq!(
+            output_within(
+                Command::new("hoshi-no-such-binary"),
+                Duration::from_secs(1),
+                1024
+            ),
+            None
+        );
     }
 }

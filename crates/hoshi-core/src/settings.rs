@@ -257,6 +257,7 @@ pub struct ProviderSettings {
     #[serde(default = "copilot_before_its_key")]
     pub copilot: CopilotSettings,
     pub codex: CodexSettings,
+    pub antigravity: AntigravitySettings,
     /// How often, in seconds, the providers' status, versions and models refresh in the
     /// background; 0 never.
     pub health_check_interval_secs: u32,
@@ -285,6 +286,7 @@ impl Default for ProviderSettings {
             claude_code: ClaudeCodeSettings::default(),
             copilot: CopilotSettings::default(),
             codex: CodexSettings::default(),
+            antigravity: AntigravitySettings::default(),
             health_check_interval_secs: 300,
             idle_compaction: IdleCompaction::default(),
         }
@@ -338,6 +340,50 @@ pub struct CopilotSettings {
     pub binary_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AntigravitySettings {
+    /// Listed among the providers; one not added is never run.
+    pub added: bool,
+    pub enabled: bool,
+    /// `None` runs the `agy` hoshi installs, else the one on the PATH.
+    pub binary_path: Option<String>,
+    pub sign_in: AntigravitySignInMethod,
+    /// The Google Cloud project Gemini Enterprise and Agent Platform use.
+    pub gcp_project: Option<String>,
+    /// That project's region, such as `us-central1`.
+    pub gcp_location: Option<String>,
+}
+
+/// How `agy` reaches Gemini. The API key the key methods use is kept in the system's
+/// credential store, never in the settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AntigravitySignInMethod {
+    #[default]
+    GoogleAccount,
+    /// A Google sign-in billed to a Google Cloud project.
+    GeminiEnterprise,
+    GeminiApiKey,
+    /// Vertex AI: an API key, or Application Default Credentials and a project.
+    AgentPlatform,
+}
+
+impl AntigravitySignInMethod {
+    /// Signs in with Google in the browser, instead of a key.
+    pub fn uses_google_sign_in(self) -> bool {
+        matches!(self, Self::GoogleAccount | Self::GeminiEnterprise)
+    }
+
+    pub fn uses_api_key(self) -> bool {
+        matches!(self, Self::GeminiApiKey | Self::AgentPlatform)
+    }
+
+    pub fn uses_gcp_project(self) -> bool {
+        matches!(self, Self::GeminiEnterprise | Self::AgentPlatform)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClaudeCodeSettings {
@@ -389,6 +435,67 @@ mod tests {
         assert_eq!(settings.providers.codex, CodexSettings::default());
         assert!(settings.providers.codex.added && settings.providers.codex.enabled);
         assert!(!settings.providers.copilot.added);
+    }
+
+    #[test]
+    fn antigravity_settings_are_written_in_camel_case_and_read_back() {
+        let settings = AntigravitySettings {
+            added: true,
+            enabled: true,
+            binary_path: Some("/opt/agy".into()),
+            sign_in: AntigravitySignInMethod::AgentPlatform,
+            gcp_project: Some("acme-project".into()),
+            gcp_location: Some("us-central1".into()),
+        };
+
+        let written = serde_json::to_value(&settings).unwrap();
+
+        assert_eq!(
+            written,
+            json!({
+                "added": true,
+                "enabled": true,
+                "binaryPath": "/opt/agy",
+                "signIn": "agentPlatform",
+                "gcpProject": "acme-project",
+                "gcpLocation": "us-central1",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<AntigravitySettings>(written).unwrap(),
+            settings
+        );
+        for (method, name) in [
+            (AntigravitySignInMethod::GoogleAccount, "googleAccount"),
+            (
+                AntigravitySignInMethod::GeminiEnterprise,
+                "geminiEnterprise",
+            ),
+            (AntigravitySignInMethod::GeminiApiKey, "geminiApiKey"),
+            (AntigravitySignInMethod::AgentPlatform, "agentPlatform"),
+        ] {
+            assert_eq!(serde_json::to_value(method).unwrap(), json!(name));
+        }
+    }
+
+    #[test]
+    fn settings_saved_without_antigravity_get_its_defaults() {
+        let saved = json!({
+            "providers": {
+                "claudeCode": { "added": true, "enabled": true, "binaryPath": null },
+            },
+        });
+
+        let settings: AppSettings = serde_json::from_value(saved).unwrap();
+
+        assert_eq!(
+            settings.providers.antigravity,
+            AntigravitySettings::default()
+        );
+        assert_eq!(
+            settings.providers.antigravity.sign_in,
+            AntigravitySignInMethod::GoogleAccount
+        );
     }
 
     #[test]

@@ -3,38 +3,44 @@
 
 mod acp;
 pub mod agent_processes;
+mod antigravity;
 mod attachments;
 mod claude;
 mod codex;
 mod copilot;
 mod history;
 mod jsonrpc;
+pub mod mcp_bridge;
 mod packages;
 mod process;
+mod release;
+pub mod sign_in_link;
 mod titles;
 mod updater;
 mod version;
 mod writing;
 
+pub use antigravity::{AntigravityAdapter, AntigravityInstall, ApiKeySource};
 pub use claude::{ClaudeCodeAdapter, ClaudeParser};
 pub use codex::CodexAdapter;
 pub use codex::install::{
     CodexAdapterFactory, CodexBinary, CodexInstall, CodexSetup, ManagedCodex,
     latest_version as codex_latest_version,
 };
-pub use codex::login::{
-    CodexSignIn, account as codex_account, codex_home, sign_out as codex_sign_out,
-    start_sign_in as start_codex_sign_in,
-};
+pub use codex::login::{account as codex_account, codex_home};
 pub use copilot::CopilotAdapter;
 pub use history::SessionFolder;
 use hoshi_core::{
     AccessMode, BankedResetSpend, ContextHandoff, Effort, MessageAttachment, ProviderAccountStatus,
-    ProviderModels, ProviderOutput, RequestResponse, SlashCommand, StartupPhase, SubagentEffort,
-    TurnFailure, UsageLimits,
+    ProviderCopy, ProviderModels, ProviderOutput, ProviderSignInFailure, ProviderUpdateFailure,
+    RequestResponse, SlashCommand, StartupPhase, SubagentEffort, TurnFailure, UsageLimits,
 };
 use std::path::{Path, PathBuf};
-pub use updater::{UpdateFailure, UpdateProgress, Updater, run as run_update, shell_path};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+pub use updater::{
+    UpdateFailure, UpdateOptions, UpdateProgress, Updater, run as run_update, shell_path,
+};
 
 #[derive(Clone)]
 pub struct TurnRequest {
@@ -183,6 +189,8 @@ pub struct Installation {
     pub latest: Option<String>,
     /// `None` when hoshi can't update it, as with a CLI a system package manager installed.
     pub updater: Option<Updater>,
+    /// Whose copy runs, for a provider hoshi installs itself.
+    pub copy: Option<ProviderCopy>,
 }
 
 impl Installation {
@@ -200,6 +208,27 @@ impl Installation {
 /// reports later: the turns [`RunningTurn::continue_with`] or `ProviderOutput::Woke` start in
 /// it, and `ProviderOutput::ProcessEnded` once it is gone.
 pub type OutputSink = Box<dyn FnMut(ProviderOutput) + Send>;
+
+/// A sign-in [`ProviderAdapter::start_sign_in`] started, which the user finishes on a page in
+/// their browser.
+pub trait PendingSignIn: Send + Sync {
+    /// The page the user signs in on; empty when the provider was signed in already.
+    fn url(&self) -> &str;
+
+    /// Whether the page shows a code the user gives back with [`PendingSignIn::submit`].
+    fn asks_for_code(&self) -> bool {
+        false
+    }
+
+    /// Hands the sign-in what the user pasted: the code the page showed, or the address the
+    /// browser ended on.
+    fn submit(&self, _response: &str) -> Result<(), ProviderSignInFailure> {
+        Err(ProviderSignInFailure::Rejected { detail: None })
+    }
+
+    /// Waits for the sign-in to end, for `cancel` to turn true, or for the time to run out.
+    fn wait(&self, cancel: &AtomicBool) -> Result<(), ProviderSignInFailure>;
+}
 
 pub trait ProviderAdapter: Send + Sync {
     /// The provider's id, as threads and model choices name it.
@@ -221,6 +250,18 @@ pub trait ProviderAdapter: Send + Sync {
     /// Whether [`ProviderAdapter::usage_limits`] can read the plan's limits at all.
     fn reports_usage_limits(&self) -> bool {
         false
+    }
+
+    /// How long the limits last read, or a failure to read them, stand before they are read
+    /// again.
+    fn usage_limits_fresh_for(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+
+    /// Removes the copy of the CLI hoshi installed; the user's own stays. Stop its processes
+    /// first.
+    fn remove_installation(&self) -> Result<(), UpdateFailure> {
+        Err(crate::release::failure(ProviderUpdateFailure::Unsupported))
     }
 
     /// Spends the banked reset of grant `grant_id`, which [`UsageLimits`] named. Retrying with
@@ -257,6 +298,17 @@ pub trait ProviderAdapter: Send + Sync {
     /// providers that report one that way.
     fn signed_in_as(&self) -> Option<String> {
         None
+    }
+
+    /// Starts signing the CLI in on a page the user opens in their browser. Runs the CLI, so
+    /// it can take a while. `Rejected` when the provider can't sign in that way.
+    fn start_sign_in(&self) -> Result<Box<dyn PendingSignIn>, ProviderSignInFailure> {
+        Err(ProviderSignInFailure::Rejected { detail: None })
+    }
+
+    /// Signs the CLI out, through the CLI itself.
+    fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
+        Err(ProviderSignInFailure::Rejected { detail: None })
     }
 
     /// What a prompt can start with in `cwd`, which may add its own; `None` when

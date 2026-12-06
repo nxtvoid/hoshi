@@ -5,22 +5,29 @@ pub mod home;
 pub mod settings;
 pub mod theme_import;
 
-use hoshi_core::AppSettings;
+use hoshi_core::{AppSettings, DEFAULT_PROVIDER, ProviderSettings};
 use hoshi_engine::{Engine, Notify};
 use hoshi_providers::{
-    ClaudeCodeAdapter, CodexAdapter, CodexInstall, CodexSetup, CopilotAdapter, ManagedCodex,
-    ProviderAdapter,
+    AntigravityAdapter, AntigravityInstall, ClaudeCodeAdapter, CodexAdapter, CodexInstall,
+    CodexSetup, CopilotAdapter, ManagedCodex, ProviderAdapter,
 };
 use hoshi_store::StoreError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const COPILOT: &str = "copilot";
+const CODEX: &str = "codex";
+const ANTIGRAVITY: &str = "antigravity";
+
+/// Gives the adapter a provider runs on now, to keep instead of making another.
+type Kept<'a> = &'a dyn Fn(&str) -> Option<Arc<dyn ProviderAdapter>>;
 
 /// Opens the engine on `home` and configures it from the saved settings.
 pub fn open_engine(home: &Path, notify: Notify) -> Result<Engine, StoreError> {
     let engine = Engine::open(home, notify)?;
     home::forget_prompt_history(home);
     let settings = settings::load(&home::settings_path(home));
-    engine.set_adapters(adapters_for(&settings, home));
+    engine.set_adapters(adapters_with(&settings, home, &|_| None));
     configure(&engine, &settings, home);
     engine.set_forges(hoshi_engine::default_forges());
     engine.continue_cut_threads();
@@ -43,10 +50,19 @@ pub fn apply_settings(
         if before.claude_code != after.claude_code
             || before.copilot != after.copilot
             || before.codex != after.codex
+            || before.antigravity != after.antigravity
         {
-            engine.set_adapters(adapters_for(settings, home));
+            let kept = |provider: &str| {
+                unchanged(before, after, provider)
+                    .then(|| engine.adapter_of(provider))
+                    .flatten()
+            };
+            engine.set_adapters(adapters_with(settings, home, &kept));
         }
         configure(engine, settings, home);
+        if before.antigravity != after.antigravity {
+            engine.check_provider_account(ANTIGRAVITY);
+        }
     })
 }
 
@@ -61,6 +77,42 @@ fn configure(engine: &Engine, settings: &AppSettings, home: &Path) {
     engine.set_delete_merged_worktrees(settings.general.delete_merged_worktrees);
     engine.set_keep_awake(settings.general.keep_awake_while_agents_work);
     engine.set_codex(codex_setup(settings, home));
+}
+
+/// Whether `provider`'s settings are the same in `after` as in `before`, so its adapter can
+/// stay: a sign-in may be running on it.
+fn unchanged(before: &ProviderSettings, after: &ProviderSettings, provider: &str) -> bool {
+    match provider {
+        DEFAULT_PROVIDER => before.claude_code == after.claude_code,
+        COPILOT => before.copilot == after.copilot,
+        CODEX => before.codex == after.codex,
+        ANTIGRAVITY => before.antigravity == after.antigravity,
+        _ => false,
+    }
+}
+
+/// Antigravity on its own profile in `home`, while the settings add and enable it.
+pub fn antigravity_adapter(settings: &AppSettings, home: &Path) -> Option<Arc<AntigravityAdapter>> {
+    let antigravity = &settings.providers.antigravity;
+    (antigravity.added && antigravity.enabled).then(|| {
+        let adapter = AntigravityAdapter::new(
+            antigravity.binary_path.clone(),
+            home::antigravity_profile(home),
+        )
+        .with_install(AntigravityInstall::new(home))
+        .with_sign_in(
+            antigravity.sign_in,
+            antigravity.gcp_project.clone(),
+            antigravity.gcp_location.clone(),
+        )
+        .with_api_key(Arc::new(hoshi_engine::antigravity_api_key));
+        Arc::new(match std::env::current_exe() {
+            Ok(program) => adapter
+                .with_mcp_bridge(program.clone())
+                .with_browser(program),
+            Err(_) => adapter,
+        })
+    })
 }
 
 /// Where Codex is found and keeps its sign-in, while the settings add and enable it. hoshi's
@@ -98,30 +150,45 @@ fn expand_home(path: &str) -> Option<PathBuf> {
 /// The adapters of the providers the settings add and enable; hoshi's home holds the Codex
 /// it installs.
 pub fn adapters_for(settings: &AppSettings, home: &Path) -> Vec<Arc<dyn ProviderAdapter>> {
+    adapters_with(settings, home, &|_| None)
+}
+
+/// [`adapters_for`], keeping the adapters `kept` gives instead of making them again.
+fn adapters_with(settings: &AppSettings, home: &Path, kept: Kept) -> Vec<Arc<dyn ProviderAdapter>> {
     let (claude, copilot) = (&settings.providers.claude_code, &settings.providers.copilot);
     let mut adapters: Vec<Arc<dyn ProviderAdapter>> = Vec::new();
     if claude.added && claude.enabled {
-        adapters.push(Arc::new(ClaudeCodeAdapter::new(
-            claude.binary_path.clone(),
-            None,
-        )));
+        adapters.push(
+            kept(DEFAULT_PROVIDER).unwrap_or_else(|| {
+                Arc::new(ClaudeCodeAdapter::new(claude.binary_path.clone(), None))
+            }),
+        );
     }
     if copilot.added && copilot.enabled {
-        adapters.push(Arc::new(CopilotAdapter::new(copilot.binary_path.clone())));
+        adapters.push(
+            kept(COPILOT)
+                .unwrap_or_else(|| Arc::new(CopilotAdapter::new(copilot.binary_path.clone()))),
+        );
     }
     if let Some(setup) = codex_setup(settings, home) {
-        adapters.push(Arc::new(ManagedCodex::new(
-            setup,
-            Box::new(|binary, codex_home| Arc::new(CodexAdapter::new(binary, codex_home))),
-        )));
+        adapters.push(kept(CODEX).unwrap_or_else(|| {
+            Arc::new(ManagedCodex::new(
+                setup,
+                Box::new(|binary, codex_home| Arc::new(CodexAdapter::new(binary, codex_home))),
+            ))
+        }));
+    }
+    if let Some(antigravity) = kept(ANTIGRAVITY).or_else(|| {
+        antigravity_adapter(settings, home).map(|adapter| adapter as Arc<dyn ProviderAdapter>)
+    }) {
+        adapters.push(antigravity);
     }
     adapters
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{adapters_for, codex_setup, expand_home};
-    use hoshi_core::AppSettings;
+    use super::*;
     use hoshi_providers::CodexInstall;
     use std::path::{Path, PathBuf};
 
@@ -144,12 +211,49 @@ mod tests {
         assert_eq!(providers(&settings), ["claudeCode", "copilot", "codex"]);
 
         settings.providers.copilot.added = false;
+        settings.providers.antigravity.added = true;
+        settings.providers.antigravity.enabled = true;
+        assert_eq!(providers(&settings), ["claudeCode", "codex", "antigravity"]);
 
+        settings.providers.antigravity.added = false;
         settings.providers.codex.enabled = false;
         assert_eq!(providers(&settings), ["claudeCode"]);
 
         settings.providers.claude_code.enabled = false;
         assert!(providers(&settings).is_empty());
+    }
+
+    #[test]
+    fn a_provider_whose_settings_stay_keeps_its_adapter() {
+        let dir = std::env::temp_dir().join(format!("hoshi-app-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = hoshi_engine::Engine::from_store(
+            hoshi_store::Store::open_in_memory().unwrap(),
+            &dir,
+            std::sync::Arc::new(|_| {}),
+        )
+        .unwrap();
+        let path = dir.join("settings.json");
+        let settings = AppSettings::default();
+        engine.set_adapters(adapters_for(&settings, &dir));
+        let codex = engine.adapter_of(CODEX).unwrap();
+        let claude = engine.adapter_of(DEFAULT_PROVIDER).unwrap();
+
+        let mut next = settings.clone();
+        next.providers.claude_code.binary_path = Some("/opt/claude".into());
+        apply_settings(&engine, &path, &settings, &settings::Snapshot::of(&next)).unwrap();
+        assert!(Arc::ptr_eq(&engine.adapter_of(CODEX).unwrap(), &codex));
+        assert!(!Arc::ptr_eq(
+            &engine.adapter_of(DEFAULT_PROVIDER).unwrap(),
+            &claude
+        ));
+
+        let mut last = next.clone();
+        last.providers.codex.home = Some("/work/.codex".into());
+        apply_settings(&engine, &path, &next, &settings::Snapshot::of(&last)).unwrap();
+        assert!(!Arc::ptr_eq(&engine.adapter_of(CODEX).unwrap(), &codex));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

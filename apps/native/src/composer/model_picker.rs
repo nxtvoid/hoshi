@@ -7,6 +7,7 @@ use crate::m;
 use crate::state::{ModelChoice, Workspace};
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::*;
 use hoshi_core::{FavoriteModel, ModelInfo, ProviderModels};
 use hoshi_ui::assets::brand;
@@ -125,7 +126,7 @@ pub(crate) fn listing(
                 .filter(|row| &row.provider == provider)
                 .partition(starred);
             let (legacy, current): (Vec<_>, Vec<_>) =
-                rest.into_iter().partition(|row| row.model.legacy);
+                rest.into_iter().partition(|row| row.model.listed_later());
             Listing {
                 hidden_legacy: legacy.len(),
                 rows: first
@@ -139,12 +140,12 @@ pub(crate) fn listing(
 }
 
 pub(super) fn provider_label(provider: &str) -> String {
-    match provider {
-        "claude" | "claudeCode" => m::claude_code(),
-        "copilot" => m::copilot(),
-        "codex" => m::codex(),
-        other => other.to_owned(),
-    }
+    let id = if provider == "claude" {
+        hoshi_core::DEFAULT_PROVIDER
+    } else {
+        provider
+    };
+    crate::providers::known(id).map_or_else(|| provider.to_owned(), |known| (known.name)())
 }
 
 /// The picker's trigger names a model by its short catalog name, else its slug, else its
@@ -162,6 +163,7 @@ pub(crate) fn provider_mark(provider: &str) -> &'static str {
     match provider {
         "copilot" => brand::COPILOT,
         "codex" => brand::CODEX,
+        "antigravity" => brand::ANTIGRAVITY,
         _ => brand::CLAUDE,
     }
 }
@@ -170,6 +172,7 @@ pub(crate) fn provider_tint(provider: &str, colors: &Colors) -> Hsla {
     match provider {
         "copilot" => colors.provider_copilot,
         "codex" => colors.provider_codex,
+        "antigravity" => colors.provider_antigravity,
         _ => colors.provider_claude,
     }
 }
@@ -273,7 +276,7 @@ impl Composer {
                 self.workspace
                     .read(cx)
                     .chosen_model(&target.choice.provider, target.choice.model.as_deref())
-                    .is_some_and(|model| model.legacy)
+                    .is_some_and(|model| model.listed_later())
             });
             self.show_legacy = legacy;
         }
@@ -435,7 +438,7 @@ impl PickerList {
         } = self;
         let searching = !query.trim().is_empty();
         let listing = listing(catalogs, favorites, tab, query, *show_legacy);
-        let rows_height = rows_height(catalogs, favorites, *show_legacy);
+        let rows_height = rows_height(catalogs, favorites, tab);
         let rail = rail(catalogs, tab, searching, this.clone(), colors);
         let heading = if searching {
             m::search_results()
@@ -526,7 +529,6 @@ impl PickerList {
                 div()
                     .id("model-rows")
                     .h(rows_height)
-                    .overflow_y_scroll()
                     .p_1()
                     .child(
                         div()
@@ -540,43 +542,30 @@ impl PickerList {
                     )
                     .children(empty)
                     .children(rows)
-                    .children(toggle_legacy),
+                    .children(toggle_legacy)
+                    .overflow_y_scrollbar(),
             );
         div().flex().child(rail).child(list)
     }
 }
 
-/// The list's height: what its fullest tab needs, up to a cap, so switching tabs or
-/// searching never resizes the picker.
-fn rows_height(
-    catalogs: &[ProviderModels],
-    favorites: &[FavoriteModel],
-    show_legacy: bool,
-) -> Pixels {
+/// The list's height: what `tab` needs with older models hidden, up to a cap; showing more or
+/// searching scrolls inside it.
+fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel], tab: &ModelTab) -> Pixels {
     const PADDING: f32 = 8.;
     const HEADING: f32 = 26.;
     const ROW: f32 = 40.;
     const EMPTY: f32 = 64.;
     const TOGGLE: f32 = 28.;
     const MAX: f32 = 320.;
-    let tabs = std::iter::once(ModelTab::Favorites).chain(
-        catalogs
-            .iter()
-            .map(|catalog| ModelTab::Provider(catalog.provider.clone())),
-    );
-    let tallest = tabs
-        .map(|tab| {
-            let shown = listing(catalogs, favorites, &tab, "", show_legacy);
-            let rows = match shown.rows.len() {
-                0 => EMPTY,
-                count => count as f32 * ROW,
-            };
-            let has_legacy =
-                shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.legacy);
-            PADDING + HEADING + rows + if has_legacy { TOGGLE } else { 0. }
-        })
-        .fold(0., f32::max);
-    px(tallest.min(MAX))
+    let shown = listing(catalogs, favorites, tab, "", false);
+    let rows = match shown.rows.len() {
+        0 => EMPTY,
+        count => count as f32 * ROW,
+    };
+    let has_legacy =
+        shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.listed_later());
+    px((PADDING + HEADING + rows + if has_legacy { TOGGLE } else { 0. }).min(MAX))
 }
 
 fn rail<H: PickerHost>(
@@ -820,7 +809,7 @@ fn model_row<H: PickerHost>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Listing, ModelTab, default_tab, listing};
+    use super::{Listing, ModelTab, default_tab, listing, rows_height};
     use hoshi_core::{FavoriteModel, ModelInfo, ProviderModels};
 
     fn model(slug: &str, legacy: bool) -> ModelInfo {
@@ -829,6 +818,7 @@ mod tests {
             name: format!("Claude {slug}"),
             short_name: slug.into(),
             legacy,
+            secondary: false,
             is_new: false,
             update_required: false,
             efforts: Vec::new(),
@@ -850,6 +840,29 @@ mod tests {
             default_model: Some("opus".into()),
             ..ProviderModels::default()
         }
+    }
+
+    #[test]
+    fn the_list_fits_its_own_tab_and_older_models_never_make_it_taller() {
+        let claude = ModelTab::Provider("claudeCode".into());
+        let short = catalog();
+        let mut long = catalog();
+        long.models
+            .extend((0..8).map(|index| model(&format!("old-{index}"), true)));
+        assert_eq!(
+            rows_height(std::slice::from_ref(&short), &[], &claude),
+            rows_height(&[long], &[], &claude)
+        );
+
+        let mut other = catalog();
+        other.provider = "antigravity".into();
+        other.models.truncate(1);
+        let shorter = rows_height(
+            &[short.clone(), other],
+            &[],
+            &ModelTab::Provider("antigravity".into()),
+        );
+        assert!(shorter < rows_height(&[short], &[], &claude));
     }
 
     fn star(slug: &str) -> FavoriteModel {
@@ -963,6 +976,7 @@ mod startup_tests {
                 name: format!("Claude {short_name}"),
                 short_name: short_name.into(),
                 legacy: false,
+                secondary: false,
                 is_new: false,
                 update_required: false,
                 efforts: Vec::new(),

@@ -31,6 +31,7 @@ fn failure_message(reason: &ProviderUpdateFailure) -> String {
         ProviderUpdateFailure::DownloadFailed => m::provider_update_download_failed(),
         ProviderUpdateFailure::VerifyFailed => m::provider_update_verify_failed(),
         ProviderUpdateFailure::WriteFailed => m::provider_update_write_failed(),
+        ProviderUpdateFailure::Cancelled => m::provider_update_cancelled(),
     }
 }
 
@@ -98,6 +99,30 @@ pub fn start_update_of(workspace: &Entity<Workspace>, provider: &str, cx: &mut A
     let provider = provider.to_owned();
     cx.background_spawn(async move { engine.update_provider_of(&provider) })
         .detach();
+}
+
+/// Installs hoshi's copy of `provider`'s CLI again, or over the user's.
+pub fn start_reinstall_of(workspace: &Entity<Workspace>, provider: &str, cx: &mut App) {
+    let engine = workspace.read(cx).engine.clone();
+    let provider = provider.to_owned();
+    cx.background_spawn(async move { engine.reinstall_provider_of(&provider) })
+        .detach();
+}
+
+/// Removes hoshi's copy of `provider`'s CLI.
+pub fn start_remove_copy_of(workspace: &Entity<Workspace>, provider: &str, cx: &mut App) {
+    let engine = workspace.read(cx).engine.clone();
+    let provider = provider.to_owned();
+    cx.background_spawn(async move { engine.remove_provider_copy_of(&provider) })
+        .detach();
+}
+
+/// Stops the download of `provider`'s CLI.
+pub fn cancel_update_of(workspace: &Entity<Workspace>, provider: &str, cx: &mut App) {
+    workspace
+        .read(cx)
+        .engine
+        .cancel_provider_update_of(provider);
 }
 
 /// How the last update goes or went; nothing while none ran.
@@ -171,6 +196,18 @@ pub fn update_status(
                 colors.status_error,
                 m::provider_update_unchanged(),
                 true,
+            )
+            .into_any_element(),
+        ),
+        ProviderUpdate::Failed {
+            reason: ProviderUpdateFailure::Cancelled,
+            ..
+        } => Some(
+            line(
+                IconName::CircleX,
+                colors.muted_foreground,
+                m::provider_update_cancelled(),
+                false,
             )
             .into_any_element(),
         ),

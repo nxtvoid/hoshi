@@ -10,6 +10,12 @@ pub fn settings_path(home: &Path) -> PathBuf {
     home.join(SETTINGS_FILE)
 }
 
+/// Where Antigravity keeps hoshi's Google sign-in and its conversations, apart from the
+/// user's own `~/.gemini`.
+pub fn antigravity_profile(home: &Path) -> PathBuf {
+    home.join("providers").join("antigravity")
+}
+
 pub fn resolve() -> io::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("HOSHI_HOME").filter(|dir| !dir.is_empty()) {
         let dir = PathBuf::from(dir);

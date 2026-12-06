@@ -9,6 +9,12 @@ impl State {
             .cloned()
     }
 
+    /// Whether `adapter` is still the one enabled for its provider.
+    pub(crate) fn is_current_adapter(&self, adapter: &Arc<dyn ProviderAdapter>) -> bool {
+        self.adapter_for(adapter.provider())
+            .is_some_and(|current| Arc::ptr_eq(&current, adapter))
+    }
+
     /// The enabled adapters whose CLI isn't being updated.
     pub(crate) fn settled_adapters(&self) -> Vec<Arc<dyn ProviderAdapter>> {
         self.adapters

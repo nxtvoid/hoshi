@@ -61,6 +61,7 @@ fn model_info(model: &Value) -> Option<ModelInfo> {
         name,
         slug,
         legacy: false,
+        secondary: false,
         is_new: false,
         update_required: false,
         efforts: supported.iter().filter_map(|value| effort(value)).collect(),

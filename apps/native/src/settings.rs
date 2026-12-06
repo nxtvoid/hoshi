@@ -33,7 +33,9 @@ pub struct SettingsView {
     projects_folder: Entity<InputState>,
     binary_path: Entity<InputState>,
     copilot_binary_path: Entity<InputState>,
+    antigravity_binary_path: Entity<InputState>,
     codex: providers::CodexFields,
+    antigravity: providers::antigravity::AntigravityFields,
     model_picker: threads::ModelPicker,
     custom_search_url: Entity<InputState>,
     title_instructions: Entity<TextareaState>,
@@ -83,6 +85,44 @@ impl SettingsView {
                         .providers
                         .claude_code
                         .binary_path
+                        .clone()
+                        .unwrap_or_default(),
+                )
+        });
+        let antigravity_code =
+            cx.new(|cx| crate::locale::input(m::antigravity_sign_in_code_placeholder, window, cx));
+        let antigravity_binary_path = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(m::antigravity_binary_placeholder())
+                .default_value(
+                    settings
+                        .providers
+                        .antigravity
+                        .binary_path
+                        .clone()
+                        .unwrap_or_default(),
+                )
+        });
+        let antigravity_api_key =
+            cx.new(|cx| locale::input(m::antigravity_api_key_placeholder, window, cx).masked(true));
+        let antigravity_gcp_project = cx.new(|cx| {
+            locale::input(m::antigravity_gcp_project_placeholder, window, cx).default_value(
+                settings
+                    .providers
+                    .antigravity
+                    .gcp_project
+                    .clone()
+                    .unwrap_or_default(),
+            )
+        });
+        let antigravity_gcp_location = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("us-central1")
+                .default_value(
+                    settings
+                        .providers
+                        .antigravity
+                        .gcp_location
                         .clone()
                         .unwrap_or_default(),
                 )
@@ -169,6 +209,69 @@ impl SettingsView {
                     });
                 }
             }),
+            cx.subscribe_in(
+                &antigravity_binary_path,
+                window,
+                |this, field, event, _, cx| {
+                    if commits(event) {
+                        let value = optional(&field.read(cx).value());
+                        this.change(cx, |settings| {
+                            settings.providers.antigravity.binary_path = value
+                        });
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &antigravity_code,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_antigravity_code(cx),
+                    InputEvent::Change => {
+                        this.antigravity.code_rejected = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &antigravity_api_key,
+                window,
+                |this, _, event, _, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.save_antigravity_api_key(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &antigravity_gcp_project,
+                window,
+                |this, field, event, _, cx| {
+                    if commits(event) {
+                        let value = optional(&field.read(cx).value());
+                        if this.settings(cx).providers.antigravity.gcp_project != value {
+                            this.cancel_antigravity_sign_in(cx);
+                        }
+                        this.change(cx, |settings| {
+                            settings.providers.antigravity.gcp_project = value
+                        });
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &antigravity_gcp_location,
+                window,
+                |this, field, event, _, cx| {
+                    if commits(event) {
+                        let value = optional(&field.read(cx).value());
+                        if this.settings(cx).providers.antigravity.gcp_location != value {
+                            this.cancel_antigravity_sign_in(cx);
+                        }
+                        this.change(cx, |settings| {
+                            settings.providers.antigravity.gcp_location = value
+                        });
+                    }
+                },
+            ),
             cx.subscribe_in(&codex_binary_path, window, |this, field, event, _, cx| {
                 if commits(event) {
                     let value = optional(&field.read(cx).value());
@@ -225,9 +328,26 @@ impl SettingsView {
             projects_folder,
             binary_path,
             copilot_binary_path,
+            antigravity_binary_path,
             codex: providers::CodexFields {
                 binary_path: codex_binary_path,
                 home: codex_home,
+                signing_out: false,
+                sign_out_failed: false,
+            },
+            antigravity: providers::antigravity::AntigravityFields {
+                code: antigravity_code,
+                api_key: antigravity_api_key,
+                gcp_project: antigravity_gcp_project,
+                gcp_location: antigravity_gcp_location,
+                key_saved: None,
+                saving_key: false,
+                key_error: None,
+                key_op: 0,
+                starting_sign_in: false,
+                sign_in_attempt: 0,
+                submitting: None,
+                code_rejected: None,
                 signing_out: false,
                 sign_out_failed: false,
             },
@@ -258,6 +378,7 @@ impl SettingsView {
         };
         view.load_accounts(cx);
         view.load_providers(cx);
+        view.load_antigravity_api_key(cx);
         view
     }
 

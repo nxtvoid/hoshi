@@ -62,6 +62,7 @@ fn model(slug: &str, efforts: Vec<Effort>) -> ModelInfo {
         name: slug.into(),
         short_name: slug.into(),
         legacy: false,
+        secondary: false,
         is_new: false,
         update_required: false,
         default_effort: efforts.first().copied(),

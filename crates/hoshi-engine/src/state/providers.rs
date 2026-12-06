@@ -111,20 +111,23 @@ impl State {
         provider_cache::hydrate(adapter.offline_models(), kept)
     }
 
+    /// Keeps what `adapter` found of its CLI, unless another adapter took its place.
     pub(crate) fn keep_provider_version(
         &mut self,
-        provider: &str,
+        adapter: &Arc<dyn ProviderAdapter>,
         installation: &Installation,
         update: ProviderUpdate,
     ) {
-        if self.adapter_for(provider).is_none() {
+        if !self.is_current_adapter(adapter) {
             return;
         }
+        let provider = adapter.provider();
         let version = ProviderVersion {
             installed: installation.installed.clone(),
             latest: installation.latest.clone(),
             update_available: installation.update_available(),
             update_command: installation.updater.as_ref().map(Updater::display),
+            copy: installation.copy,
             update,
         };
         self.provider_versions.insert(provider.to_owned(), version);
@@ -195,21 +198,44 @@ impl State {
         (self.notify)(Notification::Providers(self.providers_status()));
     }
 
+    /// Ends `provider`'s sign-in that waits for the user or is still starting; whether one
+    /// was going.
+    pub(crate) fn end_sign_in(&mut self, provider: &str) -> bool {
+        *self
+            .sign_in_generations
+            .entry(provider.to_owned())
+            .or_default() += 1;
+        let waiting = self.waiting_sign_ins.remove(provider);
+        if let Some(waiting) = &waiting {
+            waiting
+                .cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        waiting.is_some()
+            || matches!(
+                self.provider_sign_ins.get(provider),
+                Some(ProviderSignIn::Starting)
+            )
+    }
+
+    /// Starts a new account check of `provider`, which lets every earlier one go.
+    pub(crate) fn next_account_check(&mut self, provider: &str) -> u64 {
+        let check = self.account_checks.entry(provider.to_owned()).or_default();
+        *check += 1;
+        *check
+    }
+
+    /// Which of `provider`'s sign-ins is the latest.
+    pub(crate) fn sign_in_generation(&self, provider: &str) -> u64 {
+        self.sign_in_generations
+            .get(provider)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn set_sign_in(&mut self, provider: &str, sign_in: ProviderSignIn) {
         self.provider_sign_ins.insert(provider.to_owned(), sign_in);
         self.notify_providers();
-    }
-
-    /// Codex signed in or out: its account as its files now say.
-    pub(crate) fn keep_codex_account(
-        &mut self,
-        account: Option<CodexAccount>,
-        status: ProviderAccountStatus,
-    ) {
-        self.codex_account = account;
-        if self.adapter_for(CODEX).is_some() {
-            self.provider_accounts.insert(CODEX.to_owned(), status);
-        }
     }
 
     pub(crate) fn keep_usage_limits(&mut self, provider: &str, limits: UsageLimits) {

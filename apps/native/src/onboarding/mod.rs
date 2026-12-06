@@ -109,7 +109,7 @@ impl HoshiWindow {
             return;
         }
         let workspace = self.workspace.clone();
-        let view = cx.new(|cx| Onboarding::new(workspace, cx));
+        let view = cx.new(|cx| Onboarding::new(workspace, window, cx));
         let focus = view.read(cx).focus.clone();
         window.focus(&focus, cx);
         let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| {
@@ -120,6 +120,9 @@ impl HoshiWindow {
                     if *then == Some(AfterExit::AddProject) {
                         this.open_palette(palette::Mode::AddProject, window, cx);
                     }
+                }
+                OnboardingEvent::OpenProviderSettings(provider) => {
+                    this.open_provider_settings(provider, window, cx);
                 }
                 OnboardingEvent::ProjectAdded(project_id) => {
                     let project_id = project_id.clone();
@@ -138,7 +141,7 @@ impl HoshiWindow {
     }
 
     /// The setup filling the window, under a strip that moves it, while it is open.
-    pub(crate) fn onboarding_page(&self, cx: &App) -> Option<AnyElement> {
+    pub(crate) fn onboarding_page(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (view, _) = self.onboarding.as_ref()?;
         let colors = cx.hoshi();
         Some(
@@ -165,6 +168,7 @@ impl HoshiWindow {
                         .child(hoshi_ui::prelude::WindowControls::new()),
                 )
                 .child(div().flex_1().min_h_0().child(view.clone()))
+                .children(self.settings_dialog(cx))
                 .into_any_element(),
         )
     }

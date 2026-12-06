@@ -92,9 +92,8 @@ use hoshi_forge::{
 };
 pub use hoshi_providers::MCP_SERVER_NAME;
 use hoshi_providers::{
-    CodexSetup, Installation, ProviderAdapter, RunningTurn, TitleRequest, TurnAttachment,
-    TurnRequest, UpdateProgress, Updater, codex_account, codex_sign_out, run_update,
-    start_codex_sign_in,
+    CodexSetup, Installation, PendingSignIn, ProviderAdapter, RunningTurn, TitleRequest,
+    TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater, codex_account, run_update,
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
@@ -215,6 +214,7 @@ const PROVIDER_VERSION_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 const PROVIDER_VERSION_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const UPDATE_PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const CODEX: &str = "codex";
+const ANTIGRAVITY: &str = "antigravity";
 const IDLE_BROWSER_CHECK: Duration = Duration::from_secs(60);
 const IDLE_LINGERING_CHECK: Duration = Duration::from_secs(5);
 /// The folder under hoshi's home that notes the agent processes each run of hoshi runs.
@@ -298,6 +298,8 @@ struct State {
     usage_limits: HashMap<String, UsageLimits>,
     /// When each provider last answered for its limits in this run.
     usage_checked_at: HashMap<String, Instant>,
+    /// When each provider last failed to read its limits, until it reads them again.
+    usage_failed_at: HashMap<String, Instant>,
     /// Each enabled provider's CLI, once checked, by provider id.
     provider_versions: HashMap<String, ProviderVersion>,
     /// When the default provider's CLI was last checked.
@@ -314,8 +316,16 @@ struct State {
     /// The account each provider that reports one that way is signed in as.
     provider_logins: HashMap<String, String>,
     codex_account: Option<CodexAccount>,
-    /// Stops the Codex sign-in that waits for the user.
-    codex_sign_in: Option<Arc<AtomicBool>>,
+    /// The sign-ins that wait for the user, by provider id.
+    waiting_sign_ins: HashMap<String, WaitingSignIn>,
+    /// Counts each provider's sign-ins started and ended, so one that started before another,
+    /// a cancel or a change of adapter is let go once it is ready.
+    sign_in_generations: HashMap<String, u64>,
+    /// Counts each provider's account checks, so only the latest one is kept.
+    account_checks: HashMap<String, u64>,
+    /// The account check of each provider an update held back, run once it ends unless a later
+    /// one took its place.
+    held_account_checks: HashMap<String, u64>,
     /// Where each thread's agent last moved its session, until git confirmed it.
     session_moves: HashMap<String, String>,
     /// What each thread its agent moved to a worktree goes on with there, once its turn ends.
@@ -347,6 +357,8 @@ struct State {
     /// The providers whose CLI is being updated or waits to be; their turns wait in `parked`
     /// under the provider's id.
     updating: HashSet<String>,
+    /// How the installs hoshi runs itself go, by provider, so they can be cancelled.
+    update_options: HashMap<String, Arc<UpdateOptions>>,
     /// Threads git works on outside the lock, with the messages sent to them meanwhile.
     thread_ops: HashMap<String, Vec<Command>>,
     checkpoints: Arc<Checkpointer>,
@@ -367,6 +379,12 @@ struct State {
     streamed: Vec<String>,
     recovery: recovery::Recovery,
     merged_worktrees: merged_worktrees::MergedWorktrees,
+}
+
+/// A sign-in that waits for the user, and what stops it.
+struct WaitingSignIn {
+    sign_in: Arc<dyn PendingSignIn>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// A message waiting for the thread's running turn to end.
@@ -686,6 +704,7 @@ impl Engine {
             context_usages,
             usage_limits,
             usage_checked_at: HashMap::new(),
+            usage_failed_at: HashMap::new(),
             provider_versions: HashMap::new(),
             provider_version_checked_at: None,
             provider_accounts: HashMap::new(),
@@ -695,7 +714,10 @@ impl Engine {
             provider_sign_ins: HashMap::new(),
             provider_logins: HashMap::new(),
             codex_account: None,
-            codex_sign_in: None,
+            waiting_sign_ins: HashMap::new(),
+            sign_in_generations: HashMap::new(),
+            account_checks: HashMap::new(),
+            held_account_checks: HashMap::new(),
             session_moves: HashMap::new(),
             continuations: HashMap::new(),
             queued: HashMap::new(),
@@ -709,6 +731,7 @@ impl Engine {
             folder_ops: HashSet::new(),
             parked: HashMap::new(),
             updating: HashSet::new(),
+            update_options: HashMap::new(),
             thread_ops: HashMap::new(),
             checkpoints: Arc::new(Checkpointer::new()),
             secrets_dir: data_dir.join("secrets"),
@@ -1617,7 +1640,7 @@ fn check_provider_versions(state: &Mutex<State>, maintenance: &Mutex<()>, only: 
             continue;
         };
         let mut state = lock(state);
-        if state.adapter_for(provider).is_none() {
+        if !state.is_current_adapter(&adapter) {
             continue;
         }
         if provider == DEFAULT_PROVIDER {
@@ -1628,12 +1651,14 @@ fn check_provider_versions(state: &Mutex<State>, maintenance: &Mutex<()>, only: 
             .get(provider)
             .map(|known| known.update.clone())
             .unwrap_or_default();
-        state.keep_provider_version(provider, &installation, update);
+        state.keep_provider_version(&adapter, &installation, update);
     }
 }
 
 /// How an update ended.
 struct UpdateEnd {
+    /// The adapter it ran with.
+    adapter: Arc<dyn ProviderAdapter>,
     /// `None` when it never got to look at the CLI.
     installation: Option<Installation>,
     update: ProviderUpdate,
@@ -1641,25 +1666,157 @@ struct UpdateEnd {
     account: Option<ProviderAccountStatus>,
 }
 
+/// What is done to a provider's CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upkeep {
+    Update,
+    /// Installs hoshi's copy again, or over the user's.
+    Reinstall,
+    /// Removes hoshi's copy.
+    Remove,
+}
+
+#[cfg(test)]
+fn update_provider(state: &Arc<Mutex<State>>, maintenance: &Mutex<()>, provider: &str) {
+    keep_provider(state, maintenance, provider, Upkeep::Update);
+}
+
 /// Updates a provider [`State::begin_update`] marked, then lets its turns start again. The mark
 /// goes before the end is told, so whoever reads the models then reads the updated CLI's.
-fn update_provider(state: &Mutex<State>, maintenance: &Mutex<()>, provider: &str) {
-    let end = run_provider_update(state, maintenance, provider);
+fn keep_provider(
+    state: &Arc<Mutex<State>>,
+    maintenance: &Mutex<()>,
+    provider: &str,
+    upkeep: Upkeep,
+) {
+    let end = run_provider_update(state, maintenance, provider, upkeep);
+    end_upkeep(state, provider, end).run(state, maintenance, provider);
+}
+
+/// What is left to do once an upkeep's end is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterUpkeep {
+    Nothing,
+    /// The adapter it ran with was replaced, so the new one's CLI and account are checked.
+    CheckReplacement,
+    /// Runs the account check the upkeep held back.
+    HeldCheck(u64),
+}
+
+impl AfterUpkeep {
+    fn run(self, state: &Arc<Mutex<State>>, maintenance: &Mutex<()>, provider: &str) {
+        match self {
+            Self::Nothing => {}
+            Self::CheckReplacement => {
+                check_provider_versions(state, maintenance, Some(provider));
+                check_provider_account(state, provider);
+            }
+            Self::HeldCheck(check) => run_account_check(state, provider, check),
+        }
+    }
+}
+
+/// Keeps how an upkeep of `provider` ended, as long as the adapter it ran with is still enabled,
+/// and lets its turns start again.
+fn end_upkeep(state: &Mutex<State>, provider: &str, end: Option<UpdateEnd>) -> AfterUpkeep {
     let mut state = lock(state);
     state.updating.remove(provider);
+    let held = state
+        .held_account_checks
+        .remove(provider)
+        .filter(|check| state.account_checks.get(provider) == Some(check));
+    let mut after = held.map_or(AfterUpkeep::Nothing, AfterUpkeep::HeldCheck);
     if let Some(end) = end {
-        match end.installation {
-            Some(installation) => state.keep_provider_version(provider, &installation, end.update),
-            None => state.set_provider_update(provider, end.update),
-        }
-        if let Some(account) = end.account
-            && state.adapter_for(provider).is_some()
-        {
-            state.provider_accounts.insert(provider.to_owned(), account);
-            state.notify_providers();
+        if state.is_current_adapter(&end.adapter) {
+            match end.installation {
+                Some(installation) => {
+                    state.keep_provider_version(&end.adapter, &installation, end.update);
+                }
+                None => state.set_provider_update(provider, end.update),
+            }
+            if let Some(account) = end.account {
+                // A held check was asked for after every check that started before.
+                if held.is_none() {
+                    state.next_account_check(provider);
+                }
+                state.usage_failed_at.remove(provider);
+                state.provider_accounts.insert(provider.to_owned(), account);
+                state.notify_providers();
+            }
+        } else if state.adapter_for(provider).is_some() {
+            state.set_provider_update(provider, end.update);
+            after = AfterUpkeep::CheckReplacement;
         }
     }
     state.start_parked(provider);
+    after
+}
+
+/// Checks again, in the background, whether `provider` is installed and signed in. Only the
+/// latest check counts; one asked for while the provider's CLI is updated runs once it ends.
+fn check_provider_account(state: &Arc<Mutex<State>>, provider: &str) {
+    let started = {
+        let mut state = lock(state);
+        let check = state.next_account_check(provider);
+        start_account_check(&mut state, provider, check).map(|adapter| (check, adapter))
+    };
+    if let Some((check, adapter)) = started {
+        spawn_account_check(state, provider, check, adapter);
+    }
+}
+
+/// Runs account check `check` of `provider`, unless a later one took its place; held back
+/// while the provider's CLI is updated.
+fn run_account_check(state: &Arc<Mutex<State>>, provider: &str, check: u64) {
+    let adapter = start_account_check(&mut lock(state), provider, check);
+    if let Some(adapter) = adapter {
+        spawn_account_check(state, provider, check, adapter);
+    }
+}
+
+/// The adapter account check `check` of `provider` asks, if it is still the latest and the
+/// provider's CLI is not being updated; while it is, the check is held until the update ends.
+fn start_account_check(
+    state: &mut State,
+    provider: &str,
+    check: u64,
+) -> Option<Arc<dyn ProviderAdapter>> {
+    if state.account_checks.get(provider) != Some(&check) {
+        return None;
+    }
+    if state.updating.contains(provider) {
+        state.held_account_checks.insert(provider.to_owned(), check);
+        return None;
+    }
+    state.adapter_for(provider)
+}
+
+fn spawn_account_check(
+    state: &Arc<Mutex<State>>,
+    provider: &str,
+    check: u64,
+    adapter: Arc<dyn ProviderAdapter>,
+) {
+    let state = Arc::downgrade(state);
+    let provider = provider.to_owned();
+    thread::spawn(move || {
+        adapter.forget_version();
+        let status = adapter.account_status();
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let mut state = lock(&state);
+        let current = state.account_checks.get(&provider) == Some(&check)
+            && !state.updating.contains(&provider)
+            && state.is_current_adapter(&adapter);
+        if current {
+            if status == ProviderAccountStatus::Ready {
+                state.usage_failed_at.remove(&provider);
+            }
+            state.provider_accounts.insert(provider, status);
+            state.notify_providers();
+        }
+    });
 }
 
 /// Turns spawn the CLI the update replaces, so it refuses while any runs.
@@ -1667,18 +1824,25 @@ fn run_provider_update(
     state: &Mutex<State>,
     maintenance: &Mutex<()>,
     provider: &str,
+    upkeep: Upkeep,
 ) -> Option<UpdateEnd> {
     let _updating = maintenance
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (adapter, turns_running) = {
         let state = lock(state);
-        let busy = !state.turns.is_empty() || state.keeps_agents_busy(provider);
+        let busy = state.turns.keys().any(|thread_id| {
+            state
+                .model
+                .thread(thread_id)
+                .is_none_or(|thread| thread.provider == provider)
+        }) || state.keeps_agents_busy(provider);
         (state.adapter_for(provider), busy)
     };
     let adapter = adapter?;
     let ended = |installation, update| {
         Some(UpdateEnd {
+            adapter: adapter.clone(),
             installation,
             update,
             account: None,
@@ -1691,15 +1855,24 @@ fn run_provider_update(
     if turns_running {
         return ended(None, failed(ProviderUpdateFailure::TurnsRunning));
     }
-    let Some(before) = adapter.installation() else {
-        return ended(None, failed(ProviderUpdateFailure::Unsupported));
+    let before = if upkeep == Upkeep::Remove {
+        None
+    } else {
+        let Some(before) = adapter.installation() else {
+            return ended(None, failed(ProviderUpdateFailure::Unsupported));
+        };
+        let Some(updater) = before.updater.clone() else {
+            return ended(Some(before), failed(ProviderUpdateFailure::Unsupported));
+        };
+        if upkeep == Upkeep::Update
+            && before.installed.is_some()
+            && before.latest.is_some()
+            && !before.update_available()
+        {
+            return ended(Some(before), ProviderUpdate::Idle);
+        }
+        Some((before, updater))
     };
-    let Some(updater) = before.updater.clone() else {
-        return ended(Some(before), failed(ProviderUpdateFailure::Unsupported));
-    };
-    if before.installed.is_some() && before.latest.is_some() && !before.update_available() {
-        return ended(Some(before), ProviderUpdate::Idle);
-    }
     let leaving = {
         let mut state = lock(state);
         state.close_lingering_of(provider);
@@ -1707,9 +1880,64 @@ fn run_provider_update(
     };
     adapter.end_idle_processes();
     leaving.wait(&[]);
+    let result = match &before {
+        None => adapter.remove_installation(),
+        Some((_, updater)) => {
+            let options = Arc::new(UpdateOptions {
+                reinstall: upkeep == Upkeep::Reinstall,
+                ..UpdateOptions::default()
+            });
+            lock(state)
+                .update_options
+                .insert(provider.to_owned(), options.clone());
+            let result = install(state, provider, updater, &options);
+            lock(state).update_options.remove(provider);
+            result
+        }
+    };
+    adapter.forget_version();
+    let before = before.map(|(before, _)| before);
+    let after = adapter.installation().or_else(|| before.clone());
+    let moved = before
+        .as_ref()
+        .zip(after.as_ref())
+        .is_some_and(|(before, after)| {
+            before.installed.is_some() != after.installed.is_some() || before.copy != after.copy
+        });
+    let account = (moved || upkeep == Upkeep::Remove).then(|| adapter.account_status());
+    let update = match result {
+        Err(failure) => ProviderUpdate::Failed {
+            reason: failure.reason,
+            output: failure.output,
+        },
+        Ok(()) if upkeep == Upkeep::Remove => ProviderUpdate::Idle,
+        Ok(())
+            if after
+                .as_ref()
+                .is_none_or(|after| after.update_available() || after.installed.is_none()) =>
+        {
+            ProviderUpdate::Unchanged
+        }
+        Ok(()) => ProviderUpdate::Succeeded,
+    };
+    Some(UpdateEnd {
+        adapter,
+        installation: after,
+        update,
+        account,
+    })
+}
+
+/// Runs `updater`, telling how it goes as the provider's update.
+fn install(
+    state: &Mutex<State>,
+    provider: &str,
+    updater: &Updater,
+    options: &UpdateOptions,
+) -> Result<(), hoshi_providers::UpdateFailure> {
     let mut notified_at: Option<Instant> = None;
     let mut shown_step = None;
-    let result = run_update(&updater, |progress| {
+    run_update(updater, options, |progress| {
         let (line, step) = match progress {
             UpdateProgress::Line(line) => (Some(line), None),
             UpdateProgress::Step(step) => (None, Some(step)),
@@ -1723,25 +1951,6 @@ fn run_provider_update(
             shown_step = step.or(shown_step);
             lock(state).set_provider_update(provider, ProviderUpdate::Running { line, step });
         }
-    });
-    adapter.forget_version();
-    let after = adapter.installation().unwrap_or(before.clone());
-    let was_missing = before.installed.is_none() && after.installed.is_some();
-    let account = was_missing.then(|| adapter.account_status());
-    let update = match result {
-        Err(failure) => ProviderUpdate::Failed {
-            reason: failure.reason,
-            output: failure.output,
-        },
-        Ok(()) if after.update_available() || after.installed.is_none() => {
-            ProviderUpdate::Unchanged
-        }
-        Ok(()) => ProviderUpdate::Succeeded,
-    };
-    Some(UpdateEnd {
-        installation: Some(after),
-        update,
-        account,
     })
 }
 
@@ -1772,26 +1981,46 @@ fn check_usage_limits(
     let _probing = hold(&probe);
     let adapter = {
         let state = lock(state);
-        let fresh = state
-            .usage_checked_at
-            .get(provider)
-            .is_some_and(|checked_at| {
-                if force {
-                    *checked_at >= requested_at
-                } else {
-                    checked_at.elapsed() < USAGE_LIMITS_FRESH_FOR
-                }
+        let fresh_for = state
+            .adapter_for(provider)
+            .map_or(USAGE_LIMITS_FRESH_FOR, |adapter| {
+                adapter.usage_limits_fresh_for()
             });
-        if fresh {
+        let fresh = |at: Option<&Instant>| {
+            at.is_some_and(|at| {
+                if force {
+                    *at >= requested_at
+                } else {
+                    at.elapsed() < fresh_for
+                }
+            })
+        };
+        if fresh(state.usage_checked_at.get(provider)) {
             return state.usage_limits.get(provider).cloned();
+        }
+        if fresh(state.usage_failed_at.get(provider)) {
+            return None;
         }
         if state.updating.contains(provider) {
             return state.usage_limits.get(provider).cloned();
         }
         state.adapter_for(provider)?
     };
-    let limits = adapter.usage_limits()?;
+    let limits = adapter.usage_limits();
     let mut state = lock(state);
+    if !state
+        .adapter_for(provider)
+        .is_some_and(|current| Arc::ptr_eq(&current, &adapter))
+    {
+        return limits;
+    }
+    let Some(limits) = limits else {
+        state
+            .usage_failed_at
+            .insert(provider.to_owned(), Instant::now());
+        return None;
+    };
+    state.usage_failed_at.remove(provider);
     state
         .usage_checked_at
         .insert(provider.to_owned(), Instant::now());
@@ -1857,6 +2086,11 @@ fn now() -> String {
 
 fn unix_millis() -> u64 {
     Utc::now().timestamp_millis().max(0) as u64
+}
+
+/// The API key Antigravity signs in with, kept in the system's credential store.
+pub fn antigravity_api_key() -> Option<String> {
+    secrets::read(SecretKey::AntigravityApiKey)
 }
 
 /// GitHub through its CLI's account, Bitbucket Cloud through the API token kept in the

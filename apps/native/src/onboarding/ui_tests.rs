@@ -11,7 +11,7 @@ use gpui_kit::{
     Render, Styled as _, Subscription, TestAppContext, VisualTestContext, Window, WindowBounds,
     WindowOptions, div, px, size,
 };
-use hoshi_core::{Language, ProviderAccountStatus};
+use hoshi_core::{AntigravitySignInMethod, Language, ProviderAccountStatus, ProviderSignIn};
 use hoshi_engine::RecentFolder;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +23,7 @@ struct Host {
     open: bool,
     exits: Vec<Option<AfterExit>>,
     added: Vec<String>,
+    settings: Vec<&'static str>,
     _events: Subscription,
 }
 
@@ -78,7 +79,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
         let workspace = workspace.clone();
         gpui_kit::open_window(options, cx, |window, cx| {
             look::init(None, window, cx);
-            let view = cx.new(|cx| Onboarding::new(workspace.clone(), cx));
+            let view = cx.new(|cx| Onboarding::new(workspace.clone(), window, cx));
             let focus = view.read(cx).focus.clone();
             window.focus(&focus, cx);
             cx.new(|cx| {
@@ -90,6 +91,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
                         cx.notify();
                     }
                     OnboardingEvent::ProjectAdded(id) => host.added.push(id.clone()),
+                    OnboardingEvent::OpenProviderSettings(provider) => host.settings.push(provider),
                 });
                 Host {
                     view,
@@ -97,6 +99,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
                     open: true,
                     exits: Vec::new(),
                     added: Vec::new(),
+                    settings: Vec::new(),
                     _events: events,
                 }
             })
@@ -308,6 +311,7 @@ fn ready_agents_come_first(cx: &mut TestAppContext) {
             ("copilot", AgentState::Ready),
             ("codex", AgentState::SignedOut),
             ("claudeCode", AgentState::NotInstalled),
+            ("antigravity", AgentState::Off),
         ]
     );
     assert!(h.cx.debug_bounds("onboarding-needs-agent").is_none());
@@ -472,4 +476,233 @@ fn a_folder_that_is_gone_says_why_and_keeps_the_setup_open(cx: &mut TestAppConte
         .read_with(&h.cx, |host, _| (host.exits.clone(), host.added.clone()));
     assert!(exits.is_empty());
     assert!(added.is_empty());
+}
+
+#[gpui_kit::test]
+fn antigravity_signs_in_with_google_in_its_own_row(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let antigravity = &mut workspace.settings.providers.antigravity;
+        (antigravity.added, antigravity.enabled) = (true, true);
+        cx.notify();
+    });
+    set_accounts(&mut h, &[("antigravity", ProviderAccountStatus::SignedOut)]);
+    h.view.update(&mut h.cx, |view, cx| {
+        view.open = Some("antigravity");
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds("onboarding-antigravity-sign-in")
+            .is_some()
+    );
+    assert!(h.cx.debug_bounds("onboarding-antigravity-code").is_none());
+
+    click(&mut h, "onboarding-antigravity-settings");
+    let settings = h.host.read_with(&h.cx, |host, _| host.settings.clone());
+    assert_eq!(settings, ["antigravity"]);
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".to_owned(),
+            ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/".to_owned(),
+                asks_for_code: true,
+                attempt: 1,
+            },
+        );
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("onboarding-antigravity-code").is_some());
+    assert!(
+        h.cx.debug_bounds("onboarding-antigravity-sign-in")
+            .is_none()
+    );
+
+    h.cx.update(|window, cx| {
+        let code = h.view.read(cx).antigravity_code.clone();
+        code.update(cx, |code, cx| code.set_value("4/0-code", window, cx));
+    });
+    h.view
+        .update(&mut h.cx, |view, cx| view.submit_antigravity_code(cx));
+    h.cx.run_until_parked();
+    let rejected = h
+        .view
+        .read_with(&h.cx, |view, _| view.antigravity_code_rejected);
+    assert!(
+        rejected,
+        "a code with no sign-in waiting for it is turned down"
+    );
+}
+
+fn antigravity_waits_for_a_code(h: &mut Harness, url: &str) {
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let antigravity = &mut workspace.settings.providers.antigravity;
+        (antigravity.added, antigravity.enabled) = (true, true);
+        workspace.providers.sign_ins.insert(
+            "antigravity".to_owned(),
+            ProviderSignIn::Waiting {
+                url: url.to_owned(),
+                asks_for_code: true,
+                attempt: 1,
+            },
+        );
+        cx.notify();
+    });
+    set_accounts(h, &[("antigravity", ProviderAccountStatus::SignedOut)]);
+    h.view.update(&mut h.cx, |view, cx| {
+        view.open = Some("antigravity");
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn enter_in_the_antigravity_code_doesnt_start(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    set_accounts(&mut h, &[("claudeCode", ProviderAccountStatus::Ready)]);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    h.cx.update(|window, cx| {
+        let code = h.view.read(cx).antigravity_code.clone();
+        code.update(cx, |code, cx| {
+            code.set_value("4/0-code", window, cx);
+            code.focus(window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+
+    let exits = h.host.read_with(&h.cx, |host, _| host.exits.clone());
+    assert!(exits.is_empty(), "Enter hands the code over instead");
+}
+
+#[gpui_kit::test]
+fn a_code_handed_over_waits_only_while_its_sign_in_does(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    let submitting = |h: &mut Harness| {
+        h.view
+            .read_with(&h.cx, |view, cx| view.antigravity_submitting(cx))
+    };
+    let submit = |h: &mut Harness| {
+        h.view.update(&mut h.cx, |view, _| {
+            view.antigravity_submitted = Some(view.antigravity_attempt);
+        });
+    };
+    submit(&mut h);
+    assert!(submitting(&mut h));
+
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/b");
+    assert!(!submitting(&mut h), "a new sign-in takes a new code");
+
+    submit(&mut h);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .providers
+            .sign_ins
+            .insert("antigravity".to_owned(), ProviderSignIn::Starting);
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/b");
+    assert!(
+        !submitting(&mut h),
+        "a new sign-in on the same page takes a new code"
+    );
+}
+
+#[gpui_kit::test]
+fn a_refused_code_is_forgotten_once_settings_starts_another_sign_in(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    submit_antigravity_code(&mut h, "4/0-code");
+    h.cx.run_until_parked();
+    assert!(
+        h.view
+            .read_with(&h.cx, |view, _| view.antigravity_code_rejected)
+    );
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".to_owned(),
+            ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/a".to_owned(),
+                asks_for_code: true,
+                attempt: 2,
+            },
+        );
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+
+    assert!(
+        !h.view
+            .read_with(&h.cx, |view, _| view.antigravity_code_rejected),
+        "the sign-in Settings started has had no code yet"
+    );
+}
+
+fn submit_antigravity_code(h: &mut Harness, code: &str) {
+    h.cx.update(|window, cx| {
+        let field = h.view.read(cx).antigravity_code.clone();
+        field.update(cx, |field, cx| field.set_value(code, window, cx));
+        h.view
+            .update(cx, |view, cx| view.submit_antigravity_code(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_code_shows_on_its_own_sign_in(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    submit_antigravity_code(&mut h, "4/0-code");
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, cx| {
+        assert!(view.antigravity_code_rejected);
+        assert!(!view.antigravity_submitting(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_code_answered_after_its_sign_in_was_cancelled_leaves_the_next_alone(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+    submit_antigravity_code(&mut h, "4/0-code");
+    h.view
+        .update(&mut h.cx, |view, cx| view.cancel_antigravity_sign_in(cx));
+    antigravity_waits_for_a_code(&mut h, "https://accounts.google.com/a");
+
+    h.view.read_with(&h.cx, |view, cx| {
+        assert!(!view.antigravity_code_rejected);
+        assert!(!view.antigravity_submitting(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn antigravity_with_a_key_finishes_in_settings(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let antigravity = &mut workspace.settings.providers.antigravity;
+        (antigravity.added, antigravity.enabled) = (true, true);
+        antigravity.sign_in = AntigravitySignInMethod::GeminiApiKey;
+        cx.notify();
+    });
+    set_accounts(&mut h, &[("antigravity", ProviderAccountStatus::SignedOut)]);
+    h.view.update(&mut h.cx, |view, cx| {
+        view.open = Some("antigravity");
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds("onboarding-antigravity-sign-in")
+            .is_none()
+    );
+    assert!(
+        h.cx.debug_bounds("onboarding-antigravity-open-settings")
+            .is_some()
+    );
 }

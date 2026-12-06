@@ -294,3 +294,321 @@ fn every_font_option_spans_the_list(cx: &mut TestAppContext) {
         assert_eq!(option.size.width, list.size.width, "{selector}");
     }
 }
+
+#[gpui_kit::test]
+fn antigravity_signs_in_with_the_code_its_page_shows(cx: &mut TestAppContext) {
+    use hoshi_core::{ProviderAccountStatus, ProviderSignIn};
+    let mut h = harness(cx, Section::Providers);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let antigravity = &mut workspace.settings.providers.antigravity;
+        (antigravity.added, antigravity.enabled) = (true, true);
+        workspace
+            .providers
+            .accounts
+            .insert("antigravity".into(), ProviderAccountStatus::SignedOut);
+        cx.notify();
+    });
+    h.view
+        .update(&mut h.cx, |view, cx| view.show_provider("antigravity", cx));
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_some());
+    assert!(h.cx.debug_bounds("antigravity-sign-in-confirm").is_none());
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".into(),
+            ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/o/oauth2/auth?state=s".into(),
+                asks_for_code: true,
+                attempt: 1,
+            },
+        );
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-sign-in-confirm").is_some());
+    assert!(h.cx.debug_bounds("antigravity-sign-in-cancel").is_some());
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".into(),
+            ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/o/oauth2/v2/auth?state=s".into(),
+                asks_for_code: false,
+                attempt: 1,
+            },
+        );
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(
+        h.cx.debug_bounds("antigravity-sign-in-confirm").is_none(),
+        "a sign-in the browser finishes asks for no code"
+    );
+    assert!(h.cx.debug_bounds("antigravity-sign-in-cancel").is_some());
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.providers.sign_ins.remove("antigravity");
+        workspace
+            .providers
+            .accounts
+            .insert("antigravity".into(), ProviderAccountStatus::Ready);
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-sign-out").is_some());
+}
+
+#[gpui_kit::test]
+fn antigravity_asks_for_what_its_sign_in_method_needs(cx: &mut TestAppContext) {
+    use hoshi_core::{AntigravitySignInMethod, ProviderAccountStatus};
+    let mut h = harness(cx, Section::Providers);
+    let method = |h: &mut Harness, method, project: Option<&str>| {
+        h.workspace.update(&mut h.cx, |workspace, cx| {
+            let antigravity = &mut workspace.settings.providers.antigravity;
+            (antigravity.added, antigravity.enabled) = (true, true);
+            antigravity.sign_in = method;
+            antigravity.gcp_project = project.map(str::to_owned);
+            antigravity.gcp_location = project.map(|_| "us-central1".to_owned());
+            workspace
+                .providers
+                .accounts
+                .insert("antigravity".into(), ProviderAccountStatus::SignedOut);
+            cx.notify();
+        });
+        h.cx.run_until_parked();
+    };
+    h.view
+        .update(&mut h.cx, |view, cx| view.show_provider("antigravity", cx));
+
+    method(&mut h, AntigravitySignInMethod::GeminiApiKey, None);
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_none());
+    assert!(h.cx.debug_bounds("antigravity-api-key-save").is_some());
+    assert!(h.cx.debug_bounds("antigravity-api-key-remove").is_none());
+    h.view.update(&mut h.cx, |view, cx| {
+        view.antigravity.key_saved = Some(true);
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    assert!(h.cx.debug_bounds("antigravity-api-key-remove").is_some());
+
+    method(&mut h, AntigravitySignInMethod::GeminiEnterprise, None);
+    assert!(h.cx.debug_bounds("antigravity-api-key-save").is_none());
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_none());
+    method(
+        &mut h,
+        AntigravitySignInMethod::GeminiEnterprise,
+        Some("acme-project"),
+    );
+    assert!(h.cx.debug_bounds("antigravity-sign-in").is_some());
+}
+
+#[gpui_kit::test]
+fn a_second_sign_in_click_waits_for_the_first_to_start(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    h.view.update_in(&mut h.cx, |view, window, cx| {
+        view.antigravity.starting_sign_in = true;
+        view.antigravity.code_rejected = Some(1);
+        view.sign_in_antigravity(window, cx);
+        assert!(view.antigravity.starting_sign_in);
+        assert_eq!(view.antigravity.code_rejected, Some(1));
+    });
+}
+
+fn submit_antigravity_code(h: &mut Harness) {
+    submit_antigravity_code_to(h, 1);
+}
+
+fn submit_antigravity_code_to(h: &mut Harness, attempt: u64) {
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.providers.sign_ins.insert(
+            "antigravity".into(),
+            hoshi_core::ProviderSignIn::Waiting {
+                url: "https://accounts.google.com/o/oauth2/auth?state=s".into(),
+                asks_for_code: true,
+                attempt,
+            },
+        );
+    });
+    h.view.update_in(&mut h.cx, |view, window, cx| {
+        view.antigravity
+            .code
+            .update(cx, |code, cx| code.set_value("4/0-code", window, cx));
+        view.submit_antigravity_code(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_code_shows_on_its_own_sign_in(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, Some(1));
+        assert_eq!(view.antigravity.submitting, None);
+    });
+}
+
+#[gpui_kit::test]
+fn a_code_still_checked_for_an_earlier_sign_in_leaves_the_next_one_free(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    h.view
+        .update(&mut h.cx, |view, _| view.antigravity.submitting = Some(1));
+    submit_antigravity_code_to(&mut h, 2);
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, Some(2));
+        assert_eq!(view.antigravity.submitting, None);
+    });
+}
+
+#[gpui_kit::test]
+fn a_late_refusal_leaves_the_code_sent_to_a_later_sign_in_checking(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.view
+        .update(&mut h.cx, |view, _| view.antigravity.submitting = Some(2));
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, None);
+        assert_eq!(view.antigravity.submitting, Some(2));
+    });
+}
+
+#[gpui_kit::test]
+fn a_late_refusal_leaves_a_later_sign_in_s_refusal_showing(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.view.update(&mut h.cx, |view, _| {
+        view.antigravity.submitting = None;
+        view.antigravity.code_rejected = Some(2);
+    });
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, Some(2));
+        assert_eq!(view.antigravity.submitting, None);
+    });
+}
+
+#[gpui_kit::test]
+fn a_code_answered_after_its_sign_in_was_cancelled_leaves_the_next_alone(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Providers);
+    submit_antigravity_code(&mut h);
+    h.view.update(&mut h.cx, |view, cx| {
+        view.cancel_antigravity_sign_in(cx);
+        view.antigravity.submitting = Some(2);
+    });
+    h.cx.run_until_parked();
+
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.code_rejected, None);
+        assert_eq!(view.antigravity.submitting, Some(2));
+    });
+}
+
+#[gpui_kit::test]
+fn a_key_read_that_began_before_a_write_is_dropped(cx: &mut TestAppContext) {
+    use hoshi_core::AntigravitySignInMethod;
+    let mut h = harness(cx, Section::Providers);
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.settings.providers.antigravity.sign_in = AntigravitySignInMethod::GeminiApiKey;
+    });
+    h.view.update(&mut h.cx, |view, cx| {
+        view.load_antigravity_api_key(cx);
+        view.antigravity.key_op += 1;
+    });
+    h.cx.run_until_parked();
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.key_saved, None)
+    });
+}
+
+#[gpui_kit::test]
+fn no_key_read_starts_while_a_write_runs(cx: &mut TestAppContext) {
+    use hoshi_core::AntigravitySignInMethod;
+    let mut h = harness(cx, Section::Providers);
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.settings.providers.antigravity.sign_in = AntigravitySignInMethod::GeminiApiKey;
+    });
+    h.view.update(&mut h.cx, |view, cx| {
+        view.antigravity.saving_key = true;
+        view.load_antigravity_api_key(cx);
+    });
+    h.cx.run_until_parked();
+    h.view.read_with(&h.cx, |view, _| {
+        assert_eq!(view.antigravity.key_saved, None)
+    });
+}
+
+#[gpui_kit::test]
+fn hoshis_copy_can_be_installed_again_or_removed_but_never_the_users(cx: &mut TestAppContext) {
+    use hoshi_core::{
+        ProviderAccountStatus, ProviderCopy, ProviderUpdate, ProviderVersion, UpdateStep,
+    };
+    let mut h = harness(cx, Section::Providers);
+    let version = |h: &mut Harness, copy, update_available, update| {
+        h.workspace.update(&mut h.cx, |workspace, cx| {
+            let antigravity = &mut workspace.settings.providers.antigravity;
+            (antigravity.added, antigravity.enabled) = (true, true);
+            workspace
+                .providers
+                .accounts
+                .insert("antigravity".into(), ProviderAccountStatus::Ready);
+            workspace.providers.versions.insert(
+                "antigravity".into(),
+                ProviderVersion {
+                    installed: Some("1.5.25".into()),
+                    latest: Some("1.5.26".into()),
+                    update_available,
+                    update_command: Some("agy".into()),
+                    copy: Some(copy),
+                    update,
+                },
+            );
+            cx.notify();
+        });
+        h.cx.run_until_parked();
+        for _ in 0..3 {
+            h.cx.update(|window, cx| window.draw(cx).clear(cx));
+            h.cx.run_until_parked();
+        }
+    };
+    h.view
+        .update(&mut h.cx, |view, cx| view.show_provider("antigravity", cx));
+    let shown = |h: &mut Harness, id| h.cx.debug_bounds(id).is_some();
+
+    version(&mut h, ProviderCopy::Hoshi, false, ProviderUpdate::Idle);
+    assert!(shown(&mut h, "provider-reinstall"));
+    assert!(shown(&mut h, "provider-remove-copy"));
+
+    version(&mut h, ProviderCopy::Hoshi, true, ProviderUpdate::Idle);
+    assert!(shown(&mut h, "provider-update"));
+    assert!(!shown(&mut h, "provider-reinstall"));
+    assert!(shown(&mut h, "provider-remove-copy"));
+
+    version(&mut h, ProviderCopy::Path, false, ProviderUpdate::Idle);
+    assert!(shown(&mut h, "provider-reinstall"), "installs hoshi's copy");
+    assert!(!shown(&mut h, "provider-remove-copy"));
+
+    let downloading = ProviderUpdate::Running {
+        line: None,
+        step: Some(UpdateStep::Downloading { percent: Some(40) }),
+    };
+    version(&mut h, ProviderCopy::Hoshi, true, downloading);
+    assert!(shown(&mut h, "provider-install-cancel"));
+    assert!(!shown(&mut h, "provider-remove-copy"));
+
+    let verifying = ProviderUpdate::Running {
+        line: None,
+        step: Some(UpdateStep::Verifying),
+    };
+    version(&mut h, ProviderCopy::Hoshi, true, verifying);
+    assert!(
+        !shown(&mut h, "provider-install-cancel"),
+        "only a download stops"
+    );
+}

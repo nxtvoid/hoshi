@@ -73,7 +73,18 @@ impl Connection {
     pub fn start(
         stdin: ChildStdin,
         stdout: ChildStdout,
+        incoming: impl FnMut(Incoming) + Send + 'static,
+        ended: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self::start_with_lines(stdin, stdout, incoming, |_| {}, ended)
+    }
+
+    /// [`Connection::start`], handing `other` each line of `stdout` that is not JSON.
+    pub fn start_with_lines(
+        stdin: ChildStdin,
+        stdout: ChildStdout,
         mut incoming: impl FnMut(Incoming) + Send + 'static,
+        mut other: impl FnMut(&str) + Send + 'static,
         ended: impl FnOnce() + Send + 'static,
     ) -> Self {
         let connection = Self {
@@ -86,6 +97,7 @@ impl Connection {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    other(&line);
                     continue;
                 };
                 if let Some(answer) = route(&message, &pending) {
@@ -93,7 +105,7 @@ impl Connection {
                 }
             }
             for (_, waiting) in lock(&pending).drain() {
-                let _ = waiting.send(Err(RpcError::local("the agent exited")));
+                let _ = waiting.send(Err(RpcError::gone()));
             }
             ended();
         });
@@ -116,15 +128,29 @@ impl Connection {
 
     /// Sends a request; its answer arrives on the receiver.
     pub fn request(&self, method: &str, params: Value) -> Receiver<Result<Value, RpcError>> {
+        self.try_request(method, params).unwrap_or_else(|error| {
+            let (sender, receiver) = mpsc::channel();
+            let _ = sender.send(Err(error));
+            receiver
+        })
+    }
+
+    /// Sends a request; its answer arrives on the receiver. An error when the agent no
+    /// longer reads.
+    pub fn try_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Receiver<Result<Value, RpcError>>, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = mpsc::channel();
-        lock(&self.pending).insert(id, sender.clone());
+        lock(&self.pending).insert(id, sender);
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if !self.write(&message) {
             lock(&self.pending).remove(&id);
-            let _ = sender.send(Err(RpcError::local("the agent no longer reads")));
+            return Err(RpcError::local("the agent no longer reads"));
         }
-        receiver
+        Ok(receiver)
     }
 
     /// Sends a request and waits for its answer, up to `timeout`.

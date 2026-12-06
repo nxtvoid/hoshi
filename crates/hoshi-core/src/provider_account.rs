@@ -71,6 +71,10 @@ pub enum ProviderSignIn {
     /// The user signs in on `url`, in their browser.
     Waiting {
         url: String,
+        /// Whether the page shows a code the user gives back to hoshi.
+        asks_for_code: bool,
+        /// Which sign-in this is, for handing it its code.
+        attempt: u64,
     },
     Succeeded,
     Failed {

@@ -2,12 +2,15 @@
 
 use crate::m;
 use gpui_kit::Hsla;
-use hoshi_core::{ChatGptPlan, DEFAULT_PROVIDER, ProviderSettings, ProviderSignInFailure};
+use hoshi_core::{
+    AntigravitySignInMethod, ChatGptPlan, DEFAULT_PROVIDER, ProviderSettings, ProviderSignInFailure,
+};
 use hoshi_ui::assets::brand;
 use hoshi_ui::prelude::Colors;
 
 pub const COPILOT: &str = "copilot";
 pub const CODEX: &str = "codex";
+pub const ANTIGRAVITY: &str = "antigravity";
 
 /// Where a provider's plan limits show.
 #[derive(Clone, Copy)]
@@ -29,10 +32,11 @@ pub struct KnownProvider {
     /// Whether it is added and enabled.
     pub switches: fn(&ProviderSettings) -> (bool, bool),
     pub switches_mut: fn(&mut ProviderSettings) -> (&mut bool, &mut bool),
-    pub usage: UsageReport,
+    /// Where its limits show, which may depend on how it signs in.
+    pub usage: fn(&ProviderSettings) -> UsageReport,
 }
 
-pub static KNOWN_PROVIDERS: [KnownProvider; 3] = [
+pub static KNOWN_PROVIDERS: [KnownProvider; 4] = [
     KnownProvider {
         id: DEFAULT_PROVIDER,
         name: m::claude_code,
@@ -43,7 +47,7 @@ pub static KNOWN_PROVIDERS: [KnownProvider; 3] = [
             let claude = &mut settings.claude_code;
             (&mut claude.added, &mut claude.enabled)
         },
-        usage: UsageReport::Limits,
+        usage: |_| UsageReport::Limits,
     },
     KnownProvider {
         id: COPILOT,
@@ -55,7 +59,7 @@ pub static KNOWN_PROVIDERS: [KnownProvider; 3] = [
             let copilot = &mut settings.copilot;
             (&mut copilot.added, &mut copilot.enabled)
         },
-        usage: UsageReport::Elsewhere {
+        usage: |_| UsageReport::Elsewhere {
             label: m::usage_view_on_github,
             url: "https://github.com/settings/copilot",
         },
@@ -70,7 +74,29 @@ pub static KNOWN_PROVIDERS: [KnownProvider; 3] = [
             let codex = &mut settings.codex;
             (&mut codex.added, &mut codex.enabled)
         },
-        usage: UsageReport::Limits,
+        usage: |_| UsageReport::Limits,
+    },
+    KnownProvider {
+        id: ANTIGRAVITY,
+        name: m::antigravity,
+        mark: brand::ANTIGRAVITY,
+        tint: |colors| colors.provider_antigravity,
+        switches: |settings| (settings.antigravity.added, settings.antigravity.enabled),
+        switches_mut: |settings| {
+            let antigravity = &mut settings.antigravity;
+            (&mut antigravity.added, &mut antigravity.enabled)
+        },
+        usage: |settings| match settings.antigravity.sign_in {
+            AntigravitySignInMethod::GeminiApiKey => UsageReport::Elsewhere {
+                label: m::usage_view_on_google,
+                url: "https://aistudio.google.com/usage",
+            },
+            AntigravitySignInMethod::AgentPlatform => UsageReport::Elsewhere {
+                label: m::usage_view_on_google,
+                url: "https://console.cloud.google.com/billing",
+            },
+            _ => UsageReport::Limits,
+        },
     },
 ];
 
@@ -79,6 +105,11 @@ pub fn known(provider: &str) -> Option<&'static KnownProvider> {
 }
 
 impl KnownProvider {
+    /// Whether hoshi reads and draws its limits with these settings.
+    pub fn reports_limits(&self, settings: &ProviderSettings) -> bool {
+        matches!((self.usage)(settings), UsageReport::Limits)
+    }
+
     /// Whether the settings add it and turn it on.
     pub fn enabled(&self, settings: &ProviderSettings) -> bool {
         let (added, enabled) = (self.switches)(settings);

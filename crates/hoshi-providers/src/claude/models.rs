@@ -298,6 +298,7 @@ impl Manifest {
                             .to_owned()
                     }),
                     legacy,
+                    secondary: false,
                     is_new: !legacy
                         && model
                             .released_at

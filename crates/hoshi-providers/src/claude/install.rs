@@ -60,6 +60,7 @@ pub(crate) fn installation(binary: Option<PathBuf>, installed: Option<String>) -
         installed,
         latest,
         updater: updater_for(source, path),
+        copy: None,
     }
 }
 

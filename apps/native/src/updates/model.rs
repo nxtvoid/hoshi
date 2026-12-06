@@ -1,4 +1,4 @@
-use hoshi_core::{AppRelease, ProviderUpdate, ProviderVersion};
+use hoshi_core::{AppRelease, ProviderUpdate, ProviderUpdateFailure, ProviderVersion};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -124,6 +124,11 @@ pub fn provider_badge(version: Option<&ProviderVersion>, seen: bool) -> Option<U
     let version = version?;
     match version.update {
         ProviderUpdate::Running { .. } => Some(UpdateBadge::Running),
+        ProviderUpdate::Failed {
+            reason: ProviderUpdateFailure::Cancelled,
+            ..
+        } => (version.update_available && version.update_command.is_some())
+            .then_some(UpdateBadge::Available),
         ProviderUpdate::Failed { .. } | ProviderUpdate::Unchanged if !seen => {
             Some(UpdateBadge::Failed)
         }
@@ -236,6 +241,7 @@ mod tests {
             latest: Some("2.1.0".into()),
             update_available,
             update_command: Some("claude update".into()),
+            copy: None,
             update,
         }
     }
@@ -275,6 +281,22 @@ mod tests {
             UpdateButton::Details {
                 badge: UpdateBadge::Running
             }
+        );
+    }
+
+    #[test]
+    fn a_cancelled_install_is_no_failure() {
+        let cancelled = ProviderUpdate::Failed {
+            reason: ProviderUpdateFailure::Cancelled,
+            output: None,
+        };
+        assert_eq!(
+            provider_badge(Some(&version(cancelled.clone(), true)), false),
+            Some(UpdateBadge::Available)
+        );
+        assert_eq!(
+            provider_badge(Some(&version(cancelled, false)), false),
+            None
         );
     }
 

@@ -92,6 +92,22 @@ fn selected(cx: &mut VisualTestContext) -> String {
 }
 
 #[gpui_kit::test]
+fn a_stopping_turn_drops_its_thinking_row(cx: &mut TestAppContext) {
+    let (mut cx, _, view) = open_with(cx, vec![user("u1", "2026-11-12T10:00:00Z")]);
+    let thinking = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, _| view.rows.contains(&super::Row::Thinking))
+    };
+    view.update(&mut cx, |view, cx| view.set_working(true, cx));
+    assert!(thinking(&mut cx));
+    view.update(&mut cx, |view, cx| {
+        view.set_stopping(Some(std::time::Instant::now()), cx)
+    });
+    assert!(!thinking(&mut cx));
+    view.update(&mut cx, |view, cx| view.set_stopping(None, cx));
+    assert!(thinking(&mut cx));
+}
+
+#[gpui_kit::test]
 fn a_drag_selects_across_messages(cx: &mut TestAppContext) {
     let mut cx = open(cx, 6);
     drag(&mut cx, point(px(40.), px(10.)), point(px(760.), px(370.)));
@@ -635,7 +651,7 @@ fn a_turn_still_at_work_stays_open_until_it_ends(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("fold-row-fold:u1").is_none());
     assert!(cx.debug_bounds("disclosure-work:g1").is_some());
     let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).item_count());
-    assert_eq!(rows, 4, "the turn's status joins its rows");
+    assert_eq!(rows, 5, "the turn's status and its thinking join its rows");
 
     view.update(&mut cx, |view, cx| view.set_working(false, cx));
     redraw(&mut cx);
@@ -902,4 +918,88 @@ fn a_message_that_grows_long_in_a_narrower_column_never_jumps(cx: &mut TestAppCo
         cx.debug_bounds("collapse-u1-toggle").is_some(),
         "collapsed in the narrow column"
     );
+}
+
+#[test]
+fn the_agent_thinks_while_nothing_of_its_own_is_live() {
+    let thinks = |items: Vec<ThreadItem>, working: bool| {
+        let thread = ThreadState::new("t", items);
+        super::build_rows(&thread, working, false, false).last() == Some(&super::Row::Thinking)
+    };
+    let started = user("u1", "2026-11-12T10:00:00Z");
+    let running = |id: &str| {
+        let mut call = call(id, "Bash", r#"{"command":"npm test"}"#, None);
+        if let ItemContent::ToolCall { output, .. } = &mut call.content {
+            *output = None;
+        }
+        call
+    };
+    let failed = |id: &str| {
+        let mut call = call(id, "Bash", r#"{"command":"npm test"}"#, None);
+        if let ItemContent::ToolCall { is_error, .. } = &mut call.content {
+            *is_error = true;
+        }
+        call
+    };
+    let approval = at(
+        "p1",
+        "2026-11-12T10:00:02Z",
+        ItemContent::Approval {
+            tool_call_id: None,
+            tool_name: "Bash".into(),
+            input: "{}".into(),
+            reason: None,
+            can_accept_for_session: false,
+            status: hoshi_core::RequestStatus::Pending,
+            decision: None,
+            feedback: None,
+        },
+    );
+
+    assert!(thinks(vec![started.clone()], true), "as the turn starts");
+    assert!(!thinks(vec![started.clone()], false), "only while it works");
+    assert!(!thinks(vec![started.clone(), running("c1")], true));
+    assert!(
+        !thinks(vec![started.clone(), call("c1", "Read", "{}", None)], true),
+        "a call just done stays the live line"
+    );
+    assert!(
+        thinks(vec![started.clone(), failed("c1")], true),
+        "a failed call leaves it to think what next"
+    );
+    assert!(
+        thinks(
+            vec![started.clone(), answer("a1", "2026-11-12T10:00:03Z")],
+            true
+        ),
+        "after a message it goes on"
+    );
+    assert!(
+        !thinks(vec![started.clone(), approval], true),
+        "it waits for the user"
+    );
+    let agent = |id: &str, done: bool| {
+        let mut call = call(id, "Agent", r#"{"description":"Look around"}"#, None);
+        if let ItemContent::ToolCall { output, .. } = &mut call.content
+            && !done
+        {
+            *output = None;
+        }
+        call
+    };
+    assert!(
+        !thinks(vec![started.clone(), agent("c1", false)], true),
+        "a subagent at work is the live line"
+    );
+    assert!(
+        thinks(
+            vec![started.clone(), agent("c1", true), agent("c2", true)],
+            true
+        ),
+        "subagents that ended leave it to think"
+    );
+    assert!(!thinks(
+        vec![started, agent("c1", true), agent("c2", false)],
+        true
+    ));
 }

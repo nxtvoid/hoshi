@@ -13,7 +13,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::*;
 use hoshi_core::{
     BankedGrant, BankedResetSpend, BankedResets, ContextMeterPlace, DEFAULT_PROVIDER, ExtraUsage,
-    SpendUnit, UsageLimits, UsageWindow,
+    ProviderSettings, SpendUnit, UsageLimits, UsageWindow,
 };
 use hoshi_ui::prelude::*;
 use limits::{
@@ -127,7 +127,7 @@ fn extra_row(
         })
         .child(
             div()
-                .w(px(144.))
+                .w(px(216.))
                 .flex_none()
                 .truncate()
                 .text_sm()
@@ -255,7 +255,7 @@ fn sections(workspace: &Workspace) -> (Vec<&'static KnownProvider>, Vec<&'static
     KNOWN_PROVIDERS
         .iter()
         .filter(|provider| provider.enabled(&workspace.settings.providers))
-        .partition(|provider| matches!(provider.usage, UsageReport::Limits))
+        .partition(|provider| provider.reports_limits(&workspace.settings.providers))
 }
 
 impl UsageView {
@@ -844,7 +844,7 @@ impl UsageView {
             .hover(move |style| style.bg(hover_bg))
             .child(
                 div()
-                    .w(px(144.))
+                    .w(px(216.))
                     .flex_none()
                     .truncate()
                     .text_sm()
@@ -1149,10 +1149,11 @@ impl UsageView {
     fn elsewhere(
         &self,
         provider: &'static KnownProvider,
+        settings: &ProviderSettings,
         first: bool,
         colors: &Colors,
     ) -> Option<impl IntoElement + use<>> {
-        let UsageReport::Elsewhere { label, url } = provider.usage else {
+        let UsageReport::Elsewhere { label, url } = (provider.usage)(settings) else {
             return None;
         };
         let id = provider.id;
@@ -1284,7 +1285,7 @@ fn skeleton(provider: &'static str, colors: &Colors) -> Stateful<Div> {
                         .flex()
                         .items_center()
                         .h_5()
-                        .w(px(144.))
+                        .w(px(216.))
                         .flex_none()
                         .child(bar(px(64.))),
                 )
@@ -1353,6 +1354,7 @@ impl Render for UsageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.hoshi().clone();
         let (limited, elsewhere) = sections(self.workspace.read(cx));
+        let settings = self.workspace.read(cx).settings.providers.clone();
         let mut content: Vec<AnyElement> = limited
             .iter()
             .map(|provider| self.section(provider, &colors, cx).into_any_element())
@@ -1363,7 +1365,7 @@ impl Render for UsageView {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, provider)| {
-                    self.elsewhere(provider, first && index == 0, &colors)
+                    self.elsewhere(provider, &settings, first && index == 0, &colors)
                 })
                 .map(IntoElement::into_any_element),
         );

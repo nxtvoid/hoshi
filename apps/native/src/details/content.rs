@@ -365,7 +365,8 @@ impl ThreadDetails {
             return None;
         }
         let known = crate::providers::known(provider)?;
-        if !known.enabled(&workspace.settings.providers) {
+        let providers = &workspace.settings.providers;
+        if !known.enabled(providers) || !known.reports_limits(providers) {
             return None;
         }
         let limits = workspace.usage_limits(provider);

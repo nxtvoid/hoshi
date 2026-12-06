@@ -99,6 +99,7 @@ mod tests {
             name: name.into(),
             short_name: name.into(),
             legacy: false,
+            secondary: false,
             is_new: false,
             update_required: false,
             efforts: vec![hoshi_core::Effort::High],

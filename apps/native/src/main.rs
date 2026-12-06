@@ -310,6 +310,39 @@ impl HoshiWindow {
         cx.notify();
     }
 
+    fn settings_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = self.settings.clone()?;
+        Some(
+            Dialog::new("settings")
+                .page()
+                .open(true)
+                .close_button(false)
+                .initial_focus(InitialFocus::Popup)
+                .on_open_change(cx.listener(|this, change: &OpenChange, _, cx| {
+                    if !change.open {
+                        look::set_preview(None, cx);
+                        this.settings = None;
+                        cx.notify();
+                    }
+                }))
+                .child(view)
+                .into_any_element(),
+        )
+    }
+
+    /// Opens the settings with `provider` selected.
+    fn open_provider_settings(
+        &mut self,
+        provider: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(Section::Providers, window, cx);
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |settings, cx| settings.show_provider(provider, cx));
+        }
+    }
+
     pub fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.usage.is_none() {
             let workspace = self.workspace.clone();
@@ -710,23 +743,7 @@ impl Render for HoshiWindow {
             })
             .children(self.palette.as_ref().map(|(palette, _)| palette.clone()))
             .children(markdown::hover_card::render(window, cx))
-            .when_some(self.settings.clone(), |this, view| {
-                this.child(
-                    Dialog::new("settings")
-                        .page()
-                        .open(true)
-                        .close_button(false)
-                        .initial_focus(InitialFocus::Popup)
-                        .on_open_change(cx.listener(|this, change: &OpenChange, _, cx| {
-                            if !change.open {
-                                look::set_preview(None, cx);
-                                this.settings = None;
-                                cx.notify();
-                            }
-                        }))
-                        .child(view),
-                )
-            })
+            .children(self.settings_dialog(cx))
             .when_some(self.usage.clone(), |this, view| {
                 this.child(
                     Dialog::new("usage")
@@ -758,6 +775,12 @@ fn main() {
         },
         || ALLOCATOR.allocated(),
     ) {
+        std::process::exit(code);
+    }
+    if let Some(code) = hoshi_providers::mcp_bridge::serve() {
+        std::process::exit(code);
+    }
+    if let Some(code) = hoshi_providers::sign_in_link::serve() {
         std::process::exit(code);
     }
     let home = home::resolve().expect("hoshi needs a home folder");
