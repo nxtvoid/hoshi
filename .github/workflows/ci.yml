@@ -143,8 +143,10 @@ jobs:
         run: |
           curl -sSfL -o nextest.tar.gz "$URL"
           echo "$SHA256  nextest.tar.gz" | shasum -a 256 -c -
-          tar -xzf nextest.tar.gz -C ~/.cargo/bin
+          mkdir -p "$RUNNER_TEMP/nextest"
+          tar -xzf nextest.tar.gz -C "$RUNNER_TEMP/nextest"
           rm nextest.tar.gz
+          echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
 
       - name: Test
         run: |
