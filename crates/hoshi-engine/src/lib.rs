@@ -273,7 +273,7 @@ struct State {
     /// The projects' setup commands running in their new worktrees.
     setups: WorktreeSetups,
     /// `None` when the platform watcher failed to start; branches then refresh after turns only.
-    watcher: Option<GitWatcher>,
+    watcher: Option<Arc<GitWatcher>>,
     forges: HashMap<ForgeKind, Arc<dyn Forge>>,
     /// The forge repository of each project whose `origin` a forge serves.
     repositories: HashMap<String, RepositoryRef>,
@@ -854,7 +854,7 @@ impl Engine {
         }
         let weak = Arc::downgrade(&shared);
         match GitWatcher::new(move |project_ids| refresh_projects(&weak, &project_ids)) {
-            Ok(watcher) => lock(&shared).watcher = Some(watcher),
+            Ok(watcher) => lock(&shared).watcher = Some(Arc::new(watcher)),
             Err(error) => eprintln!("hoshi: git watcher unavailable: {error}"),
         }
         let projects = lock(&shared)
@@ -1151,12 +1151,22 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
             let Some(shared) = state.upgrade() else {
                 return;
             };
+            let watcher = {
+                let state = lock(&shared);
+                if state.model.project(&project_id).is_none() {
+                    continue;
+                }
+                state.watcher.clone()
+            };
+            if let Some(watcher) = &watcher {
+                watcher.watch(&project_id, git_dir);
+            }
             let mut state = lock(&shared);
             if state.model.project(&project_id).is_none() {
+                if let Some(watcher) = &watcher {
+                    watcher.unwatch(&project_id);
+                }
                 continue;
-            }
-            if let Some(watcher) = &mut state.watcher {
-                watcher.watch(&project_id, git_dir);
             }
             if let Some(repository) = repository {
                 state.repositories.insert(project_id.clone(), repository);

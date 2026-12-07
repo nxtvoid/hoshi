@@ -3657,6 +3657,7 @@ dependencies = [
  "chrono",
  "futures",
  "gpui-kit",
+ "gpui-pre-apple",
  "hoshi-app",
  "hoshi-core",
  "hoshi-engine",
