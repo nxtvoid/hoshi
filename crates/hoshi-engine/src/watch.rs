@@ -1,7 +1,7 @@
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -12,10 +12,17 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 /// branch or remote branches may have changed, whoever changed them: hoshi, an agent
 /// or a terminal. A push moves a remote branch, which can mean a new pull request.
 pub struct GitWatcher {
-    /// Adding a watch walks the folder on Linux, so it is never done under the engine's lock.
-    watcher: Mutex<RecommendedWatcher>,
+    /// Adding a watch walks the folder on Linux and holds this meanwhile, so the engine's lock
+    /// never waits for it.
+    watching: Arc<Mutex<Watching>>,
     /// The watched `.git` folder of each project.
     git_dirs: Arc<Mutex<HashMap<String, PathBuf>>>,
+}
+
+struct Watching {
+    watcher: RecommendedWatcher,
+    /// Each folder once, however many projects share it.
+    dirs: HashSet<PathBuf>,
 }
 
 impl GitWatcher {
@@ -49,31 +56,59 @@ impl GitWatcher {
             }
         });
         Ok(Self {
-            watcher: Mutex::new(watcher),
+            watching: Arc::new(Mutex::new(Watching {
+                watcher,
+                dirs: HashSet::new(),
+            })),
             git_dirs,
         })
     }
 
     pub fn watch(&self, project_id: &str, git_dir: PathBuf) {
-        let mut git_dirs = lock_dirs(&self.git_dirs);
-        let watched = git_dirs.values().any(|dir| dir == &git_dir);
-        if !watched
-            && let Err(error) = hold(&self.watcher).watch(&git_dir, RecursiveMode::Recursive)
-        {
-            eprintln!("hoshi: can't watch {}: {error}", git_dir.display());
+        lock_dirs(&self.git_dirs).insert(project_id.to_owned(), git_dir.clone());
+        let mut watching = hold(&self.watching);
+        if watching.dirs.contains(&git_dir) {
             return;
         }
-        git_dirs.insert(project_id.to_owned(), git_dir);
+        match watching.watcher.watch(&git_dir, RecursiveMode::Recursive) {
+            Ok(()) => {
+                watching.dirs.insert(git_dir);
+            }
+            Err(error) => {
+                eprintln!("hoshi: can't watch {}: {error}", git_dir.display());
+                let mut git_dirs = lock_dirs(&self.git_dirs);
+                if git_dirs.get(project_id) == Some(&git_dir) {
+                    git_dirs.remove(project_id);
+                }
+            }
+        }
     }
 
+    /// Never waits for a watch being added: the folder is let go once that one is done.
     pub fn unwatch(&self, project_id: &str) {
-        let mut git_dirs = lock_dirs(&self.git_dirs);
-        let Some(git_dir) = git_dirs.remove(project_id) else {
+        let Some(git_dir) = lock_dirs(&self.git_dirs).remove(project_id) else {
             return;
         };
-        if !git_dirs.values().any(|dir| dir == &git_dir) {
-            let _ = hold(&self.watcher).unwatch(&git_dir);
+        match self.watching.try_lock() {
+            Ok(mut watching) => release(&mut watching, &self.git_dirs, &git_dir),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                release(&mut poisoned.into_inner(), &self.git_dirs, &git_dir)
+            }
+            Err(TryLockError::WouldBlock) => {
+                let (watching, git_dirs) = (self.watching.clone(), self.git_dirs.clone());
+                thread::spawn(move || release(&mut hold(&watching), &git_dirs, &git_dir));
+            }
         }
+    }
+}
+
+/// Stops watching `git_dir` unless a project still has it.
+fn release(watching: &mut Watching, git_dirs: &Mutex<HashMap<String, PathBuf>>, git_dir: &Path) {
+    if lock_dirs(git_dirs).values().any(|dir| dir == git_dir) {
+        return;
+    }
+    if watching.dirs.remove(git_dir) {
+        let _ = watching.watcher.unwatch(git_dir);
     }
 }
 
@@ -145,5 +180,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(read.is_err(), "a read counted as a change: {read:?}");
         assert_eq!(written.unwrap(), vec!["p".to_owned()]);
+    }
+
+    #[test]
+    fn unwatching_waits_for_no_watch_being_added_and_keeps_a_shared_folder() {
+        let dir = std::env::temp_dir().join(format!("hoshi-unwatch-{}", std::process::id()));
+        let git_dir = dir.join(".git");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let (sender, changes) = mpsc::channel();
+        let watcher = GitWatcher::new(move |project_ids| {
+            let _ = sender.send(project_ids);
+        })
+        .unwrap();
+        watcher.watch("p", git_dir.clone());
+        watcher.watch("q", git_dir.clone());
+
+        let adding = hold(&watcher.watching);
+        let (done, unwatched) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                watcher.unwatch("p");
+                let _ = done.send(());
+            });
+            let returned = unwatched.recv_timeout(Duration::from_secs(2));
+            drop(adding);
+            assert!(returned.is_ok(), "unwatching waited for the watcher");
+        });
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/fix\n").unwrap();
+        let written = changes.recv_timeout(Duration::from_secs(5));
+
+        watcher.unwatch("q");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !hold(&watcher.watching).dirs.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the folder stayed watched"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written.unwrap(), vec!["q".to_owned()]);
     }
 }
