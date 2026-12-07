@@ -1158,11 +1158,14 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
                 }
                 state.watcher.clone()
             };
-            if let Some(watcher) = watcher {
+            if let Some(watcher) = &watcher {
                 watcher.watch(&project_id, git_dir);
             }
             let mut state = lock(&shared);
             if state.model.project(&project_id).is_none() {
+                if let Some(watcher) = &watcher {
+                    watcher.unwatch(&project_id);
+                }
                 continue;
             }
             if let Some(repository) = repository {

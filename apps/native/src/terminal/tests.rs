@@ -537,7 +537,8 @@ fn an_idle_cursor_stops_blinking_shown_until_typing(cx: &mut TestAppContext) {
     h.cx.run_until_parked();
     assert!(shown(&h));
     assert_eq!(notifies.get(), before, "an idle cursor kept redrawing");
-    h.cx.simulate_input("x");
+    h.cx.simulate_input("zq");
+    wait_until(&mut h, "the echo", |h| screen(h, &id).contains("zq"));
     h.cx.executor().advance_clock(Duration::from_millis(650));
     h.cx.run_until_parked();
     assert!(!shown(&h), "typing blinks it again");

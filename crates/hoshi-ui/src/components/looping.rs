@@ -133,8 +133,14 @@ impl<E: IntoElement + 'static> Element for Looping<E> {
 #[derive(Default)]
 struct LoopClock {
     start: Option<Instant>,
+    /// Active windows' views, then background ones', each on a tick of its own rate.
+    ticks: [Tick; 2],
+}
+
+#[derive(Default)]
+struct Tick {
     views: HashSet<EntityId>,
-    ticking: bool,
+    pending: bool,
 }
 
 impl Global for LoopClock {}
@@ -146,23 +152,24 @@ impl LoopClock {
         let now = cx.background_executor().now();
         let clock = cx.default_global::<LoopClock>();
         let elapsed = now - *clock.start.get_or_insert(now);
-        clock.views.insert(view);
-        if !clock.ticking {
-            clock.ticking = true;
-            let fps = if active {
-                LOOP_FPS
-            } else {
-                BACKGROUND_LOOP_FPS
-            };
+        let (index, fps) = if active {
+            (0, LOOP_FPS)
+        } else {
+            (1, BACKGROUND_LOOP_FPS)
+        };
+        let tick = &mut clock.ticks[index];
+        tick.views.insert(view);
+        if !tick.pending {
+            tick.pending = true;
             let interval = Duration::from_secs_f32(1. / fps);
             let wait =
                 interval - Duration::from_nanos((elapsed.as_nanos() % interval.as_nanos()) as u64);
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(wait).await;
                 cx.update(|cx| {
-                    let clock = cx.default_global::<LoopClock>();
-                    clock.ticking = false;
-                    for view in std::mem::take(&mut clock.views) {
+                    let tick = &mut cx.default_global::<LoopClock>().ticks[index];
+                    tick.pending = false;
+                    for view in std::mem::take(&mut tick.views) {
                         cx.notify(view);
                     }
                 });
@@ -211,6 +218,12 @@ mod tests {
 
     fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Board>, Rc<Cell<usize>>) {
         cx.update(gpui_kit::init);
+        board_window(cx)
+    }
+
+    fn board_window(
+        cx: &mut TestAppContext,
+    ) -> (VisualTestContext, Entity<Board>, Rc<Cell<usize>>) {
         let draws = Rc::new(Cell::new(0));
         let shared = draws.clone();
         let (window, board) = cx.update(|cx| {
@@ -299,6 +312,26 @@ mod tests {
         assert!(
             (38..=42).contains(&active),
             "drawn {active} times in a second"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_window_behind_another_keeps_its_slower_rate(cx: &mut TestAppContext) {
+        let (mut behind, _, behind_draws) = open(cx);
+        let (mut front, _, front_draws) = board_window(cx);
+        behind.deactivate_window();
+        run_for(&mut front, 200);
+        behind_draws.set(0);
+        front_draws.set(0);
+        run_for(&mut front, 1000);
+        let (behind_drawn, front_drawn) = (behind_draws.get(), front_draws.get());
+        assert!(
+            (9..=12).contains(&behind_drawn),
+            "the window behind drawn {behind_drawn} times in a second"
+        );
+        assert!(
+            (38..=42).contains(&front_drawn),
+            "the window in front drawn {front_drawn} times in a second"
         );
     }
 }

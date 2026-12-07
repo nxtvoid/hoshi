@@ -214,8 +214,7 @@ fn on_platform_text(test: impl FnOnce(&mut TestAppContext) + std::panic::UnwindS
     gpui_kit::run_test_once(
         0,
         Box::new(move |dispatcher| {
-            let text = gpui_kit::platform::current_platform(true).text_system();
-            let mut cx = TestAppContext::build_with_text_system(dispatcher, None, text);
+            let mut cx = TestAppContext::build_with_text_system(dispatcher, None, platform_text());
             test(&mut cx);
             cx.run_until_parked();
             cx.update(|cx| {
@@ -225,6 +224,15 @@ fn on_platform_text(test: impl FnOnce(&mut TestAppContext) + std::panic::UnwindS
             cx.run_until_parked();
         }),
     );
+}
+
+/// A headless Windows platform has no text system, and the Mac one must be created on the main
+/// thread, which tests don't run on.
+fn platform_text() -> std::sync::Arc<dyn gpui_kit::PlatformTextSystem> {
+    #[cfg(target_os = "macos")]
+    return std::sync::Arc::new(gpui_apple::AppleTextSystem::new());
+    #[cfg(not(target_os = "macos"))]
+    gpui_kit::platform::current_platform(cfg!(not(windows))).text_system()
 }
 
 fn threads() -> usize {
