@@ -23,6 +23,9 @@ impl GitWatcher {
         let (sender, receiver) = mpsc::channel::<PathBuf>();
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             let Ok(event) = result else { return };
+            if event.kind.is_access() {
+                return;
+            }
             for path in event.paths.into_iter().filter(|path| is_relevant(path)) {
                 let _ = sender.send(path);
             }
@@ -108,5 +111,29 @@ mod tests {
         assert!(!is_relevant(Path::new("/repo/.git/FETCH_HEAD")));
         assert!(!is_relevant(Path::new("/repo/.git/HEAD.lock")));
         assert!(!is_relevant(Path::new("/repo/.git/objects/ab/cdef")));
+    }
+
+    #[test]
+    fn reading_head_is_no_change_but_writing_it_is() {
+        let dir = std::env::temp_dir().join(format!("hoshi-watch-{}", std::process::id()));
+        let git_dir = dir.join(".git");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let (sender, changes) = mpsc::channel();
+        let mut watcher = GitWatcher::new(move |project_ids| {
+            let _ = sender.send(project_ids);
+        })
+        .unwrap();
+        watcher.watch("p", git_dir.clone());
+
+        std::fs::read_to_string(git_dir.join("HEAD")).unwrap();
+        let read = changes.recv_timeout(DEBOUNCE * 3);
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/fix\n").unwrap();
+        let written = changes.recv_timeout(Duration::from_secs(5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read.is_err(), "a read counted as a change: {read:?}");
+        assert_eq!(written.unwrap(), vec!["p".to_owned()]);
     }
 }
