@@ -135,7 +135,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # Each test in a process of its own: an engine leaves its threads behind, and the
-      # suite's ~2,800 at once pass macOS's limit per process.
+      # suite's ~2,800 at once pass macOS's limit per process. The providers' tests stay on
+      # libtest: one of their binaries has a harness of its own, which nextest can't list.
       - name: Install cargo-nextest
         env:
           URL: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-universal-apple-darwin.tar.gz
@@ -150,5 +151,6 @@ jobs:
 
       - name: Test
         run: |
-          cargo nextest run --workspace --no-fail-fast
+          cargo nextest run --workspace --exclude hoshi-providers --no-fail-fast
+          cargo test -p hoshi-providers --no-fail-fast
           bun test ./scripts
