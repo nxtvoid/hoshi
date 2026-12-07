@@ -4,9 +4,10 @@
 
 use crate::format::format_duration;
 use crate::m;
-use crate::tool_calls::{is_subagent, tool_name, tool_target};
+use crate::state::ThreadState;
+use crate::tool_calls::{command_preview, is_subagent, task_title};
 use chrono::{DateTime, Utc};
-use gpui_kit::component::Icon;
+use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::*;
 use hoshi_core::{
     Command, ItemContent, StartupPhase, ThreadBackgroundTasks, ThreadItem, TurnRetry,
@@ -14,6 +15,8 @@ use hoshi_core::{
 use hoshi_engine::Engine;
 use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -199,7 +202,7 @@ pub fn background_rows(
         let title: SharedString = if task.description.is_empty() {
             m::background_task().into()
         } else {
-            task.description.clone().into()
+            running_title(&background.thread_id, &task.task_id, &task.description)
         };
         let icon = Icon::new(if waiting {
             IconName::LoaderCircle
@@ -268,35 +271,119 @@ pub fn background_rows(
         .into_any_element()
 }
 
+/// How many titles the rows of background tasks keep: a row draws on every frame, and finding
+/// its call and reading its command takes a while.
+const TITLES_KEPT: usize = 32;
+
+thread_local! {
+    static RUNNING_TITLES: RefCell<VecDeque<RunningTitle>> = RefCell::default();
+    static ENDED_TASKS: RefCell<VecDeque<EndedTask>> = RefCell::default();
+}
+
+/// A running task's title, by its thread, its id and its command's length.
+type RunningTitle = (String, String, usize, SharedString);
+
+fn running_title(thread_id: &str, task_id: &str, command: &str) -> SharedString {
+    let same = |(thread, task, _, _): &RunningTitle| thread == thread_id && task == task_id;
+    RUNNING_TITLES.with(|titles| {
+        let mut titles = titles.borrow_mut();
+        if let Some((_, _, _, title)) = titles
+            .iter()
+            .find(|title| same(title) && title.2 == command.len())
+        {
+            return title.clone();
+        }
+        let title = SharedString::from(command_preview("", command));
+        titles.retain(|title| !same(title));
+        if titles.len() >= TITLES_KEPT {
+            titles.pop_front();
+        }
+        titles.push_back((
+            thread_id.to_owned(),
+            task_id.to_owned(),
+            command.len(),
+            title.clone(),
+        ));
+        title
+    })
+}
+
+/// The call a background task ran and how its row reads, with where the call was among the
+/// thread's items and how long its input was, to tell when that changes.
+#[derive(Clone)]
+struct EndedTask {
+    thread_id: String,
+    call_id: String,
+    at: usize,
+    input_len: usize,
+    cwd: Option<String>,
+    subagent: bool,
+    title: SharedString,
+    command: bool,
+}
+
+fn ended_task(call_id: &str, thread: &ThreadState) -> Option<EndedTask> {
+    let (items, cwd) = (&thread.items, thread.cwd.as_deref());
+    let same = |task: &EndedTask| task.thread_id == thread.thread_id && task.call_id == call_id;
+    let input_at = |at: usize| match items.get(at) {
+        Some(ThreadItem {
+            id,
+            content: ItemContent::ToolCall { input, .. },
+            ..
+        }) if id == call_id => Some(input.len()),
+        _ => None,
+    };
+    ENDED_TASKS.with(|ended| {
+        let mut ended = ended.borrow_mut();
+        let kept = ended.iter().find(|task| {
+            same(task) && task.cwd.as_deref() == cwd && input_at(task.at) == Some(task.input_len)
+        });
+        if let Some(task) = kept {
+            return Some(task.clone());
+        }
+        let at = items.iter().position(|item| item.id == call_id)?;
+        let ItemContent::ToolCall { name, input, .. } = &items[at].content else {
+            return None;
+        };
+        let (title, command) = task_title(name, input, cwd);
+        let task = EndedTask {
+            thread_id: thread.thread_id.clone(),
+            call_id: call_id.to_owned(),
+            at,
+            input_len: input.len(),
+            cwd: cwd.map(str::to_owned),
+            subagent: is_subagent(name),
+            title: title.into(),
+            command,
+        };
+        ended.retain(|kept| !same(kept));
+        if ended.len() >= TITLES_KEPT {
+            ended.pop_front();
+        }
+        ended.push_back(task.clone());
+        Some(task)
+    })
+}
+
 /// The command or subagent a background task ran, and whether it finished or failed.
 pub fn task_ended_row(
+    item_id: &str,
     tool_call_id: Option<&str>,
     failed: bool,
-    items: &[ThreadItem],
-    cwd: Option<&str>,
+    thread: &ThreadState,
     view: WeakEntity<crate::transcript::TranscriptView>,
     colors: &Colors,
+    cx: &App,
 ) -> AnyElement {
-    let call = tool_call_id.and_then(|id| items.iter().find(|item| item.id == id));
-    let (subagent, title) = match call.map(|call| &call.content) {
-        Some(ItemContent::ToolCall { name, input, .. }) => {
-            let target = tool_target(name, input, cwd);
-            let title = if target.is_empty() {
-                tool_name(name).label
-            } else {
-                target
-            };
-            (is_subagent(name), title)
-        }
-        _ => (false, m::background_task().to_string()),
+    let ended = tool_call_id.and_then(|id| ended_task(id, thread));
+    let found = ended.as_ref().map(|ended| ended.call_id.clone());
+    let (subagent, title, command) = match ended {
+        Some(ended) => (ended.subagent, ended.title, ended.command),
+        None => (false, m::background_task().into(), false),
     };
-    let found = call.map(|call| call.id.clone());
     let foreground = colors.foreground;
     div()
-        .id(SharedString::from(format!(
-            "task-ended-{}",
-            tool_call_id.unwrap_or_default()
-        )))
+        .id(SharedString::from(format!("task-ended-{item_id}")))
         .min_h_6()
         .flex()
         .min_w_0()
@@ -326,12 +413,20 @@ pub fn task_ended_row(
             div()
                 .min_w_0()
                 .truncate()
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(colors.foreground.opacity(0.8))
+                .map(|text| {
+                    if command {
+                        text.font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                    } else {
+                        text.font_weight(FontWeight::MEDIUM)
+                    }
+                })
                 .child(title),
         )
         .child(
             div()
+                .ml_auto()
                 .flex()
                 .flex_none()
                 .items_center()

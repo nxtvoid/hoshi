@@ -1,6 +1,6 @@
 //! What Codex asks the user mid-turn, as hoshi's requests, and the answers it takes back.
 
-use super::items::{ToolCall, unwrap_shell};
+use super::items::{ToolCall, split_shell};
 use crate::truncate_json;
 use hoshi_core::{
     ApprovalDecision, ItemContent, Question, QuestionOption, RequestResponse, RequestStatus,
@@ -81,10 +81,11 @@ pub(crate) fn content(kind: Kind, params: &Value, tool: Option<ToolCall>) -> Ite
 /// What a request holds back when no call of the transcript shows it.
 fn untracked(kind: Kind, params: &Value) -> (String, Value) {
     match kind {
-        Kind::Command => (
-            "Bash".into(),
-            json!({ "command": unwrap_shell(params["command"].as_str().unwrap_or_default()) }),
-        ),
+        Kind::Command => {
+            let (command, powershell) = split_shell(params["command"].as_str().unwrap_or_default());
+            let name = if powershell { "PowerShell" } else { "Bash" };
+            (name.into(), json!({ "command": command }))
+        }
         Kind::FileChange => ("Edit".into(), json!({ "file_path": params["grantRoot"] })),
         Kind::Permissions => ("Permissions".into(), params["permissions"].clone()),
         Kind::Elicitation => {
@@ -306,7 +307,7 @@ mod tests {
         else {
             panic!("an approval");
         };
-        assert_eq!(tool_name, "Bash");
+        assert_eq!(tool_name, "PowerShell");
         assert_eq!(input, r#"{"command":"type note.txt"}"#);
     }
 

@@ -2,11 +2,38 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{
+    ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBuilder,
+};
 
 use super::diff_view::{DiffLine, DiffLineKind};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+
+/// PowerShell, which `two_face` lacks, in a set of its own so that set is built only for
+/// PowerShell. Code it embeds in other languages reads as plain text.
+static POWERSHELL: LazyLock<SyntaxSet> = LazyLock::new(|| {
+    let mut syntaxes = SyntaxSetBuilder::new();
+    syntaxes.add_plain_text_syntax();
+    let grammar = include_str!("../../assets/syntaxes/PowerShell.sublime-syntax");
+    for grammar in [grammar, EMBEDDED_CSHARP] {
+        if let Ok(syntax) = SyntaxDefinition::load_from_str(grammar, true, None) {
+            syntaxes.add(syntax);
+        }
+    }
+    syntaxes.build()
+});
+
+/// The C# that PowerShell's grammar switches to inside an `Add-Type` here-string, as plain text:
+/// left unresolved, parsing would fail there and leave the rest of the text plain.
+const EMBEDDED_CSHARP: &str = "%YAML 1.2
+---
+name: Embedded C#
+scope: source.cs.embedded.powershell
+hidden: true
+contexts:
+  main: []
+";
 
 /// Longer lines, such as minified code, stay plain: syntect slows down a lot on them.
 const MAX_LINE_BYTES: usize = 2_000;
@@ -41,29 +68,112 @@ pub fn highlight_diff(path: &str, lines: &mut [DiffLine]) {
     }
 }
 
-fn syntax_for(path: &str) -> Option<&'static SyntaxReference> {
-    let syntaxes = &*SYNTAXES;
+/// The lines of a text that are in one language, an extension or a name such as `rs` or `sh`.
+pub type CodePart = (Range<usize>, String);
+
+/// How much of a text [`highlight_code`] reads; the rest stays plain.
+const MAX_CODE_BYTES: usize = 64 * 1024;
+
+/// Highlight names over `text`, each part read in its own language from its first line. Where
+/// parts cover the same line, the later one names it; a part in a language not known leaves its
+/// lines plain, as are lines no part covers and those past the text's first 64 KB.
+/// Blocking: run it off the UI thread for long text.
+pub fn highlight_code(text: &str, parts: &[CodePart]) -> Vec<(Range<usize>, &'static str)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for line in text.split('\n') {
+        if start + line.len() > MAX_CODE_BYTES {
+            break;
+        }
+        lines.push((start, line.strip_suffix('\r').unwrap_or(line)));
+        start += line.len() + 1;
+    }
+    let mut owner = vec![None; lines.len()];
+    for (part, (range, _)) in parts.iter().enumerate() {
+        for line in owner.iter_mut().take(range.end).skip(range.start) {
+            *line = Some(part);
+        }
+    }
+    let mut sides: Vec<Option<Option<Side>>> = parts.iter().map(|_| None).collect();
+    let mut names = HashMap::new();
+    let mut highlights = Vec::new();
+    for (&(start, text), part) in lines.iter().zip(owner) {
+        let Some(part) = part else {
+            continue;
+        };
+        let side = sides[part].get_or_insert_with(|| syntax_named(&parts[part].1).map(Side::new));
+        let Some(side) = side else {
+            continue;
+        };
+        highlights.extend(
+            side.line(text, &mut names)
+                .into_iter()
+                .map(|(range, name)| (range.start + start..range.end + start, name)),
+        );
+    }
+    highlights
+}
+
+/// A syntax and the set it is read with.
+type Syntax = (&'static SyntaxReference, &'static SyntaxSet);
+
+fn powershell() -> Option<Syntax> {
+    let syntaxes = &*POWERSHELL;
+    syntaxes
+        .find_syntax_by_extension("ps1")
+        .map(|syntax| (syntax, syntaxes))
+}
+
+fn is_powershell(token: &str) -> bool {
+    ["ps1", "psm1", "psd1", "powershell", "pwsh"]
+        .iter()
+        .any(|name| token.eq_ignore_ascii_case(name))
+}
+
+fn known(syntax: Option<&'static SyntaxReference>) -> Option<Syntax> {
+    syntax
+        .filter(|syntax| syntax.name != "Plain Text")
+        .map(|syntax| (syntax, &*SYNTAXES))
+}
+
+fn syntax_named(language: &str) -> Option<Syntax> {
+    if language.is_empty() {
+        None
+    } else if is_powershell(language) {
+        powershell()
+    } else {
+        known(SYNTAXES.find_syntax_by_token(language))
+    }
+}
+
+fn syntax_for(path: &str) -> Option<Syntax> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let extension = name.rsplit_once('.').map(|(_, extension)| extension);
-    extension
-        .into_iter()
-        .chain([name])
-        .find_map(|token| syntaxes.find_syntax_by_extension(token))
-        .filter(|syntax| syntax.name != "Plain Text")
+    if extension.is_some_and(is_powershell) {
+        return powershell();
+    }
+    known(
+        extension
+            .into_iter()
+            .chain([name])
+            .find_map(|token| SYNTAXES.find_syntax_by_extension(token)),
+    )
 }
 
 struct Side {
     parser: ParseState,
     scopes: ScopeStack,
+    syntaxes: &'static SyntaxSet,
     /// Past a line too long or failing to read, the parser's state is unknown: the side stays plain.
     lost: bool,
 }
 
 impl Side {
-    fn new(syntax: &SyntaxReference) -> Self {
+    fn new((syntax, syntaxes): Syntax) -> Self {
         Self {
             parser: ParseState::new(syntax),
             scopes: ScopeStack::new(),
+            syntaxes,
             lost: false,
         }
     }
@@ -77,7 +187,7 @@ impl Side {
             return spans;
         }
         let line = format!("{text}\n");
-        let Ok(operations) = self.parser.parse_line(&line, &SYNTAXES) else {
+        let Ok(operations) = self.parser.parse_line(&line, self.syntaxes) else {
             self.lost = true;
             return spans;
         };
@@ -314,6 +424,105 @@ mod tests {
 
         let scope = syntect::parsing::Scope::new("storage.type.function.rust").unwrap();
         assert_eq!(super::semantic_name(scope), Some("keyword"));
+    }
+
+    fn code_names(text: &str, parts: &[super::CodePart]) -> Vec<(String, &'static str)> {
+        super::highlight_code(text, parts)
+            .into_iter()
+            .map(|(range, name)| (text[range].to_owned(), name))
+            .collect()
+    }
+
+    #[test]
+    fn a_later_part_names_its_lines_in_its_own_language() {
+        let text = "cat > a.rs <<'EOF'\nfn main() {}\nEOF\necho done";
+        let names = code_names(text, &[(0..4, "sh".into()), (1..2, "rs".into())]);
+        assert!(names.contains(&("cat".into(), "function")), "{names:?}");
+        assert!(names.contains(&("fn".into(), "keyword")), "{names:?}");
+        assert!(names.contains(&("echo".into(), "function")), "{names:?}");
+    }
+
+    #[test]
+    fn a_part_in_an_unknown_language_stays_plain() {
+        let text = "git commit -F - <<'EOF'\nfix: \"quoted\"\nEOF";
+        let names = code_names(text, &[(0..3, "sh".into()), (1..2, "nolanguage".into())]);
+        assert!(
+            names.iter().all(|(text, _)| !text.contains("quoted")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn text_past_the_budget_and_parts_out_of_range_stay_plain() {
+        let line = "let a = 1;\n";
+        let text = line.repeat(super::MAX_CODE_BYTES / line.len() + 10);
+        let lines = text.lines().count();
+        let syntax = super::highlight_code(&text, &[(0..lines, "rs".into())]);
+        assert!(syntax.first().is_some_and(|(range, _)| range.start == 0));
+        let last = syntax
+            .last()
+            .map(|(range, _)| range.end)
+            .unwrap_or_default();
+        assert!(last <= super::MAX_CODE_BYTES, "{last}");
+
+        let shell = "echo done\n".repeat(super::MAX_CODE_BYTES / 10 + 10);
+        let text = format!("cat > a.rs <<'EOF'\nfn main() {{}}\nEOF\n{shell}");
+        let lines = text.lines().count();
+        let names = code_names(&text, &[(0..lines, "sh".into()), (1..2, "rs".into())]);
+        assert!(
+            names.contains(&("fn".into(), "keyword")),
+            "{:?}",
+            &names[..5]
+        );
+
+        let text = format!("{shell}fn main() {{}}");
+        let lines = text.lines().count();
+        let names = code_names(&text, &[(lines - 1..lines, "rs".into())]);
+        assert!(names.is_empty(), "{names:?}");
+
+        let names = code_names(
+            "let a = 1;",
+            &[
+                (std::ops::Range { start: 5, end: 2 }, "rs".into()),
+                (3..9, "rs".into()),
+            ],
+        );
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    #[test]
+    fn python_and_powershell_are_known() {
+        let names = code_names("print('hi')", &[(0..1, "py".into())]);
+        assert!(names.contains(&("'hi'".into(), "string")), "{names:?}");
+
+        let text = "$text = @'\nline one\n'@ | Set-Content -Path notes.txt\nGet-Item notes.txt";
+        let names = code_names(text, &[(0..4, "ps1".into())]);
+        assert!(
+            names.iter().any(|(text, _)| text.contains("line one")),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|(text, _)| text == "Get-Item"),
+            "{names:?}"
+        );
+        assert!(names.contains(&("text".into(), "variable")), "{names:?}");
+
+        let text = "Add-Type -TypeDefinition @'
+public class A {}
+'@
+'a' -match '^a+$'
+Get-Item a";
+        let names = code_names(text, &[(0..5, "ps1".into())]);
+        for cmdlet in ["Add-Type", "Get-Item"] {
+            assert!(names.iter().any(|(text, _)| text == cmdlet), "{names:?}");
+        }
+
+        let text =
+            "function Show { 'x' }\nGet-Process |\nSelect-Object Name\n\"{0:N2}\" -f 1\nGet-Item a";
+        let names = code_names(text, &[(0..5, "ps1".into())]);
+        for cmdlet in ["Select-Object", "Get-Item"] {
+            assert!(names.contains(&(cmdlet.into(), "function")), "{names:?}");
+        }
     }
 
     #[test]

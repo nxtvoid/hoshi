@@ -437,52 +437,71 @@ impl TranscriptView {
         cx.notify();
     }
 
-    /// Scrolls to the row that shows `item_id`, opening the fold it is in.
+    /// Scrolls to the row that shows `item_id`, opening the fold, the run and the call it is in,
+    /// the call read whole.
     pub fn reveal(&mut self, item_id: &str, cx: &mut Context<Self>) {
         let items = &self.thread.read(cx).items;
         let Some(index) = items.iter().position(|item| item.id == item_id) else {
             return;
         };
-        let Some((row, fold)) = row_of(&self.rows, index, items) else {
+        let Some((row, keys)) = row_of(&self.rows, index, items) else {
             return;
         };
-        if let Some(key) = fold {
-            Rc::make_mut(&mut self.open).insert(key);
-        }
+        Rc::make_mut(&mut self.open).extend(keys);
+        self.thread
+            .update(cx, |thread, cx| thread.read_whole(item_id, cx));
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_item(row, cx));
         cx.notify();
     }
 }
 
-/// The top row that shows the item at `index`, and the key of the fold that holds it.
-fn row_of(rows: &[Row], index: usize, items: &[ThreadItem]) -> Option<(usize, Option<String>)> {
-    fn holds(row: &Row, index: usize) -> bool {
+/// The top row that shows the item at `index`, and the keys of what opens to show it: its
+/// fold, its run of work or group of agents, and the call itself.
+fn row_of(rows: &[Row], index: usize, items: &[ThreadItem]) -> Option<(usize, Vec<String>)> {
+    let at = rows.iter().position(|row| holds(row, index))?;
+    let mut keys = Vec::new();
+    let mut row = &rows[at];
+    loop {
+        let first = |indices: &[usize]| indices.first().and_then(|first| items.get(*first));
         match row {
-            Row::Item(item) => *item == index,
-            Row::Work(indices) => indices.contains(&index),
-            Row::Fold(fold) => fold.rows.iter().any(|row| holds(row, index)),
-            Row::Agents(indices) => indices.contains(&index),
-            Row::Streaming(_)
-            | Row::ReplyBlock { .. }
-            | Row::Status(_)
-            | Row::Thinking
-            | Row::Background
-            | Row::Pending
-            | Row::ForkedFrom(_)
-            | Row::ForkedInto(_) => false,
+            Row::Fold(fold) => {
+                keys.push(fold.key(items));
+                match fold.rows.iter().find(|inner| holds(inner, index)) {
+                    Some(inner) => row = inner,
+                    None => break,
+                }
+            }
+            Row::Work(indices) => {
+                keys.extend(first(indices).map(|first| work::group_key(&first.id)));
+                keys.extend(items.get(index).map(|item| item.id.clone()));
+                break;
+            }
+            Row::Agents(indices) => {
+                keys.extend(first(indices).map(|first| agents_key(&first.id)));
+                break;
+            }
+            _ => break,
         }
     }
-    let at = rows.iter().position(|row| holds(row, index))?;
-    let fold = match &rows[at] {
-        Row::Fold(fold) => Some(fold.key(items)),
-        Row::Agents(indices) => indices
-            .first()
-            .and_then(|first| items.get(*first))
-            .map(|first| agents_key(&first.id)),
-        _ => None,
-    };
-    Some((at, fold))
+    Some((at, keys))
+}
+
+fn holds(row: &Row, index: usize) -> bool {
+    match row {
+        Row::Item(item) => *item == index,
+        Row::Work(indices) => indices.contains(&index),
+        Row::Fold(fold) => fold.rows.iter().any(|row| holds(row, index)),
+        Row::Agents(indices) => indices.contains(&index),
+        Row::Streaming(_)
+        | Row::ReplyBlock { .. }
+        | Row::Status(_)
+        | Row::Thinking
+        | Row::Background
+        | Row::Pending
+        | Row::ForkedFrom(_)
+        | Row::ForkedInto(_) => false,
+    }
 }
 
 /// The rows of `old` that `new` replaces, and how many rows replace them: what lies between
@@ -1318,12 +1337,13 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
             tool_call_id,
             failed,
         } => turn_status::task_ended_row(
+            &item.id,
             tool_call_id.as_deref(),
             *failed,
-            &ctx.thread.items,
-            ctx.thread.cwd.as_deref(),
+            ctx.thread,
             ctx.view.clone(),
             colors,
+            cx,
         ),
         ItemContent::Approval { .. }
         | ItemContent::Questions { .. }
