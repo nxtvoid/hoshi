@@ -811,7 +811,16 @@ fn keys_are_pressed_together() {
     rig.page.press("Shift+x").unwrap();
     rig.page.press("ñ").unwrap();
 
-    assert_eq!(rig.js("document.querySelector('input').value"), json!("Xñ"));
+    // On macOS, Control+A moves to the start of the line, as in Emacs.
+    let typed = if cfg!(target_os = "macos") {
+        "Xñabc"
+    } else {
+        "Xñ"
+    };
+    assert_eq!(
+        rig.js("document.querySelector('input').value"),
+        json!(typed)
+    );
     assert_eq!(rig.js("log[1]"), json!(["a", "KeyA", true, false]));
     assert!(rig.page.press("Hyper+a").is_err());
 }

@@ -364,7 +364,7 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
         .unwrap();
     let screenshot = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp);
     h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&screenshot));
-    h.cx.simulate_keystrokes("ctrl-v");
+    h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
 
     let saved = h.composer.read_with(&h.cx, |composer, _| {
@@ -385,7 +385,7 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
     assert_eq!(value(&mut h), "");
 
     h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("plain".into()));
-    h.cx.simulate_keystrokes("ctrl-v");
+    h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
     assert_eq!(value(&mut h), "plain");
 }
@@ -395,7 +395,7 @@ fn a_large_paste_goes_as_a_file_unless_pasted_as_text(cx: &mut TestAppContext) {
     let mut h = harness(cx, "large-paste");
     let large = "x".repeat(super::attachments::PASTED_TEXT_ATTACHMENT_BYTES);
     h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(large.clone()));
-    h.cx.simulate_keystrokes("ctrl-v");
+    h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
     let names = h.composer.read_with(&h.cx, |composer, _| {
         composer
@@ -422,7 +422,7 @@ fn an_image_pasted_into_text_becomes_a_chip_sent_as_its_number(cx: &mut TestAppC
         .unwrap();
     let shot = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png);
     h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&shot));
-    h.cx.simulate_keystrokes("ctrl-v");
+    h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
     h.cx.simulate_input("please");
     assert_eq!(value(&mut h), "look at [image:1] please");

@@ -134,5 +134,19 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Each test in a process of its own: an engine leaves its threads behind, and the
+      # suite's ~2,800 at once pass macOS's limit per process.
+      - name: Install cargo-nextest
+        env:
+          URL: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-universal-apple-darwin.tar.gz
+          SHA256: 2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
+        run: |
+          curl -sSfL -o nextest.tar.gz "$URL"
+          echo "$SHA256  nextest.tar.gz" | shasum -a 256 -c -
+          tar -xzf nextest.tar.gz -C ~/.cargo/bin
+          rm nextest.tar.gz
+
       - name: Test
-        run: bun run test
+        run: |
+          cargo nextest run --workspace --no-fail-fast
+          bun test ./scripts

@@ -296,10 +296,11 @@ fn tab_completes_a_folder_and_enter_adds_a_new_one(cx: &mut TestAppContext) {
     let created = h.dir.join("alpha").join("fresh");
     wait_for(&mut h, "the project to be added", |h| {
         h.workspace.read_with(&h.cx, |workspace, _| {
-            workspace
-                .model
-                .projects()
-                .any(|project| std::path::Path::new(&project.workspace_root) == created)
+            workspace.model.projects().any(|project| {
+                let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+                real(std::path::Path::new(&project.workspace_root)).is_some()
+                    && real(std::path::Path::new(&project.workspace_root)) == real(&created)
+            })
         })
     });
     assert!(created.is_dir());
@@ -320,7 +321,7 @@ fn a_bad_git_url_says_why_and_a_good_one_asks_where(cx: &mut TestAppContext) {
         .unwrap()
         .read_with(&h.cx, |palette, _| palette.add.error.clone());
     assert_eq!(error, Some(crate::m::error_git_url_invalid()));
-    h.cx.simulate_keystrokes("ctrl-a backspace");
+    h.cx.simulate_keystrokes("secondary-a backspace");
     type_text(&mut h, "https://example.com/nxtvoid/demo.git");
     h.cx.simulate_keystrokes("enter");
     let expected = h.dir.join("demo").to_string_lossy().into_owned();

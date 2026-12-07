@@ -50,7 +50,9 @@ impl GitWatcher {
         Ok(Self { watcher, git_dirs })
     }
 
+    /// Events name the real path, as macOS gives `/private/var` for `/var`.
     pub fn watch(&mut self, project_id: &str, git_dir: PathBuf) {
+        let git_dir = dunce::canonicalize(&git_dir).unwrap_or(git_dir);
         let mut git_dirs = lock_dirs(&self.git_dirs);
         let watched = git_dirs.values().any(|dir| dir == &git_dir);
         if !watched && let Err(error) = self.watcher.watch(&git_dir, RecursiveMode::Recursive) {

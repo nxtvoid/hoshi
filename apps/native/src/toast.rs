@@ -312,14 +312,14 @@ mod tests {
         let runs = Rc::new(Cell::new(0));
         notice(&mut cx, &runs, "first");
         assert!(cx.debug_bounds("toast").is_some());
-        cx.simulate_keystrokes("ctrl-z");
+        cx.simulate_keystrokes("secondary-z");
         cx.run_until_parked();
         assert_eq!(runs.get(), 1);
         assert!(cx.debug_bounds("toast").is_none());
 
         notice(&mut cx, &runs, "second");
         cx.simulate_input("a");
-        cx.simulate_keystrokes("ctrl-z");
+        cx.simulate_keystrokes("secondary-z");
         cx.run_until_parked();
         assert_eq!(runs.get(), 1, "after typing, the field keeps its undo");
         assert!(cx.debug_bounds("toast").is_some());

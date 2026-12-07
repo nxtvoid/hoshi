@@ -827,7 +827,7 @@ fn ctrl_z_undoes_a_snooze_from_the_rows_clock(cx: &mut TestAppContext) {
     wait_for(&mut h, "the notice", |h| {
         snoozed(h, "a") && h.cx.debug_bounds("toast").is_some()
     });
-    h.cx.simulate_keystrokes("ctrl-z");
+    h.cx.simulate_keystrokes("secondary-z");
     wait_for(&mut h, "the thread to wake", |h| !snoozed(h, "a"));
     assert_eq!(
         open_thread_id(&mut h),

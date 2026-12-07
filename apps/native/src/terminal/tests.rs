@@ -447,7 +447,7 @@ fn a_link_underlines_under_the_pointer_and_ctrl_click_opens_it(cx: &mut TestAppC
     let (line, column) = text
         .lines()
         .enumerate()
-        .find_map(|(line, row)| Some((line, row.find("https://")?)))
+        .find_map(|(line, row)| Some((line, row.find("https://example.com")?)))
         .unwrap_or_else(|| panic!("the address is on screen: {text}"));
     let at = cell_center(&h, &id, line, column + 4);
     h.cx.simulate_mouse_move(at, None, Modifiers::default());
@@ -624,7 +624,11 @@ fn a_drafts_terminal_starts_in_its_project_and_stays_with_the_thread_it_creates(
         .expect("a terminal shows");
     wait_until(&mut h, "the shell to start", |h| running(h, &id));
     let started_in = view(&h, &id).read_with(&h.cx, |view, _| view.started_in().map(PathBuf::from));
-    assert_eq!(started_in, Some(h.home.parent().unwrap().join("project")));
+    let real = |path: PathBuf| std::fs::canonicalize(path).unwrap();
+    assert_eq!(
+        started_in.map(real),
+        Some(real(h.home.parent().unwrap().join("project")))
+    );
 
     let again = h.workspace.update(&mut h.cx, |workspace, cx| {
         workspace.open_thread("t", cx);
