@@ -98,3 +98,59 @@ jobs:
 
       - name: Test
         run: bun run test
+
+  # Not a required status yet: it reports how far hoshi is from building and passing on macOS.
+  check-macos:
+    name: Check (macOS)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Each test in a process of its own: an engine leaves its threads behind, and the
+      # suite's ~2,800 at once pass macOS's limit per process. The providers' tests stay on
+      # libtest: one of their binaries has a harness of its own, which nextest can't list.
+      - name: Install cargo-nextest
+        env:
+          URL: https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-universal-apple-darwin.tar.gz
+          SHA256: 2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
+        run: |
+          curl -sSfL -o nextest.tar.gz "$URL"
+          echo "$SHA256  nextest.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/nextest"
+          tar -xzf nextest.tar.gz -C "$RUNNER_TEMP/nextest"
+          rm nextest.tar.gz
+          echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: |
+          cargo nextest run --workspace --exclude hoshi-providers --no-fail-fast
+          cargo test -p hoshi-providers --no-fail-fast
+          bun test ./scripts

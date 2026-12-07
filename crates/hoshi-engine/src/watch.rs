@@ -64,7 +64,9 @@ impl GitWatcher {
         })
     }
 
+    /// Events name the real path, as macOS gives `/private/var` for `/var`.
     pub fn watch(&self, project_id: &str, git_dir: PathBuf) {
+        let git_dir = dunce::canonicalize(&git_dir).unwrap_or(git_dir);
         lock_dirs(&self.git_dirs).insert(project_id.to_owned(), git_dir.clone());
         let mut watching = hold(&self.watching);
         if watching.dirs.contains(&git_dir) {
@@ -187,6 +189,8 @@ mod tests {
         })
         .unwrap();
         watcher.watch("p", git_dir.clone());
+        // macOS can still report writing HEAD above, from just before the watch.
+        while changes.recv_timeout(DEBOUNCE * 3).is_ok() {}
 
         std::fs::read_to_string(git_dir.join("HEAD")).unwrap();
         let read = changes.recv_timeout(DEBOUNCE * 3);
@@ -234,6 +238,7 @@ mod tests {
         .unwrap();
         watcher.watch("p", git_dir.clone());
         watcher.watch("q", git_dir.clone());
+        while changes.recv_timeout(DEBOUNCE * 3).is_ok() {}
 
         let adding = hold(&watcher.watching);
         let (done, unwatched) = mpsc::channel();

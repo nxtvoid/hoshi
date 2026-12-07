@@ -206,14 +206,14 @@ fn snooze_options_save_as_they_change_and_refuse_what_menus_cannot_use(cx: &mut 
 
     let field = options.read_with(&h.cx, |options, _| options.amount_field(0));
     field.update_in(&mut h.cx, |field, window, cx| field.focus(window, cx));
-    h.cx.simulate_keystrokes("ctrl-a");
+    h.cx.simulate_keystrokes("secondary-a");
     h.cx.simulate_input("800");
     h.cx.run_until_parked();
     let errors = options.read_with(&h.cx, |options, _| options.errors());
     assert_eq!(errors[0], Some(RowError::TooLong));
     assert_eq!(saved(&h), expected, "a duration over 30 days is not kept");
 
-    h.cx.simulate_keystrokes("ctrl-a");
+    h.cx.simulate_keystrokes("secondary-a");
     h.cx.simulate_input("2");
     h.cx.run_until_parked();
     assert_eq!(

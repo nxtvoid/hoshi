@@ -655,8 +655,13 @@ mod output_tests {
         let dir = std::env::temp_dir().join(format!("hoshi-escaped-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let wrote = dir.join("wrote");
+        let setsid = if cfg!(target_os = "macos") {
+            "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV'"
+        } else {
+            "setsid"
+        };
         let child = spawned(shell(&format!(
-            "(setsid sh -c 'sleep 3; echo late && touch {}' &); echo early",
+            "({setsid} sh -c 'sleep 3; echo late && touch {}' &); echo early",
             wrote.display()
         )));
 
