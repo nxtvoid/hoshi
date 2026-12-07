@@ -23,6 +23,7 @@ const NOW: &str = "2026-11-19T10:00:00Z";
 struct Harness {
     cx: VisualTestContext,
     notify: Notify,
+    workspace: gpui_kit::Entity<Workspace>,
 }
 
 fn item(id: String, content: ItemContent) -> ThreadItem {
@@ -175,6 +176,7 @@ fn harness_with(cx: &mut TestAppContext, threads: usize, items: Vec<ThreadItem>)
         crate::palette::init(cx);
         crate::thread_header::init(cx);
         crate::markdown::init(engine.clone(), home.clone(), cx);
+        hoshi_ui::theme::load_fonts(cx);
         hoshi_ui::theme::apply(ThemeMode::Dark, cx);
     });
     let shared = engine.clone();
@@ -194,12 +196,35 @@ fn harness_with(cx: &mut TestAppContext, threads: usize, items: Vec<ThreadItem>)
         .0
     });
     let mut cx = VisualTestContext::from_window(window, cx);
+    cx.update(|window, _| window.activate_window());
     workspace.update(&mut cx, |workspace, cx| workspace.open_thread("t", cx));
     for _ in 0..20 {
         redraw(&mut cx);
         std::thread::sleep(Duration::from_millis(20));
     }
-    Harness { cx, notify }
+    Harness {
+        cx,
+        notify,
+        workspace,
+    }
+}
+
+/// Runs `test` with the platform's text system and the bundled fonts, so frames include shaping.
+fn on_platform_text(test: impl FnOnce(&mut TestAppContext) + std::panic::UnwindSafe + 'static) {
+    gpui_kit::run_test_once(
+        0,
+        Box::new(move |dispatcher| {
+            let text = gpui_kit::platform::current_platform(true).text_system();
+            let mut cx = TestAppContext::build_with_text_system(dispatcher, None, text);
+            test(&mut cx);
+            cx.run_until_parked();
+            cx.update(|cx| {
+                cx.background_executor().forbid_parking();
+                cx.quit();
+            });
+            cx.run_until_parked();
+        }),
+    );
 }
 
 fn threads() -> usize {
@@ -231,28 +256,32 @@ fn animation_frames(h: &mut Harness, name: &str) {
     );
 }
 
-#[gpui_kit::test]
+#[test]
 #[ignore]
-fn perf_idle_window(cx: &mut TestAppContext) {
-    let mut h = harness(cx, threads());
-    animation_frames(&mut h, "idle");
+fn perf_idle_window() {
+    on_platform_text(|cx| {
+        let mut h = harness(cx, threads());
+        animation_frames(&mut h, "idle");
+    });
 }
 
-#[gpui_kit::test]
+#[test]
 #[ignore]
-fn perf_idle_window_with_an_unseen_thread(cx: &mut TestAppContext) {
-    let mut h = harness(cx, threads());
-    send(
-        &mut h,
-        Event::TurnCompleted {
-            thread_id: "x0".into(),
-            turn_id: "turn-1".into(),
-            outcome: hoshi_core::TurnOutcome::Completed,
-            at: chrono::Utc::now().to_rfc3339(),
-        },
-    );
-    animation_frames(&mut h, "unseen thread");
-    timed_frames(&mut h, "unseen thread");
+fn perf_idle_window_with_an_unseen_thread() {
+    on_platform_text(|cx| {
+        let mut h = harness(cx, threads());
+        send(
+            &mut h,
+            Event::TurnCompleted {
+                thread_id: "x0".into(),
+                turn_id: "turn-1".into(),
+                outcome: hoshi_core::TurnOutcome::Completed,
+                at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+        animation_frames(&mut h, "unseen thread");
+        timed_frames(&mut h, "unseen thread");
+    });
 }
 
 /// A second of frames that timers ask for, as the clock moves on.
@@ -269,45 +298,114 @@ fn timed_frames(h: &mut Harness, name: &str) {
     );
 }
 
-#[gpui_kit::test]
+#[test]
 #[ignore]
-fn perf_window_while_a_tool_runs(cx: &mut TestAppContext) {
-    let mut h = harness(cx, threads());
-    send(
-        &mut h,
-        Event::TurnStarted {
-            thread_id: "t".into(),
-            turn_id: "turn".into(),
-            at: NOW.into(),
-            model: None,
-        },
-    );
-    send(
-        &mut h,
-        Event::ItemAdded {
-            item: user("u-live".into(), "Go on".into()),
-        },
-    );
-    send(
-        &mut h,
-        Event::ItemAdded {
-            item: call("c-live".into(), None),
-        },
-    );
-    animation_frames(&mut h, "tool running");
-    timed_frames(&mut h, "tool running");
+fn perf_idle_window_while_other_threads_run() {
+    on_platform_text(|cx| {
+        let mut h = harness(cx, threads());
+        for index in 0..4 {
+            let thread_id = format!("x{index}");
+            send(
+                &mut h,
+                Event::TurnStarted {
+                    thread_id: thread_id.clone(),
+                    turn_id: format!("turn-{index}"),
+                    at: NOW.into(),
+                    model: None,
+                },
+            );
+            send(
+                &mut h,
+                Event::ItemAdded {
+                    item: ThreadItem {
+                        thread_id,
+                        ..call(format!("c-other-{index}"), None)
+                    },
+                },
+            );
+        }
+        animation_frames(&mut h, "other threads running");
+        timed_frames(&mut h, "other threads running");
+        h.cx.deactivate_window();
+        timed_frames(&mut h, "other threads running, window in the background");
+        h.cx.update(|window, _| window.activate_window());
+        let mut batches = Vec::new();
+        for index in 0..200 {
+            let start = Instant::now();
+            (h.notify)(Notification::Stream(vec![StreamDelta {
+                thread_id: "x0".into(),
+                item_id: "hidden-reply".into(),
+                kind: StreamKind::Text,
+                delta: format!("word {index} "),
+            }]));
+            h.cx.run_until_parked();
+            batches.push(start.elapsed());
+        }
+        let mean = batches.iter().sum::<Duration>() / batches.len() as u32;
+        eprintln!("a hidden thread's stream batch: mean={mean:?}");
+        let workspace = h.workspace.clone();
+        workspace.update(&mut h.cx, |workspace, cx| workspace.open_thread("x0", cx));
+        redraw(&mut h.cx);
+        workspace.update(&mut h.cx, |workspace, cx| workspace.open_thread("t", cx));
+        redraw(&mut h.cx);
+        let mut batches = Vec::new();
+        for index in 0..200 {
+            let start = Instant::now();
+            (h.notify)(Notification::Stream(vec![StreamDelta {
+                thread_id: "x0".into(),
+                item_id: "hidden-reply".into(),
+                kind: StreamKind::Text,
+                delta: format!("word {index} "),
+            }]));
+            h.cx.run_until_parked();
+            batches.push(start.elapsed());
+        }
+        let mean = batches.iter().sum::<Duration>() / batches.len() as u32;
+        eprintln!("a recently visited thread's stream batch: mean={mean:?}");
+    });
 }
 
-#[gpui_kit::test]
+#[test]
 #[ignore]
-fn perf_window_streaming(cx: &mut TestAppContext) {
-    stream_reply(cx, 30);
+fn perf_window_while_a_tool_runs() {
+    on_platform_text(|cx| {
+        let mut h = harness(cx, threads());
+        send(
+            &mut h,
+            Event::TurnStarted {
+                thread_id: "t".into(),
+                turn_id: "turn".into(),
+                at: NOW.into(),
+                model: None,
+            },
+        );
+        send(
+            &mut h,
+            Event::ItemAdded {
+                item: user("u-live".into(), "Go on".into()),
+            },
+        );
+        send(
+            &mut h,
+            Event::ItemAdded {
+                item: call("c-live".into(), None),
+            },
+        );
+        animation_frames(&mut h, "tool running");
+        timed_frames(&mut h, "tool running");
+    });
 }
 
-#[gpui_kit::test]
+#[test]
 #[ignore]
-fn perf_window_streaming_a_long_reply(cx: &mut TestAppContext) {
-    stream_reply(cx, 200);
+fn perf_window_streaming() {
+    on_platform_text(|cx| stream_reply(cx, 30));
+}
+
+#[test]
+#[ignore]
+fn perf_window_streaming_a_long_reply() {
+    on_platform_text(|cx| stream_reply(cx, 200));
 }
 
 /// Streams a reply of `paragraphs` into the open thread, 60 characters at a time.
@@ -363,30 +461,32 @@ fn long_replies(count: usize, paragraphs: usize) -> Vec<ThreadItem> {
     items
 }
 
-#[gpui_kit::test]
+#[test]
 #[ignore]
-fn perf_window_scrolling_long_replies(cx: &mut TestAppContext) {
-    let mut h = harness_with(cx, threads(), long_replies(3, 150));
-    let at = point(px(900.), px(450.));
-    h.cx.simulate_mouse_move(at, None, Modifiers::none());
-    redraw(&mut h.cx);
-    let mut frames = Vec::new();
-    for _ in 0..200 {
-        let start = Instant::now();
-        h.cx.simulate_event(ScrollEvent {
-            position: at,
-            delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
-            ..Default::default()
-        });
-        h.cx.run_until_parked();
-        frames.push(start.elapsed());
-    }
-    let mean = frames.iter().sum::<Duration>() / frames.len() as u32;
-    frames.sort();
-    eprintln!(
-        "scrolling 3 replies of {} bytes: frames={} mean={mean:?} p90={:?}",
-        answer_text(0, 150).len(),
-        frames.len(),
-        frames[frames.len() * 9 / 10]
-    );
+fn perf_window_scrolling_long_replies() {
+    on_platform_text(|cx| {
+        let mut h = harness_with(cx, threads(), long_replies(3, 150));
+        let at = point(px(900.), px(450.));
+        h.cx.simulate_mouse_move(at, None, Modifiers::none());
+        redraw(&mut h.cx);
+        let mut frames = Vec::new();
+        for _ in 0..200 {
+            let start = Instant::now();
+            h.cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.), px(60.))),
+                ..Default::default()
+            });
+            h.cx.run_until_parked();
+            frames.push(start.elapsed());
+        }
+        let mean = frames.iter().sum::<Duration>() / frames.len() as u32;
+        frames.sort();
+        eprintln!(
+            "scrolling 3 replies of {} bytes: frames={} mean={mean:?} p90={:?}",
+            answer_text(0, 150).len(),
+            frames.len(),
+            frames[frames.len() * 9 / 10]
+        );
+    });
 }

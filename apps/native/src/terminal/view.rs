@@ -19,6 +19,7 @@ use gpui_kit::*;
 use hoshi_core::{CommandError, TerminalAttach, TerminalEvent, TerminalExit};
 use hoshi_engine::Engine;
 use hoshi_ui::prelude::*;
+use hoshi_ui::theme::CARET_BLINK_IDLE;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -408,18 +409,22 @@ impl TerminalView {
             self.blink = None;
             return;
         }
+        let started = cx.background_executor().now();
         self.blink = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(BLINK).await;
+                let idle = cx.background_executor().now() - started >= CARET_BLINK_IDLE;
                 let alive = this.update(cx, |view, cx| {
-                    let shown =
-                        !view.blink_on || !view.emulator.cursor_blinks() || cx.reduce_motion();
+                    let shown = idle
+                        || !view.blink_on
+                        || !view.emulator.cursor_blinks()
+                        || cx.reduce_motion();
                     if shown != view.blink_on {
                         view.blink_on = shown;
                         cx.notify();
                     }
                 });
-                if alive.is_err() {
+                if idle || alive.is_err() {
                     break;
                 }
             }

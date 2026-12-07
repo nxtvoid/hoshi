@@ -12,7 +12,8 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 /// branch or remote branches may have changed, whoever changed them: hoshi, an agent
 /// or a terminal. A push moves a remote branch, which can mean a new pull request.
 pub struct GitWatcher {
-    watcher: RecommendedWatcher,
+    /// Adding a watch walks the folder on Linux, so it is never done under the engine's lock.
+    watcher: Mutex<RecommendedWatcher>,
     /// The watched `.git` folder of each project.
     git_dirs: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
@@ -47,26 +48,31 @@ impl GitWatcher {
                 }
             }
         });
-        Ok(Self { watcher, git_dirs })
+        Ok(Self {
+            watcher: Mutex::new(watcher),
+            git_dirs,
+        })
     }
 
-    pub fn watch(&mut self, project_id: &str, git_dir: PathBuf) {
+    pub fn watch(&self, project_id: &str, git_dir: PathBuf) {
         let mut git_dirs = lock_dirs(&self.git_dirs);
         let watched = git_dirs.values().any(|dir| dir == &git_dir);
-        if !watched && let Err(error) = self.watcher.watch(&git_dir, RecursiveMode::Recursive) {
+        if !watched
+            && let Err(error) = hold(&self.watcher).watch(&git_dir, RecursiveMode::Recursive)
+        {
             eprintln!("hoshi: can't watch {}: {error}", git_dir.display());
             return;
         }
         git_dirs.insert(project_id.to_owned(), git_dir);
     }
 
-    pub fn unwatch(&mut self, project_id: &str) {
+    pub fn unwatch(&self, project_id: &str) {
         let mut git_dirs = lock_dirs(&self.git_dirs);
         let Some(git_dir) = git_dirs.remove(project_id) else {
             return;
         };
         if !git_dirs.values().any(|dir| dir == &git_dir) {
-            let _ = self.watcher.unwatch(&git_dir);
+            let _ = hold(&self.watcher).unwatch(&git_dir);
         }
     }
 }
@@ -74,7 +80,11 @@ impl GitWatcher {
 fn lock_dirs(
     git_dirs: &Mutex<HashMap<String, PathBuf>>,
 ) -> MutexGuard<'_, HashMap<String, PathBuf>> {
-    git_dirs
+    hold(git_dirs)
+}
+
+fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -121,7 +131,7 @@ mod tests {
         std::fs::create_dir_all(&git_dir).unwrap();
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         let (sender, changes) = mpsc::channel();
-        let mut watcher = GitWatcher::new(move |project_ids| {
+        let watcher = GitWatcher::new(move |project_ids| {
             let _ = sender.send(project_ids);
         })
         .unwrap();
