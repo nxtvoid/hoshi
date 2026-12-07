@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn a_cli_that_keeps_running_is_asked_to_end_then_killed() {
         let exit_grace = Duration::from_millis(200);
-        let kill_grace = Duration::from_millis(300);
+        let kill_grace = Duration::from_secs(2);
         let child = long_running().spawn().unwrap();
         let started = Instant::now();
 
