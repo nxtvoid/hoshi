@@ -1,5 +1,6 @@
-//! The app's icon where the platform takes it at runtime: the dock on macOS, the window and its
-//! desktop entry on Linux. Windows reads it from the executable, embedded by `build.rs`.
+//! The app's icon where the platform takes it at runtime: the window and its desktop entry on
+//! Linux. Windows reads it from the executable, embedded by `build.rs`; macOS from the app
+//! bundle.
 
 use std::sync::Arc;
 
@@ -9,21 +10,14 @@ pub const APP_ID: &str = "dev.hoshi.app.dev";
 #[cfg(not(debug_assertions))]
 pub const APP_ID: &str = "dev.hoshi.app";
 
-#[cfg(all(target_os = "macos", debug_assertions))]
-const ICNS: &[u8] = include_bytes!("../icons/dev/icon.icns");
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
-const ICNS: &[u8] = include_bytes!("../icons/icon.icns");
-
 #[cfg(all(target_os = "linux", debug_assertions))]
 const PNG: &[u8] = include_bytes!("../icons/dev/icon.png");
 #[cfg(all(target_os = "linux", not(debug_assertions)))]
 const PNG: &[u8] = include_bytes!("../icons/icon.png");
 
-/// Sets what the platform can't read from a package: on macOS the dock icon, on Linux a desktop
-/// entry for `APP_ID`, which Wayland needs to show any icon.
+/// Sets what the platform can't read from a package: on Linux a desktop entry for `APP_ID`,
+/// which Wayland needs to show any icon.
 pub fn install() {
-    #[cfg(target_os = "macos")]
-    macos::set_dock_icon(ICNS);
     #[cfg(target_os = "linux")]
     std::thread::spawn(|| {
         if let Err(error) = linux::install_desktop_entry(PNG) {
@@ -42,26 +36,6 @@ pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
     }
     #[cfg(not(target_os = "linux"))]
     None
-}
-
-#[cfg(target_os = "macos")]
-mod macos {
-    use objc2::AnyThread;
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
-
-    pub fn set_dock_icon(icns: &[u8]) {
-        let Some(main_thread) = MainThreadMarker::new() else {
-            return;
-        };
-        let data = NSData::with_bytes(icns);
-        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-            return;
-        };
-        let app = NSApplication::sharedApplication(main_thread);
-        unsafe { app.setApplicationIconImage(Some(&image)) };
-    }
 }
 
 #[cfg(any(target_os = "linux", test))]
