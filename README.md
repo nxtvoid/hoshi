@@ -41,8 +41,12 @@ follows each branch from the first message to the merged pull request.
 
 ## Install
 
-Download the installer for Windows (`.exe`) or Debian and Ubuntu (`.deb`) from the
-[latest release](https://github.com/nxtvoid/hoshi/releases/latest). hoshi updates itself.
+Download the installer for Windows (`.exe`), Debian and Ubuntu (`.deb`) or macOS on Apple
+silicon (`.dmg`) from the [latest release](https://github.com/nxtvoid/hoshi/releases/latest).
+hoshi updates itself on Windows and Linux; on macOS it tells you when a new version is out.
+
+The macOS app is in beta and not signed by Apple yet. The first time, macOS refuses to open
+it: go to System Settings → Privacy & Security and choose Open Anyway.
 
 You also need at least one agent signed in: Claude Code, Codex or GitHub Copilot. hoshi can
 install and sign in to Codex for you.

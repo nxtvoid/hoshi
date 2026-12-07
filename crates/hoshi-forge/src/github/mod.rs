@@ -466,7 +466,20 @@ impl Forge for GitHub {
 }
 
 fn cli_token() -> Option<String> {
-    let mut command = Command::new("gh");
+    let token = cli_token_from("gh");
+    // An app opened from the Dock doesn't have Homebrew's folder on its `PATH`.
+    #[cfg(target_os = "macos")]
+    if token.is_none() {
+        return ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+            .into_iter()
+            .filter(|gh| std::path::Path::new(gh).is_file())
+            .find_map(cli_token_from);
+    }
+    token
+}
+
+fn cli_token_from(gh: &str) -> Option<String> {
+    let mut command = Command::new(gh);
     command
         .args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null());

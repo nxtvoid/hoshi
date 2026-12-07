@@ -1,5 +1,6 @@
-# Builds hoshi for Windows and Linux when a version tag is pushed, then drafts a GitHub release
-# with the installers. Publishing the draft is what makes installed apps see the update.
+# Builds hoshi for Windows, Linux and macOS (Apple silicon) when a version tag is pushed, then
+# drafts a GitHub release with the installers. Publishing the draft is what makes installed apps
+# see the update.
 #
 # Building runs every dependency's code, so it gets no secrets and a read-only token.
 # Only the release job, which runs no build, sees the signing key and may write.
@@ -30,6 +31,8 @@ jobs:
             format: nsis
           - platform: ubuntu-22.04
             format: deb
+          - platform: macos-15
+            format: dmg
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 90
     permissions:
@@ -77,6 +80,7 @@ jobs:
           case "$FORMAT" in
             nsis) name="hoshi_${VERSION}_x64-setup.exe" ;;
             deb) name="hoshi_${VERSION}_amd64.deb" ;;
+            dmg) name="hoshi_${VERSION}_aarch64.dmg" ;;
           esac
           mkdir installers
           cp "target/release/$name" installers/
@@ -90,6 +94,32 @@ jobs:
           test -f /usr/share/applications/dev.hoshi.app.desktop
           test -f /usr/share/metainfo/dev.hoshi.app.metainfo.xml
           ls /usr/share/icons/hicolor/*/apps/hoshi.png
+
+      # No Mac to try it on: the app has to stay up a while, and the screenshot shows what it drew.
+      - name: Check the app starts
+        if: matrix.format == 'dmg'
+        run: |
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" installers/*.dmg
+          app="$RUNNER_TEMP/dmg/hoshi.app"
+          codesign --verify --deep --strict "$app"
+          ls "$app"/Contents/Resources/*.icns
+          HOSHI_HOME="$RUNNER_TEMP/hoshi-home" "$app/Contents/MacOS/hoshi" &
+          pid=$!
+          sleep 20
+          mkdir screenshot
+          screencapture -x screenshot/hoshi.png || true
+          kill -0 "$pid"
+          kill "$pid"
+          wait "$pid" || true
+          hdiutil detach "$RUNNER_TEMP/dmg"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.format == 'dmg' && always()
+        with:
+          name: screenshot-macos
+          path: screenshot/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

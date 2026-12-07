@@ -40,6 +40,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 pub use updater::{
     UpdateFailure, UpdateOptions, UpdateProgress, Updater, run as run_update, shell_path,
+    warm_search_path,
 };
 
 #[derive(Clone)]

@@ -24,6 +24,7 @@ type Kept<'a> = &'a dyn Fn(&str) -> Option<Arc<dyn ProviderAdapter>>;
 
 /// Opens the engine on `home` and configures it from the saved settings.
 pub fn open_engine(home: &Path, notify: Notify) -> Result<Engine, StoreError> {
+    hoshi_providers::warm_search_path();
     let engine = Engine::open(home, notify)?;
     home::forget_prompt_history(home);
     let settings = settings::load(&home::settings_path(home));
