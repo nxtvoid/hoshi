@@ -4,10 +4,14 @@ use gpui_kit::component::theme::Theme;
 pub use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::*;
 use std::rc::Rc;
+use std::time::Duration;
 
 const GLOBALS_CSS: &str = include_str!("../assets/globals.css");
 
 pub const SANS: &str = "Geist";
+/// How long a caret blinks after the last focus, keystroke or move before it stays shown, as
+/// GTK's default: each blink redraws the window.
+pub const CARET_BLINK_IDLE: Duration = Duration::from_secs(10);
 /// The other interface font hoshi ships, as the web does.
 pub const INTER: &str = "Inter";
 /// `--stack-jetbrains` in `globals.css`, whose first face hoshi doesn't ship.
@@ -253,6 +257,8 @@ pub fn apply(mode: ThemeMode, cx: &mut App) {
 pub fn apply_colors(mode: ThemeMode, colors: Colors, cx: &mut App) {
     Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
+        theme.cursor_blink =
+            base::input::CursorBlink::default().with_idle_timeout(CARET_BLINK_IDLE);
         let c = &mut theme.colors;
         c.background = colors.background;
         c.foreground = colors.foreground;
@@ -379,8 +385,21 @@ pub fn focus_ring(colors: &Colors) -> Vec<gpui_kit::BoxShadow> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ThemeMode, color, parse};
-    use gpui_kit::Rgba;
+    use super::{CARET_BLINK_IDLE, Theme, ThemeMode, apply, color, parse};
+    use gpui_kit::{Rgba, TestAppContext};
+
+    #[gpui_kit::test]
+    fn carets_stop_blinking_once_idle_in_either_mode(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                apply(mode, cx);
+                let blink = Theme::global(cx).cursor_blink;
+                assert_eq!(blink.idle_timeout(), Some(CARET_BLINK_IDLE));
+                assert!(!blink.is_steady());
+            }
+        });
+    }
 
     #[test]
     fn a_token_is_set_by_its_css_name() {

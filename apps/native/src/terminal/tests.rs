@@ -519,6 +519,33 @@ fn the_focused_cursor_blinks_and_typing_shows_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_idle_cursor_stops_blinking_shown_until_typing(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "terminal-idle");
+    let id = started(&mut h);
+    let view = view(&h, &id);
+    let shown = |h: &Harness| view.read_with(&h.cx, |view, _| view.cursor_shown());
+    let notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let count = notifies.clone();
+    let _observer =
+        h.cx.update(|_, cx| cx.observe(&view, move |_, _| count.set(count.get() + 1)));
+    h.cx.executor()
+        .advance_clock(hoshi_ui::theme::CARET_BLINK_IDLE + Duration::from_secs(1));
+    h.cx.run_until_parked();
+    assert!(shown(&h));
+    let before = notifies.get();
+    h.cx.executor().advance_clock(Duration::from_secs(5));
+    h.cx.run_until_parked();
+    assert!(shown(&h));
+    assert_eq!(notifies.get(), before, "an idle cursor kept redrawing");
+    let before = screen(&h, &id);
+    h.cx.simulate_input("x");
+    wait_until(&mut h, "the echo", |h| screen(h, &id) != before);
+    h.cx.executor().advance_clock(Duration::from_millis(650));
+    h.cx.run_until_parked();
+    assert!(!shown(&h), "typing blinks it again");
+}
+
+#[gpui_kit::test]
 fn with_reduced_motion_the_cursor_stays_shown(cx: &mut TestAppContext) {
     let mut h = harness(cx, "terminal-still");
     let id = started(&mut h);

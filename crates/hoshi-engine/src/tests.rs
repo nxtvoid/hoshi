@@ -6599,8 +6599,12 @@ fn a_worktree_created_mid_turn_is_attached_before_the_turn_ends() {
     let store = Store::open_in_memory().unwrap();
     let harness = Harness::new("live-worktree", repo, store, script);
     harness.send("t", "m1", "make a worktree and keep going");
-    // Lets the watcher register the new project's `.git` folder.
-    thread::sleep(std::time::Duration::from_millis(500));
+    wait_until(|| {
+        lock(&harness.engine.state)
+            .watcher
+            .as_ref()
+            .is_some_and(|watcher| watcher.watches_any())
+    });
 
     git::add_worktree(&harness.root, &worktree, "chore/deps").unwrap();
 
