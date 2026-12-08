@@ -486,6 +486,57 @@ fn an_image_pasted_into_text_becomes_a_chip_sent_as_its_number(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn a_bmp_pasted_into_text_updates_its_chip_label_once_converted_to_png(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "bmp-chip");
+    h.cx.simulate_input("look at ");
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let shot = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp);
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&shot));
+    h.cx.simulate_keystrokes("secondary-v");
+    h.cx.run_until_parked();
+    h.cx.simulate_input("please");
+    assert_eq!(value(&mut h), "look at [image:1] please");
+
+    let tokens = h.composer.read_with(&h.cx, |composer, cx| {
+        composer
+            .editor
+            .read(cx)
+            .tokens(cx)
+            .into_iter()
+            .map(|span| {
+                (
+                    span.range(),
+                    span.token().id().to_string(),
+                    span.token().label().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        tokens,
+        [(8..17, "attachment:1".to_owned(), "image.png".to_owned())]
+    );
+
+    let draft_labels = h.workspace.read_with(&h.cx, |workspace, _| {
+        workspace
+            .drafts
+            .get(&h.thread_id)
+            .map(|draft| {
+                draft
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.chips.iter().map(|chip| chip.label.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(draft_labels, ["image.png"]);
+}
+
+#[gpui_kit::test]
 fn the_docked_editor_goes_above_its_buttons_past_one_line(cx: &mut TestAppContext) {
     let mut h = harness(cx, "tall");
     let tall = |h: &mut Harness| h.composer.read_with(&h.cx, |composer, _| composer.tall);

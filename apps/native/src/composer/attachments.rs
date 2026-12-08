@@ -473,13 +473,23 @@ impl Composer {
                     };
                     match saved {
                         Ok(saved) => {
-                            if let MessageAttachment::Image { name, size, .. }
-                            | MessageAttachment::File { name, size, .. } = &saved
-                            {
-                                attachment.name = name.clone();
-                                attachment.size = *size;
-                            }
+                            let renamed = match &saved {
+                                MessageAttachment::Image { name, size, .. }
+                                | MessageAttachment::File { name, size, .. } => {
+                                    let changed = attachment.name != *name;
+                                    attachment.name = name.clone();
+                                    attachment.size = *size;
+                                    changed.then(|| name.clone())
+                                }
+                                _ => None,
+                            };
                             attachment.saved = Some(saved);
+                            if let Some(name) = renamed {
+                                let chip_id = attachment_chip_id(key);
+                                this.editor.update(cx, |editor, cx| {
+                                    editor.relabel_tokens(&chip_id, name, cx)
+                                });
+                            }
                             this.keep_draft(cx);
                         }
                         Err(error) => {
@@ -609,6 +619,17 @@ impl Composer {
             .get(&draft_key)
             .cloned()
             .unwrap_or_default();
+        if let MessageAttachment::Image { name, .. } | MessageAttachment::File { name, .. } = &saved
+        {
+            let chip_id = attachment_chip_id(key);
+            for block in &mut draft.blocks {
+                for chip in &mut block.chips {
+                    if chip.id == chip_id {
+                        chip.label = name.clone();
+                    }
+                }
+            }
+        }
         draft.attachments.push(crate::drafts::Attachment {
             key,
             chipped: attachment.chipped,

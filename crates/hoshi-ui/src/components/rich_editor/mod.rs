@@ -434,6 +434,44 @@ impl RichEditor {
         }
     }
 
+    /// Renames the chips with this id, keeping their position, selection and undo history.
+    pub fn relabel_tokens(
+        &mut self,
+        id: &str,
+        label: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = label.into();
+        for block in &self.blocks {
+            let Some(input) = block.input.as_text() else {
+                continue;
+            };
+            input.update(cx, |input, cx| {
+                let current = input.tokens();
+                if !current
+                    .iter()
+                    .any(|span| span.token().id().as_ref() == id && span.token().label() != &label)
+                {
+                    return;
+                }
+                let content =
+                    current
+                        .iter()
+                        .try_fold(InputContent::new(input.value()), |content, span| {
+                            let token = if span.token().id().as_ref() == id {
+                                span.token().clone().with_label(label.clone())
+                            } else {
+                                span.token().clone()
+                            };
+                            content.with_token(span.range(), token)
+                        });
+                if let Ok(content) = content {
+                    let _ = input.set_tokens(content, cx);
+                }
+            });
+        }
+    }
+
     fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = if self.is_empty(cx) {
             self.placeholder.clone()
