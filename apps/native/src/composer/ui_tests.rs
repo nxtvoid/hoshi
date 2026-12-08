@@ -537,6 +537,112 @@ fn a_bmp_pasted_into_text_updates_its_chip_label_once_converted_to_png(cx: &mut 
 }
 
 #[gpui_kit::test]
+fn a_bmp_chip_relabel_retries_once_ime_composition_ends(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let mut h = harness(cx, "bmp-chip-ime");
+    h.cx.simulate_input("look at ");
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let shot = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp);
+
+    let tokens = |h: &mut Harness| {
+        h.composer.read_with(&h.cx, |composer, cx| {
+            composer
+                .editor
+                .read(cx)
+                .tokens(cx)
+                .into_iter()
+                .map(|span| {
+                    (
+                        span.range(),
+                        span.token().id().to_string(),
+                        span.token().label().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    // First BMP: save finishes while composing, then composition commits.
+    let clipboard = gpui_kit::ClipboardItem::new_image(&shot);
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert!(composer.paste_attachments(&clipboard, window, cx));
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "sh", None, window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        tokens(&mut h),
+        [(8..17, "attachment:1".to_owned(), "image.bmp".to_owned())]
+    );
+    let draft_labels = h.workspace.read_with(&h.cx, |workspace, _| {
+        workspace
+            .drafts
+            .get(&h.thread_id)
+            .map(|draft| {
+                draft
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.chips.iter().map(|chip| chip.label.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(draft_labels, ["image.png"]);
+
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(None, "ok", window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        tokens(&mut h),
+        [(8..17, "attachment:1".to_owned(), "image.png".to_owned())]
+    );
+
+    // Second BMP: save finishes while composing, then composition cancels via `unmark_text`.
+    h.cx.simulate_input(" ");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert!(composer.paste_attachments(&clipboard, window, cx));
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "ab", None, window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        tokens(&mut h)[1],
+        (21..30, "attachment:2".to_owned(), "image.bmp".to_owned())
+    );
+
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.unmark_text(window, cx);
+        });
+    });
+    redraw(&mut h);
+
+    assert_eq!(
+        tokens(&mut h),
+        [
+            (8..17, "attachment:1".to_owned(), "image.png".to_owned()),
+            (21..30, "attachment:2".to_owned(), "image.png".to_owned()),
+        ]
+    );
+}
+
+#[gpui_kit::test]
 fn the_docked_editor_goes_above_its_buttons_past_one_line(cx: &mut TestAppContext) {
     let mut h = harness(cx, "tall");
     let tall = |h: &mut Harness| h.composer.read_with(&h.cx, |composer, _| composer.tall);

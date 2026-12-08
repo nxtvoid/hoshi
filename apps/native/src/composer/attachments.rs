@@ -586,6 +586,7 @@ impl Composer {
                     attachment.key,
                     ChipInfo {
                         kind: attachment.kind,
+                        name: attachment.name.clone(),
                         size: attachment.size,
                         source: attachment.source.clone(),
                     },

@@ -25,12 +25,13 @@ use crate::components::{
 use crate::theme::ActiveTheme;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{
-    InlineToken, InlineTokenContext, InlineTokenSpan, InputContent, InputEvent, InputState,
-    TextDecoration, Textarea, TextareaState,
+    InlineToken, InlineTokenContext, InlineTokenError, InlineTokenSpan, InputContent, InputEvent,
+    InputState, TextDecoration, Textarea, TextareaState,
 };
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -76,6 +77,8 @@ pub struct RichEditor {
     labels: LanguageLabels,
     /// Room around the text: horizontal, vertical.
     inset: (Pixels, Pixels),
+    /// Chip renames deferred while an IME composition blocked `set_tokens`.
+    pending_relabels: HashMap<String, SharedString>,
     _language_search: Subscription,
 }
 
@@ -125,6 +128,7 @@ impl RichEditor {
             language_search,
             labels: LanguageLabels::default(),
             inset: (px(10.), px(8.)),
+            pending_relabels: HashMap::new(),
             _language_search: search_events,
         };
         let first = editor.new_block(BlockKind::Paragraph, window, cx);
@@ -246,13 +250,16 @@ impl RichEditor {
             }
             InputEvent::Change => {
                 self.active = index;
+                self.flush_pending_relabels(cx);
                 self.apply_shortcut(index, window, cx);
                 self.sync_placeholder(window, cx);
                 cx.emit(RichEditorEvent::Change);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {}
-            InputEvent::Blur => {}
+            InputEvent::Blur => {
+                self.flush_pending_relabels(cx);
+            }
         }
     }
 
@@ -314,11 +321,19 @@ impl RichEditor {
                     chips: input
                         .tokens(cx)
                         .iter()
-                        .map(|span| ChipData {
-                            range: span.range(),
-                            id: span.token().id().to_string(),
-                            text: span.token().text().to_string(),
-                            label: span.token().label().to_string(),
+                        .map(|span| {
+                            let id = span.token().id().to_string();
+                            let label = self
+                                .pending_relabels
+                                .get(&id)
+                                .unwrap_or_else(|| span.token().label())
+                                .to_string();
+                            ChipData {
+                                range: span.range(),
+                                id,
+                                text: span.token().text().to_string(),
+                                label,
+                            }
                         })
                         .collect(),
                 }
@@ -339,6 +354,7 @@ impl RichEditor {
         }
         let focused = self.is_focused(window, cx);
         self.all_selected = false;
+        self.pending_relabels.clear();
         self.blocks.clear();
         for item in blocks {
             let block = self.new_block(item.kind, window, cx);
@@ -385,6 +401,7 @@ impl RichEditor {
     pub fn set_markdown(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.is_focused(window, cx);
         self.all_selected = false;
+        self.pending_relabels.clear();
         let data = from_markdown(markdown);
         self.blocks.clear();
         for item in data {
@@ -415,6 +432,7 @@ impl RichEditor {
 
     /// Takes the chips with this id out of the text.
     pub fn remove_tokens(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_relabels.remove(id);
         for block in &self.blocks {
             let Some(input) = block.input.as_text() else {
                 continue;
@@ -435,6 +453,7 @@ impl RichEditor {
     }
 
     /// Renames the chips with this id, keeping their position, selection and undo history.
+    /// Retries once IME composition finishes if a block is composing.
     pub fn relabel_tokens(
         &mut self,
         id: &str,
@@ -442,33 +461,57 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         let label = label.into();
+        if self.apply_relabel(id, &label, cx) {
+            self.pending_relabels.insert(id.to_owned(), label);
+        } else {
+            self.pending_relabels.remove(id);
+        }
+    }
+
+    /// Returns `true` when at least one block deferred the rename because IME composition is active.
+    fn apply_relabel(&self, id: &str, label: &SharedString, cx: &mut Context<Self>) -> bool {
+        let mut deferred = false;
         for block in &self.blocks {
             let Some(input) = block.input.as_text() else {
                 continue;
             };
-            input.update(cx, |input, cx| {
+            let result = input.update(cx, |input, cx| {
                 let current = input.tokens();
                 if !current
                     .iter()
-                    .any(|span| span.token().id().as_ref() == id && span.token().label() != &label)
+                    .any(|span| span.token().id().as_ref() == id && span.token().label() != label)
                 {
-                    return;
+                    return Ok(());
                 }
-                let content =
-                    current
-                        .iter()
-                        .try_fold(InputContent::new(input.value()), |content, span| {
-                            let token = if span.token().id().as_ref() == id {
-                                span.token().clone().with_label(label.clone())
-                            } else {
-                                span.token().clone()
-                            };
-                            content.with_token(span.range(), token)
-                        });
-                if let Ok(content) = content {
-                    let _ = input.set_tokens(content, cx);
-                }
+                let content = current.iter().try_fold(
+                    InputContent::new(input.value()),
+                    |content, span| {
+                        let token = if span.token().id().as_ref() == id {
+                            span.token().clone().with_label(label.clone())
+                        } else {
+                            span.token().clone()
+                        };
+                        content.with_token(span.range(), token)
+                    },
+                )?;
+                input.set_tokens(content, cx)
             });
+            if matches!(result, Err(InlineTokenError::CompositionActive)) {
+                deferred = true;
+            }
+        }
+        deferred
+    }
+
+    fn flush_pending_relabels(&mut self, cx: &mut Context<Self>) {
+        if self.pending_relabels.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_relabels);
+        for (id, label) in pending {
+            if self.apply_relabel(&id, &label, cx) {
+                self.pending_relabels.insert(id, label);
+            }
         }
     }
 
@@ -1342,6 +1385,7 @@ fn mark_style(mark: Mark, colors: &crate::theme::Colors) -> HighlightStyle {
 
 impl Render for RichEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_pending_relabels(cx);
         let colors = cx.hoshi().clone();
         let mono = cx.theme().mono_font_family.clone();
         let own_font = crate::theme::fonts(cx).composer;
