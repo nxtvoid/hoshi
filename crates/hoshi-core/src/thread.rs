@@ -732,7 +732,7 @@ pub enum StartupPhase {
     StartingMcp,
     /// The provider loads the conversation the turn goes on with.
     Resuming,
-    /// The provider's process, just started, sent the model its first request.
+    /// The provider connects to its server.
     Connecting,
 }
 

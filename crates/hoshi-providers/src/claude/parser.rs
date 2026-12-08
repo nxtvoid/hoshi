@@ -95,10 +95,8 @@ pub struct ClaudeParser {
     pub(super) wakeup_run: bool,
     /// The process told it is up, as its first run began.
     pub(super) up: bool,
-    /// The process sent the model a request: only its first one is part of starting up.
-    pub(super) requested: bool,
-    /// That first request is not answered yet.
-    pub(super) connecting: bool,
+    /// The process is resuming an existing session rather than starting fresh.
+    pub(super) resuming: bool,
     pub(super) workflows: Workflows,
 }
 
@@ -129,13 +127,17 @@ impl ClaudeParser {
 
     /// How far the process is in starting up.
     pub(super) fn startup(&self) -> Option<StartupPhase> {
-        if self.connecting {
-            Some(StartupPhase::Connecting)
-        } else if self.up {
+        if self.up {
             None
+        } else if self.resuming {
+            Some(StartupPhase::Resuming)
         } else {
             Some(StartupPhase::Starting)
         }
+    }
+
+    fn mark_up(&mut self) -> Option<ProviderOutput> {
+        (!std::mem::replace(&mut self.up, true)).then_some(ProviderOutput::Startup { phase: None })
     }
 
     /// What to write back to the agent after the last lines, oldest first.
@@ -344,7 +346,6 @@ impl ClaudeParser {
         if run_going && std::mem::take(&mut self.idle) {
             outputs.extend(self.waiting_changed());
         }
-        outputs.extend(self.connected(&value));
         outputs.extend(self.parse_own_line(&value));
         outputs
     }
@@ -407,20 +408,15 @@ impl ClaudeParser {
                             path: path.to_owned(),
                         }
                     });
-                let up = (!std::mem::replace(&mut self.up, true))
-                    .then_some(ProviderOutput::Startup { phase: None });
+                let up = self.mark_up();
                 session.into_iter().chain(up).chain(cwd).collect()
             }
             Some("system") if value["subtype"] == "status" && value["status"] == "requesting" => {
-                let first = self.queue.state().turn_open && !self.requested;
-                self.requested |= first;
-                self.connecting = first;
-                first
-                    .then_some(ProviderOutput::Startup {
-                        phase: Some(StartupPhase::Connecting),
-                    })
-                    .into_iter()
-                    .collect()
+                if self.queue.state().turn_open {
+                    self.mark_up().into_iter().collect()
+                } else {
+                    Vec::new()
+                }
             }
             Some("stream_event") => {
                 let outputs = self.parse_stream_event(value);
@@ -1058,17 +1054,6 @@ impl ClaudeParser {
             .partition(|(run, _)| answered.contains(run));
         self.ended_tasks = untold;
         told.into_iter().map(|(_, ended)| ended).collect()
-    }
-
-    /// The model answers the process's first request, which ends its startup even while
-    /// nothing shows yet, as when its thinking stays hidden.
-    fn connected(&mut self, value: &Value) -> Option<ProviderOutput> {
-        let answers = matches!(
-            value["type"].as_str(),
-            Some("stream_event" | "assistant" | "user" | "result")
-        );
-        (answers && std::mem::take(&mut self.connecting))
-            .then_some(ProviderOutput::Startup { phase: None })
     }
 
     pub(super) fn background_roster(&self) -> ProviderOutput {

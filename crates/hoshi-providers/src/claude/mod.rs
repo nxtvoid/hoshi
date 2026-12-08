@@ -274,6 +274,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         queue.state().access = access;
         let requests = Requests::new(self.grants.clone());
         let live_output = LiveOutput::default();
+        let resuming = request.resume_session_id.is_some();
         let startup = Arc::new(Startup {
             command,
             prompt: request.prompt.clone(),
@@ -287,7 +288,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             live_output: live_output.clone(),
             sink: SharedSink::new(sink),
             process: LiveProcess::default(),
-            retries: request.resume_session_id.is_some(),
+            resuming,
             deadlines: STARTUP,
         });
         startup.launch(0)?;
@@ -306,6 +307,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 full_access: request.access_mode == AccessMode::FullAccess,
             },
             default_model: self.model.clone(),
+            resuming,
         }))
     }
 }
