@@ -371,14 +371,14 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
         composer
             .attachments
             .iter()
-            .map(|attachment| attachment.saved.clone())
+            .map(|attachment| (attachment.name.clone(), attachment.saved.clone()))
             .collect::<Vec<_>>()
     });
     assert!(
         matches!(
             saved.as_slice(),
-            [Some(hoshi_core::MessageAttachment::Image { name, mime_type, .. })]
-                if name == "image.png" && mime_type == "image/png"
+            [(shown, Some(hoshi_core::MessageAttachment::Image { name, mime_type, .. }))]
+                if shown == "image.png" && name == "image.png" && mime_type == "image/png"
         ),
         "{saved:?}"
     );
@@ -388,6 +388,45 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
     h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
     assert_eq!(value(&mut h), "plain");
+}
+
+#[gpui_kit::test]
+fn a_pasted_image_with_file_and_bitmap_entries_attaches_only_once(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "paste-dedup");
+    let shot = std::env::temp_dir().join(format!("hoshi-shot-{}.png", uuid::Uuid::new_v4()));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&shot, &png).unwrap();
+
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let bitmap = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp);
+
+    let expected = shot.file_name().unwrap().to_string_lossy().into_owned();
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem {
+        entries: vec![
+            gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(
+                vec![shot.clone()].into(),
+            )),
+            gpui_kit::ClipboardEntry::Image(bitmap),
+        ],
+    });
+    h.cx.simulate_keystrokes("secondary-v");
+    h.cx.run_until_parked();
+
+    let names = h.composer.read_with(&h.cx, |composer, _| {
+        composer
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(names, [expected]);
+    let _ = std::fs::remove_file(&shot);
 }
 
 #[gpui_kit::test]
@@ -444,6 +483,259 @@ fn an_image_pasted_into_text_becomes_a_chip_sent_as_its_number(cx: &mut TestAppC
         })
     });
     assert_eq!(sent, Some(("look at [Image #1] please".to_owned(), 1)));
+}
+
+#[gpui_kit::test]
+fn a_bmp_pasted_into_text_updates_its_chip_label_once_converted_to_png(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "bmp-chip");
+    h.cx.simulate_input("look at ");
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let shot = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp);
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&shot));
+    h.cx.simulate_keystrokes("secondary-v");
+    h.cx.run_until_parked();
+    h.cx.simulate_input("please");
+    assert_eq!(value(&mut h), "look at [image:1] please");
+
+    let tokens = h.composer.read_with(&h.cx, |composer, cx| {
+        composer
+            .editor
+            .read(cx)
+            .tokens(cx)
+            .into_iter()
+            .map(|span| {
+                (
+                    span.range(),
+                    span.token().id().to_string(),
+                    span.token().label().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        tokens,
+        [(8..17, "attachment:1".to_owned(), "image.png".to_owned())]
+    );
+
+    let draft_labels = h.workspace.read_with(&h.cx, |workspace, _| {
+        workspace
+            .drafts
+            .get(&h.thread_id)
+            .map(|draft| {
+                draft
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.chips.iter().map(|chip| chip.label.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(draft_labels, ["image.png"]);
+}
+
+#[gpui_kit::test]
+fn a_bmp_chip_relabel_retries_once_ime_composition_ends(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let mut h = harness(cx, "bmp-chip-ime");
+    h.cx.simulate_input("look at ");
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let shot = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp);
+
+    let tokens = |h: &mut Harness| {
+        h.composer.read_with(&h.cx, |composer, cx| {
+            composer
+                .editor
+                .read(cx)
+                .tokens(cx)
+                .into_iter()
+                .map(|span| {
+                    (
+                        span.range(),
+                        span.token().id().to_string(),
+                        span.token().label().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let clipboard = gpui_kit::ClipboardItem::new_image(&shot);
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert!(composer.paste_attachments(&clipboard, window, cx));
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "sh", None, window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        tokens(&mut h),
+        [(8..17, "attachment:1".to_owned(), "image.bmp".to_owned())]
+    );
+    let draft_labels = h.workspace.read_with(&h.cx, |workspace, _| {
+        workspace
+            .drafts
+            .get(&h.thread_id)
+            .map(|draft| {
+                draft
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.chips.iter().map(|chip| chip.label.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    });
+    assert_eq!(draft_labels, ["image.png"]);
+
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(None, "ok", window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        tokens(&mut h),
+        [(8..17, "attachment:1".to_owned(), "image.png".to_owned())]
+    );
+
+    h.cx.simulate_input(" ");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert!(composer.paste_attachments(&clipboard, window, cx));
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "ab", None, window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        tokens(&mut h)[1],
+        (21..30, "attachment:2".to_owned(), "image.bmp".to_owned())
+    );
+
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        let input = composer.editor.read(cx).active_input().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.unmark_text(window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        tokens(&mut h),
+        [
+            (8..17, "attachment:1".to_owned(), "image.png".to_owned()),
+            (21..30, "attachment:2".to_owned(), "image.png".to_owned()),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_bmp_still_saving_when_the_thread_changes_updates_its_parked_chip_without_clobbering_another_thread(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "parked-bmp");
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .engine
+            .dispatch(Command::ThreadCreate {
+                thread_id: "u".into(),
+                project_id: Some("p".into()),
+                title: "other".into(),
+                workspace: ThreadWorkspace::Local,
+                provider: hoshi_core::default_provider(),
+                model: None,
+                effort: None,
+                fast_mode: false,
+                ultracode: false,
+                access_mode: AccessMode::default(),
+                plan_mode: false,
+            })
+            .unwrap();
+        let kept_file = workspace
+            .engine
+            .save_file("notes.txt", "text/plain", b"hello")
+            .unwrap();
+        let mut other_draft = crate::drafts::Draft::from_text("other [file:1] ");
+        other_draft.blocks[0].chips.push(crate::drafts::Chip {
+            start: 6,
+            end: 14,
+            id: "attachment:1".into(),
+            text: "[file:1]".into(),
+            label: "notes.txt".into(),
+        });
+        other_draft.attachments.push(crate::drafts::Attachment {
+            key: 1,
+            chipped: true,
+            attachment: kept_file,
+        });
+        workspace.set_draft("u", other_draft, cx);
+    });
+
+    h.cx.simulate_input("see ");
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let clipboard = gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Bmp,
+        bmp,
+    ));
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert!(composer.paste_attachments(&clipboard, window, cx));
+    });
+    h.workspace
+        .update(&mut h.cx, |workspace, cx| workspace.open_thread("u", cx));
+    h.cx.run_until_parked();
+
+    let (other_names, other_chip_labels) = h.composer.read_with(&h.cx, |composer, cx| {
+        let names = composer
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect::<Vec<_>>();
+        let labels = composer
+            .editor
+            .read(cx)
+            .tokens(cx)
+            .into_iter()
+            .map(|span| span.token().label().to_string())
+            .collect::<Vec<_>>();
+        (names, labels)
+    });
+    assert_eq!(other_names, ["notes.txt"]);
+    assert_eq!(other_chip_labels, ["notes.txt"]);
+
+    let (parked_names, parked_chip_labels) = h.workspace.read_with(&h.cx, |workspace, _| {
+        let draft = workspace.drafts.get("t").unwrap();
+        let names = draft
+            .attachments
+            .iter()
+            .map(|kept| match &kept.attachment {
+                hoshi_core::MessageAttachment::Image { name, .. }
+                | hoshi_core::MessageAttachment::File { name, .. } => name.clone(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>();
+        let labels = draft
+            .blocks
+            .iter()
+            .flat_map(|block| block.chips.iter().map(|chip| chip.label.clone()))
+            .collect::<Vec<_>>();
+        (names, labels)
+    });
+    assert_eq!(parked_names, ["image.png"]);
+    assert_eq!(parked_chip_labels, ["image.png"]);
 }
 
 #[gpui_kit::test]

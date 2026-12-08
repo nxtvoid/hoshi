@@ -252,6 +252,34 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// The attachments on the clipboard: file paths when present, otherwise the first image.
+/// Windows clipboards often carry both `CF_HDROP` and `CF_DIB` for the same copied image.
+fn clipboard_sources(item: &ClipboardItem) -> Vec<Source> {
+    let paths: Vec<Source> = item
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(paths) => Some(paths),
+            _ => None,
+        })
+        .flat_map(|paths| paths.paths().iter())
+        .filter(|path| path.is_file())
+        .cloned()
+        .map(Source::Path)
+        .collect();
+    if !paths.is_empty() {
+        return paths;
+    }
+    item.entries()
+        .iter()
+        .find_map(|entry| match entry {
+            ClipboardEntry::Image(image) => Some(Source::Pasted(Arc::new(image.clone()))),
+            _ => None,
+        })
+        .into_iter()
+        .collect()
+}
+
 impl Composer {
     pub(super) fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -285,21 +313,7 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let sources: Vec<Source> = item
-            .entries()
-            .iter()
-            .flat_map(|entry| match entry {
-                ClipboardEntry::Image(image) => vec![Source::Pasted(Arc::new(image.clone()))],
-                ClipboardEntry::ExternalPaths(paths) => paths
-                    .paths()
-                    .iter()
-                    .filter(|path| path.is_file())
-                    .cloned()
-                    .map(Source::Path)
-                    .collect(),
-                ClipboardEntry::String(_) => Vec::new(),
-            })
-            .collect();
+        let sources = clipboard_sources(item);
         if sources.is_empty() {
             let large = item.text().filter(|text| {
                 text.len() >= PASTED_TEXT_ATTACHMENT_BYTES && self.pending_request(cx).is_none()
@@ -426,6 +440,7 @@ impl Composer {
                 );
             }
             let engine = self.workspace.read(cx).engine.clone();
+            let draft_key = self.draft_key.clone();
             cx.spawn(async move |this, cx| {
                 let saved = cx
                     .background_spawn(async move {
@@ -449,17 +464,37 @@ impl Composer {
                     })
                     .await;
                 this.update(cx, |this, cx| {
-                    let Some(attachment) = this
-                        .attachments
-                        .iter_mut()
-                        .find(|attachment| attachment.key == key)
+                    let same_draft = this.draft_key == draft_key;
+                    let Some(attachment) = same_draft
+                        .then(|| {
+                            this.attachments.iter_mut().find(|attachment| {
+                                attachment.key == key && attachment.saved.is_none()
+                            })
+                        })
+                        .flatten()
                     else {
-                        this.saved_while_away(key, saved, cx);
+                        this.saved_while_away(draft_key.as_deref(), key, saved, cx);
                         return;
                     };
                     match saved {
                         Ok(saved) => {
+                            let renamed = match &saved {
+                                MessageAttachment::Image { name, size, .. }
+                                | MessageAttachment::File { name, size, .. } => {
+                                    let changed = attachment.name != *name;
+                                    attachment.name = name.clone();
+                                    attachment.size = *size;
+                                    changed.then(|| name.clone())
+                                }
+                                _ => None,
+                            };
                             attachment.saved = Some(saved);
+                            if let Some(name) = renamed {
+                                let chip_id = attachment_chip_id(key);
+                                this.editor.update(cx, |editor, cx| {
+                                    editor.relabel_tokens(&chip_id, name, cx)
+                                });
+                            }
                             this.keep_draft(cx);
                         }
                         Err(error) => {
@@ -556,6 +591,7 @@ impl Composer {
                     attachment.key,
                     ChipInfo {
                         kind: attachment.kind,
+                        name: attachment.name.clone(),
                         size: attachment.size,
                         source: attachment.source.clone(),
                     },
@@ -568,13 +604,15 @@ impl Composer {
     /// draft, or goes when nothing holds it any more.
     fn saved_while_away(
         &mut self,
+        draft_key: Option<&str>,
         key: u64,
         saved: Result<MessageAttachment, String>,
         cx: &mut Context<Self>,
     ) {
-        let parked = self.parked.iter_mut().find_map(|(draft, parked)| {
+        let parked = draft_key.and_then(|draft_key| {
+            let parked = self.parked.get_mut(draft_key)?;
             let index = parked.iter().position(|attachment| attachment.key == key)?;
-            Some((draft.clone(), parked.remove(index)))
+            Some((draft_key.to_owned(), parked.remove(index)))
         });
         self.parked.retain(|_, parked| !parked.is_empty());
         let (draft_key, attachment, saved) = match (parked, saved) {
@@ -589,6 +627,17 @@ impl Composer {
             .get(&draft_key)
             .cloned()
             .unwrap_or_default();
+        if let MessageAttachment::Image { name, .. } | MessageAttachment::File { name, .. } = &saved
+        {
+            let chip_id = attachment_chip_id(key);
+            for block in &mut draft.blocks {
+                for chip in &mut block.chips {
+                    if chip.id == chip_id {
+                        chip.label = name.clone();
+                    }
+                }
+            }
+        }
         draft.attachments.push(crate::drafts::Attachment {
             key,
             chipped: attachment.chipped,
@@ -790,7 +839,10 @@ mod pasted_text_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Source, file_type, format_size, is_image, prepare_image, within_limit};
+    use super::{
+        Source, clipboard_sources, file_type, format_size, is_image, prepare_image, within_limit,
+    };
+    use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat};
     use hoshi_engine::MAX_FILE_BYTES;
 
     fn text(name: &str, bytes: usize) -> Source {
@@ -862,5 +914,48 @@ mod tests {
         assert_eq!(format_size(8_200), "8 kB");
         assert_eq!(format_size(1_400_000), "1.4 MB");
         assert_eq!(format_size(2_000_000), "2 MB");
+    }
+
+    #[test]
+    fn a_clipboard_with_both_file_paths_and_image_only_attaches_the_files() {
+        let dir = std::env::temp_dir().join(format!("hoshi-paste-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shot.png");
+        std::fs::write(&file, encoded(image::ImageFormat::Png, 4, 4)).unwrap();
+
+        let bmp = Image::from_bytes(ImageFormat::Bmp, encoded(image::ImageFormat::Bmp, 4, 4));
+        let png = Image::from_bytes(ImageFormat::Png, encoded(image::ImageFormat::Png, 4, 4));
+
+        let both = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(vec![file.clone()].into())),
+                ClipboardEntry::Image(bmp.clone()),
+            ],
+        };
+        let names: Vec<String> = clipboard_sources(&both).iter().map(Source::name).collect();
+        assert_eq!(names, ["shot.png"]);
+
+        let dir_only = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(vec![dir.clone()].into())),
+                ClipboardEntry::Image(bmp.clone()),
+            ],
+        };
+        let names: Vec<String> = clipboard_sources(&dir_only)
+            .iter()
+            .map(Source::name)
+            .collect();
+        assert_eq!(names, ["image.bmp"]);
+
+        let two_images = ClipboardItem {
+            entries: vec![ClipboardEntry::Image(png), ClipboardEntry::Image(bmp)],
+        };
+        let names: Vec<String> = clipboard_sources(&two_images)
+            .iter()
+            .map(Source::name)
+            .collect();
+        assert_eq!(names, ["image.png"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

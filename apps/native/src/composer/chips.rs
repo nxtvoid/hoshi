@@ -11,10 +11,11 @@ use hoshi_core::MessageAttachment;
 use hoshi_ui::prelude::*;
 use std::collections::{HashMap, HashSet};
 
-/// What an attachment chip shows besides its label: its kind, size and, for an image, a preview.
+/// What an attachment chip shows: its kind, current name, size and, for an image, a preview.
 #[derive(Clone)]
 pub struct ChipInfo {
     pub kind: AttachmentKind,
+    pub name: String,
     pub size: u64,
     pub source: Source,
 }
@@ -216,6 +217,9 @@ pub fn render_chip(
             AttachmentKind::File => Icon::new(IconName::FileText).size_3p5().into_any_element(),
         })
     });
+    let label: SharedString = attachment
+        .map(|info| SharedString::from(info.name.clone()))
+        .unwrap_or_else(|| token.label().clone());
     div()
         .flex()
         .items_center()
@@ -231,7 +235,7 @@ pub fn render_chip(
         })
         .text_color(tint)
         .children(leading)
-        .child(div().min_w_0().truncate().child(token.label().clone()))
+        .child(div().min_w_0().truncate().child(label))
         .when_some(attachment, |chip, info| {
             chip.child(
                 div()
