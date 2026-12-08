@@ -213,9 +213,12 @@ impl RichEditor {
                 })
             }
         };
-        let caret = input
-            .as_text()
-            .map(|state| cx.observe(state, |_, _, cx| cx.notify()));
+        let caret = input.as_text().map(|state| {
+            cx.observe(state, |this, _, cx| {
+                this.flush_pending_relabels(cx);
+                cx.notify();
+            })
+        });
         Block {
             id,
             kind,

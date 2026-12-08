@@ -629,7 +629,7 @@ fn a_bmp_chip_relabel_retries_once_ime_composition_ends(cx: &mut TestAppContext)
             input.unmark_text(window, cx);
         });
     });
-    redraw(&mut h);
+    h.cx.run_until_parked();
 
     assert_eq!(
         tokens(&mut h),
