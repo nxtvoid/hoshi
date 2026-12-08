@@ -49,16 +49,21 @@ hoshi-store.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_apple = { package = "gpui-pre-apple", version = "0.3.12", features = ["font-kit"] }
 
-# `cargo packager --release -p hoshi-native -f nsis` (Windows) or `-f deb` (Linux).
+# `cargo packager --release -p hoshi-native -f nsis` (Windows), `-f deb` (Linux) or `-f dmg` (macOS).
 [package.metadata.packager]
 product-name = "hoshi"
 identifier = "dev.hoshi.app"
 category = "DeveloperTool"
 before-packaging-command = "cargo build --release --locked -p hoshi-native"
-icons = ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico"]
+icons = ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico", "icons/icon.icns"]
 
 [package.metadata.packager.nsis]
 installer-icon = "icons/icon.ico"
+
+# Signed ad hoc, with no Apple account: a Mac with Apple silicon calls an unsigned download damaged.
+[package.metadata.packager.macos]
+signing-identity = "-"
+minimum-system-version = "11.0"
 
 [package.metadata.packager.linux]
 generate-desktop-entry = false

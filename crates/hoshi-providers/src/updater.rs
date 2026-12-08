@@ -314,12 +314,17 @@ fn path_of(dirs: Vec<PathBuf>) -> Option<OsString> {
 }
 
 /// The `PATH` hoshi started with, then, on Windows, the folders the machine's and the user's
-/// `PATH` hold now, so a program installed since hoshi started is found.
+/// `PATH` hold now, so a program installed since hoshi started is found. On macOS, the login
+/// shell's `PATH` in its own order, keeping any extra folders hoshi started with ahead of it.
 pub(crate) fn search_path() -> Vec<PathBuf> {
     let process = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
-    merge_paths(process, stored_path())
+    if cfg!(target_os = "macos") {
+        merge_login_path(process, stored_path())
+    } else {
+        merge_paths(process, stored_path())
+    }
 }
 
 /// The `PATH` for a shell hoshi starts: [`search_path`] plus the folders agent installers
@@ -333,23 +338,37 @@ pub fn shell_path() -> Option<OsString> {
     path_of(dirs)
 }
 
+fn path_key(dir: &Path) -> String {
+    let text = dir.to_string_lossy();
+    let text = text.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
 fn merge_paths(mut dirs: Vec<PathBuf>, more: Vec<PathBuf>) -> Vec<PathBuf> {
-    let key = |dir: &Path| {
-        let text = dir.to_string_lossy();
-        let text = text.trim_end_matches(['/', '\\']);
-        if cfg!(windows) {
-            text.to_lowercase()
-        } else {
-            text.to_owned()
-        }
-    };
-    let mut seen: std::collections::HashSet<String> = dirs.iter().map(|dir| key(dir)).collect();
+    let mut seen: std::collections::HashSet<String> =
+        dirs.iter().map(|dir| path_key(dir)).collect();
     for dir in more {
-        if !dir.as_os_str().is_empty() && seen.insert(key(&dir)) {
+        if !dir.as_os_str().is_empty() && seen.insert(path_key(&dir)) {
             dirs.push(dir);
         }
     }
     dirs
+}
+
+/// Keeps folders from `process` that `login` lacks ahead of it (such as a shell's venv),
+/// then `login` in its own order so `/usr/bin` from the Dock does not shadow Homebrew.
+fn merge_login_path(process: Vec<PathBuf>, login: Vec<PathBuf>) -> Vec<PathBuf> {
+    let in_login: std::collections::HashSet<String> =
+        login.iter().map(|dir| path_key(dir)).collect();
+    let extra = process
+        .into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty() && !in_login.contains(&path_key(dir)))
+        .collect();
+    merge_paths(merge_paths(Vec::new(), extra), login)
 }
 
 #[cfg(windows)]
@@ -374,16 +393,62 @@ fn stored_path() -> Vec<PathBuf> {
 }
 
 /// The folders in an expanded `PATH` value that are absolute and have no variable left.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn usable_dirs(path: &str) -> Vec<PathBuf> {
     std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute() && !dir.to_string_lossy().contains('%'))
+        .filter(|dir| dir.is_absolute() && (!cfg!(windows) || !dir.to_string_lossy().contains('%')))
         .collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn stored_path() -> Vec<PathBuf> {
+    static LOGIN: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    LOGIN.get_or_init(login_shell_path).clone()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn stored_path() -> Vec<PathBuf> {
     Vec::new()
+}
+
+/// Looks up [`search_path`] ahead, as on macOS the first lookup asks the login shell.
+pub fn warm_search_path() {
+    if cfg!(target_os = "macos") {
+        thread::spawn(search_path);
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const PATH_MARK: &str = "__HOSHI_PATH__";
+
+/// The `PATH` an interactive login shell sets up, as a terminal gets it. Uses `printenv` so
+/// non-POSIX shells like fish still print it colon-separated.
+#[cfg(target_os = "macos")]
+fn login_shell_path() -> Vec<PathBuf> {
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".into());
+    let mut command = Command::new(shell);
+    command.args([
+        "-i",
+        "-l",
+        "-c",
+        &format!(
+            "/usr/bin/printf '%s' {PATH_MARK}; /usr/bin/printenv PATH; /usr/bin/printf '%s' {PATH_MARK}"
+        ),
+    ]);
+    crate::process::output_within(command, Duration::from_secs(5), 64 * 1024)
+        .and_then(|output| marked_path(&output))
+        .map(|path| usable_dirs(&path))
+        .unwrap_or_default()
+}
+
+/// The `PATH` between the marks in a shell's output, past whatever its startup files print.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn marked_path(output: &str) -> Option<String> {
+    let (_, rest) = output.split_once(PATH_MARK)?;
+    let (path, _) = rest.split_once(PATH_MARK)?;
+    Some(path.trim_matches(['\r', '\n']).to_owned())
 }
 
 /// `text` with each `%NAME%` replaced by what `lookup` gives for it; unknown ones stay as
@@ -456,6 +521,64 @@ mod tests {
                 "Downloading 55%",
                 "Updated to 2.1.320"
             ]
+        );
+    }
+
+    #[test]
+    fn the_login_path_is_read_past_what_startup_files_print() {
+        let output = format!("Welcome back\n{PATH_MARK}/opt/homebrew/bin:/usr/bin\n{PATH_MARK}");
+
+        assert_eq!(
+            marked_path(&output).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert_eq!(marked_path("no marks"), None);
+    }
+
+    #[test]
+    fn the_login_path_keeps_its_order_behind_any_extra_process_folders() {
+        let dock = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        let login = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ];
+
+        assert_eq!(
+            merge_login_path(dock.clone(), login.clone()),
+            [
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+        assert_eq!(
+            merge_login_path(
+                vec![
+                    PathBuf::from("/work/.venv/bin"),
+                    PathBuf::from("/usr/bin"),
+                    PathBuf::from("/work/.venv/bin/"),
+                ],
+                login
+            ),
+            [
+                PathBuf::from("/work/.venv/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+        assert_eq!(merge_login_path(dock.clone(), Vec::new()), dock);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_macos_the_login_shell_adds_its_folders() {
+        let login = login_shell_path();
+
+        assert!(
+            login.iter().any(|dir| dir == Path::new("/usr/bin")),
+            "{login:?}"
         );
     }
 

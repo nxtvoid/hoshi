@@ -28,7 +28,7 @@ Everything hoshi writes lives in one folder, its home: `~/.hoshi`, or `~/.hoshi-
 - `bun run test` runs the Rust tests and the scripts' tests.
 - `bun run web:dev` and `bun run web:build` install the site's dependencies and start or build it (output in `apps/web/dist`).
 - `bun run bump <version>` sets the version in `Cargo.toml`; a `v<version>` tag builds the installers (`.github/workflows/release.yml`).
-- Installers locally: `cargo install cargo-packager --locked`, then `cargo packager --release -p hoshi-native -f nsis` (Windows) or `-f deb` (Linux).
+- Installers locally: `cargo install cargo-packager --locked`, then `cargo packager --release -p hoshi-native -f nsis` (Windows), `-f deb` (Linux) or `-f dmg` (macOS).
 
 ### Not decided yet — ask before establishing a pattern
 

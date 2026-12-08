@@ -256,6 +256,7 @@ pub(crate) fn hide_console(command: &mut Command) {
 /// What `command` prints to stdout, up to `limit` bytes, when it exits successfully within
 /// `timeout`; past it, the process and what it started are ended.
 pub(crate) fn output_within(mut command: Command, timeout: Duration, limit: u64) -> Option<String> {
+    hide_console(&mut command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
