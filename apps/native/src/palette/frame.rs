@@ -266,7 +266,13 @@ fn pull_request_icon(state: PullRequestState, problem: Option<Problem>, colors: 
 }
 
 fn branch(name: &str, worktree: bool, removed: bool, mono: &SharedString) -> impl IntoElement {
+    let selector = if removed {
+        format!("palette-branch-removed-{name}")
+    } else {
+        format!("palette-branch-{name}")
+    };
     div()
+        .debug_selector(move || selector.clone())
         .flex()
         .items_center()
         .gap_1()
