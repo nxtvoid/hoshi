@@ -371,14 +371,14 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
         composer
             .attachments
             .iter()
-            .map(|attachment| attachment.saved.clone())
+            .map(|attachment| (attachment.name.clone(), attachment.saved.clone()))
             .collect::<Vec<_>>()
     });
     assert!(
         matches!(
             saved.as_slice(),
-            [Some(hoshi_core::MessageAttachment::Image { name, mime_type, .. })]
-                if name == "image.png" && mime_type == "image/png"
+            [(shown, Some(hoshi_core::MessageAttachment::Image { name, mime_type, .. }))]
+                if shown == "image.png" && name == "image.png" && mime_type == "image/png"
         ),
         "{saved:?}"
     );
@@ -388,6 +388,45 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
     h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
     assert_eq!(value(&mut h), "plain");
+}
+
+#[gpui_kit::test]
+fn a_pasted_image_with_file_and_bitmap_entries_attaches_only_once(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "paste-dedup");
+    let shot = std::env::temp_dir().join(format!("hoshi-shot-{}.png", uuid::Uuid::new_v4()));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&shot, &png).unwrap();
+
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let bitmap = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, bmp);
+
+    let expected = shot.file_name().unwrap().to_string_lossy().into_owned();
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem {
+        entries: vec![
+            gpui_kit::ClipboardEntry::ExternalPaths(gpui_kit::ExternalPaths(
+                vec![shot.clone()].into(),
+            )),
+            gpui_kit::ClipboardEntry::Image(bitmap),
+        ],
+    });
+    h.cx.simulate_keystrokes("secondary-v");
+    h.cx.run_until_parked();
+
+    let names = h.composer.read_with(&h.cx, |composer, _| {
+        composer
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(names, [expected]);
+    let _ = std::fs::remove_file(&shot);
 }
 
 #[gpui_kit::test]
