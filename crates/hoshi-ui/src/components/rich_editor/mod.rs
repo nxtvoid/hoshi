@@ -723,6 +723,7 @@ impl RichEditor {
     /// Empties the document into the block the caret is in, which keeps the focus.
     fn clear_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.all_selected = false;
+        self.pending_relabels.clear();
         let index = self.active.min(self.blocks.len() - 1);
         let kept = self.blocks.remove(index);
         self.blocks.clear();

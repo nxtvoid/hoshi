@@ -608,3 +608,65 @@ fn a_bold_mark_under_the_caret_wraps_as_drawn() {
         );
     }
 }
+
+#[gpui_kit::test]
+fn relabel_tokens_updates_across_blocks_and_clears_pending_on_reset(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: super::BlockKind::Paragraph,
+                    text: "**bold** [image:1]".into(),
+                    chips: vec![super::ChipData {
+                        range: 9..18,
+                        id: "attachment:1".into(),
+                        text: "[image:1]".into(),
+                        label: "image.bmp".into(),
+                    }],
+                },
+                super::BlockSnapshot {
+                    kind: super::BlockKind::Paragraph,
+                    text: "second [image:1]".into(),
+                    chips: vec![super::ChipData {
+                        range: 7..16,
+                        id: "attachment:1".into(),
+                        text: "[image:1]".into(),
+                        label: "image.bmp".into(),
+                    }],
+                },
+            ],
+            window,
+            cx,
+        );
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        let second = editor.blocks[1].input.as_text().unwrap().clone();
+        second.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "sh", None, window, cx);
+        });
+        editor.relabel_tokens("attachment:1", "image.png", cx);
+    });
+
+    let labels = |h: &mut Harness| {
+        h.editor.read_with(&h.cx, |editor, cx| {
+            editor
+                .tokens(cx)
+                .into_iter()
+                .filter(|span| span.token().id().as_ref() == "attachment:1")
+                .map(|span| span.token().label().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(labels(&mut h), ["image.png", "image.bmp"]);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.clear_all(window, cx);
+        assert!(editor.pending_relabels.is_empty());
+    });
+}

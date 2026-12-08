@@ -440,6 +440,7 @@ impl Composer {
                 );
             }
             let engine = self.workspace.read(cx).engine.clone();
+            let draft_key = self.draft_key.clone();
             cx.spawn(async move |this, cx| {
                 let saved = cx
                     .background_spawn(async move {
@@ -463,12 +464,16 @@ impl Composer {
                     })
                     .await;
                 this.update(cx, |this, cx| {
-                    let Some(attachment) = this
-                        .attachments
-                        .iter_mut()
-                        .find(|attachment| attachment.key == key)
+                    let same_draft = this.draft_key == draft_key;
+                    let Some(attachment) = same_draft
+                        .then(|| {
+                            this.attachments.iter_mut().find(|attachment| {
+                                attachment.key == key && attachment.saved.is_none()
+                            })
+                        })
+                        .flatten()
                     else {
-                        this.saved_while_away(key, saved, cx);
+                        this.saved_while_away(draft_key.as_deref(), key, saved, cx);
                         return;
                     };
                     match saved {
@@ -599,13 +604,15 @@ impl Composer {
     /// draft, or goes when nothing holds it any more.
     fn saved_while_away(
         &mut self,
+        draft_key: Option<&str>,
         key: u64,
         saved: Result<MessageAttachment, String>,
         cx: &mut Context<Self>,
     ) {
-        let parked = self.parked.iter_mut().find_map(|(draft, parked)| {
+        let parked = draft_key.and_then(|draft_key| {
+            let parked = self.parked.get_mut(draft_key)?;
             let index = parked.iter().position(|attachment| attachment.key == key)?;
-            Some((draft.clone(), parked.remove(index)))
+            Some((draft_key.to_owned(), parked.remove(index)))
         });
         self.parked.retain(|_, parked| !parked.is_empty());
         let (draft_key, attachment, saved) = match (parked, saved) {
@@ -911,7 +918,7 @@ mod tests {
 
     #[test]
     fn a_clipboard_with_both_file_paths_and_image_only_attaches_the_files() {
-        let dir = std::env::temp_dir().join(format!("hoshi-paste-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hoshi-paste-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("shot.png");
         std::fs::write(&file, encoded(image::ImageFormat::Png, 4, 4)).unwrap();

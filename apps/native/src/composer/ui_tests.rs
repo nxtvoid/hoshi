@@ -566,7 +566,6 @@ fn a_bmp_chip_relabel_retries_once_ime_composition_ends(cx: &mut TestAppContext)
         })
     };
 
-    // First BMP: save finishes while composing, then composition commits.
     let clipboard = gpui_kit::ClipboardItem::new_image(&shot);
     h.composer.update_in(&mut h.cx, |composer, window, cx| {
         assert!(composer.paste_attachments(&clipboard, window, cx));
@@ -609,7 +608,6 @@ fn a_bmp_chip_relabel_retries_once_ime_composition_ends(cx: &mut TestAppContext)
         [(8..17, "attachment:1".to_owned(), "image.png".to_owned())]
     );
 
-    // Second BMP: save finishes while composing, then composition cancels via `unmark_text`.
     h.cx.simulate_input(" ");
     h.composer.update_in(&mut h.cx, |composer, window, cx| {
         assert!(composer.paste_attachments(&clipboard, window, cx));
@@ -640,6 +638,104 @@ fn a_bmp_chip_relabel_retries_once_ime_composition_ends(cx: &mut TestAppContext)
             (21..30, "attachment:2".to_owned(), "image.png".to_owned()),
         ]
     );
+}
+
+#[gpui_kit::test]
+fn a_bmp_still_saving_when_the_thread_changes_updates_its_parked_chip_without_clobbering_another_thread(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "parked-bmp");
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .engine
+            .dispatch(Command::ThreadCreate {
+                thread_id: "u".into(),
+                project_id: Some("p".into()),
+                title: "other".into(),
+                workspace: ThreadWorkspace::Local,
+                provider: hoshi_core::default_provider(),
+                model: None,
+                effort: None,
+                fast_mode: false,
+                ultracode: false,
+                access_mode: AccessMode::default(),
+                plan_mode: false,
+            })
+            .unwrap();
+        let kept_file = workspace
+            .engine
+            .save_file("notes.txt", "text/plain", b"hello")
+            .unwrap();
+        let mut other_draft = crate::drafts::Draft::from_text("other [file:1] ");
+        other_draft.blocks[0].chips.push(crate::drafts::Chip {
+            start: 6,
+            end: 14,
+            id: "attachment:1".into(),
+            text: "[file:1]".into(),
+            label: "notes.txt".into(),
+        });
+        other_draft.attachments.push(crate::drafts::Attachment {
+            key: 1,
+            chipped: true,
+            attachment: kept_file,
+        });
+        workspace.set_draft("u", other_draft, cx);
+    });
+
+    h.cx.simulate_input("see ");
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+        .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
+        .unwrap();
+    let clipboard = gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Bmp,
+        bmp,
+    ));
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert!(composer.paste_attachments(&clipboard, window, cx));
+    });
+    h.workspace
+        .update(&mut h.cx, |workspace, cx| workspace.open_thread("u", cx));
+    h.cx.run_until_parked();
+
+    let (other_names, other_chip_labels) = h.composer.read_with(&h.cx, |composer, cx| {
+        let names = composer
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect::<Vec<_>>();
+        let labels = composer
+            .editor
+            .read(cx)
+            .tokens(cx)
+            .into_iter()
+            .map(|span| span.token().label().to_string())
+            .collect::<Vec<_>>();
+        (names, labels)
+    });
+    assert_eq!(other_names, ["notes.txt"]);
+    assert_eq!(other_chip_labels, ["notes.txt"]);
+
+    let (parked_names, parked_chip_labels) = h.workspace.read_with(&h.cx, |workspace, _| {
+        let draft = workspace.drafts.get("t").unwrap();
+        let names = draft
+            .attachments
+            .iter()
+            .map(|kept| match &kept.attachment {
+                hoshi_core::MessageAttachment::Image { name, .. }
+                | hoshi_core::MessageAttachment::File { name, .. } => name.clone(),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>();
+        let labels = draft
+            .blocks
+            .iter()
+            .flat_map(|block| block.chips.iter().map(|chip| chip.label.clone()))
+            .collect::<Vec<_>>();
+        (names, labels)
+    });
+    assert_eq!(parked_names, ["image.png"]);
+    assert_eq!(parked_chip_labels, ["image.png"]);
 }
 
 #[gpui_kit::test]
