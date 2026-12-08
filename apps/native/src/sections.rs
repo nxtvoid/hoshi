@@ -236,6 +236,33 @@ fn group(
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShownBranch<'a> {
+    pub name: &'a str,
+    pub removed: bool,
+}
+
+/// The branch to display for a thread: its own while it has one, otherwise its pull request's
+/// head branch once the thread was cleaned up.
+pub fn shown_branch<'a>(
+    thread: &'a Thread,
+    pull_request: Option<&'a PullRequest>,
+) -> Option<ShownBranch<'a>> {
+    if let Some(name) = thread.branch.as_deref().filter(|name| !name.is_empty()) {
+        return Some(ShownBranch {
+            name,
+            removed: false,
+        });
+    }
+    let name = pull_request
+        .map(|pull_request| pull_request.head_branch.as_str())
+        .filter(|name| !name.is_empty())?;
+    Some(ShownBranch {
+        name,
+        removed: true,
+    })
+}
+
 /// Every word of the search appears in the title, the branch or the pull request (`#12`).
 pub fn matches_search(thread: &Thread, pull_request: Option<&PullRequest>, search: &str) -> bool {
     let words: Vec<String> = search.split_whitespace().map(str::to_lowercase).collect();
@@ -248,7 +275,10 @@ pub fn matches_search(thread: &Thread, pull_request: Option<&PullRequest>, searc
         thread.branch.as_deref().unwrap_or_default()
     );
     if let Some(pull_request) = pull_request {
-        haystack.push_str(&format!(" #{} {}", pull_request.number, pull_request.title));
+        haystack.push_str(&format!(
+            " #{} {} {}",
+            pull_request.number, pull_request.title, pull_request.head_branch
+        ));
     }
     let haystack = haystack.to_lowercase();
     words.iter().all(|word| haystack.contains(word.as_str()))

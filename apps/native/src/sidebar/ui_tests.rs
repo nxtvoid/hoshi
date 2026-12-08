@@ -1195,3 +1195,66 @@ fn a_resting_thread_whose_task_plans_with_the_user_waits_too(cx: &mut TestAppCon
     assert_eq!(listed(&mut h), ["a"]);
     assert_eq!(section_of(&mut h, "a"), Some(SectionId::Active));
 }
+
+#[gpui_kit::test]
+fn a_cleaned_thread_shows_its_pull_request_branch_and_aligns_a_lone_pill_left(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "sidebar-cleaned-branch");
+    let merged = |number: u32, head_branch: &str| hoshi_core::PullRequest {
+        forge: hoshi_core::ForgeKind::Github,
+        number,
+        title: format!("Change #{number}"),
+        url: format!("https://github.com/acme/shop/pull/{number}"),
+        author: Some("dev".into()),
+        head_branch: head_branch.into(),
+        head_sha: None,
+        base_branch: "main".into(),
+        state: hoshi_core::PullRequestState::Merged,
+        checks: None,
+        unresolved_comments: 0,
+        open_tasks: 0,
+        changes_requested: false,
+        turn: None,
+        conflicts: false,
+        additions: 1,
+        deletions: 0,
+        updated_at: "2026-05-10T12:00:00Z".into(),
+    };
+    h.sidebar.update(&mut h.cx, |sidebar, cx| {
+        sidebar.prefs.collapsed.remove(&SectionId::Done);
+        cx.notify();
+    });
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .pull_requests
+            .insert("a".into(), merged(100, "fix/cache-key"));
+        workspace.pull_requests.insert("b".into(), merged(101, ""));
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+
+    let branch_a =
+        h.cx.debug_bounds("thread-branch-a")
+            .expect("cleaned thread with PR head_branch renders its branch");
+    let pill_a =
+        h.cx.debug_bounds("pull-request-a")
+            .expect("PR pill renders alongside the historical branch");
+    assert!(
+        pill_a.left() > branch_a.right(),
+        "pill should sit to the right of the branch"
+    );
+
+    assert!(
+        h.cx.debug_bounds("thread-branch-b").is_none(),
+        "empty head_branch renders no branch label"
+    );
+    let row_b = h.cx.debug_bounds("thread-b").unwrap();
+    let pill_b =
+        h.cx.debug_bounds("pull-request-b")
+            .expect("lone PR pill renders");
+    assert!(
+        pill_b.left() - row_b.left() < px(20.),
+        "lone PR pill should align left instead of floating to the right edge"
+    );
+}
