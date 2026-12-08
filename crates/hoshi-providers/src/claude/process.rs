@@ -34,8 +34,8 @@ pub(super) struct Startup {
     pub(super) live_output: LiveOutput,
     pub(super) sink: SharedSink,
     pub(super) process: LiveProcess,
-    /// A resumed session gets a second try.
-    pub(super) retries: bool,
+    /// A resumed session shows as resuming and gets a second try on startup timeout.
+    pub(super) resuming: bool,
     pub(super) deadlines: Deadlines,
 }
 
@@ -55,6 +55,7 @@ impl Startup {
             requests: self.requests.clone(),
             live_output: self.live_output.clone(),
             queue: self.queue.clone(),
+            resuming: self.resuming,
             ..ClaudeParser::for_turn(self.model.as_deref(), self.effort)
         };
         let (milestones, heard) = mpsc::channel();
@@ -144,8 +145,13 @@ impl Startup {
                 self.deadlines.boot.as_secs()
             )
         };
-        if self.retries && attempt == 0 {
+        if self.resuming && attempt == 0 {
             self.sink.supersede(attempt + 1);
+            if booted {
+                self.sink.send(ProviderOutput::Startup {
+                    phase: Some(StartupPhase::Resuming),
+                });
+            }
             self.process.interrupt();
             if let Err(reason) = self.launch(attempt + 1) {
                 self.sink.send(ProviderOutput::TurnCompleted {

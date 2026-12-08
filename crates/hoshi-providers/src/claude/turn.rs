@@ -100,9 +100,18 @@ pub(super) struct ClaudeTurn {
     pub(super) launch: Launch,
     /// The adapter's model, for requests that name none.
     pub(super) default_model: Option<String>,
+    pub(super) resuming: bool,
 }
 
 impl RunningTurn for ClaudeTurn {
+    fn startup(&self) -> Option<StartupPhase> {
+        Some(if self.resuming {
+            StartupPhase::Resuming
+        } else {
+            StartupPhase::Starting
+        })
+    }
+
     /// Asks Claude Code to stop, which lets it record the stop in its session; kills it when it
     /// takes too long.
     fn interrupt(&self) {

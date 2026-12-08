@@ -1000,6 +1000,7 @@ fn a_stop_that_comes_once_the_turn_completed_leaves_the_kept_process_alone() {
         queue: parser.queue.clone(),
         launch: launch("/repo"),
         default_model: None,
+        resuming: false,
     };
 
     turn.interrupt();
@@ -1009,7 +1010,7 @@ fn a_stop_that_comes_once_the_turn_completed_leaves_the_kept_process_alone() {
 }
 
 #[test]
-fn only_the_first_request_of_a_process_is_part_of_starting_up() {
+fn startup_ends_once_the_cli_is_ready_and_requesting_does_not_reopen_it() {
     let mut parser = ClaudeParser::new(None);
     let requesting = json!({ "type": "system", "subtype": "status", "status": "requesting" });
 
@@ -1027,10 +1028,6 @@ fn only_the_first_request_of_a_process_is_part_of_starting_up() {
         [
             ProviderOutput::SessionStarted {
                 session_id: "s1".into()
-            },
-            up.clone(),
-            ProviderOutput::Startup {
-                phase: Some(StartupPhase::Connecting)
             },
             up.clone(),
         ]
@@ -1051,11 +1048,15 @@ fn only_the_first_request_of_a_process_is_part_of_starting_up() {
         &mut parser,
         &[
             json!({ "type": "system", "subtype": "init", "session_id": "s1" }),
-            requesting,
+            requesting.clone(),
         ],
     );
     assert!(!again.contains(&up), "{again:#?}");
     assert_eq!(again.len(), 1, "{again:#?}");
+
+    let mut early = ClaudeParser::new(None);
+    assert_eq!(feed(&mut early, &[requesting]), [up]);
+    assert_eq!(early.startup(), None);
 }
 
 #[test]
@@ -2093,7 +2094,7 @@ const SILENT: (&str, &str) = ("ping -n 30 127.0.0.1 > nul", "sleep 30");
 fn starting(
     command: Command,
     mcp: bool,
-    retries: bool,
+    resuming: bool,
     deadlines: Deadlines,
 ) -> mpsc::Receiver<ProviderOutput> {
     let (sink, outputs) = collecting_sink();
@@ -2113,7 +2114,7 @@ fn starting(
         live_output: LiveOutput::default(),
         sink: SharedSink::new(sink),
         process: LiveProcess::default(),
-        retries,
+        resuming,
         deadlines,
     });
     startup.launch(0).unwrap();
@@ -2210,7 +2211,7 @@ fn connecting_hoshi_s_server_is_a_step_of_starting_up_once_the_cli_runs() {
     let registered =
         r#"{"type":"control_response","response":{"subtype":"success","request_id":"hoshi-mcp"}}"#;
     let init = r#"{"type":"system","subtype":"init","session_id":"s1"}"#;
-    let steps = |lines: &[&str]| {
+    let steps = |lines: &[&str], resuming: bool| {
         let command = script(
             &lines
                 .iter()
@@ -2229,7 +2230,7 @@ fn connecting_hoshi_s_server_is_a_step_of_starting_up_once_the_cli_runs() {
 ",
                 ),
         );
-        until_completed(&starting(command, true, false, deadlines))
+        until_completed(&starting(command, true, resuming, deadlines))
             .into_iter()
             .filter_map(|output| match output {
                 ProviderOutput::Startup { phase } => Some(phase),
@@ -2239,14 +2240,35 @@ fn connecting_hoshi_s_server_is_a_step_of_starting_up_once_the_cli_runs() {
     };
 
     assert_eq!(
-        steps(&[runs, registered, init]),
+        steps(&[runs, registered, init], false),
         [
             Some(StartupPhase::StartingMcp),
             Some(StartupPhase::Starting),
             None
         ]
     );
-    assert_eq!(steps(&[registered, init]), [None]);
+    assert_eq!(
+        steps(&[runs, registered, init], true),
+        [
+            Some(StartupPhase::StartingMcp),
+            Some(StartupPhase::Resuming),
+            None
+        ]
+    );
+    assert_eq!(steps(&[registered, init], false), [None]);
+
+    let turn = |resuming| ClaudeTurn {
+        process: LiveProcess::default(),
+        requests: Requests::default(),
+        grants: Grants::default(),
+        live_output: LiveOutput::default(),
+        queue: Queue::default(),
+        launch: launch("/repo"),
+        default_model: None,
+        resuming,
+    };
+    assert_eq!(turn(false).startup(), Some(StartupPhase::Starting));
+    assert_eq!(turn(true).startup(), Some(StartupPhase::Resuming));
 }
 
 #[test]
