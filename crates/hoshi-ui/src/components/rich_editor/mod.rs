@@ -479,14 +479,20 @@ impl RichEditor {
                 continue;
             };
             let result = input.update(cx, |input, cx| {
-                let current = input.tokens();
-                if !current
+                let has_target = input
+                    .tokens()
                     .iter()
-                    .any(|span| span.token().id().as_ref() == id && span.token().label() != label)
-                {
+                    .any(|span| span.token().id().as_ref() == id && span.token().label() != label);
+                if !has_target {
                     return Ok(());
                 }
-                let content = current.iter().try_fold(
+                if matches!(
+                    input.set_tokens(input.content(), cx),
+                    Err(InlineTokenError::CompositionActive)
+                ) {
+                    return Err(InlineTokenError::CompositionActive);
+                }
+                let content = input.tokens().iter().try_fold(
                     InputContent::new(input.value()),
                     |content, span| {
                         let token = if span.token().id().as_ref() == id {

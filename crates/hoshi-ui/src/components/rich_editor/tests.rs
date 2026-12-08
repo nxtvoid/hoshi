@@ -670,3 +670,58 @@ fn relabel_tokens_updates_across_blocks_and_clears_pending_on_reset(cx: &mut Tes
         assert!(editor.pending_relabels.is_empty());
     });
 }
+
+#[gpui_kit::test]
+fn relabel_tokens_defers_before_validating_temporary_ime_boundaries(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![super::BlockSnapshot {
+                kind: super::BlockKind::Paragraph,
+                text: "[image:1]".into(),
+                chips: vec![super::ChipData {
+                    range: 0..9,
+                    id: "attachment:1".into(),
+                    text: "[image:1]".into(),
+                    label: "image.bmp".into(),
+                }],
+            }],
+            window,
+            cx,
+        );
+        let input = editor.blocks[0].input.as_text().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "\u{0301}", None, window, cx);
+        });
+        editor.relabel_tokens("attachment:1", "image.png", cx);
+        assert!(editor.pending_relabels.contains_key("attachment:1"));
+    });
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        let input = editor.blocks[0].input.as_text().unwrap().clone();
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(None, "x", window, cx);
+        });
+    });
+    h.cx.run_until_parked();
+
+    let tokens = h.editor.read_with(&h.cx, |editor, cx| {
+        editor
+            .tokens(cx)
+            .into_iter()
+            .map(|span| {
+                (
+                    span.range(),
+                    span.token().id().to_string(),
+                    span.token().label().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        tokens,
+        [(0..9, "attachment:1".to_owned(), "image.png".to_owned())]
+    );
+}
