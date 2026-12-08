@@ -93,7 +93,9 @@ impl Palette {
                     Some(id) if projects.len() > 1 => title_of(id),
                     Some(_) => None,
                 };
-                let pull_request = workspace.pull_requests.get(&thread.id).map(|pull_request| {
+                let pull_request_record = workspace.pull_requests.get(&thread.id);
+                let branch = crate::sections::shown_branch(thread, pull_request_record);
+                let pull_request = pull_request_record.map(|pull_request| {
                     (
                         pull_request.state,
                         problem(pull_request),
@@ -108,7 +110,8 @@ impl Palette {
                         provider: thread.provider.clone(),
                         archived: thread.archived,
                         project,
-                        branch: thread.branch.clone(),
+                        branch: branch.map(|branch| branch.name.to_owned()),
+                        branch_removed: branch.is_some_and(|branch| branch.removed),
                         worktree: thread.worktree_path.is_some(),
                         pull_request,
                     },

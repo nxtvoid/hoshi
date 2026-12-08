@@ -58,6 +58,7 @@ pub enum Row {
         archived: bool,
         project: Option<String>,
         branch: Option<String>,
+        branch_removed: bool,
         worktree: bool,
         pull_request: Option<(PullRequestState, Option<Problem>, u32)>,
     },
@@ -264,12 +265,19 @@ fn pull_request_icon(state: PullRequestState, problem: Option<Problem>, colors: 
     Icon::new(name).text_color(color)
 }
 
-fn branch(name: &str, worktree: bool, mono: &SharedString) -> impl IntoElement {
+fn branch(name: &str, worktree: bool, removed: bool, mono: &SharedString) -> impl IntoElement {
+    let selector = if removed {
+        format!("palette-branch-removed-{name}")
+    } else {
+        format!("palette-branch-{name}")
+    };
     div()
+        .debug_selector(move || selector.clone())
         .flex()
         .items_center()
         .gap_1()
         .min_w_0()
+        .when(removed, |this| this.opacity(0.55))
         .child(
             Icon::new(if worktree {
                 IconName::GitFork
@@ -317,6 +325,7 @@ pub fn row(
             archived,
             project,
             branch: thread_branch,
+            branch_removed,
             worktree,
             pull_request,
         } => vec![
@@ -341,7 +350,7 @@ pub fn row(
                     this.child(div().flex_none().child(project))
                 })
                 .when_some(thread_branch.clone(), |this, name| {
-                    this.child(branch(&name, *worktree, mono))
+                    this.child(branch(&name, *worktree, *branch_removed, mono))
                 })
                 .when_some(*pull_request, |this, (state, problem, number)| {
                     this.child(
@@ -486,7 +495,7 @@ pub fn row(
                     if *existing {
                         this.child(div().flex_none().child(crate::m::open_thread()))
                     } else {
-                        this.child(branch(head, false, mono))
+                        this.child(branch(head, false, false, mono))
                     }
                 })
                 .into_any_element(),

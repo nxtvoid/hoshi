@@ -344,3 +344,51 @@ fn a_signed_out_forge_offers_its_settings(cx: &mut TestAppContext) {
     redraw(&mut h.cx);
     assert!(h.shell.read_with(&h.cx, |shell, _| shell.settings_opened));
 }
+
+#[gpui_kit::test]
+fn cleaned_threads_show_their_removed_pull_request_branch_while_live_ones_stay_undimmed(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "palette-branches");
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.model.apply(&hoshi_core::Event::ThreadBranchSet {
+            thread_id: "b".into(),
+            branch: Some("feat/live".into()),
+        });
+        workspace.pull_requests.insert(
+            "a".into(),
+            hoshi_core::PullRequest {
+                forge: hoshi_core::ForgeKind::Github,
+                number: 100,
+                title: "Cache key fix".into(),
+                url: "https://github.com/acme/shop/pull/100".into(),
+                author: Some("dev".into()),
+                head_branch: "fix/cache-key".into(),
+                head_sha: None,
+                base_branch: "main".into(),
+                state: hoshi_core::PullRequestState::Merged,
+                checks: None,
+                unresolved_comments: 0,
+                open_tasks: 0,
+                changes_requested: false,
+                turn: None,
+                conflicts: false,
+                additions: 1,
+                deletions: 0,
+                updated_at: "2026-05-10T12:00:00Z".into(),
+            },
+        );
+        cx.notify();
+    });
+    open(&mut h, Mode::Commands);
+
+    assert!(drawn(&mut h, "branch-removed-fix/cache-key"));
+    assert!(!drawn(&mut h, "branch-fix/cache-key"));
+    assert!(drawn(&mut h, "branch-feat/live"));
+    assert!(!drawn(&mut h, "branch-removed-feat/live"));
+
+    type_text(&mut h, "cache-key");
+    assert!(drawn(&mut h, "thread:a"));
+    assert!(!drawn(&mut h, "thread:b"));
+    assert!(drawn(&mut h, "branch-removed-fix/cache-key"));
+}

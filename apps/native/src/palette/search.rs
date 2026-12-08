@@ -148,6 +148,7 @@ pub fn search<'a>(
         ) {
             fields.push(number.as_str());
             fields.push(pull_request.title.as_str());
+            fields.push(pull_request.head_branch.as_str());
         }
         fields
     };
@@ -303,7 +304,7 @@ mod tests {
             PullRequest {
                 number: 42,
                 title: "Speed up search".into(),
-                head_branch: "speed".into(),
+                head_branch: "perf/index-scan".into(),
                 ..pull_request_defaults()
             },
         );
@@ -315,6 +316,12 @@ mod tests {
         );
         assert_eq!(
             search("speed", &refs, &[], &pull_requests, label)
+                .threads
+                .len(),
+            1
+        );
+        assert_eq!(
+            search("index-scan", &refs, &[], &pull_requests, label)
                 .threads
                 .len(),
             1

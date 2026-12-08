@@ -387,6 +387,39 @@ fn search_needs_every_word_in_the_title_or_branch() {
     assert!(!matches_search(&found, None, "rail inbox"));
     let pr = pull_request(PullRequestState::Open);
     assert!(matches_search(&found, Some(&pr), "#12"));
+
+    let cleaned = thread("Fix the rail", Some("p"));
+    let mut merged = pull_request(PullRequestState::Merged);
+    merged.head_branch = "fix/cache-key".into();
+    assert!(matches_search(&cleaned, Some(&merged), "cache-key"));
+}
+
+#[test]
+fn shown_branch_falls_back_to_a_cleaned_threads_pull_request_head_branch() {
+    let mut active = thread("Active", Some("p"));
+    active.branch = Some("feat/live".into());
+    let mut pr = pull_request(PullRequestState::Merged);
+    pr.head_branch = "feat/merged".into();
+    assert_eq!(
+        shown_branch(&active, Some(&pr)),
+        Some(ShownBranch {
+            name: "feat/live",
+            removed: false,
+        })
+    );
+
+    let cleaned = thread("Cleaned", Some("p"));
+    assert_eq!(
+        shown_branch(&cleaned, Some(&pr)),
+        Some(ShownBranch {
+            name: "feat/merged",
+            removed: true,
+        })
+    );
+
+    pr.head_branch.clear();
+    assert_eq!(shown_branch(&cleaned, Some(&pr)), None);
+    assert_eq!(shown_branch(&cleaned, None), None);
 }
 
 #[test]

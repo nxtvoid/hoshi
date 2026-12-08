@@ -29,7 +29,7 @@ impl Sidebar {
             None => m::chat(),
             Some(id) => rows.project_titles.get(id).cloned().unwrap_or_default(),
         });
-        let pull_request = rows.pull_requests.get(&thread.id).cloned();
+        let pull_request = rows.pull_requests.get(&thread.id);
         let root_branch = thread
             .project_id
             .as_ref()
@@ -40,7 +40,9 @@ impl Sidebar {
         } else {
             thread.title.clone()
         };
-        let second_line = thread.branch.is_some() || project.is_some() || pull_request.is_some();
+        let branch = crate::sections::shown_branch(&thread, pull_request);
+        let has_leading_meta = project.is_some() || branch.is_some();
+        let second_line = has_leading_meta || pull_request.is_some();
         let mono = cx.theme().mono_font_family.clone();
         let (clicked, menu_for, hovered) =
             (thread.id.clone(), thread.id.clone(), thread.id.clone());
@@ -200,30 +202,41 @@ impl Sidebar {
                                     .child(project),
                             )
                         })
-                        .when_some(thread.branch.clone(), |this, branch| {
+                        .when_some(branch, |this, branch| {
+                            let selector = format!("thread-branch-{}", thread.id);
                             this.child(
-                                Icon::new(if thread.worktree_path.is_some() {
-                                    IconName::GitFork
-                                } else {
-                                    IconName::GitBranch
-                                })
-                                .size_3()
-                                .flex_none()
-                                .when(thread.worktree_released, |icon| icon.opacity(0.4)),
-                            )
-                            .child(
                                 div()
+                                    .debug_selector(move || selector.clone())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(rems(0.6875))
-                                    .font_family(mono.clone())
-                                    .child(branch),
+                                    .when(branch.removed, |this| this.opacity(0.55))
+                                    .child(
+                                        Icon::new(if thread.worktree_path.is_some() {
+                                            IconName::GitFork
+                                        } else {
+                                            IconName::GitBranch
+                                        })
+                                        .size_3()
+                                        .flex_none()
+                                        .when(thread.worktree_released, |icon| icon.opacity(0.4)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(rems(0.6875))
+                                            .font_family(mono.clone())
+                                            .child(branch.name.to_owned()),
+                                    ),
                             )
                         })
                         .when_some(pull_request, |this, pull_request| {
                             this.child(self.pull_request_pill(
                                 &thread.id,
-                                &pull_request,
+                                pull_request,
+                                has_leading_meta,
                                 colors,
                                 cx,
                             ))
@@ -323,6 +336,7 @@ impl Sidebar {
         &self,
         thread_id: &str,
         pull_request: &PullRequest,
+        trailing: bool,
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -330,11 +344,13 @@ impl Sidebar {
         let failing = pull_request.checks == Some(ChecksState::Failing);
         let comments = pull_request.unresolved_comments;
         let (id, hovered) = (thread_id.to_owned(), thread_id.to_owned());
+        let selector = format!("pull-request-{thread_id}");
         div()
-            .id(SharedString::from(format!("pull-request-{thread_id}")))
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector.clone())
             .relative()
-            .ml_auto()
-            .mr(px(-4.))
+            .when(trailing, |this| this.ml_auto().mr(px(-4.)))
+            .when(!trailing, |this| this.ml(px(-4.)))
             .my(px(-2.))
             .flex_none()
             .flex()

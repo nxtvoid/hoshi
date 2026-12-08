@@ -274,6 +274,8 @@ impl Sidebar {
             .chosen_model(&thread.provider, thread.model.as_deref())
             .map(|model| model.name.clone())
             .or_else(|| thread.model.clone());
+        let pull_request = workspace.pull_requests.get(&thread.id).cloned();
+        let branch = crate::sections::shown_branch(thread, pull_request.as_ref());
         let mono = cx.theme().mono_font_family.clone();
         let muted = colors.muted_foreground;
         let fact = |icon: AnyElement, text: AnyElement| {
@@ -339,15 +341,18 @@ impl Sidebar {
                     .text_xs()
                     .children(place)
                     .children(workspace_fact)
-                    .when_some(thread.branch.clone(), |this, branch| {
-                        this.child(fact(
-                            lucide(IconName::GitBranch),
-                            div()
-                                .font_family(mono)
-                                .text_size(rems(0.6875))
-                                .child(branch)
-                                .into_any_element(),
-                        ))
+                    .when_some(branch, |this, branch| {
+                        this.child(
+                            fact(
+                                lucide(IconName::GitBranch),
+                                div()
+                                    .font_family(mono)
+                                    .text_size(rems(0.6875))
+                                    .child(branch.name.to_owned())
+                                    .into_any_element(),
+                            )
+                            .when(branch.removed, |this| this.opacity(0.55)),
+                        )
                     })
                     .when_some(model, |this, model| {
                         this.child(fact(
