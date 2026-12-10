@@ -55,6 +55,7 @@ pub struct PullRequestSync {
     next_check: HashMap<String, Instant>,
     last_check: HashMap<String, Instant>,
     paused_until: HashMap<ForgeKind, Instant>,
+    error_backoff_until: HashMap<String, Instant>,
 }
 
 impl PullRequestSync {
@@ -91,6 +92,14 @@ impl PullRequestSync {
             .is_some_and(|until| now < *until)
     }
 
+    pub fn is_backing_off(&self, thread_id: &str, forge: ForgeKind, now: Instant) -> bool {
+        self.is_paused(forge, now)
+            || self
+                .error_backoff_until
+                .get(thread_id)
+                .is_some_and(|until| now < *until)
+    }
+
     pub fn is_due(&self, thread_id: &str, forge: ForgeKind, now: Instant) -> bool {
         !self.is_paused(forge, now) && self.next_check.get(thread_id).is_none_or(|at| now >= *at)
     }
@@ -104,7 +113,9 @@ impl PullRequestSync {
     ) {
         self.last_check.insert(thread_id.to_owned(), now);
         let wait = self.backoff(forge, error, now);
-        self.next_check.insert(thread_id.to_owned(), now + wait);
+        let until = now + wait;
+        self.next_check.insert(thread_id.to_owned(), until);
+        self.error_backoff_until.insert(thread_id.to_owned(), until);
     }
 
     fn backoff(&mut self, forge: ForgeKind, error: &ForgeError, now: Instant) -> Duration {
@@ -150,6 +161,7 @@ impl PullRequestSync {
     /// After signing in to a forge: lifts its pause and reads every thread again.
     pub fn resume(&mut self, forge: ForgeKind) {
         self.paused_until.remove(&forge);
+        self.error_backoff_until.clear();
         self.next_check.clear();
     }
 
@@ -157,6 +169,7 @@ impl PullRequestSync {
         self.known.remove(thread_id);
         self.next_check.remove(thread_id);
         self.last_check.remove(thread_id);
+        self.error_backoff_until.remove(thread_id);
     }
 
     /// Records a read and schedules the next one. Returns the new value when it changed.
@@ -172,6 +185,7 @@ impl PullRequestSync {
         self.last_check.insert(thread_id.to_owned(), now);
         let wait = match result {
             Ok(pull_request) => {
+                self.error_backoff_until.remove(thread_id);
                 let wait = next_interval(working, pull_request.as_ref(), now_utc);
                 self.next_check.insert(thread_id.to_owned(), now + wait);
                 let changed = self.known.get(thread_id) != pull_request.as_ref();
@@ -186,7 +200,9 @@ impl PullRequestSync {
             }
             Err(error) => self.backoff(forge, &error, now),
         };
-        self.next_check.insert(thread_id.to_owned(), now + wait);
+        let until = now + wait;
+        self.next_check.insert(thread_id.to_owned(), until);
+        self.error_backoff_until.insert(thread_id.to_owned(), until);
         None
     }
 }

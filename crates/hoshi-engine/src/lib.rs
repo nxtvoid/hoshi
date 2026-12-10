@@ -283,6 +283,8 @@ struct State {
     root_branches: HashMap<String, Option<String>>,
     /// In-flight off-lock forge checks for root branch switches, keyed by thread id.
     branch_checks: HashMap<String, (String, String)>,
+    /// Threads that re-checked out a previously finished pull request's branch name before sync replaced it.
+    reused_branches: HashSet<String>,
     pull_requests: PullRequestSync,
     /// The files of the pull request last read for each thread, with their patches, so the
     /// UI can ask for one patch at a time.
@@ -701,6 +703,7 @@ impl Engine {
             origins_read: HashSet::new(),
             root_branches: HashMap::new(),
             branch_checks: HashMap::new(),
+            reused_branches: HashSet::new(),
             pull_requests,
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
@@ -1321,6 +1324,7 @@ fn verify_branch_pull_request(
             .pull_request_for_branch(&check.repository, &check.old),
     };
     let old_deleted = git::branch_tip(&cwd, &check.old).is_none();
+    let current_branch = git::current_branch(&cwd);
     let Some(shared) = state.upgrade() else {
         return;
     };
@@ -1329,6 +1333,7 @@ fn verify_branch_pull_request(
         &cwd,
         check,
         old_deleted,
+        current_branch,
         result,
     );
     if retry {
@@ -1447,6 +1452,7 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                 let result = job
                     .forge
                     .pull_request_for_branch(&job.repository, &job.branch);
+                let confirmed_none = matches!(result, Ok(None));
                 let watch = {
                     let mut state = lock(&shared);
                     state.record_pull_request(&job, result);
@@ -1470,9 +1476,9 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                         }
                     }
                 }
-                let maybe_clear =
-                    lock(&shared).deleted_finished_root_branch_candidate(&job.thread_id);
-                if let Some((root, head)) = maybe_clear
+                let maybe_reconcile =
+                    lock(&shared).deleted_root_branch_after_sync(&job.thread_id, confirmed_none);
+                if let Some((root, head, replace_with)) = maybe_reconcile
                     && git::branch_tip(&root, &head).is_none()
                 {
                     let mut state = lock(&shared);
@@ -1480,7 +1486,10 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                         thread.worktree_path.is_none()
                             && thread.branch.as_deref() == Some(head.as_str())
                     }) {
-                        state.commit_branch_cleared(&job.thread_id);
+                        match replace_with {
+                            None => state.commit_branch_cleared(&job.thread_id),
+                            Some(next) => state.commit_branch_read(&job.thread_id, Some(next)),
+                        }
                     }
                 }
             }

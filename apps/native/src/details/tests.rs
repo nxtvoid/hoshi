@@ -1580,3 +1580,60 @@ fn a_detached_head_with_an_open_pull_request_keeps_git_actions_and_detached_labe
     assert!(h.cx.debug_bounds("details-git-arrow").is_some());
     assert!(h.cx.debug_bounds("details-diff").is_some());
 }
+
+#[gpui_kit::test]
+fn a_detached_head_with_a_finished_pull_request_keeps_git_actions_and_detached_label(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "details-detached-finished-pr", 1200.);
+    let workspace = h
+        .details
+        .read_with(&h.cx, |details, _| details.workspace.clone());
+    let project = PathBuf::from(workspace.read_with(&h.cx, |workspace, _| {
+        workspace.model.project("p").unwrap().workspace_root.clone()
+    }));
+    std::fs::write(project.join("notes.txt"), "detached\n").unwrap();
+    git(&project, &["checkout", "-q", "--detach", "HEAD"]);
+    workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.project_branches.insert("p".into(), None);
+        workspace.model.apply(&hoshi_core::Event::ThreadBranchSet {
+            thread_id: "t".into(),
+            branch: None,
+        });
+        workspace.pull_requests.insert(
+            "t".into(),
+            hoshi_core::PullRequest {
+                forge: hoshi_core::ForgeKind::Github,
+                number: 44,
+                title: "Merged work".into(),
+                url: "https://github.com/acme/shop/pull/44".into(),
+                author: Some("dev".into()),
+                head_branch: "fix/merged".into(),
+                head_sha: None,
+                base_branch: "main".into(),
+                state: hoshi_core::PullRequestState::Merged,
+                checks: None,
+                unresolved_comments: 0,
+                open_tasks: 0,
+                changes_requested: false,
+                turn: None,
+                conflicts: false,
+                additions: 1,
+                deletions: 0,
+                updated_at: "2026-12-08T12:00:00Z".into(),
+            },
+        );
+        cx.notify();
+    });
+    wait_for(&mut h, "the detached checkout", |details| {
+        details
+            .statuses
+            .get("t")
+            .is_some_and(|status| status.branch.is_none())
+    });
+
+    assert!(h.cx.debug_bounds("details-branch-row").is_some());
+    assert!(h.cx.debug_bounds("details-branch-removed-row").is_none());
+    assert!(h.cx.debug_bounds("details-git-arrow").is_some());
+    assert!(h.cx.debug_bounds("details-diff").is_some());
+}

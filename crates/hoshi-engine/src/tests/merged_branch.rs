@@ -28,6 +28,13 @@ impl StubForge {
     fn fail_number(&self, number: u32, error: ForgeError) {
         self.by_number.lock().unwrap().insert(number, Err(error));
     }
+
+    fn fail_branch(&self, branch: &str, error: ForgeError) {
+        self.by_branch
+            .lock()
+            .unwrap()
+            .insert(branch.to_owned(), Err(error));
+    }
 }
 
 impl Forge for StubForge {
@@ -393,8 +400,9 @@ fn transient_forge_error_recovers_via_sync_loop_and_not_found_updates_branch() {
     git_in(&harness.root, &["switch", "-c", "fix/offline"]);
     read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
     let open = pull_request(47, "fix/offline", "main", PullRequestState::Open);
-    cache_pull_request(&harness, "t", open);
     forge.fail_number(47, ForgeError::Network("offline".into()));
+    forge.fail_branch("fix/offline", ForgeError::Network("offline".into()));
+    cache_pull_request(&harness, "t", open);
 
     git_in(&harness.root, &["switch", "main"]);
     git_in(&harness.root, &["branch", "-D", "fix/offline"]);
@@ -588,9 +596,175 @@ fn finish_branch_pull_request_check_retries_when_cwd_changed() {
         "/other/folder",
         check,
         true,
+        Some("main".into()),
         Ok(None),
     );
 
     assert!(!done);
     assert!(lock(&harness.engine.state).branch_checks.is_empty());
+}
+
+#[test]
+fn uncached_transient_error_retains_deleted_branch_for_sync_recovery() {
+    let repo = git::tests::temp_repository("engine-uncached-err");
+    let harness = Harness::new(
+        "uncached-err",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/uncached-err"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    forge.fail_branch("fix/uncached-err", ForgeError::Network("offline".into()));
+
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/uncached-err"]);
+    read_root_branches(&Arc::downgrade(&harness.engine.state), &["p".into()]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(
+        harness.thread("t").branch.as_deref(),
+        Some("fix/uncached-err")
+    );
+    let second = lock(&harness.engine.state).plan_branch_read(
+        "t",
+        &harness.root,
+        Some("fix/uncached-err"),
+        Some("main".into()),
+        true,
+        Some("main".into()),
+    );
+    assert!(matches!(second, state::BranchRead::Done));
+
+    forge.set_pull_request(pull_request(
+        53,
+        "fix/uncached-err",
+        "main",
+        PullRequestState::Merged,
+    ));
+    {
+        let mut state = lock(&harness.engine.state);
+        state.pull_requests.check_soon("t");
+        state.wake_sync();
+    }
+    wait_until(|| harness.thread("t").branch.is_none());
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((53, PullRequestState::Merged))
+    );
+}
+
+#[test]
+fn superseded_branch_check_does_not_overwrite_return_to_feature() {
+    let repo = git::tests::temp_repository("engine-aba-check");
+    let harness = Harness::new(
+        "aba-check",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/aba"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let open = pull_request(54, "fix/aba", "main", PullRequestState::Open);
+    forge.set_pull_request(open.clone());
+    cache_pull_request(&harness, "t", open.clone());
+
+    let plan = lock(&harness.engine.state).plan_branch_read(
+        "t",
+        &harness.root,
+        Some("fix/aba"),
+        Some("main".into()),
+        false,
+        Some("main".into()),
+    );
+    let state::BranchRead::CheckPullRequest(check) = plan else {
+        panic!("expected a pending pull request check");
+    };
+
+    let back = lock(&harness.engine.state).plan_branch_read(
+        "t",
+        &harness.root,
+        Some("fix/aba"),
+        Some("fix/aba".into()),
+        false,
+        Some("main".into()),
+    );
+    assert!(matches!(back, state::BranchRead::Done));
+
+    let done = lock(&harness.engine.state).finish_branch_pull_request_check(
+        "t",
+        &harness.root,
+        check,
+        false,
+        Some("fix/aba".into()),
+        Ok(Some(open)),
+    );
+    assert!(done);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/aba"));
+}
+
+#[test]
+fn reused_branch_name_queries_forge_instead_of_reusing_previous_finished_pr() {
+    let repo = git::tests::temp_repository("engine-reused-branch");
+    let harness = Harness::new(
+        "reused-branch",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let first = pull_request(55, "fix/reused", "main", PullRequestState::Merged);
+    forge.set_pull_request(first.clone());
+    cache_pull_request(&harness, "t", first);
+
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch, None);
+
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/reused"));
+
+    let second = pull_request(56, "fix/reused", "main", PullRequestState::Merged);
+    forge.set_pull_request(second);
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch, None);
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((56, PullRequestState::Merged))
+    );
 }

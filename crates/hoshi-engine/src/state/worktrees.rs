@@ -346,6 +346,7 @@ impl State {
             return BranchRead::Retry;
         }
         if thread.worktree_released || thread.branch == branch {
+            self.branch_checks.remove(thread_id);
             return BranchRead::Done;
         }
         if thread.worktree_path.is_some() {
@@ -368,10 +369,14 @@ impl State {
                         )
                 }) =>
             {
+                self.branch_checks.remove(thread_id);
                 BranchRead::Done
             }
             (Some(old), Some(new)) => {
-                let matching = pull_request.filter(|pr| pr.head_branch == old);
+                let reused = self.reused_branches.contains(thread_id);
+                let matching = (!reused)
+                    .then(|| pull_request.filter(|pr| pr.head_branch == old))
+                    .flatten();
                 if is_return_target(matching, &old, &new, default_branch.as_deref()) {
                     if let Some(pr) = matching
                         && pr.state.is_finished()
@@ -382,11 +387,12 @@ impl State {
                         return BranchRead::Done;
                     }
                     if let Some((forge, repository)) = self.pull_request_target_of(thread_id) {
-                        if self
-                            .pull_requests
-                            .is_paused(repository.forge, Instant::now())
-                        {
-                            if matching.is_some() && (old_deleted || active_turn) {
+                        if self.pull_requests.is_backing_off(
+                            thread_id,
+                            repository.forge,
+                            Instant::now(),
+                        ) {
+                            if old_deleted || active_turn {
                                 return BranchRead::Done;
                             }
                             self.commit_branch_read(thread_id, branch);
@@ -424,16 +430,20 @@ impl State {
         cwd: &str,
         check: BranchPullRequestCheck,
         old_deleted: bool,
+        current_branch: Option<String>,
         result: Result<Option<hoshi_core::PullRequest>, hoshi_forge::ForgeError>,
     ) -> bool {
         let key = (check.old.clone(), check.new.clone());
-        if self.branch_checks.get(thread_id) == Some(&key) {
+        let active = self.branch_checks.get(thread_id) == Some(&key);
+        if active {
             self.branch_checks.remove(thread_id);
         }
         if self.model.thread_cwd(thread_id) != Some(cwd) {
             return false;
         }
-        if self.thread_ops.contains_key(thread_id) || self.folder_ops.contains(&git::normalize(cwd))
+        if !active
+            || self.thread_ops.contains_key(thread_id)
+            || self.folder_ops.contains(&git::normalize(cwd))
         {
             return true;
         }
@@ -474,47 +484,93 @@ impl State {
                 let transient = !matches!(error, hoshi_forge::ForgeError::NotFound);
                 self.pull_requests
                     .note_error(thread_id, check.repository.forge, &error, now);
-                if check.number.is_some() && transient && (old_deleted || active_turn) {
+                if transient && (old_deleted || active_turn) {
                     if !self.pull_requests.is_paused(check.repository.forge, now) {
                         self.wake_sync();
                     }
                 } else {
-                    self.commit_branch_read(thread_id, Some(check.new));
+                    return self.apply_observed_branch_change(
+                        thread_id,
+                        &check.old,
+                        &check.new,
+                        current_branch,
+                    );
                 }
             }
             _ => {
-                self.commit_branch_read(thread_id, Some(check.new));
+                return self.apply_observed_branch_change(
+                    thread_id,
+                    &check.old,
+                    &check.new,
+                    current_branch,
+                );
             }
         }
         true
     }
 
-    /// Root thread whose finished pull request's head branch should be cleared if deleted locally.
-    pub(crate) fn deleted_finished_root_branch_candidate(
+    fn apply_observed_branch_change(
+        &mut self,
+        thread_id: &str,
+        old: &str,
+        expected_new: &str,
+        current_branch: Option<String>,
+    ) -> bool {
+        if current_branch.as_deref() == Some(expected_new) {
+            self.commit_branch_read(thread_id, Some(expected_new.to_owned()));
+            true
+        } else {
+            // Back on `old`: no change needed. Moved elsewhere: retry with the latest checkout.
+            current_branch.as_deref() == Some(old)
+        }
+    }
+
+    /// Root thread whose deleted branch should be reconciled after `sync_pull_requests` answered.
+    /// Returns `(root, head, replace_with_root_branch)`.
+    pub(crate) fn deleted_root_branch_after_sync(
         &self,
         thread_id: &str,
-    ) -> Option<(String, String)> {
+        confirmed_none: bool,
+    ) -> Option<(String, String, Option<String>)> {
         let thread = self.model.thread(thread_id)?;
         if thread.worktree_path.is_some() || thread.worktree_released {
             return None;
         }
         let head = thread.branch.as_deref()?;
-        let pr = self.pull_requests.get(thread_id)?;
-        if !pr.state.is_finished() || pr.head_branch != head {
-            return None;
-        }
         let project_id = thread.project_id.as_deref()?;
         let root_branch = self.root_branches.get(project_id)?.as_deref()?;
         if root_branch == head {
             return None;
         }
         let root = self.model.project(project_id)?.workspace_root.clone();
-        Some((root, head.to_owned()))
+        if let Some(pr) = self.pull_requests.get(thread_id) {
+            if pr.state.is_finished() && pr.head_branch == head {
+                return Some((root, head.to_owned(), None));
+            }
+            return None;
+        }
+        confirmed_none.then(|| (root, head.to_owned(), Some(root_branch.to_owned())))
     }
 
-    fn commit_branch_read(&mut self, thread_id: &str, branch: Option<String>) {
+    pub(crate) fn commit_branch_read(&mut self, thread_id: &str, branch: Option<String>) {
+        self.branch_checks.remove(thread_id);
+        let was_none = self
+            .model
+            .thread(thread_id)
+            .is_some_and(|thread| thread.branch.is_none());
+        let reused_finished = was_none
+            && branch.as_deref().is_some_and(|new| {
+                self.pull_requests
+                    .get(thread_id)
+                    .is_some_and(|pr| pr.state.is_finished() && pr.head_branch == new)
+            });
         let events = record_branch(&self.model, thread_id, branch);
         if !events.is_empty() {
+            if reused_finished {
+                self.reused_branches.insert(thread_id.to_owned());
+            } else {
+                self.reused_branches.remove(thread_id);
+            }
             self.pull_requests.check_soon(thread_id);
             self.wake_sync();
         }
@@ -524,6 +580,8 @@ impl State {
     }
 
     pub(crate) fn commit_branch_cleared(&mut self, thread_id: &str) {
+        self.branch_checks.remove(thread_id);
+        self.reused_branches.remove(thread_id);
         self.stop_watching(thread_id);
         let events = record_branch(&self.model, thread_id, None);
         if let Err(error) = self.commit(&events, &now()) {

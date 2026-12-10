@@ -151,7 +151,13 @@ impl ThreadDetails {
         let branch_removed = {
             let workspace = self.workspace.read(cx);
             let pull_request = workspace.pull_requests.get(&thread.id);
+            let root_detached = thread
+                .project_id
+                .as_deref()
+                .and_then(|id| workspace.project_branches.get(id))
+                .is_some_and(Option::is_none);
             thread.worktree_path.is_none()
+                && !root_detached
                 && crate::sections::shown_branch(thread, pull_request)
                     .is_some_and(|branch| branch.removed)
         };

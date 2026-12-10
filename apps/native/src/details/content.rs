@@ -231,8 +231,14 @@ impl ThreadDetails {
             .unwrap_or_default();
         let agents = self.agents(thread_id, cx);
         let shown_branch = crate::sections::shown_branch(&thread, pull_request.as_ref());
-        let branch_removed =
-            thread.worktree_path.is_none() && shown_branch.is_some_and(|branch| branch.removed);
+        let root_detached = thread
+            .project_id
+            .as_deref()
+            .and_then(|id| workspace.project_branches.get(id))
+            .is_some_and(Option::is_none);
+        let branch_removed = thread.worktree_path.is_none()
+            && !root_detached
+            && shown_branch.is_some_and(|branch| branch.removed);
         let changes = (!branch_removed)
             .then(|| self.changes.get(thread_id).cloned())
             .flatten();
@@ -278,9 +284,13 @@ impl ThreadDetails {
         let detached = status
             .as_ref()
             .is_some_and(|status| status.branch.is_none());
-        let branch = shown_branch
-            .map(|branch| (branch.name.to_owned(), branch.removed))
-            .or_else(|| detached.then(|| (m::git_detached_head(), false)));
+        let branch = if root_detached && thread.branch.is_none() {
+            detached.then(|| (m::git_detached_head(), false))
+        } else {
+            shown_branch
+                .map(|branch| (branch.name.to_owned(), branch.removed))
+                .or_else(|| detached.then(|| (m::git_detached_head(), false)))
+        };
         if let Some((branch, removed)) = branch {
             let clean = !removed
                 && status
