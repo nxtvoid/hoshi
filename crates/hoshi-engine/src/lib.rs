@@ -1476,8 +1476,11 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                         }
                     }
                 }
-                let maybe_reconcile =
-                    lock(&shared).deleted_root_branch_after_sync(&job.thread_id, confirmed_none);
+                let maybe_reconcile = lock(&shared).deleted_root_branch_after_sync(
+                    &job.thread_id,
+                    &job.branch,
+                    confirmed_none,
+                );
                 if let Some((root, head, replace_with)) = maybe_reconcile
                     && git::branch_tip(&root, &head).is_none()
                 {

@@ -768,3 +768,81 @@ fn reused_branch_name_queries_forge_instead_of_reusing_previous_finished_pr() {
         Some((56, PullRequestState::Merged))
     );
 }
+
+#[test]
+fn reused_branch_returning_to_non_default_cached_base_still_queries_forge() {
+    let repo = git::tests::temp_repository("engine-reused-non-default-base");
+    let harness = Harness::new(
+        "reused-non-default-base",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["branch", "release"]);
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let first = pull_request(57, "fix/reused", "release", PullRequestState::Merged);
+    forge.set_pull_request(first.clone());
+    cache_pull_request(&harness, "t", first);
+
+    git_in(&harness.root, &["switch", "release"]);
+    git_in(&harness.root, &["branch", "-D", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch, None);
+
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/reused"));
+
+    let second = pull_request(58, "fix/reused", "release", PullRequestState::Merged);
+    forge.set_pull_request(second);
+    git_in(&harness.root, &["switch", "release"]);
+    git_in(&harness.root, &["branch", "-D", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch, None);
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((58, PullRequestState::Merged))
+    );
+}
+
+#[test]
+fn stale_sync_no_match_does_not_reconcile_a_different_branch() {
+    let repo = git::tests::temp_repository("engine-stale-sync-none");
+    let harness = Harness::new(
+        "stale-sync-none",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    git_in(&harness.root, &["switch", "-c", "fix/b"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    git_in(&harness.root, &["switch", "main"]);
+    read_root_branches(&Arc::downgrade(&harness.engine.state), &["p".into()]);
+
+    assert_eq!(
+        lock(&harness.engine.state).deleted_root_branch_after_sync("t", "fix/a", true),
+        None
+    );
+    assert!(
+        lock(&harness.engine.state)
+            .deleted_root_branch_after_sync("t", "fix/b", true)
+            .is_some()
+    );
+}

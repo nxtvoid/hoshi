@@ -374,10 +374,9 @@ impl State {
             }
             (Some(old), Some(new)) => {
                 let reused = self.reused_branches.contains(thread_id);
-                let matching = (!reused)
-                    .then(|| pull_request.filter(|pr| pr.head_branch == old))
-                    .flatten();
-                if is_return_target(matching, &old, &new, default_branch.as_deref()) {
+                let same_head = pull_request.filter(|pr| pr.head_branch == old);
+                let matching = (!reused).then_some(same_head).flatten();
+                if is_return_target(same_head, &old, &new, default_branch.as_deref()) {
                     if let Some(pr) = matching
                         && pr.state.is_finished()
                     {
@@ -530,6 +529,7 @@ impl State {
     pub(crate) fn deleted_root_branch_after_sync(
         &self,
         thread_id: &str,
+        queried_branch: &str,
         confirmed_none: bool,
     ) -> Option<(String, String, Option<String>)> {
         let thread = self.model.thread(thread_id)?;
@@ -537,6 +537,9 @@ impl State {
             return None;
         }
         let head = thread.branch.as_deref()?;
+        if head != queried_branch {
+            return None;
+        }
         let project_id = thread.project_id.as_deref()?;
         let root_branch = self.root_branches.get(project_id)?.as_deref()?;
         if root_branch == head {
