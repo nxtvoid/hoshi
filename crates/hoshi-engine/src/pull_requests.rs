@@ -85,12 +85,49 @@ impl PullRequestSync {
             .is_some_and(|pull_request| !pull_request.state.is_finished())
     }
 
-    pub fn is_due(&self, thread_id: &str, forge: ForgeKind, now: Instant) -> bool {
-        let paused = self
-            .paused_until
+    pub fn is_paused(&self, forge: ForgeKind, now: Instant) -> bool {
+        self.paused_until
             .get(&forge)
-            .is_some_and(|until| now < *until);
-        !paused && self.next_check.get(thread_id).is_none_or(|at| now >= *at)
+            .is_some_and(|until| now < *until)
+    }
+
+    pub fn is_due(&self, thread_id: &str, forge: ForgeKind, now: Instant) -> bool {
+        !self.is_paused(forge, now) && self.next_check.get(thread_id).is_none_or(|at| now >= *at)
+    }
+
+    pub fn note_error(
+        &mut self,
+        thread_id: &str,
+        forge: ForgeKind,
+        error: &ForgeError,
+        now: Instant,
+    ) {
+        self.last_check.insert(thread_id.to_owned(), now);
+        let wait = self.backoff(forge, error, now);
+        self.next_check.insert(thread_id.to_owned(), now + wait);
+    }
+
+    fn backoff(&mut self, forge: ForgeKind, error: &ForgeError, now: Instant) -> Duration {
+        match error {
+            ForgeError::Unauthorized => {
+                self.paused_until.insert(forge, now + AFTER_UNAUTHORIZED);
+                AFTER_UNAUTHORIZED
+            }
+            ForgeError::RateLimited { retry_after_secs } => {
+                let wait = Duration::from_secs(*retry_after_secs);
+                self.paused_until.insert(forge, now + wait);
+                wait
+            }
+            ForgeError::NotFound => AFTER_NOT_FOUND,
+            ForgeError::Network(_)
+            | ForgeError::Unexpected(_)
+            | ForgeError::Rejected(_)
+            | ForgeError::Forbidden { .. }
+            | ForgeError::Conflict(_) => {
+                eprintln!("hoshi: couldn't read a pull request: {error}");
+                AFTER_NETWORK_ERROR
+            }
+        }
     }
 
     pub fn check_soon(&mut self, thread_id: &str) {
@@ -147,26 +184,7 @@ impl PullRequestSync {
                 };
                 return Some(pull_request);
             }
-            Err(ForgeError::Unauthorized) => {
-                self.paused_until.insert(forge, now + AFTER_UNAUTHORIZED);
-                AFTER_UNAUTHORIZED
-            }
-            Err(ForgeError::RateLimited { retry_after_secs }) => {
-                let wait = Duration::from_secs(retry_after_secs);
-                self.paused_until.insert(forge, now + wait);
-                wait
-            }
-            Err(ForgeError::NotFound) => AFTER_NOT_FOUND,
-            Err(
-                error @ (ForgeError::Network(_)
-                | ForgeError::Unexpected(_)
-                | ForgeError::Rejected(_)
-                | ForgeError::Forbidden { .. }
-                | ForgeError::Conflict(_)),
-            ) => {
-                eprintln!("hoshi: couldn't read a pull request: {error}");
-                AFTER_NETWORK_ERROR
-            }
+            Err(error) => self.backoff(forge, &error, now),
         };
         self.next_check.insert(thread_id.to_owned(), now + wait);
         None

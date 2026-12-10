@@ -230,7 +230,12 @@ impl ThreadDetails {
             .or_else(|| self.chat_folders.get(thread_id).cloned())
             .unwrap_or_default();
         let agents = self.agents(thread_id, cx);
-        let changes = self.changes.get(thread_id).cloned();
+        let shown_branch = crate::sections::shown_branch(&thread, pull_request.as_ref());
+        let branch_removed =
+            thread.worktree_path.is_none() && shown_branch.is_some_and(|branch| branch.removed);
+        let changes = (!branch_removed)
+            .then(|| self.changes.get(thread_id).cloned())
+            .flatten();
         let running = self.running.get(thread_id).copied();
         if running.is_some() {
             self.tick_in(Duration::from_secs(1), cx);
@@ -252,9 +257,7 @@ impl ThreadDetails {
             )
         });
         let working = thread.active_turn_id.is_some();
-        let status = thread
-            .project_id
-            .is_some()
+        let status = (thread.project_id.is_some() && !branch_removed)
             .then(|| self.statuses.get(thread_id).cloned())
             .flatten();
         let git_row = status.as_ref().and_then(|status| {
@@ -275,16 +278,16 @@ impl ThreadDetails {
         let detached = status
             .as_ref()
             .is_some_and(|status| status.branch.is_none());
-        let branch = thread
-            .branch
-            .clone()
-            .or_else(|| detached.then(m::git_detached_head));
-        if let Some(branch) = branch {
-            let clean = status
-                .as_ref()
-                .is_some_and(|status| !status.has_changes && git_row.is_none());
+        let branch = shown_branch
+            .map(|branch| (branch.name.to_owned(), branch.removed))
+            .or_else(|| detached.then(|| (m::git_detached_head(), false)));
+        if let Some((branch, removed)) = branch {
+            let clean = !removed
+                && status
+                    .as_ref()
+                    .is_some_and(|status| !status.has_changes && git_row.is_none());
             let status = status.as_ref().filter(|_| running.is_none());
-            let menu = (status.is_some() || thread.branch.is_some()).then(|| {
+            let menu = (!removed && (status.is_some() || thread.branch.is_some())).then(|| {
                 self.git_menu(
                     thread.branch.clone(),
                     status,
@@ -294,7 +297,7 @@ impl ThreadDetails {
                     cx,
                 )
             });
-            place = place.child(self.branch_row(branch, &thread, clean, menu, &colors));
+            place = place.child(self.branch_row(branch, &thread, clean, menu, removed, &colors));
         }
         if let Some(pull_request) = &pull_request {
             place = place.child(
@@ -305,6 +308,7 @@ impl ThreadDetails {
         if let Some(changes) = changes.filter(|changes| changes.files > 0) {
             place = place.child(
                 row("details-diff", &colors)
+                    .debug_selector(|| "details-diff".into())
                     .child(icon(IconName::FileDiff, &colors))
                     .child(
                         div()

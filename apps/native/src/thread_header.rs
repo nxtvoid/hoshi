@@ -228,28 +228,38 @@ impl HoshiWindow {
             .pull_requests
             .get(&thread.id)
             .cloned();
-        if thread.branch.is_none() && pull_request.is_none() {
+        let shown = crate::sections::shown_branch(thread, pull_request.as_ref());
+        if shown.is_none() && pull_request.is_none() {
             return None;
         }
-        let both = thread.branch.is_some() && pull_request.is_some();
-        let branch = thread.branch.clone().map(|branch| {
+        let both = shown.is_some() && pull_request.is_some();
+        let branch = shown.map(|shown| {
+            let branch = shown.name.to_owned();
+            let removed = shown.removed;
             let copied = window.use_keyed_state("header-branch-copied", cx, |_, _| false);
-            let shown = *copied.read(cx);
-            let icon = if shown {
+            let copied_now = *copied.read(cx);
+            let icon = if copied_now {
                 IconName::Check
             } else if thread.worktree_path.is_some() {
                 IconName::GitFork
             } else {
                 IconName::GitBranch
             };
-            let label: SharedString = if shown {
+            let label: SharedString = if copied_now {
                 m::copied().into()
             } else {
                 m::copy_branch(&branch).into()
             };
+            let selector = if removed {
+                "header-branch-removed"
+            } else {
+                "header-branch"
+            };
             segment("header-branch", colors)
+                .debug_selector(move || selector.into())
                 .rounded_l_full()
                 .when(pull_request.is_none(), |this| this.rounded_r_full())
+                .when(removed, |this| this.opacity(0.55))
                 .child(
                     Icon::new(icon)
                         .size_3p5()
@@ -632,5 +642,48 @@ mod tests {
         assert!(title.right() <= chip.left(), "{title:?} covers {chip:?}");
         assert!(title.size.width < px(480.), "{title:?}");
         assert!(details.is_none_or(|details| chip.right() <= details.left()));
+    }
+
+    #[gpui_kit::test]
+    fn a_finished_thread_without_a_branch_shows_its_removed_branch_in_the_header(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut cx, shown) = open_thread(cx);
+        close_card(&mut cx, &shown);
+        let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
+        workspace.update(&mut cx, |workspace, cx| {
+            workspace.model.apply(&Event::ThreadBranchSet {
+                thread_id: "t".into(),
+                branch: None,
+            });
+            workspace.pull_requests.insert(
+                "t".into(),
+                hoshi_core::PullRequest {
+                    forge: hoshi_core::ForgeKind::Github,
+                    number: 42,
+                    title: "Fix cache key".into(),
+                    url: "https://github.com/acme/shop/pull/42".into(),
+                    author: Some("dev".into()),
+                    head_branch: "fix/cache-key".into(),
+                    head_sha: None,
+                    base_branch: "main".into(),
+                    state: hoshi_core::PullRequestState::Merged,
+                    checks: None,
+                    unresolved_comments: 0,
+                    open_tasks: 0,
+                    changes_requested: false,
+                    turn: None,
+                    conflicts: false,
+                    additions: 1,
+                    deletions: 0,
+                    updated_at: "2026-12-08T12:00:00Z".into(),
+                },
+            );
+            cx.notify();
+        });
+        redraw(&mut cx);
+
+        assert!(cx.debug_bounds("header-branch-removed").is_some());
+        assert!(cx.debug_bounds("header-pull-request").is_some());
     }
 }

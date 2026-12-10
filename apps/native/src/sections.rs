@@ -242,8 +242,8 @@ pub struct ShownBranch<'a> {
     pub removed: bool,
 }
 
-/// The branch to display for a thread: its own while it has one, otherwise its pull request's
-/// head branch once the thread was cleaned up.
+/// The branch to display for a thread: its own while it has one, otherwise its finished pull
+/// request's head branch once the thread's branch is gone.
 pub fn shown_branch<'a>(
     thread: &'a Thread,
     pull_request: Option<&'a PullRequest>,
@@ -255,6 +255,7 @@ pub fn shown_branch<'a>(
         });
     }
     let name = pull_request
+        .filter(|pull_request| pull_request.state.is_finished())
         .map(|pull_request| pull_request.head_branch.as_str())
         .filter(|name| !name.is_empty())?;
     Some(ShownBranch {

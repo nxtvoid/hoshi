@@ -211,8 +211,9 @@ impl Engine {
             git::switch(&cwd, branch).map_err(|detail| CommandError::GitFailed { detail });
         lock(&self.state).end_op(op, None)?;
         switched?;
+        let current = git::current_branch(&cwd);
+        lock(&self.state).record_switched_branch(thread_id, &cwd, current);
         let state = Arc::downgrade(&self.state);
-        read_branches(&state, &[thread_id.to_owned()]);
         let project_id = lock(&self.state)
             .model
             .thread(thread_id)

@@ -104,6 +104,7 @@ impl ThreadDetails {
         };
         Some(match blocker {
             Some(blocker) => content(row_static("details-git-quick", colors))
+                .debug_selector(|| "details-git-quick".into())
                 .opacity(0.6)
                 .with_tooltip(
                     Tooltip::new(blocker)
@@ -115,6 +116,7 @@ impl ThreadDetails {
             None => {
                 let (action, label) = (quick.action, quick.label);
                 content(row("details-git-quick", colors))
+                    .debug_selector(|| "details-git-quick".into())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let request = this.quick_request(action);
                         this.start_git(request, Some(label), window, cx)

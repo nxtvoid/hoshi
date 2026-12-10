@@ -148,8 +148,15 @@ impl ThreadDetails {
     /// Reads the thread's checkout again when it may have changed: at once when its branch,
     /// worktree or status changes, and at most once a second while its agent works.
     pub(super) fn ensure_fresh(&mut self, thread: &Thread, cx: &mut Context<Self>) {
+        let branch_removed = {
+            let workspace = self.workspace.read(cx);
+            let pull_request = workspace.pull_requests.get(&thread.id);
+            thread.worktree_path.is_none()
+                && crate::sections::shown_branch(thread, pull_request)
+                    .is_some_and(|branch| branch.removed)
+        };
         let checkout = format!(
-            "{:?}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{branch_removed}",
             thread.branch, thread.worktree_path, thread.status
         );
         if let Some(fresh) = &self.fresh
@@ -182,6 +189,11 @@ impl ThreadDetails {
             activity: thread.updated_at.clone(),
             at: Instant::now(),
         });
+        if branch_removed {
+            self.changes.remove(&thread.id);
+            self.statuses.remove(&thread.id);
+            return;
+        }
         self.load_checkout(thread.id.clone(), thread.project_id.is_some(), cx);
     }
 

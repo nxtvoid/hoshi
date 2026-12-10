@@ -1,0 +1,596 @@
+use super::*;
+use hoshi_core::{PullRequest, PullRequestState};
+
+struct StubForge {
+    by_number: Mutex<HashMap<u32, Result<PullRequest, ForgeError>>>,
+    by_branch: Mutex<HashMap<String, Result<Option<PullRequest>, ForgeError>>>,
+}
+
+impl StubForge {
+    fn new() -> Self {
+        Self {
+            by_number: Mutex::new(HashMap::new()),
+            by_branch: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn set_pull_request(&self, pull_request: PullRequest) {
+        self.by_number
+            .lock()
+            .unwrap()
+            .insert(pull_request.number, Ok(pull_request.clone()));
+        self.by_branch
+            .lock()
+            .unwrap()
+            .insert(pull_request.head_branch.clone(), Ok(Some(pull_request)));
+    }
+
+    fn fail_number(&self, number: u32, error: ForgeError) {
+        self.by_number.lock().unwrap().insert(number, Err(error));
+    }
+}
+
+impl Forge for StubForge {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Github
+    }
+
+    fn viewer(&self) -> Result<String, ForgeError> {
+        Ok("dev".into())
+    }
+
+    fn pull_request_for_branch(
+        &self,
+        _: &RepositoryRef,
+        branch: &str,
+    ) -> Result<Option<PullRequest>, ForgeError> {
+        self.by_branch
+            .lock()
+            .unwrap()
+            .get(branch)
+            .cloned()
+            .unwrap_or(Ok(None))
+    }
+
+    fn pull_request(&self, _: &RepositoryRef, number: u32) -> Result<PullRequest, ForgeError> {
+        self.by_number
+            .lock()
+            .unwrap()
+            .get(&number)
+            .cloned()
+            .unwrap_or(Err(ForgeError::NotFound))
+    }
+
+    fn search_pull_requests(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<PullRequest>, ForgeError> {
+        Ok(Vec::new())
+    }
+
+    fn pull_request_detail(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<PullRequestDetail, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+
+    fn pull_request_files(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<Vec<hoshi_forge::PullRequestFile>, ForgeError> {
+        Ok(Vec::new())
+    }
+
+    fn act(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+        _: &str,
+        _: &PullRequestAction,
+    ) -> Result<(), ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+
+    fn create_pull_request(
+        &self,
+        _: &RepositoryRef,
+        _: &hoshi_forge::NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+
+    fn reviewer_candidates(&self, _: &RepositoryRef, _: &str) -> Result<Vec<String>, ForgeError> {
+        Ok(Vec::new())
+    }
+
+    fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
+        Ok(Vec::new())
+    }
+
+    fn repository(&self, _: &RepositoryRef) -> Result<RemoteRepository, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+}
+
+fn pull_request(number: u32, head: &str, base: &str, state: PullRequestState) -> PullRequest {
+    PullRequest {
+        forge: ForgeKind::Github,
+        number,
+        title: format!("Change #{number}"),
+        url: format!("https://github.com/acme/shop/pull/{number}"),
+        author: Some("dev".into()),
+        head_branch: head.into(),
+        head_sha: None,
+        base_branch: base.into(),
+        state,
+        checks: None,
+        unresolved_comments: 0,
+        open_tasks: 0,
+        changes_requested: false,
+        turn: None,
+        conflicts: false,
+        additions: 1,
+        deletions: 0,
+        updated_at: "2026-12-08T12:00:00Z".into(),
+    }
+}
+
+fn attach_forge(harness: &Harness, forge: Arc<StubForge>) {
+    harness.engine.set_forges(vec![forge]);
+    lock(&harness.engine.state).repositories.insert(
+        "p".into(),
+        RepositoryRef {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "shop".into(),
+        },
+    );
+}
+
+fn cache_pull_request(harness: &Harness, thread_id: &str, pr: PullRequest) {
+    lock(&harness.engine.state).pull_requests.record(
+        thread_id,
+        ForgeKind::Github,
+        Ok(Some(pr)),
+        false,
+        Instant::now(),
+        chrono::Utc::now(),
+    );
+}
+
+fn wait_branch_checks(harness: &Harness) {
+    wait_until(|| lock(&harness.engine.state).branch_checks.is_empty());
+}
+
+#[test]
+fn merging_and_returning_to_base_mid_turn_keeps_the_merged_pull_request() {
+    let repo = git::tests::temp_repository("engine-merged-return");
+    let harness = Harness::new(
+        "merged-return",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/cache-key"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/cache-key"));
+
+    let open = pull_request(42, "fix/cache-key", "main", PullRequestState::Open);
+    forge.set_pull_request(open.clone());
+    cache_pull_request(&harness, "t", open);
+    lock(&harness.engine.state).watch_pull_request("t").unwrap();
+    assert!(harness.thread("t").watching_pull_request);
+
+    harness.send("t", "m1", "merge it");
+    wait_until(|| harness.thread("t").active_turn_id.is_some());
+    lock(&harness.engine.state).watch_pull_request("t").unwrap();
+    assert!(harness.thread("t").watching_pull_request);
+
+    let merged = pull_request(42, "fix/cache-key", "main", PullRequestState::Merged);
+    forge.set_pull_request(merged);
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/cache-key"]);
+
+    refresh_projects(&Arc::downgrade(&harness.engine.state), &["p".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch, None);
+    assert!(!harness.thread("t").watching_pull_request);
+    let cached = lock(&harness.engine.state)
+        .pull_requests
+        .get("t")
+        .cloned()
+        .expect("merged pull request stays on the thread");
+    assert_eq!(cached.number, 42);
+    assert_eq!(cached.state, PullRequestState::Merged);
+    assert_eq!(cached.head_branch, "fix/cache-key");
+    assert!(
+        lock(&harness.engine.state)
+            .due_pull_request_jobs()
+            .is_empty()
+    );
+
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch, None);
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((42, PullRequestState::Merged))
+    );
+}
+
+#[test]
+fn uncached_merged_pull_request_survives_checkout_before_branch_delete() {
+    let repo = git::tests::temp_repository("engine-merged-uncached");
+    let harness = Harness::new(
+        "merged-uncached",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/quick-patch"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(
+        harness.thread("t").branch.as_deref(),
+        Some("fix/quick-patch")
+    );
+
+    forge.set_pull_request(pull_request(
+        43,
+        "fix/quick-patch",
+        "main",
+        PullRequestState::Merged,
+    ));
+    git_in(&harness.root, &["switch", "main"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(
+        harness.thread("t").branch.as_deref(),
+        Some("fix/quick-patch")
+    );
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((43, PullRequestState::Merged))
+    );
+
+    git_in(&harness.root, &["branch", "-D", "fix/quick-patch"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+
+    assert_eq!(harness.thread("t").branch, None);
+    let cached = lock(&harness.engine.state)
+        .pull_requests
+        .get("t")
+        .cloned()
+        .expect("merged pull request is discovered and kept");
+    assert_eq!(cached.number, 43);
+    assert_eq!(cached.state, PullRequestState::Merged);
+    assert_eq!(cached.head_branch, "fix/quick-patch");
+}
+
+#[test]
+fn switching_to_base_while_the_pull_request_is_still_open_updates_the_branch() {
+    let repo = git::tests::temp_repository("engine-open-switch-base");
+    let harness = Harness::new(
+        "open-switch-base",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/still-open"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+
+    let open = pull_request(44, "fix/still-open", "main", PullRequestState::Open);
+    forge.set_pull_request(open.clone());
+    cache_pull_request(&harness, "t", open);
+
+    git_in(&harness.root, &["switch", "main"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn starting_and_merging_a_second_branch_discovers_its_pull_request_despite_stale_cache() {
+    let repo = git::tests::temp_repository("engine-merged-second-branch");
+    let harness = Harness::new(
+        "merged-second-branch",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/first"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let first = pull_request(45, "fix/first", "main", PullRequestState::Merged);
+    forge.set_pull_request(first.clone());
+    cache_pull_request(&harness, "t", first);
+
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/first"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch, None);
+
+    git_in(&harness.root, &["switch", "-c", "feat/second"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("feat/second"));
+
+    forge.set_pull_request(pull_request(
+        46,
+        "feat/second",
+        "main",
+        PullRequestState::Merged,
+    ));
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "feat/second"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch, None);
+    let cached = lock(&harness.engine.state)
+        .pull_requests
+        .get("t")
+        .cloned()
+        .expect("second merged pull request replaces stale cache");
+    assert_eq!(cached.number, 46);
+    assert_eq!(cached.head_branch, "feat/second");
+}
+
+#[test]
+fn transient_forge_error_recovers_via_sync_loop_and_not_found_updates_branch() {
+    let repo = git::tests::temp_repository("engine-merged-forge-err");
+    let harness = Harness::new(
+        "merged-forge-err",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/offline"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let open = pull_request(47, "fix/offline", "main", PullRequestState::Open);
+    cache_pull_request(&harness, "t", open);
+    forge.fail_number(47, ForgeError::Network("offline".into()));
+
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/offline"]);
+    read_root_branches(&Arc::downgrade(&harness.engine.state), &["p".into()]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/offline"));
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| pr.number),
+        Some(47)
+    );
+
+    forge.set_pull_request(pull_request(
+        47,
+        "fix/offline",
+        "main",
+        PullRequestState::Merged,
+    ));
+    {
+        let mut state = lock(&harness.engine.state);
+        state.pull_requests.check_soon("t");
+        state.wake_sync();
+    }
+    wait_until(|| harness.thread("t").branch.is_none());
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((47, PullRequestState::Merged))
+    );
+
+    git_in(&harness.root, &["switch", "-c", "fix/gone"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let gone = pull_request(48, "fix/gone", "main", PullRequestState::Open);
+    cache_pull_request(&harness, "t", gone);
+    forge.fail_number(48, ForgeError::NotFound);
+
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/gone"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn worktree_thread_returning_to_base_keeps_its_branch() {
+    let repo = git::tests::temp_repository("engine-wt-return-base");
+    let harness = Harness::new(
+        "wt-return-base",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness
+        .create_thread("w1234567-rest", ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let worktree = harness.thread("w1234567-rest").worktree_path.unwrap();
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "other"]);
+    let head = harness.thread("w1234567-rest").branch.unwrap();
+    let merged = pull_request(49, &head, "main", PullRequestState::Merged);
+    forge.set_pull_request(merged.clone());
+    cache_pull_request(&harness, "w1234567-rest", merged);
+
+    git_in(&worktree, &["switch", "main"]);
+    git_in(&worktree, &["branch", "-D", &head]);
+    read_branches(
+        &Arc::downgrade(&harness.engine.state),
+        &["w1234567-rest".into()],
+    );
+
+    assert_eq!(
+        harness.thread("w1234567-rest").branch.as_deref(),
+        Some("main")
+    );
+    let _ = git::remove_worktree(&harness.root, &worktree);
+}
+
+#[test]
+fn explicit_switch_branch_to_base_overrides_finished_pull_request_guard() {
+    let repo = git::tests::temp_repository("engine-explicit-switch");
+    let harness = Harness::new(
+        "explicit-switch",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["switch", "-c", "fix/done"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let closed = pull_request(50, "fix/done", "main", PullRequestState::Closed);
+    forge.set_pull_request(closed.clone());
+    cache_pull_request(&harness, "t", closed);
+
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/done"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch, None);
+
+    harness.engine.switch_branch("t", "main").unwrap();
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("main"));
+}
+
+#[test]
+fn returning_to_default_branch_after_merging_into_non_default_base_preserves_pr() {
+    let repo = git::tests::temp_repository("engine-non-default-base");
+    let harness = Harness::new(
+        "non-default-base",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    git_in(&harness.root, &["branch", "release/v2"]);
+    git_in(&harness.root, &["switch", "-c", "fix/release-bug"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    let open = pull_request(51, "fix/release-bug", "release/v2", PullRequestState::Open);
+    forge.set_pull_request(open.clone());
+    cache_pull_request(&harness, "t", open);
+
+    forge.set_pull_request(pull_request(
+        51,
+        "fix/release-bug",
+        "release/v2",
+        PullRequestState::Merged,
+    ));
+    git_in(&harness.root, &["switch", "main"]);
+    git_in(&harness.root, &["branch", "-D", "fix/release-bug"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch, None);
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((51, PullRequestState::Merged))
+    );
+}
+
+#[test]
+fn finish_branch_pull_request_check_retries_when_cwd_changed() {
+    let repo = git::tests::temp_repository("engine-check-cwd-moved");
+    let harness = Harness::new(
+        "check-cwd-moved",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(StubForge::new());
+    let check = state::BranchPullRequestCheck {
+        old: "fix/a".into(),
+        new: "main".into(),
+        number: Some(52),
+        default_branch: Some("main".into()),
+        forge,
+        repository: RepositoryRef {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "shop".into(),
+        },
+    };
+    lock(&harness.engine.state)
+        .branch_checks
+        .insert("t".into(), ("fix/a".into(), "main".into()));
+
+    let done = lock(&harness.engine.state).finish_branch_pull_request_check(
+        "t",
+        "/other/folder",
+        check,
+        true,
+        Ok(None),
+    );
+
+    assert!(!done);
+    assert!(lock(&harness.engine.state).branch_checks.is_empty());
+}
