@@ -546,6 +546,9 @@ impl State {
             return None;
         }
         let root = self.model.project(project_id)?.workspace_root.clone();
+        if self.reused_branches.contains(thread_id) {
+            return None;
+        }
         if let Some(pr) = self.pull_requests.get(thread_id) {
             if pr.state.is_finished() && pr.head_branch == head {
                 return Some((root, head.to_owned(), None));
