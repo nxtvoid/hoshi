@@ -255,15 +255,20 @@ impl Browsing {
             wanted.1.clamp(MIN_SIZE as u32, MAX_SIZE as u32),
         );
         self.guarded(|| {
-            let page = {
+            let (page, was_fitted) = {
                 let mut state = self.state();
-                state.fits.insert(thread_id.to_owned(), wanted);
+                let was_fitted = state.fits.insert(thread_id.to_owned(), wanted).is_some();
                 state.last_fit = Some(wanted);
-                state.pages.get(thread_id).map(|open| open.page.clone())
+                let page = state.pages.get(thread_id).map(|open| open.page.clone());
+                (page, was_fitted)
             };
             let mut page = page.as_deref().map(lock);
             if let Some(page) = page.as_deref_mut() {
-                self.resize_page(thread_id, page, wanted)?;
+                if was_fitted {
+                    self.resize_page(thread_id, page, wanted)?;
+                } else {
+                    self.apply_page_size(thread_id, page, wanted)?;
+                }
             }
             self.announce(thread_id, page.as_deref(), false, None, false);
             Ok(())
@@ -288,8 +293,7 @@ impl Browsing {
             let mut page = lock(&page);
             page.set_scale(scale)?;
             if viewing {
-                page.stop_screencast();
-                page.start_screencast()?;
+                page.restart_screencast()?;
             }
             Ok(())
         })
@@ -346,10 +350,18 @@ impl Browsing {
         if page.size() == wanted {
             return Ok(());
         }
+        self.apply_page_size(thread_id, page, wanted)
+    }
+
+    fn apply_page_size(
+        &self,
+        thread_id: &str,
+        page: &mut Page,
+        wanted: (u32, u32),
+    ) -> Result<(), String> {
         page.resize(wanted)?;
         if self.state().viewing.contains(thread_id) {
-            page.stop_screencast();
-            page.start_screencast()?;
+            page.restart_screencast()?;
         }
         Ok(())
     }
@@ -515,6 +527,7 @@ impl Browsing {
             let page = page.as_deref().map(lock);
             if let Some(page) = page.as_deref() {
                 if viewing {
+                    let _ = page.apply_metrics_within(super::RECOVERY_TIMEOUT);
                     page.start_screencast()?;
                 } else {
                     page.stop_screencast();
@@ -562,7 +575,7 @@ impl Browsing {
             self.state().fits.remove(thread_id);
             let page = self.page(thread_id)?;
             let mut page = lock(&page);
-            self.resize_page(thread_id, &mut page, wanted)?;
+            self.apply_page_size(thread_id, &mut page, wanted)?;
             self.announce(thread_id, Some(&page), false, None, false);
             Ok(())
         })
@@ -621,19 +634,22 @@ impl Browsing {
     /// Closes the thread's page, even while it is busy. The browser stays a while after its
     /// last page.
     pub(crate) fn forget(&self, thread_id: &str) {
-        let closing = {
+        let (removed, browser) = {
             let mut state = self.state();
-            let closing = state.pages.remove(thread_id).map(|open| open.target_id);
+            let removed = state.pages.remove(thread_id);
             state.viewing.remove(thread_id);
             state.fits.remove(thread_id);
             state.closed_by_user.remove(thread_id);
             if state.pages.is_empty() && state.browser.is_some() && state.idle_since.is_none() {
                 state.idle_since = Some(Instant::now());
             }
-            closing.zip(state.browser.clone())
+            (removed, state.browser.clone())
         };
-        if let Some((target_id, browser)) = closing {
-            browser.close_target(&target_id);
+        if let Some(open) = removed {
+            if let Some(browser) = browser {
+                browser.close_target(&open.target_id);
+            }
+            drop(open);
         }
         self.announce(thread_id, None, false, None, false);
     }
@@ -808,7 +824,7 @@ impl Browsing {
             "preview_resize" => {
                 let wanted = size(arguments, page.size());
                 self.state().fits.remove(caller);
-                self.resize_page(caller, page, wanted)?;
+                self.apply_page_size(caller, page, wanted)?;
                 Ok(json!({ "width": wanted.0, "height": wanted.1 }))
             }
             "preview_set_appearance" => {

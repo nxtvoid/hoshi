@@ -18,13 +18,14 @@ use cdp::{CALL_TIMEOUT, Connection};
 use launch::BrowserProcess;
 use refs::{Place, Refs, Tree, text_of};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SIZE: (u32, u32) = (1280, 800);
+const SCREEN_SIZE: (u32, u32) = (1920, 1080);
 const CONSOLE_KEPT: usize = 200;
 /// Dialogs in a row dismissed for a page to go elsewhere.
 const MAX_DISMISSED: usize = 20;
@@ -32,9 +33,9 @@ const MAX_DISMISSED: usize = 20;
 const MAX_SCREENSHOT_SIDE: f64 = 1600.0;
 const READY_POLL: Duration = Duration::from_millis(100);
 const SCREENCAST_QUALITY: u8 = 85;
-/// The most device pixels per pixel a page paints at. The browser's own screen has it, as a
-/// screencast frame is never sharper than that screen.
 const MAX_SCALE: f64 = 3.0;
+const METRICS_RECOVERY_COOLDOWN: Duration = Duration::from_millis(250);
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `size` in device pixels at `scale`.
 fn device_pixels(size: (u32, u32), scale: f64) -> (u32, u32) {
@@ -42,8 +43,296 @@ fn device_pixels(size: (u32, u32), scale: f64) -> (u32, u32) {
     (side(size.0), side(size.1))
 }
 
+fn layout_pixels(size: (u32, u32), zoom: f64) -> (u32, u32) {
+    let side = |side: u32| (f64::from(side) / zoom).round().max(1.0) as u32;
+    (side(size.0), side(size.1))
+}
+
+fn metrics_params(size: (u32, u32), zoom: f64, scale: f64) -> Value {
+    let (width, height) = layout_pixels(size, zoom);
+    json!({
+        "width": width,
+        "height": height,
+        "deviceScaleFactor": zoom * scale,
+        "mobile": false,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PageScreen {
+    dpr: f64,
+    size: (u32, u32),
+    streaming: bool,
+}
+
+/// The headless browser's virtual screen, kept at the highest DPR any streaming page paints at
+/// so screencasts stay sharp on HiDPI displays without forcing a permanent 3x mismatch.
+#[derive(Default)]
+struct Screen {
+    state: Mutex<ScreenState>,
+    rpc: Mutex<()>,
+}
+
+struct ScreenState {
+    id: Option<String>,
+    initial_size: (u32, u32),
+    applied_size: (u32, u32),
+    applied_dpr: f64,
+    pages: HashMap<String, PageScreen>,
+}
+
+impl Default for ScreenState {
+    fn default() -> Self {
+        Self {
+            id: None,
+            initial_size: SCREEN_SIZE,
+            applied_size: SCREEN_SIZE,
+            applied_dpr: 1.0,
+            pages: HashMap::new(),
+        }
+    }
+}
+
+impl ScreenState {
+    fn wanted(&self) -> ((u32, u32), f64) {
+        let any_streaming = self.pages.values().any(|page| page.streaming);
+        let dpr = self
+            .pages
+            .values()
+            .filter(|page| !any_streaming || page.streaming)
+            .map(|page| page.dpr)
+            .fold(1.0_f64, f64::max)
+            .clamp(1.0, MAX_SCALE);
+        let (mut width, mut height) = (
+            self.initial_size.0.max(SCREEN_SIZE.0),
+            self.initial_size.1.max(SCREEN_SIZE.1),
+        );
+        for page in self.pages.values() {
+            width = width.max(page.size.0);
+            height = height.max(page.size.1);
+        }
+        ((width, height), dpr)
+    }
+
+    fn needed(&self) -> Option<(String, (u32, u32), f64)> {
+        let id = self.id.as_ref()?;
+        let (size, dpr) = self.wanted();
+        if size == self.applied_size && (dpr - self.applied_dpr).abs() <= 1e-4 {
+            return None;
+        }
+        Some((id.clone(), size, dpr))
+    }
+}
+
+impl Screen {
+    fn discover(connection: &Connection) -> Self {
+        let info = connection
+            .call_within(
+                "Emulation.getScreenInfos",
+                json!({}),
+                None,
+                RECOVERY_TIMEOUT,
+            )
+            .ok();
+        let screens = info
+            .as_ref()
+            .and_then(|value| value["screenInfos"].as_array());
+        let primary = screens.and_then(|list| {
+            list.iter()
+                .find(|screen| screen["isPrimary"] == true)
+                .or_else(|| list.first())
+        });
+        let id = primary
+            .and_then(|screen| screen["id"].as_str())
+            .map(str::to_owned);
+        let side = |key: &str, fallback: u32| {
+            primary
+                .and_then(|screen| screen[key].as_u64())
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(fallback)
+        };
+        let initial_size = (side("width", SCREEN_SIZE.0), side("height", SCREEN_SIZE.1));
+        let applied_dpr = primary
+            .and_then(|screen| screen["devicePixelRatio"].as_f64())
+            .filter(|value| value.is_finite() && *value >= 1.0)
+            .unwrap_or(1.0);
+        Self {
+            state: Mutex::new(ScreenState {
+                id,
+                initial_size,
+                applied_size: initial_size,
+                applied_dpr,
+                pages: HashMap::new(),
+            }),
+            rpc: Mutex::new(()),
+        }
+    }
+
+    fn set_page(
+        &self,
+        connection: &Connection,
+        target_id: &str,
+        size: (u32, u32),
+        dpr: f64,
+    ) -> Option<PageScreen> {
+        let dpr = dpr.clamp(1.0, MAX_SCALE);
+        let previous = {
+            let mut state = lock(&self.state);
+            let streaming = state
+                .pages
+                .get(target_id)
+                .is_some_and(|page| page.streaming);
+            state.pages.insert(
+                target_id.to_owned(),
+                PageScreen {
+                    dpr,
+                    size,
+                    streaming,
+                },
+            )
+        };
+        self.sync(connection);
+        previous
+    }
+
+    fn restore_page(&self, connection: &Connection, target_id: &str, previous: Option<PageScreen>) {
+        {
+            let mut state = lock(&self.state);
+            match previous {
+                Some(page) => {
+                    state.pages.insert(target_id.to_owned(), page);
+                }
+                None => {
+                    state.pages.remove(target_id);
+                }
+            }
+        }
+        self.sync(connection);
+    }
+
+    fn set_streaming(&self, connection: &Connection, target_id: &str, streaming: bool) {
+        let changed = {
+            let mut state = lock(&self.state);
+            match state.pages.get_mut(target_id) {
+                Some(page) if page.streaming != streaming => {
+                    page.streaming = streaming;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.sync(connection);
+        }
+    }
+
+    fn release(&self, connection: &Connection, target_id: &str) {
+        let removed = lock(&self.state).pages.remove(target_id).is_some();
+        if removed {
+            self.sync(connection);
+        }
+    }
+
+    fn sync(&self, connection: &Connection) {
+        if lock(&self.state).needed().is_none() {
+            return;
+        }
+        let _rpc = lock(&self.rpc);
+        loop {
+            let Some((id, size, dpr)) = lock(&self.state).needed() else {
+                return;
+            };
+            match connection.call_within(
+                "Emulation.updateScreen",
+                json!({
+                    "screenId": id,
+                    "width": size.0,
+                    "height": size.1,
+                    "devicePixelRatio": dpr,
+                }),
+                None,
+                RECOVERY_TIMEOUT,
+            ) {
+                Ok(_) => {
+                    let mut state = lock(&self.state);
+                    state.applied_size = size;
+                    state.applied_dpr = dpr;
+                }
+                Err(error) => {
+                    if error.contains("wasn't found") || error.contains("not implemented") {
+                        lock(&self.state).id = None;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+struct Viewport {
+    size: (u32, u32),
+    zoom: f64,
+    scale: f64,
+    suppress: usize,
+    good_frame_seq: u64,
+    recovered_at: Option<Instant>,
+    retry_scheduled: bool,
+}
+
+impl Viewport {
+    fn new(size: (u32, u32)) -> Self {
+        Self {
+            size,
+            zoom: 1.0,
+            scale: 1.0,
+            suppress: 0,
+            good_frame_seq: 0,
+            recovered_at: None,
+            retry_scheduled: false,
+        }
+    }
+
+    fn matches(&self, width: u32, height: u32) -> bool {
+        let (expected_w, expected_h) = layout_pixels(self.size, self.zoom);
+        width > 0
+            && height > 0
+            && width.abs_diff(expected_w) <= 2
+            && height.abs_diff(expected_h) <= 2
+    }
+
+    fn metrics(&self) -> Value {
+        metrics_params(self.size, self.zoom, self.scale)
+    }
+}
+
+struct SuppressFrames<'a>(&'a Mutex<Viewport>);
+
+impl<'a> SuppressFrames<'a> {
+    fn new(viewport: &'a Mutex<Viewport>) -> Self {
+        lock(viewport).suppress += 1;
+        Self(viewport)
+    }
+}
+
+impl Drop for SuppressFrames<'_> {
+    fn drop(&mut self) {
+        let mut viewport = lock(self.0);
+        viewport.suppress = viewport.suppress.saturating_sub(1);
+    }
+}
+
+struct ClearRetry<'a>(&'a Mutex<Viewport>);
+
+impl Drop for ClearRetry<'_> {
+    fn drop(&mut self) {
+        lock(self.0).retry_scheduled = false;
+    }
+}
+
 pub struct Browser {
     connection: Arc<Connection>,
+    screen: Arc<Screen>,
     _process: BrowserProcess,
 }
 
@@ -52,8 +341,10 @@ impl Browser {
     pub fn start(executable: &Path, profile: &Path) -> Result<Self, String> {
         let process = launch::launch(executable, profile)?;
         let connection = Arc::new(Connection::connect(&process.url)?);
+        let screen = Arc::new(Screen::discover(&connection));
         Ok(Self {
             connection,
+            screen,
             _process: process,
         })
     }
@@ -77,20 +368,28 @@ impl Browser {
             .ok_or("the browser gave no session")?
             .to_owned();
         let console = Arc::new(Mutex::new(VecDeque::new()));
+        let dialog = Arc::new(Mutex::new(None));
+        let viewport = Arc::new(Mutex::new(Viewport::new(size)));
+        let metrics_lock = Arc::new(Mutex::new(()));
         listen(
             &self.connection,
             &session_id,
             Arc::downgrade(&console),
+            Arc::downgrade(&viewport),
+            Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&dialog),
             observer,
         );
-        let dialog = Arc::new(Mutex::new(None));
         follow_dialogs(&self.connection, &session_id, Arc::downgrade(&dialog));
         let mut page = Page {
             connection: self.connection.clone(),
+            screen: self.screen.clone(),
             target_id,
             session_id,
             refs: Refs::default(),
             dialog,
+            viewport,
+            metrics_lock,
             acted_at: None,
             acted: false,
             console,
@@ -113,6 +412,7 @@ impl Browser {
 
     /// Closes a page by its target, whatever it is busy with.
     pub fn close_target(&self, target_id: &str) {
+        self.screen.release(&self.connection, target_id);
         let _ = self
             .connection
             .call("Target.closeTarget", json!({ "targetId": target_id }), None);
@@ -161,10 +461,82 @@ fn is_error(line: &str) -> bool {
 
 /// Follows the page's events: keeps its console, answers screencast frames, and tells
 /// `observer` what it shows and where it went. Ends once the page is gone.
+fn recover_viewport(
+    connection: &Connection,
+    session: &str,
+    metrics_lock: &Mutex<()>,
+    viewport: &Mutex<Viewport>,
+    dialog: &Weak<Mutex<Option<Dialog>>>,
+    seen_good_seq: Option<u64>,
+) {
+    let _metrics = lock(metrics_lock);
+    let params = {
+        let mut state = lock(viewport);
+        if seen_good_seq.is_some_and(|seq| state.good_frame_seq != seq) || state.suppress > 0 {
+            return;
+        }
+        state.recovered_at = Some(Instant::now());
+        state.metrics()
+    };
+    let held = || {
+        dialog
+            .upgrade()
+            .and_then(|d| lock(&d).as_ref().map(Dialog::says))
+    };
+    if held().is_some() {
+        return;
+    }
+    let _ = connection.call_unless(
+        "Emulation.setDeviceMetricsOverride",
+        params,
+        Some(session),
+        RECOVERY_TIMEOUT,
+        held,
+    );
+}
+
+fn schedule_viewport_recovery(
+    connection: &Arc<Connection>,
+    session: &str,
+    metrics_lock: &Weak<Mutex<()>>,
+    viewport: &Arc<Mutex<Viewport>>,
+    dialog: &Weak<Mutex<Option<Dialog>>>,
+    delay: Duration,
+    good_seq: u64,
+) {
+    let connection = Arc::downgrade(connection);
+    let session = session.to_owned();
+    let metrics_lock = metrics_lock.clone();
+    let viewport = Arc::downgrade(viewport);
+    let dialog = dialog.clone();
+    thread::spawn(move || {
+        thread::sleep(delay);
+        let (Some(connection), Some(metrics_lock), Some(viewport)) = (
+            connection.upgrade(),
+            metrics_lock.upgrade(),
+            viewport.upgrade(),
+        ) else {
+            return;
+        };
+        let _clear = ClearRetry(&viewport);
+        recover_viewport(
+            &connection,
+            &session,
+            &metrics_lock,
+            &viewport,
+            &dialog,
+            Some(good_seq),
+        );
+    });
+}
+
 fn listen(
     connection: &Arc<Connection>,
     session: &str,
     console: Weak<Mutex<VecDeque<String>>>,
+    viewport: Weak<Mutex<Viewport>>,
+    metrics_lock: Weak<Mutex<()>>,
+    dialog: Weak<Mutex<Option<Dialog>>>,
     observer: Observer,
 ) {
     let events = connection.subscribe();
@@ -189,14 +561,96 @@ fn listen(
                         Some(&session),
                     );
                     let metadata = &event.params["metadata"];
+                    let side = |key: &str| {
+                        metadata[key]
+                            .as_f64()
+                            .filter(|value| value.is_finite() && *value > 0.0)
+                            .map_or(0, |value| value.round() as u32)
+                    };
+                    let (width, height) = (side("deviceWidth"), side("deviceHeight"));
+                    if let Some(viewport) = viewport.upgrade() {
+                        let matched = {
+                            let mut state = lock(&viewport);
+                            if state.matches(width, height) {
+                                state.good_frame_seq = state.good_frame_seq.wrapping_add(1);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !matched {
+                            let metrics_guard = metrics_lock.upgrade();
+                            let held_lock = metrics_guard
+                                .as_deref()
+                                .and_then(|mutex| mutex.try_lock().ok());
+                            let action = {
+                                let mut state = lock(&viewport);
+                                if state.matches(width, height) {
+                                    None
+                                } else {
+                                    let dialog_open =
+                                        dialog.upgrade().is_some_and(|held| lock(&held).is_some());
+                                    let remaining = state.recovered_at.and_then(|at| {
+                                        METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed())
+                                    });
+                                    if held_lock.is_some()
+                                        && state.suppress == 0
+                                        && !dialog_open
+                                        && remaining.is_none()
+                                    {
+                                        state.recovered_at = Some(Instant::now());
+                                        Some(Err(state.metrics()))
+                                    } else if !dialog_open && !state.retry_scheduled {
+                                        state.retry_scheduled = true;
+                                        let delay = remaining.unwrap_or(METRICS_RECOVERY_COOLDOWN);
+                                        Some(Ok((delay, state.good_frame_seq)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            match action {
+                                Some(Err(params)) => {
+                                    let held = || {
+                                        dialog
+                                            .upgrade()
+                                            .and_then(|d| lock(&d).as_ref().map(Dialog::says))
+                                    };
+                                    if held().is_none() {
+                                        let _ = connection.call_unless(
+                                            "Emulation.setDeviceMetricsOverride",
+                                            params,
+                                            Some(&session),
+                                            RECOVERY_TIMEOUT,
+                                            held,
+                                        );
+                                    }
+                                }
+                                Some(Ok((delay, seq))) => {
+                                    drop(held_lock);
+                                    schedule_viewport_recovery(
+                                        &connection,
+                                        &session,
+                                        &metrics_lock,
+                                        &viewport,
+                                        &dialog,
+                                        delay,
+                                        seq,
+                                    );
+                                }
+                                None => {}
+                            }
+                            continue;
+                        }
+                    }
                     let data = event.params["data"].as_str().unwrap_or_default();
                     let Ok(jpeg) = STANDARD.decode(data) else {
                         continue;
                     };
                     observer(PageEvent::Frame {
                         jpeg,
-                        width: metadata["deviceWidth"].as_f64().unwrap_or_default() as u32,
-                        height: metadata["deviceHeight"].as_f64().unwrap_or_default() as u32,
+                        width,
+                        height,
                     });
                     false
                 }
@@ -330,11 +784,14 @@ fn follow_dialogs(
 
 pub struct Page {
     connection: Arc<Connection>,
+    screen: Arc<Screen>,
     target_id: String,
     session_id: String,
     refs: Refs,
     /// The dialog the page shows, which holds it until answered.
     dialog: Arc<Mutex<Option<Dialog>>>,
+    viewport: Arc<Mutex<Viewport>>,
+    metrics_lock: Arc<Mutex<()>>,
     /// Where the agent last acted on an element.
     acted_at: Option<(f64, f64)>,
     /// Whether the agent's action reached the page.
@@ -345,6 +802,14 @@ pub struct Page {
     zoom: f64,
     /// Device pixels per pixel of `size` on the screen that shows it.
     scale: f64,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if self.connection.is_open() {
+            self.screen.release(&self.connection, &self.target_id);
+        }
+    }
 }
 
 impl Page {
@@ -409,7 +874,9 @@ impl Page {
             return Err(format!("couldn't open {url}: {error}"));
         }
         self.refs.clear();
-        self.wait_ready(timeout)
+        self.wait_ready(timeout)?;
+        let _ = self.apply_metrics_within(RECOVERY_TIMEOUT);
+        Ok(())
     }
 
     /// The page's address and title.
@@ -447,6 +914,7 @@ impl Page {
                 "scale": shrunk / self.scale,
             });
         }
+        let _suppress = SuppressFrames::new(&self.viewport);
         let shot = self.call("Page.captureScreenshot", params)?;
         shot["data"]
             .as_str()
@@ -516,31 +984,71 @@ impl Page {
         }
     }
 
-    pub fn resize(&mut self, size: (u32, u32)) -> Result<(), String> {
-        let layout = |side: u32| (f64::from(side) / self.zoom).round().max(1.0);
-        self.call(
+    fn apply_metrics_for_within(
+        &self,
+        size: (u32, u32),
+        zoom: f64,
+        scale: f64,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if let Some(reason) = lock(&self.dialog).as_ref().map(Dialog::says) {
+            return Err(reason);
+        }
+        let _metrics = lock(&self.metrics_lock);
+        let _suppress = SuppressFrames::new(&self.viewport);
+        let previous_viewport = {
+            let mut viewport = lock(&self.viewport);
+            let prev = (viewport.size, viewport.zoom, viewport.scale);
+            viewport.size = size;
+            viewport.zoom = zoom;
+            viewport.scale = scale;
+            prev
+        };
+        let previous_screen = self.screen.set_page(
+            &self.connection,
+            &self.target_id,
+            layout_pixels(size, zoom),
+            zoom * scale,
+        );
+        if let Err(error) = self.call_within(
             "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": layout(size.0),
-                "height": layout(size.1),
-                "deviceScaleFactor": self.zoom * self.scale,
-                "mobile": false,
-            }),
-        )?;
+            metrics_params(size, zoom, scale),
+            timeout,
+        ) {
+            let mut viewport = lock(&self.viewport);
+            (viewport.size, viewport.zoom, viewport.scale) = previous_viewport;
+            drop(viewport);
+            self.screen
+                .restore_page(&self.connection, &self.target_id, previous_screen);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn apply_metrics_within(&self, timeout: Duration) -> Result<(), String> {
+        self.apply_metrics_for_within(self.size, self.zoom, self.scale, timeout)
+    }
+
+    pub fn resize(&mut self, size: (u32, u32)) -> Result<(), String> {
+        self.apply_metrics_for_within(size, self.zoom, self.scale, CALL_TIMEOUT)?;
         self.size = size;
         Ok(())
     }
 
     /// Zooms the page by `zoom` (1 is 100%), keeping its size.
     pub fn set_zoom(&mut self, zoom: f64) -> Result<(), String> {
-        self.zoom = zoom.clamp(0.25, 5.0);
-        self.resize(self.size)
+        let zoom = zoom.clamp(0.25, 5.0);
+        self.apply_metrics_for_within(self.size, zoom, self.scale, CALL_TIMEOUT)?;
+        self.zoom = zoom;
+        Ok(())
     }
 
     /// Paints `scale` device pixels per pixel of its size, as the screen showing it has.
     pub fn set_scale(&mut self, scale: f64) -> Result<(), String> {
-        self.scale = scale.clamp(1.0, MAX_SCALE);
-        self.resize(self.size)
+        let scale = scale.clamp(1.0, MAX_SCALE);
+        self.apply_metrics_for_within(self.size, self.zoom, scale, CALL_TIMEOUT)?;
+        self.scale = scale;
+        Ok(())
     }
 
     /// Its size in the device pixels it paints.
@@ -573,16 +1081,29 @@ impl Page {
 
     /// Streams what the page paints to its observer, one device pixel per pixel.
     pub fn start_screencast(&self) -> Result<(), String> {
+        self.screen
+            .set_streaming(&self.connection, &self.target_id, true);
         let (width, height) = self.device_size();
-        self.call(
+        if let Err(error) = self.call(
             "Page.startScreencast",
             json!({ "format": "jpeg", "quality": SCREENCAST_QUALITY, "maxWidth": width, "maxHeight": height, "everyNthFrame": 1 }),
-        )
-        .map(|_| ())
+        ) {
+            self.screen
+                .set_streaming(&self.connection, &self.target_id, false);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn stop_screencast(&self) {
+        self.screen
+            .set_streaming(&self.connection, &self.target_id, false);
         let _ = self.call("Page.stopScreencast", json!({}));
+    }
+
+    pub fn restart_screencast(&self) -> Result<(), String> {
+        let _ = self.call("Page.stopScreencast", json!({}));
+        self.start_screencast()
     }
 
     /// Back (`-1`) or forward (`1`) in the page's history.
@@ -591,7 +1112,9 @@ impl Page {
         self.evaluate(&format!("history.go({delta})"))?;
         self.refs.clear();
         thread::sleep(READY_POLL);
-        self.wait_ready(timeout)
+        self.wait_ready(timeout)?;
+        let _ = self.apply_metrics_within(RECOVERY_TIMEOUT);
+        Ok(())
     }
 
     pub fn reload(&mut self, timeout: Duration) -> Result<(), String> {
@@ -599,7 +1122,9 @@ impl Page {
         self.call("Page.reload", json!({}))?;
         self.refs.clear();
         thread::sleep(READY_POLL);
-        self.wait_ready(timeout)
+        self.wait_ready(timeout)?;
+        let _ = self.apply_metrics_within(RECOVERY_TIMEOUT);
+        Ok(())
     }
 
     fn wait_ready(&self, timeout: Duration) -> Result<(), String> {
@@ -622,6 +1147,7 @@ impl Page {
     }
 
     pub fn close(&self) {
+        self.screen.release(&self.connection, &self.target_id);
         let _ = self.connection.call(
             "Target.closeTarget",
             json!({ "targetId": self.target_id }),
@@ -649,10 +1175,16 @@ mod tests {
     fn a_page_s_listener_stops_once_the_page_is_gone() {
         let connection = Arc::new(Connection::offline());
         let console = Arc::new(Mutex::new(VecDeque::new()));
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let metrics_lock = Arc::new(Mutex::new(()));
+        let dialog = Arc::new(Mutex::new(None));
         listen(
             &connection,
             "page",
             Arc::downgrade(&console),
+            Arc::downgrade(&viewport),
+            Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&dialog),
             Arc::new(|_| {}),
         );
         let elsewhere = cdp::CdpEvent {
@@ -809,5 +1341,216 @@ mod tests {
         assert_eq!((side(16), side(20)), (400, 300));
         assert_eq!(page.device_size(), (600, 450));
         assert_eq!(frame, (Some((600, 450)), 400, 300));
+    }
+
+    #[test]
+    fn viewport_rejects_shrunk_and_zero_frames() {
+        let mut viewport = Viewport::new(DEFAULT_SIZE);
+        assert!(viewport.matches(1280, 800));
+        assert!(viewport.matches(1279, 801));
+        assert!(!viewport.matches(426, 266));
+        assert!(!viewport.matches(482, 88));
+        assert!(!viewport.matches(0, 0));
+
+        viewport.zoom = 1.25;
+        assert!(viewport.matches(1024, 640));
+        assert!(!viewport.matches(1280, 800));
+    }
+
+    #[test]
+    fn screen_tracks_streaming_max_dpr_and_size() {
+        let mut state = ScreenState {
+            id: Some("screen-1".into()),
+            initial_size: (800, 600),
+            applied_size: (800, 600),
+            applied_dpr: 1.0,
+            pages: HashMap::new(),
+        };
+        assert_eq!(state.wanted(), (SCREEN_SIZE, 1.0));
+        state.pages.insert(
+            "a".into(),
+            PageScreen {
+                dpr: 2.0,
+                size: (1280, 800),
+                streaming: false,
+            },
+        );
+        // No page streaming yet: falls back to all open pages.
+        assert_eq!(state.wanted(), (SCREEN_SIZE, 2.0));
+        state.pages.insert(
+            "b".into(),
+            PageScreen {
+                dpr: 1.0,
+                size: (2560, 1440),
+                streaming: true,
+            },
+        );
+        // Only streaming page B is considered for DPR; size covers all pages.
+        assert_eq!(state.wanted(), ((2560, 1440), 1.0));
+        state.pages.get_mut("a").unwrap().streaming = true;
+        assert_eq!(state.wanted(), ((2560, 1440), 2.0));
+        state.pages.remove("a");
+        assert_eq!(state.wanted(), ((2560, 1440), 1.0));
+        state.applied_size = (2560, 1440);
+        state.applied_dpr = 1.0;
+        assert!(state.needed().is_none());
+    }
+
+    #[test]
+    fn a_page_s_listener_drops_mismatched_screencast_frames() {
+        let connection = Arc::new(Connection::offline());
+        let console = Arc::new(Mutex::new(VecDeque::new()));
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let metrics_lock = Arc::new(Mutex::new(()));
+        let dialog = Arc::new(Mutex::new(None));
+        let (sender, frames) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        listen(
+            &connection,
+            "page",
+            Arc::downgrade(&console),
+            Arc::downgrade(&viewport),
+            Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&dialog),
+            Arc::new(move |event| {
+                if let PageEvent::Frame { width, height, .. } = event {
+                    let _ = lock(&sender).send((width, height));
+                }
+            }),
+        );
+        let data = STANDARD.encode([0xffu8, 0xd8, 0xff, 0xd9]);
+        for (width, height) in [(426, 266), (482, 88), (1280, 800)] {
+            connection.report(&cdp::CdpEvent {
+                method: "Page.screencastFrame".into(),
+                params: json!({
+                    "sessionId": 1,
+                    "data": data,
+                    "metadata": { "deviceWidth": width, "deviceHeight": height }
+                }),
+                session_id: Some("page".into()),
+            });
+        }
+        assert_eq!(
+            frames.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (1280, 800)
+        );
+        assert!(frames.try_recv().is_err());
+        assert_eq!(lock(&viewport).good_frame_seq, 1);
+    }
+
+    #[test]
+    fn screencast_stays_full_size_across_screenshots_and_pdf_round_trip() {
+        let Some(executable) = find_browser() else {
+            eprintln!("no Chromium-based browser here; skipping");
+            return;
+        };
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let address = server.server_addr().to_ip().unwrap();
+        let base = format!("http://{address}");
+        let pdf: &'static [u8] = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer << /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+        let html: &'static [u8] = b"<!doctype html><html><body style='margin:0;background:#3366cc;height:1600px'>Page</body></html>";
+        let serving = server.clone();
+        let server_thread = thread::spawn(move || {
+            for request in serving.incoming_requests() {
+                let (content_type, body) = if request.url().starts_with("/doc.pdf") {
+                    ("application/pdf", pdf)
+                } else {
+                    ("text/html", html)
+                };
+                let header = tiny_http::Header::from_bytes("Content-Type", content_type).unwrap();
+                let _ = request.respond(tiny_http::Response::from_data(body).with_header(header));
+            }
+        });
+
+        let profile = std::env::temp_dir().join(format!("hoshi-viewport-{}", std::process::id()));
+        let browser = Browser::start(&executable, &profile).unwrap();
+        let (sender, frames) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        let mut page = browser
+            .open_page(
+                DEFAULT_SIZE,
+                Arc::new(move |event| {
+                    if let PageEvent::Frame {
+                        jpeg,
+                        width,
+                        height,
+                    } = event
+                    {
+                        let _ = lock(&sender).send((jpeg_size(&jpeg), width, height));
+                    }
+                }),
+            )
+            .unwrap();
+        page.navigate(&format!("{base}/start"), Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(page.evaluate("devicePixelRatio").unwrap(), json!(1));
+        page.start_screencast().unwrap();
+        let initial = frames.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            initial,
+            (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+        );
+
+        assert!(!page.screenshot().unwrap().is_empty());
+        page.navigate(&format!("{base}/doc.pdf"), Duration::from_secs(10))
+            .unwrap();
+        assert!(!page.screenshot().unwrap().is_empty());
+        page.go(-1, Duration::from_secs(10)).unwrap();
+        while frames.try_recv().is_ok() {}
+        page.evaluate("document.body.style.background = '#22aa55'")
+            .unwrap();
+        let first_after_pdf = frames.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            first_after_pdf,
+            (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+        );
+        for (jpeg, width, height) in frames.try_iter() {
+            assert_eq!(
+                (jpeg, width, height),
+                (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+            );
+        }
+
+        page.set_scale(1.25).unwrap();
+        page.stop_screencast();
+        while frames.try_recv().is_ok() {}
+        page.start_screencast().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut scaled = None;
+        while Instant::now() < deadline {
+            let frame = frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            assert_eq!((frame.1, frame.2), DEFAULT_SIZE);
+            if frame.0 == Some((1600, 1000)) {
+                scaled = Some(frame);
+                break;
+            }
+        }
+        assert_eq!(
+            scaled,
+            Some((Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1))
+        );
+        while frames.try_recv().is_ok() {}
+        assert!(!page.screenshot().unwrap().is_empty());
+        page.evaluate("document.body.style.background = '#cc4444'")
+            .unwrap();
+        let after_clip = frames.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            after_clip,
+            (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+        );
+        for (jpeg, width, height) in frames.try_iter() {
+            assert_eq!(
+                (jpeg, width, height),
+                (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+            );
+        }
+
+        page.close();
+        drop(browser);
+        server.unblock();
+        let _ = server_thread.join();
+        let _ = std::fs::remove_dir_all(&profile);
     }
 }

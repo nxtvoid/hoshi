@@ -226,10 +226,13 @@ fn a_busy_page_keeps_no_other_page_waiting() {
     for thread_id in ["slow", "other"] {
         let page = Page {
             connection: connection.clone(),
+            screen: Arc::default(),
             target_id: thread_id.into(),
             session_id: thread_id.into(),
             refs: Default::default(),
             dialog: Arc::default(),
+            viewport: Arc::new(Mutex::new(super::super::Viewport::new(DEFAULT_SIZE))),
+            metrics_lock: Arc::default(),
             acted_at: None,
             acted: false,
             console: Arc::default(),

@@ -129,7 +129,11 @@ fn start(executable: &Path, profile: &Path) -> Result<BrowserProcess, StartError
         .arg("--headless=new")
         .arg("--remote-debugging-port=0")
         .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--force-device-scale-factor={}", super::MAX_SCALE))
+        .arg(format!(
+            "--window-size={},{}",
+            super::DEFAULT_SIZE.0,
+            super::DEFAULT_SIZE.1
+        ))
         .args([
             "--no-first-run",
             "--no-default-browser-check",
