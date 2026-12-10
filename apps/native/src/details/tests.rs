@@ -1455,3 +1455,185 @@ fn the_compact_button_shows_whether_or_not_compacting_is_worth_it_yet(cx: &mut T
         "the context shows under the composer instead"
     );
 }
+
+#[gpui_kit::test]
+fn a_finished_thread_without_a_branch_shows_its_pull_request_branch_without_git_actions(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "details-removed-branch", 1200.);
+    let workspace = h
+        .details
+        .read_with(&h.cx, |details, _| details.workspace.clone());
+    let project = PathBuf::from(workspace.read_with(&h.cx, |workspace, _| {
+        workspace.model.project("p").unwrap().workspace_root.clone()
+    }));
+    std::fs::write(project.join("notes.txt"), "dirty\n").unwrap();
+    workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.model.apply(&hoshi_core::Event::ThreadBranchSet {
+            thread_id: "t".into(),
+            branch: Some("fix/cache-key".into()),
+        });
+        cx.notify();
+    });
+    wait_for(&mut h, "the checkout and changes", |details| {
+        details.statuses.contains_key("t") && details.changes.get("t").is_some_and(|c| c.files > 0)
+    });
+    assert!(h.cx.debug_bounds("details-branch-row").is_some());
+    assert!(h.cx.debug_bounds("details-git-arrow").is_some());
+    assert!(h.cx.debug_bounds("details-git-quick").is_some());
+    assert!(h.cx.debug_bounds("details-diff").is_some());
+
+    workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.model.apply(&hoshi_core::Event::ThreadBranchSet {
+            thread_id: "t".into(),
+            branch: None,
+        });
+        workspace.pull_requests.insert(
+            "t".into(),
+            hoshi_core::PullRequest {
+                forge: hoshi_core::ForgeKind::Github,
+                number: 42,
+                title: "Fix cache key".into(),
+                url: "https://github.com/acme/shop/pull/42".into(),
+                author: Some("dev".into()),
+                head_branch: "fix/cache-key".into(),
+                head_sha: None,
+                base_branch: "main".into(),
+                state: hoshi_core::PullRequestState::Merged,
+                checks: None,
+                unresolved_comments: 0,
+                open_tasks: 0,
+                changes_requested: false,
+                turn: None,
+                conflicts: false,
+                additions: 1,
+                deletions: 0,
+                updated_at: "2026-12-08T12:00:00Z".into(),
+            },
+        );
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+
+    assert!(
+        h.cx.debug_bounds("details-branch-removed-row").is_some(),
+        "historical branch renders dimmed in details"
+    );
+    assert!(h.cx.debug_bounds("details-branch-row").is_none());
+    assert!(h.cx.debug_bounds("details-git-arrow").is_none());
+    assert!(h.cx.debug_bounds("details-git-quick").is_none());
+    assert!(h.cx.debug_bounds("details-diff").is_none());
+}
+
+#[gpui_kit::test]
+fn a_detached_head_with_an_open_pull_request_keeps_git_actions_and_detached_label(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "details-detached-open-pr", 1200.);
+    let workspace = h
+        .details
+        .read_with(&h.cx, |details, _| details.workspace.clone());
+    let project = PathBuf::from(workspace.read_with(&h.cx, |workspace, _| {
+        workspace.model.project("p").unwrap().workspace_root.clone()
+    }));
+    std::fs::write(project.join("notes.txt"), "rebase\n").unwrap();
+    git(&project, &["checkout", "-q", "--detach", "HEAD"]);
+    workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.model.apply(&hoshi_core::Event::ThreadBranchSet {
+            thread_id: "t".into(),
+            branch: None,
+        });
+        workspace.pull_requests.insert(
+            "t".into(),
+            hoshi_core::PullRequest {
+                forge: hoshi_core::ForgeKind::Github,
+                number: 43,
+                title: "Open work".into(),
+                url: "https://github.com/acme/shop/pull/43".into(),
+                author: Some("dev".into()),
+                head_branch: "feat/open".into(),
+                head_sha: None,
+                base_branch: "main".into(),
+                state: hoshi_core::PullRequestState::Open,
+                checks: None,
+                unresolved_comments: 0,
+                open_tasks: 0,
+                changes_requested: false,
+                turn: None,
+                conflicts: false,
+                additions: 1,
+                deletions: 0,
+                updated_at: "2026-12-08T12:00:00Z".into(),
+            },
+        );
+        cx.notify();
+    });
+    wait_for(&mut h, "the detached checkout", |details| {
+        details
+            .statuses
+            .get("t")
+            .is_some_and(|status| status.branch.is_none())
+    });
+
+    assert!(h.cx.debug_bounds("details-branch-row").is_some());
+    assert!(h.cx.debug_bounds("details-branch-removed-row").is_none());
+    assert!(h.cx.debug_bounds("details-git-arrow").is_some());
+    assert!(h.cx.debug_bounds("details-diff").is_some());
+}
+
+#[gpui_kit::test]
+fn a_detached_head_with_a_finished_pull_request_keeps_git_actions_and_detached_label(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "details-detached-finished-pr", 1200.);
+    let workspace = h
+        .details
+        .read_with(&h.cx, |details, _| details.workspace.clone());
+    let project = PathBuf::from(workspace.read_with(&h.cx, |workspace, _| {
+        workspace.model.project("p").unwrap().workspace_root.clone()
+    }));
+    std::fs::write(project.join("notes.txt"), "detached\n").unwrap();
+    git(&project, &["checkout", "-q", "--detach", "HEAD"]);
+    workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.project_branches.insert("p".into(), None);
+        workspace.model.apply(&hoshi_core::Event::ThreadBranchSet {
+            thread_id: "t".into(),
+            branch: None,
+        });
+        workspace.pull_requests.insert(
+            "t".into(),
+            hoshi_core::PullRequest {
+                forge: hoshi_core::ForgeKind::Github,
+                number: 44,
+                title: "Merged work".into(),
+                url: "https://github.com/acme/shop/pull/44".into(),
+                author: Some("dev".into()),
+                head_branch: "fix/merged".into(),
+                head_sha: None,
+                base_branch: "main".into(),
+                state: hoshi_core::PullRequestState::Merged,
+                checks: None,
+                unresolved_comments: 0,
+                open_tasks: 0,
+                changes_requested: false,
+                turn: None,
+                conflicts: false,
+                additions: 1,
+                deletions: 0,
+                updated_at: "2026-12-08T12:00:00Z".into(),
+            },
+        );
+        cx.notify();
+    });
+    wait_for(&mut h, "the detached checkout", |details| {
+        details
+            .statuses
+            .get("t")
+            .is_some_and(|status| status.branch.is_none())
+    });
+
+    assert!(h.cx.debug_bounds("details-branch-row").is_some());
+    assert!(h.cx.debug_bounds("details-branch-removed-row").is_none());
+    assert!(h.cx.debug_bounds("details-git-arrow").is_some());
+    assert!(h.cx.debug_bounds("details-diff").is_some());
+}

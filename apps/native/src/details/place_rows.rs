@@ -127,13 +127,20 @@ impl ThreadDetails {
         thread: &Thread,
         clean: bool,
         actions: Option<AnyElement>,
+        removed: bool,
         colors: &Colors,
     ) -> AnyElement {
         let anchored = actions.is_some();
+        let selector = if removed {
+            "details-branch-removed-row"
+        } else {
+            "details-branch-row"
+        };
         row_static("details-branch", colors)
-            .debug_selector(|| "details-branch-row".into())
+            .debug_selector(move || selector.into())
             .relative()
             .when(anchored, |this| this.pr_1())
+            .when(removed, |this| this.opacity(0.55))
             .child(icon(
                 if thread.worktree_path.is_some() {
                     IconName::GitFork

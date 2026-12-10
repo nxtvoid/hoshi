@@ -5833,7 +5833,11 @@ fn a_root_cleanup_that_fails_after_switching_still_tells_the_threads_sharing_the
         Some(head),
     );
     let root = harness.root.clone();
-    lock(&harness.engine.state).record_branch_read("s1234567-rest", &root, Some("feature".into()));
+    lock(&harness.engine.state).record_switched_branch(
+        "s1234567-rest",
+        &root,
+        Some("feature".into()),
+    );
     assert_eq!(
         harness.thread("s1234567-rest").branch.as_deref(),
         Some("feature")
@@ -6543,10 +6547,16 @@ fn a_branch_read_in_the_folder_a_thread_left_is_not_recorded() {
     harness.wait_for_turn_end();
     wait_until(|| harness.thread("t").worktree_path.is_some());
 
-    let recorded =
-        lock(&harness.engine.state).record_branch_read("t", &harness.root, Some("main".into()));
+    let plan = lock(&harness.engine.state).plan_branch_read(
+        "t",
+        &harness.root,
+        Some("feat/mine"),
+        Some("main".into()),
+        false,
+        Some("main".into()),
+    );
 
-    assert!(!recorded);
+    assert!(matches!(plan, state::BranchRead::Retry));
     assert_eq!(harness.thread("t").branch.as_deref(), Some("feat/mine"));
     let _ = git::remove_worktree(&harness.root, &path);
 }
@@ -7879,6 +7889,7 @@ fn a_kept_file_holding_another_provider_s_models_is_ignored() {
 }
 
 mod agent_threads;
+mod merged_branch;
 
 /// A forge that holds each change until the test answers it, and makes the ones it takes.
 struct HeldForge {

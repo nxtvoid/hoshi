@@ -90,6 +90,9 @@ impl State {
             return;
         }
         let working = thread.status == ThreadStatus::Working || thread.watching_pull_request;
+        if result.is_ok() {
+            self.reused_branches.remove(&job.thread_id);
+        }
         let changed = self.pull_requests.record(
             &job.thread_id,
             job.repository.forge,
