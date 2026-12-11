@@ -70,6 +70,8 @@ pub struct Browsers {
     decoding: HashSet<String>,
     /// The newest frame that came while the one before was decoding.
     waiting: HashMap<String, BrowserFrame>,
+    /// Bumped when a page closes so an in-flight decode never restores a stale frame.
+    frame_generations: HashMap<String, u64>,
     /// How many views show each thread's page; it streams while any does.
     viewers: HashMap<String, usize>,
     failed: HashSet<String>,
@@ -108,6 +110,7 @@ impl Browsers {
             replaced: HashMap::new(),
             decoding: HashSet::new(),
             waiting: HashMap::new(),
+            frame_generations: HashMap::new(),
             viewers: HashMap::new(),
             failed: HashSet::new(),
             minis: HashMap::new(),
@@ -127,6 +130,7 @@ impl Browsers {
             replaced: HashMap::new(),
             decoding: HashSet::new(),
             waiting: HashMap::new(),
+            frame_generations: HashMap::new(),
             viewers: HashMap::new(),
             failed: HashSet::new(),
             minis: HashMap::new(),
@@ -150,6 +154,10 @@ impl Browsers {
         self.replaced.remove(thread_id);
         self.decoding.remove(thread_id);
         self.waiting.remove(thread_id);
+        *self
+            .frame_generations
+            .entry(thread_id.to_owned())
+            .or_default() += 1;
         self.viewers.remove(thread_id);
         self.failed.remove(thread_id);
         self.minis.remove(thread_id);
@@ -206,23 +214,29 @@ impl Browsers {
             width,
             height,
         } = frame;
+        let generation = self.frame_generations.get(&thread_id).copied().unwrap_or(0);
         self.decoding.insert(thread_id.clone());
         cx.spawn(async move |this, cx| {
             let image = cx.background_spawn(async move { decode_jpeg(&jpeg) }).await;
             this.update(cx, |this, cx| {
                 this.decoding.remove(&thread_id);
+                let current = this.frame_generations.get(&thread_id).copied().unwrap_or(0);
                 if let Some(image) = image {
-                    let shown = ShownFrame {
-                        image,
-                        width,
-                        height,
-                    };
-                    if let Some(before) = this.frames.insert(thread_id.clone(), shown)
-                        && let Some(old) = this.replaced.insert(thread_id.clone(), before.image)
-                    {
-                        cx.drop_image(old, None);
+                    if current == generation {
+                        let shown = ShownFrame {
+                            image,
+                            width,
+                            height,
+                        };
+                        if let Some(before) = this.frames.insert(thread_id.clone(), shown)
+                            && let Some(old) = this.replaced.insert(thread_id.clone(), before.image)
+                        {
+                            cx.drop_image(old, None);
+                        }
+                        cx.notify();
+                    } else {
+                        cx.drop_image(image, None);
                     }
-                    cx.notify();
                 }
                 if let Some(next) = this.waiting.remove(&thread_id) {
                     this.decode(next, cx);
@@ -239,6 +253,7 @@ impl Browsers {
             self.minis.remove(&thread_id);
             self.pages.remove(&thread_id);
             self.waiting.remove(&thread_id);
+            *self.frame_generations.entry(thread_id.clone()).or_default() += 1;
             for image in [
                 self.frames.remove(&thread_id).map(|frame| frame.image),
                 self.replaced.remove(&thread_id),
