@@ -377,9 +377,6 @@ impl Browsing {
         }
         if page.dialog_says().is_none() {
             let _ = page.apply_metrics_within(super::RECOVERY_TIMEOUT);
-            if self.state().viewing.contains(thread_id) {
-                let _ = page.restart_screencast();
-            }
         }
         Ok(())
     }

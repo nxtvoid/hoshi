@@ -147,8 +147,7 @@ struct Screen {
 struct ScreenState {
     id: Option<String>,
     initial_size: (u32, u32),
-    applied_size: (u32, u32),
-    applied_dpr: f64,
+    applied: Option<((u32, u32), f64)>,
     next_token: u64,
     pages: HashMap<String, PageScreen>,
 }
@@ -158,8 +157,7 @@ impl Default for ScreenState {
         Self {
             id: None,
             initial_size: SCREEN_SIZE,
-            applied_size: SCREEN_SIZE,
-            applied_dpr: 1.0,
+            applied: Some((SCREEN_SIZE, 1.0)),
             next_token: 0,
             pages: HashMap::new(),
         }
@@ -190,10 +188,23 @@ impl ScreenState {
     fn needed(&self) -> Option<(String, (u32, u32), f64)> {
         let id = self.id.as_ref()?;
         let (size, dpr) = self.wanted();
-        if size == self.applied_size && (dpr - self.applied_dpr).abs() <= 1e-4 {
+        if self.applied.is_some_and(|(applied_size, applied_dpr)| {
+            size == applied_size && (dpr - applied_dpr).abs() <= 1e-4
+        }) {
             return None;
         }
         Some((id.clone(), size, dpr))
+    }
+
+    fn record_update_error(&mut self, error: &str) -> bool {
+        if error.contains("wasn't found") || error.contains("not implemented") {
+            self.id = None;
+            return false;
+        }
+        if error.contains("didn't answer") {
+            self.applied = None;
+        }
+        true
     }
 }
 
@@ -237,8 +248,7 @@ impl Screen {
             state: Mutex::new(ScreenState {
                 id,
                 initial_size,
-                applied_size: initial_size,
-                applied_dpr,
+                applied: Some((initial_size, applied_dpr)),
                 next_token: 0,
                 pages: HashMap::new(),
             }),
@@ -383,14 +393,11 @@ impl Screen {
                 remaining,
             ) {
                 Ok(_) => {
-                    let mut state = lock(&self.state);
-                    state.applied_size = size;
-                    state.applied_dpr = dpr;
+                    lock(&self.state).applied = Some((size, dpr));
                 }
                 Err(error) => {
-                    if error.contains("wasn't found") || error.contains("not implemented") {
-                        lock(&self.state).id = None;
-                    } else if connection.is_open() {
+                    let should_log = lock(&self.state).record_update_error(&error);
+                    if should_log && connection.is_open() {
                         eprintln!("hoshi: browser screen update failed: {error}");
                     }
                     return;
@@ -1655,8 +1662,7 @@ mod tests {
         let mut state = ScreenState {
             id: Some("screen-1".into()),
             initial_size: (800, 600),
-            applied_size: (800, 600),
-            applied_dpr: 1.0,
+            applied: Some(((800, 600), 1.0)),
             next_token: 2,
             pages: HashMap::new(),
         };
@@ -1687,8 +1693,7 @@ mod tests {
         assert_eq!(state.wanted(), ((2560, 1440), 2.0));
         state.pages.remove("a");
         assert_eq!(state.wanted(), ((2560, 1440), 1.0));
-        state.applied_size = (2560, 1440);
-        state.applied_dpr = 1.0;
+        state.applied = Some(((2560, 1440), 1.0));
         assert!(state.needed().is_none());
     }
 
@@ -1957,15 +1962,61 @@ mod tests {
     }
 
     #[test]
+    fn screen_marks_applied_unknown_after_timeout_so_rollback_resyncs() {
+        let mut state = ScreenState {
+            id: Some("screen-1".into()),
+            initial_size: SCREEN_SIZE,
+            applied: Some((SCREEN_SIZE, 1.0)),
+            next_token: 0,
+            pages: HashMap::new(),
+        };
+        assert_eq!(state.needed(), None);
+
+        // Confirmed protocol rejection keeps applied state intact.
+        assert!(state.record_update_error("Invalid parameters"));
+        assert_eq!(state.applied, Some((SCREEN_SIZE, 1.0)));
+        assert_eq!(state.needed(), None);
+
+        // Timeout leaves applied state unknown so even a rollback back to SCREEN_SIZE resyncs.
+        assert!(
+            state.record_update_error("the browser didn't answer Emulation.updateScreen in time")
+        );
+        assert_eq!(state.applied, None);
+        assert_eq!(state.needed(), Some(("screen-1".into(), SCREEN_SIZE, 1.0)));
+    }
+
+    #[test]
     fn screencast_stays_full_size_across_screenshots_and_pdf_round_trip() {
         let Some(executable) = find_browser() else {
             eprintln!("no Chromium-based browser here; skipping");
             return;
         };
+        struct ProfileGuard(std::path::PathBuf);
+        impl Drop for ProfileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct ServerGuard {
+            server: Arc<tiny_http::Server>,
+            thread: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                self.server.unblock();
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+
+        let profile = std::env::temp_dir().join(format!("hoshi-viewport-{}", std::process::id()));
+        let _profile = ProfileGuard(profile.clone());
+
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let address = server.server_addr().to_ip().unwrap();
         let base = format!("http://{address}");
-        let pdf: &'static [u8] = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer << /Size 4 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n";
+        let pdf: &'static [u8] = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n4 0 obj << /Length 57 >>\nstream\n1 0.85 0 rg 0 0 612 792 re f 0 0 0 rg 40 360 532 80 re f\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000202 00000 n \ntrailer << /Size 5 /Root 1 0 R >>\nstartxref\n308\n%%EOF\n";
         let html: &'static [u8] = b"<!doctype html><html><body style='margin:0;background:#3366cc;height:1600px'>Page</body></html>";
         let serving = server.clone();
         let server_thread = thread::spawn(move || {
@@ -1979,26 +2030,49 @@ mod tests {
                 let _ = request.respond(tiny_http::Response::from_data(body).with_header(header));
             }
         });
+        let _server = ServerGuard {
+            server,
+            thread: Some(server_thread),
+        };
 
-        let profile = std::env::temp_dir().join(format!("hoshi-viewport-{}", std::process::id()));
         let browser = Browser::start(&executable, &profile).unwrap();
-        let (sender, frames) = std::sync::mpsc::channel();
+        enum Observed {
+            Frame(Vec<u8>, Option<(u32, u32)>, u32, u32),
+            Url(String),
+        }
+        let (sender, events) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         let mut page = browser
             .open_page(
                 DEFAULT_SIZE,
-                Arc::new(move |event| {
-                    if let PageEvent::Frame {
+                Arc::new(move |event| match event {
+                    PageEvent::Frame {
                         jpeg,
                         width,
                         height,
-                    } = event
-                    {
-                        let _ = lock(&sender).send((jpeg_size(&jpeg), width, height));
+                    } => {
+                        let size = jpeg_size(&jpeg);
+                        let _ = lock(&sender).send(Observed::Frame(jpeg, size, width, height));
+                    }
+                    PageEvent::Changed { url, .. } => {
+                        let _ = lock(&sender).send(Observed::Url(url));
                     }
                 }),
             )
             .unwrap();
+        let next_frame = |events: &std::sync::mpsc::Receiver<Observed>, timeout: Duration| {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                match events.recv_timeout(remaining).unwrap() {
+                    Observed::Frame(jpeg, size, width, height) => {
+                        return (jpeg, size, width, height);
+                    }
+                    Observed::Url(_) => {}
+                }
+            }
+        };
+
         page.navigate(&format!("{base}/start"), Duration::from_secs(10))
             .unwrap();
         let dpr = page.evaluate("devicePixelRatio").unwrap().as_f64().unwrap();
@@ -2008,49 +2082,75 @@ mod tests {
             assert_eq!(dpr, 1.0);
         }
         page.start_screencast().unwrap();
-        let initial = frames.recv_timeout(Duration::from_secs(15)).unwrap();
+        let (start_jpeg, initial_size, initial_w, initial_h) =
+            next_frame(&events, Duration::from_secs(15));
         assert_eq!(
-            initial,
+            (initial_size, initial_w, initial_h),
             (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
 
         assert!(!page.screenshot().unwrap().is_empty());
-        while frames.try_recv().is_ok() {}
+        while events.try_recv().is_ok() {}
         page.navigate(&format!("{base}/doc.pdf"), Duration::from_secs(10))
             .unwrap();
-        let on_pdf = frames.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert_eq!(on_pdf, (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1));
+        let pdf_deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_pdf_url = false;
+        let mut saw_pdf_frame = false;
+        while !(saw_pdf_url && saw_pdf_frame) {
+            let remaining = pdf_deadline.saturating_duration_since(Instant::now());
+            match events
+                .recv_timeout(remaining)
+                .expect("timed out waiting for full-size PDF frame")
+            {
+                Observed::Url(url) => {
+                    if url.ends_with("/doc.pdf") {
+                        saw_pdf_url = true;
+                    }
+                }
+                Observed::Frame(jpeg, size, width, height) => {
+                    assert_eq!(
+                        (size, width, height),
+                        (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+                    );
+                    if jpeg != start_jpeg {
+                        saw_pdf_frame = true;
+                    }
+                }
+            }
+        }
         assert!(!page.screenshot().unwrap().is_empty());
         page.go(-1, Duration::from_secs(10)).unwrap();
         assert!(page.location().unwrap().0.ends_with("/start"));
-        while frames.try_recv().is_ok() {}
+        while events.try_recv().is_ok() {}
         page.evaluate("document.body.style.background = '#22aa55'")
             .unwrap();
-        let first_after_pdf = frames.recv_timeout(Duration::from_secs(15)).unwrap();
+        let (_, after_pdf_size, after_pdf_w, after_pdf_h) =
+            next_frame(&events, Duration::from_secs(15));
         assert_eq!(
-            first_after_pdf,
+            (after_pdf_size, after_pdf_w, after_pdf_h),
             (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
-        for (jpeg, width, height) in frames.try_iter() {
-            assert_eq!(
-                (jpeg, width, height),
-                (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-            );
+        for event in events.try_iter() {
+            if let Observed::Frame(_, size, width, height) = event {
+                assert_eq!(
+                    (size, width, height),
+                    (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+                );
+            }
         }
 
         page.set_scale(1.25).unwrap();
         page.stop_screencast();
-        while frames.try_recv().is_ok() {}
+        while events.try_recv().is_ok() {}
         page.start_screencast().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut scaled = None;
         while Instant::now() < deadline {
-            let frame = frames
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            assert_eq!((frame.1, frame.2), DEFAULT_SIZE);
-            if frame.0 == Some((1600, 1000)) {
-                scaled = Some(frame);
+            let (_, size, width, height) =
+                next_frame(&events, deadline.saturating_duration_since(Instant::now()));
+            assert_eq!((width, height), DEFAULT_SIZE);
+            if size == Some((1600, 1000)) {
+                scaled = Some((size, width, height));
                 break;
             }
         }
@@ -2058,26 +2158,25 @@ mod tests {
             scaled,
             Some((Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1))
         );
-        while frames.try_recv().is_ok() {}
+        while events.try_recv().is_ok() {}
         assert!(!page.screenshot().unwrap().is_empty());
         page.evaluate("document.body.style.background = '#cc4444'")
             .unwrap();
-        let after_clip = frames.recv_timeout(Duration::from_secs(15)).unwrap();
+        let (_, after_clip_size, after_clip_w, after_clip_h) =
+            next_frame(&events, Duration::from_secs(15));
         assert_eq!(
-            after_clip,
+            (after_clip_size, after_clip_w, after_clip_h),
             (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
-        for (jpeg, width, height) in frames.try_iter() {
-            assert_eq!(
-                (jpeg, width, height),
-                (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-            );
+        for event in events.try_iter() {
+            if let Observed::Frame(_, size, width, height) = event {
+                assert_eq!(
+                    (size, width, height),
+                    (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+                );
+            }
         }
 
         page.close();
-        drop(browser);
-        server.unblock();
-        let _ = server_thread.join();
-        let _ = std::fs::remove_dir_all(&profile);
     }
 }
