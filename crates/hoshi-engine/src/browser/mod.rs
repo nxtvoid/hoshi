@@ -2036,41 +2036,39 @@ mod tests {
         };
 
         let browser = Browser::start(&executable, &profile).unwrap();
-        enum Observed {
-            Frame(Vec<u8>, Option<(u32, u32)>, u32, u32),
-            Url(String),
-        }
-        let (sender, events) = std::sync::mpsc::channel();
+        let (sender, frames) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         let mut page = browser
             .open_page(
                 DEFAULT_SIZE,
-                Arc::new(move |event| match event {
-                    PageEvent::Frame {
+                Arc::new(move |event| {
+                    if let PageEvent::Frame {
                         jpeg,
                         width,
                         height,
-                    } => {
+                    } = event
+                    {
                         let size = jpeg_size(&jpeg);
-                        let _ = lock(&sender).send(Observed::Frame(jpeg, size, width, height));
-                    }
-                    PageEvent::Changed { url, .. } => {
-                        let _ = lock(&sender).send(Observed::Url(url));
+                        let _ = lock(&sender).send((jpeg, size, width, height));
                     }
                 }),
             )
             .unwrap();
-        let next_frame = |events: &std::sync::mpsc::Receiver<Observed>, timeout: Duration| {
-            let deadline = Instant::now() + timeout;
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                match events.recv_timeout(remaining).unwrap() {
-                    Observed::Frame(jpeg, size, width, height) => {
-                        return (jpeg, size, width, height);
-                    }
-                    Observed::Url(_) => {}
+        let shows_pdf_fixture = |jpeg: &[u8]| {
+            let Ok(decoded) = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+            else {
+                return false;
+            };
+            let rgb = decoded.to_rgb8();
+            let (mut yellow, mut dark) = (0usize, 0usize);
+            for pixel in rgb.pixels() {
+                if pixel[0] > 200 && pixel[1] > 170 && pixel[2] < 60 {
+                    yellow += 1;
+                } else if pixel[0] < 40 && pixel[1] < 40 && pixel[2] < 40 {
+                    dark += 1;
                 }
             }
+            yellow > 10_000 && dark > 5_000
         };
 
         page.navigate(&format!("{base}/start"), Duration::from_secs(10))
@@ -2083,71 +2081,65 @@ mod tests {
         }
         page.start_screencast().unwrap();
         let (start_jpeg, initial_size, initial_w, initial_h) =
-            next_frame(&events, Duration::from_secs(15));
+            frames.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(
             (initial_size, initial_w, initial_h),
             (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
+        assert!(!shows_pdf_fixture(&start_jpeg));
 
         assert!(!page.screenshot().unwrap().is_empty());
-        while events.try_recv().is_ok() {}
+        while frames.try_recv().is_ok() {}
         page.navigate(&format!("{base}/doc.pdf"), Duration::from_secs(10))
             .unwrap();
         let pdf_deadline = Instant::now() + Duration::from_secs(15);
-        let mut saw_pdf_url = false;
-        let mut saw_pdf_frame = false;
-        while !(saw_pdf_url && saw_pdf_frame) {
+        let mut pdf_frame = None;
+        while pdf_frame.is_none() {
             let remaining = pdf_deadline.saturating_duration_since(Instant::now());
-            match events
+            let (jpeg, size, width, height) = frames
                 .recv_timeout(remaining)
-                .expect("timed out waiting for full-size PDF frame")
-            {
-                Observed::Url(url) => {
-                    if url.ends_with("/doc.pdf") {
-                        saw_pdf_url = true;
-                    }
-                }
-                Observed::Frame(jpeg, size, width, height) => {
-                    assert_eq!(
-                        (size, width, height),
-                        (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-                    );
-                    if jpeg != start_jpeg {
-                        saw_pdf_frame = true;
-                    }
-                }
+                .expect("timed out waiting for full-size PDF frame");
+            assert_eq!(
+                (size, width, height),
+                (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+            );
+            if shows_pdf_fixture(&jpeg) {
+                pdf_frame = Some((size, width, height));
             }
         }
+        assert_eq!(
+            pdf_frame,
+            Some((Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1))
+        );
         assert!(!page.screenshot().unwrap().is_empty());
         page.go(-1, Duration::from_secs(10)).unwrap();
         assert!(page.location().unwrap().0.ends_with("/start"));
-        while events.try_recv().is_ok() {}
+        while frames.try_recv().is_ok() {}
         page.evaluate("document.body.style.background = '#22aa55'")
             .unwrap();
         let (_, after_pdf_size, after_pdf_w, after_pdf_h) =
-            next_frame(&events, Duration::from_secs(15));
+            frames.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(
             (after_pdf_size, after_pdf_w, after_pdf_h),
             (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
-        for event in events.try_iter() {
-            if let Observed::Frame(_, size, width, height) = event {
-                assert_eq!(
-                    (size, width, height),
-                    (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-                );
-            }
+        for (_, size, width, height) in frames.try_iter() {
+            assert_eq!(
+                (size, width, height),
+                (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+            );
         }
 
         page.set_scale(1.25).unwrap();
         page.stop_screencast();
-        while events.try_recv().is_ok() {}
+        while frames.try_recv().is_ok() {}
         page.start_screencast().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut scaled = None;
         while Instant::now() < deadline {
-            let (_, size, width, height) =
-                next_frame(&events, deadline.saturating_duration_since(Instant::now()));
+            let (_, size, width, height) = frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
             assert_eq!((width, height), DEFAULT_SIZE);
             if size == Some((1600, 1000)) {
                 scaled = Some((size, width, height));
@@ -2158,23 +2150,21 @@ mod tests {
             scaled,
             Some((Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1))
         );
-        while events.try_recv().is_ok() {}
+        while frames.try_recv().is_ok() {}
         assert!(!page.screenshot().unwrap().is_empty());
         page.evaluate("document.body.style.background = '#cc4444'")
             .unwrap();
         let (_, after_clip_size, after_clip_w, after_clip_h) =
-            next_frame(&events, Duration::from_secs(15));
+            frames.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(
             (after_clip_size, after_clip_w, after_clip_h),
             (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
-        for event in events.try_iter() {
-            if let Observed::Frame(_, size, width, height) = event {
-                assert_eq!(
-                    (size, width, height),
-                    (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-                );
-            }
+        for (_, size, width, height) in frames.try_iter() {
+            assert_eq!(
+                (size, width, height),
+                (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+            );
         }
 
         page.close();
