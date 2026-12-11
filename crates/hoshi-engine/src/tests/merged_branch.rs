@@ -737,10 +737,10 @@ fn reused_branch_name_queries_forge_instead_of_reusing_previous_finished_pr() {
     let forge = Arc::new(StubForge::new());
     attach_forge(&harness, forge.clone());
 
-    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
-    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
     let first = pull_request(55, "fix/reused", "main", PullRequestState::Merged);
     forge.set_pull_request(first.clone());
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
     cache_pull_request(&harness, "t", first);
 
     git_in(&harness.root, &["switch", "main"]);
@@ -785,11 +785,11 @@ fn reused_branch_returning_to_non_default_cached_base_still_queries_forge() {
     let forge = Arc::new(StubForge::new());
     attach_forge(&harness, forge.clone());
 
+    let first = pull_request(57, "fix/reused", "release", PullRequestState::Merged);
+    forge.set_pull_request(first.clone());
     git_in(&harness.root, &["branch", "release"]);
     git_in(&harness.root, &["switch", "-c", "fix/reused"]);
     read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
-    let first = pull_request(57, "fix/reused", "release", PullRequestState::Merged);
-    forge.set_pull_request(first.clone());
     cache_pull_request(&harness, "t", first);
 
     git_in(&harness.root, &["switch", "release"]);
@@ -911,4 +911,107 @@ fn reused_branch_sync_error_does_not_clear_branch_with_stale_finished_pr() {
             .map(|pr| (pr.number, pr.state)),
         Some((60, PullRequestState::Merged))
     );
+}
+
+#[test]
+fn reused_branch_keeps_reused_marker_when_sync_returns_previous_finished_pr() {
+    let repo = git::tests::temp_repository("engine-reused-stale-sync");
+    let harness = Harness::new(
+        "reused-stale-sync",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    let first = pull_request(61, "fix/reused", "release", PullRequestState::Merged);
+    forge.set_pull_request(first.clone());
+    git_in(&harness.root, &["branch", "release"]);
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    cache_pull_request(&harness, "t", first.clone());
+
+    git_in(&harness.root, &["switch", "release"]);
+    git_in(&harness.root, &["branch", "-D", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch, None);
+
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/reused"));
+
+    {
+        let mut state = lock(&harness.engine.state);
+        let (target_forge, repository) = state.pull_request_target_of("t").unwrap();
+        let job = PullRequestJob {
+            thread_id: "t".into(),
+            branch: "fix/reused".into(),
+            repository,
+            forge: target_forge,
+        };
+        state.record_pull_request(&job, Ok(Some(first)));
+        assert_eq!(state.reused_branches.get("t").copied(), Some(61));
+    }
+
+    let second = pull_request(62, "fix/reused", "release", PullRequestState::Merged);
+    forge.set_pull_request(second);
+    git_in(&harness.root, &["switch", "release"]);
+    git_in(&harness.root, &["branch", "-D", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch, None);
+    assert!(lock(&harness.engine.state).reused_branches.is_empty());
+    assert_eq!(
+        lock(&harness.engine.state)
+            .pull_requests
+            .get("t")
+            .map(|pr| (pr.number, pr.state)),
+        Some((62, PullRequestState::Merged))
+    );
+}
+
+#[test]
+fn reused_branch_returning_without_new_pr_switches_to_base_instead_of_reusing_stale_pr() {
+    let repo = git::tests::temp_repository("engine-reused-no-new-pr");
+    let harness = Harness::new(
+        "reused-no-new-pr",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+
+    let first = pull_request(63, "fix/reused", "release", PullRequestState::Merged);
+    forge.set_pull_request(first.clone());
+    git_in(&harness.root, &["branch", "release"]);
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    cache_pull_request(&harness, "t", first);
+
+    git_in(&harness.root, &["switch", "release"]);
+    git_in(&harness.root, &["branch", "-D", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch, None);
+
+    git_in(&harness.root, &["switch", "-c", "fix/reused"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/reused"));
+
+    git_in(&harness.root, &["switch", "release"]);
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    wait_branch_checks(&harness);
+
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("release"));
+    assert!(lock(&harness.engine.state).reused_branches.is_empty());
 }
