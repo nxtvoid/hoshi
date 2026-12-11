@@ -373,7 +373,7 @@ impl State {
                 BranchRead::Done
             }
             (Some(old), Some(new)) => {
-                let reused = self.reused_branches.contains(thread_id);
+                let reused = self.reused_branches.contains_key(thread_id);
                 let same_head = pull_request.filter(|pr| pr.head_branch == old);
                 let matching = (!reused).then_some(same_head).flatten();
                 if is_return_target(same_head, &old, &new, default_branch.as_deref()) {
@@ -456,9 +456,11 @@ impl State {
             return true;
         }
         let active_turn = thread.active_turn_id.is_some();
+        let stale_reused = self.reused_branches.get(thread_id).copied();
         match result {
             Ok(Some(pull_request))
                 if pull_request.state.is_finished()
+                    && stale_reused != Some(pull_request.number)
                     && pull_request.head_branch == check.old
                     && is_return_target(
                         Some(&pull_request),
@@ -546,7 +548,7 @@ impl State {
             return None;
         }
         let root = self.model.project(project_id)?.workspace_root.clone();
-        if self.reused_branches.contains(thread_id) {
+        if self.reused_branches.contains_key(thread_id) {
             return None;
         }
         if let Some(pr) = self.pull_requests.get(thread_id) {
@@ -565,15 +567,18 @@ impl State {
             .thread(thread_id)
             .is_some_and(|thread| thread.branch.is_none());
         let reused_finished = was_none
-            && branch.as_deref().is_some_and(|new| {
+            .then(|| {
+                let new = branch.as_deref()?;
                 self.pull_requests
                     .get(thread_id)
-                    .is_some_and(|pr| pr.state.is_finished() && pr.head_branch == new)
-            });
+                    .filter(|pr| pr.state.is_finished() && pr.head_branch == new)
+                    .map(|pr| pr.number)
+            })
+            .flatten();
         let events = record_branch(&self.model, thread_id, branch);
         if !events.is_empty() {
-            if reused_finished {
-                self.reused_branches.insert(thread_id.to_owned());
+            if let Some(number) = reused_finished {
+                self.reused_branches.insert(thread_id.to_owned(), number);
             } else {
                 self.reused_branches.remove(thread_id);
             }

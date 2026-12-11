@@ -283,8 +283,8 @@ struct State {
     root_branches: HashMap<String, Option<String>>,
     /// In-flight off-lock forge checks for root branch switches, keyed by thread id.
     branch_checks: HashMap<String, (String, String)>,
-    /// Threads that re-checked out a previously finished pull request's branch name before sync replaced it.
-    reused_branches: HashSet<String>,
+    /// Previous finished pull request number for threads that re-checked out its branch name.
+    reused_branches: HashMap<String, u32>,
     pull_requests: PullRequestSync,
     /// The files of the pull request last read for each thread, with their patches, so the
     /// UI can ask for one patch at a time.
@@ -703,7 +703,7 @@ impl Engine {
             origins_read: HashSet::new(),
             root_branches: HashMap::new(),
             branch_checks: HashMap::new(),
-            reused_branches: HashSet::new(),
+            reused_branches: HashMap::new(),
             pull_requests,
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
