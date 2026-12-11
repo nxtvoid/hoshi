@@ -501,14 +501,12 @@ impl Browsing {
         agent_point: Option<(f64, f64)>,
         opened: bool,
     ) {
-        // Held by a dialog, it can't say where it is.
-        if page.is_some_and(|page| page.dialog_says().is_some()) {
-            return;
-        }
         let fitted = self.state().fits.contains_key(thread_id);
-        let (url, title) = page
-            .and_then(|page| page.location().ok())
-            .unwrap_or_default();
+        let (url, title) = match page {
+            Some(page) if page.dialog_says().is_some() => page.last_location(),
+            Some(page) => page.location().unwrap_or_else(|_| page.last_location()),
+            None => (String::new(), String::new()),
+        };
         (self.notify)(Notification::BrowserPage(BrowserPage {
             thread_id: thread_id.to_owned(),
             open: page.is_some(),

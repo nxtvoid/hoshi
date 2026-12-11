@@ -20,7 +20,7 @@ use refs::{Place, Refs, Tree, text_of};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,76 @@ fn metrics_params(size: (u32, u32), zoom: f64, scale: f64) -> Value {
     })
 }
 
+struct TimedLock {
+    held: Mutex<bool>,
+    ready: Condvar,
+}
+
+struct TimedLockGuard<'a>(&'a TimedLock);
+
+impl Drop for TimedLockGuard<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.held) = false;
+        self.0.ready.notify_all();
+    }
+}
+
+impl Default for TimedLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimedLock {
+    fn new() -> Self {
+        Self {
+            held: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> TimedLockGuard<'_> {
+        let mut held = lock(&self.held);
+        while *held {
+            held = self
+                .ready
+                .wait(held)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *held = true;
+        TimedLockGuard(self)
+    }
+
+    fn try_lock(&self) -> Option<TimedLockGuard<'_>> {
+        let mut held = lock(&self.held);
+        if *held {
+            return None;
+        }
+        *held = true;
+        Some(TimedLockGuard(self))
+    }
+
+    fn lock_until(&self, deadline: Instant) -> Option<TimedLockGuard<'_>> {
+        let mut held = lock(&self.held);
+        while *held {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, result) = self
+                .ready
+                .wait_timeout(held, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            held = guard;
+            if *held && result.timed_out() {
+                return None;
+            }
+        }
+        *held = true;
+        Some(TimedLockGuard(self))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PageScreen {
     dpr: f64,
@@ -71,7 +141,7 @@ struct PageScreen {
 #[derive(Default)]
 struct Screen {
     state: Mutex<ScreenState>,
-    rpc: Mutex<()>,
+    rpc: TimedLock,
 }
 
 struct ScreenState {
@@ -172,7 +242,7 @@ impl Screen {
                 next_token: 0,
                 pages: HashMap::new(),
             }),
-            rpc: Mutex::new(()),
+            rpc: TimedLock::new(),
         }
     }
 
@@ -269,35 +339,36 @@ impl Screen {
         }
     }
 
+    fn spawn_sync(self: &Arc<Self>, connection: &Arc<Connection>) {
+        let screen = self.clone();
+        let connection = Arc::downgrade(connection);
+        thread::spawn(move || {
+            if let Some(connection) = connection.upgrade() {
+                screen.sync_within(&connection, RECOVERY_TIMEOUT);
+            }
+        });
+    }
+
     fn sync_within(self: &Arc<Self>, connection: &Arc<Connection>, timeout: Duration) {
         if lock(&self.state).needed().is_none() {
             return;
         }
         if timeout.is_zero() {
-            let screen = self.clone();
-            let connection = Arc::downgrade(connection);
-            thread::spawn(move || {
-                if let Some(connection) = connection.upgrade() {
-                    screen.sync_within(&connection, RECOVERY_TIMEOUT);
-                }
-            });
+            self.spawn_sync(connection);
             return;
         }
         let deadline = Instant::now() + timeout;
-        let _rpc = lock(&self.rpc);
+        let Some(_rpc) = self.rpc.lock_until(deadline) else {
+            self.spawn_sync(connection);
+            return;
+        };
         loop {
             let Some((id, size, dpr)) = lock(&self.state).needed() else {
                 return;
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let screen = self.clone();
-                let connection = Arc::downgrade(connection);
-                thread::spawn(move || {
-                    if let Some(connection) = connection.upgrade() {
-                        screen.sync_within(&connection, RECOVERY_TIMEOUT);
-                    }
-                });
+                self.spawn_sync(connection);
                 return;
             }
             match connection.call_within(
@@ -365,12 +436,28 @@ impl Viewport {
     fn metrics(&self) -> Value {
         metrics_params(self.size, self.zoom, self.scale)
     }
+
+    fn take_pending_retry(&mut self) -> Option<(Duration, u64)> {
+        if self.suppress > 0 || self.retry_scheduled {
+            return None;
+        }
+        let seq = self.pending_recovery_seq.take()?;
+        if self.good_frame_seq != seq {
+            return None;
+        }
+        self.retry_scheduled = true;
+        let delay = self
+            .recovered_at
+            .and_then(|at| METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed()))
+            .unwrap_or(Duration::from_millis(50));
+        Some((delay, seq))
+    }
 }
 
 struct SuppressFrames<'a> {
     connection: &'a Arc<Connection>,
     session: &'a str,
-    metrics_lock: &'a Arc<Mutex<()>>,
+    metrics_lock: &'a Arc<TimedLock>,
     viewport: &'a Arc<Mutex<Viewport>>,
     dialog: &'a Arc<Mutex<Option<Dialog>>>,
 }
@@ -393,22 +480,7 @@ impl Drop for SuppressFrames<'_> {
         let pending = {
             let mut viewport = lock(self.viewport);
             viewport.suppress = viewport.suppress.saturating_sub(1);
-            if viewport.suppress == 0 {
-                viewport.pending_recovery_seq.take().and_then(|seq| {
-                    if viewport.good_frame_seq == seq && !viewport.retry_scheduled {
-                        viewport.retry_scheduled = true;
-                        let delay = viewport
-                            .recovered_at
-                            .and_then(|at| METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed()))
-                            .unwrap_or(Duration::from_millis(50));
-                        Some((delay, seq))
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            }
+            viewport.take_pending_retry()
         };
         if let Some((delay, seq)) = pending {
             let metrics_lock = Arc::downgrade(self.metrics_lock);
@@ -426,11 +498,32 @@ impl Drop for SuppressFrames<'_> {
     }
 }
 
-struct ClearRetry<'a>(&'a Mutex<Viewport>);
+struct ClearRetry<'a> {
+    connection: &'a Arc<Connection>,
+    session: &'a str,
+    metrics_lock: &'a Weak<TimedLock>,
+    viewport: &'a Arc<Mutex<Viewport>>,
+    dialog: &'a Weak<Mutex<Option<Dialog>>>,
+}
 
 impl Drop for ClearRetry<'_> {
     fn drop(&mut self) {
-        lock(self.0).retry_scheduled = false;
+        let pending = {
+            let mut viewport = lock(self.viewport);
+            viewport.retry_scheduled = false;
+            viewport.take_pending_retry()
+        };
+        if let Some((delay, seq)) = pending {
+            schedule_viewport_recovery(
+                self.connection,
+                self.session,
+                self.metrics_lock,
+                self.viewport,
+                self.dialog,
+                delay,
+                seq,
+            );
+        }
     }
 }
 
@@ -474,7 +567,8 @@ impl Browser {
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let dialog = Arc::new(Mutex::new(None));
         let viewport = Arc::new(Mutex::new(Viewport::new(size)));
-        let metrics_lock = Arc::new(Mutex::new(()));
+        let metrics_lock = Arc::new(TimedLock::new());
+        let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         listen(
             &self.connection,
             &session_id,
@@ -482,6 +576,7 @@ impl Browser {
             Arc::downgrade(&viewport),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
+            Arc::downgrade(&last_location),
             observer,
         );
         follow_dialogs(&self.connection, &session_id, Arc::downgrade(&dialog));
@@ -494,6 +589,7 @@ impl Browser {
             dialog,
             viewport,
             metrics_lock,
+            last_location,
             acted_at: None,
             acted: false,
             console,
@@ -568,12 +664,19 @@ fn is_error(line: &str) -> bool {
 fn recover_viewport(
     connection: &Connection,
     session: &str,
-    metrics_lock: &Mutex<()>,
+    metrics_lock: &TimedLock,
     viewport: &Mutex<Viewport>,
     dialog: &Weak<Mutex<Option<Dialog>>>,
     seen_good_seq: Option<u64>,
 ) {
-    let _metrics = lock(metrics_lock);
+    let deadline = Instant::now() + RECOVERY_TIMEOUT;
+    let Some(_metrics) = metrics_lock.lock_until(deadline) else {
+        let mut state = lock(viewport);
+        if seen_good_seq.is_none_or(|seq| state.good_frame_seq == seq) {
+            state.pending_recovery_seq = seen_good_seq.or(Some(state.good_frame_seq));
+        }
+        return;
+    };
     let params = {
         let mut state = lock(viewport);
         if seen_good_seq.is_some_and(|seq| state.good_frame_seq != seq) {
@@ -583,6 +686,7 @@ fn recover_viewport(
             state.pending_recovery_seq = seen_good_seq.or(Some(state.good_frame_seq));
             return;
         }
+        state.pending_recovery_seq = None;
         state.recovered_at = Some(Instant::now());
         state.metrics()
     };
@@ -594,11 +698,19 @@ fn recover_viewport(
     if held().is_some() {
         return;
     }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        let mut state = lock(viewport);
+        if seen_good_seq.is_none_or(|seq| state.good_frame_seq == seq) {
+            state.pending_recovery_seq = seen_good_seq.or(Some(state.good_frame_seq));
+        }
+        return;
+    }
     let _ = connection.call_unless(
         "Emulation.setDeviceMetricsOverride",
         params,
         Some(session),
-        RECOVERY_TIMEOUT,
+        remaining,
         held,
     );
 }
@@ -606,7 +718,7 @@ fn recover_viewport(
 fn schedule_viewport_recovery(
     connection: &Arc<Connection>,
     session: &str,
-    metrics_lock: &Weak<Mutex<()>>,
+    metrics_lock: &Weak<TimedLock>,
     viewport: &Arc<Mutex<Viewport>>,
     dialog: &Weak<Mutex<Option<Dialog>>>,
     delay: Duration,
@@ -619,18 +731,24 @@ fn schedule_viewport_recovery(
     let dialog = dialog.clone();
     thread::spawn(move || {
         thread::sleep(delay);
-        let (Some(connection), Some(metrics_lock), Some(viewport)) = (
+        let (Some(connection), Some(metrics_lock_arc), Some(viewport)) = (
             connection.upgrade(),
             metrics_lock.upgrade(),
             viewport.upgrade(),
         ) else {
             return;
         };
-        let _clear = ClearRetry(&viewport);
+        let _clear = ClearRetry {
+            connection: &connection,
+            session: &session,
+            metrics_lock: &metrics_lock,
+            viewport: &viewport,
+            dialog: &dialog,
+        };
         recover_viewport(
             &connection,
             &session,
-            &metrics_lock,
+            &metrics_lock_arc,
             &viewport,
             &dialog,
             Some(good_seq),
@@ -638,13 +756,15 @@ fn schedule_viewport_recovery(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn listen(
     connection: &Arc<Connection>,
     session: &str,
     console: Weak<Mutex<VecDeque<String>>>,
     viewport: Weak<Mutex<Viewport>>,
-    metrics_lock: Weak<Mutex<()>>,
+    metrics_lock: Weak<TimedLock>,
     dialog: Weak<Mutex<Option<Dialog>>>,
+    last_location: Weak<Mutex<(String, String)>>,
     observer: Observer,
 ) {
     let events = connection.subscribe();
@@ -688,9 +808,7 @@ fn listen(
                         };
                         if !matched {
                             let metrics_guard = metrics_lock.upgrade();
-                            let held_lock = metrics_guard
-                                .as_deref()
-                                .and_then(|mutex| mutex.try_lock().ok());
+                            let held_lock = metrics_guard.as_deref().and_then(TimedLock::try_lock);
                             let action = {
                                 let mut state = lock(&viewport);
                                 if state.matches(width, height) {
@@ -710,12 +828,19 @@ fn listen(
                                         && !dialog_open
                                         && remaining.is_none()
                                     {
+                                        state.pending_recovery_seq = None;
                                         state.recovered_at = Some(Instant::now());
                                         Some(Err(state.metrics()))
-                                    } else if !dialog_open && !state.retry_scheduled {
-                                        state.retry_scheduled = true;
-                                        let delay = remaining.unwrap_or(METRICS_RECOVERY_COOLDOWN);
-                                        Some(Ok((delay, state.good_frame_seq)))
+                                    } else if !dialog_open {
+                                        if !state.retry_scheduled {
+                                            state.retry_scheduled = true;
+                                            let delay =
+                                                remaining.unwrap_or(METRICS_RECOVERY_COOLDOWN);
+                                            Some(Ok((delay, state.good_frame_seq)))
+                                        } else {
+                                            state.pending_recovery_seq = Some(state.good_frame_seq);
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
@@ -766,7 +891,18 @@ fn listen(
                     });
                     false
                 }
-                "Page.frameNavigated" => event.params["frame"]["parentId"].is_null(),
+                "Page.frameNavigated" => {
+                    let top = event.params["frame"]["parentId"].is_null();
+                    if top
+                        && let Some(url) = event.params["frame"]["url"]
+                            .as_str()
+                            .filter(|url| !url.is_empty())
+                        && let Some(location) = last_location.upgrade()
+                    {
+                        lock(&location).0 = url.to_owned();
+                    }
+                    top
+                }
                 "Page.loadEventFired" | "Page.navigatedWithinDocument" => true,
                 "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
                     let line = console_line(&event.method, &event.params);
@@ -796,11 +932,14 @@ fn listen(
                         .unwrap_or_default()
                         .to_owned()
                 };
-                observer(PageEvent::Changed {
-                    url: text(0),
-                    title: text(1),
-                    errors,
-                });
+                let url = text(0);
+                let title = text(1);
+                if !url.is_empty()
+                    && let Some(location) = last_location.upgrade()
+                {
+                    *lock(&location) = (url.clone(), title.clone());
+                }
+                observer(PageEvent::Changed { url, title, errors });
             }
         }
     });
@@ -903,7 +1042,8 @@ pub struct Page {
     /// The dialog the page shows, which holds it until answered.
     dialog: Arc<Mutex<Option<Dialog>>>,
     viewport: Arc<Mutex<Viewport>>,
-    metrics_lock: Arc<Mutex<()>>,
+    metrics_lock: Arc<TimedLock>,
+    last_location: Arc<Mutex<(String, String)>>,
     /// Where the agent last acted on an element.
     acted_at: Option<(f64, f64)>,
     /// Whether the agent's action reached the page.
@@ -994,10 +1134,16 @@ impl Page {
     /// The page's address and title.
     pub fn location(&self) -> Result<(String, String), String> {
         let value = self.evaluate("[location.href, document.title]")?;
-        Ok((
-            value[0].as_str().unwrap_or_default().to_owned(),
-            value[1].as_str().unwrap_or_default().to_owned(),
-        ))
+        let url = value[0].as_str().unwrap_or_default().to_owned();
+        let title = value[1].as_str().unwrap_or_default().to_owned();
+        if !url.is_empty() {
+            *lock(&self.last_location) = (url.clone(), title.clone());
+        }
+        Ok((url, title))
+    }
+
+    pub fn last_location(&self) -> (String, String) {
+        lock(&self.last_location).clone()
     }
 
     /// How much smaller than the page its screenshots are, as large ones cost agents dearly.
@@ -1026,6 +1172,7 @@ impl Page {
                 "scale": shrunk / self.scale,
             });
         }
+        let _metrics = self.metrics_lock.lock();
         let _suppress = SuppressFrames::new(self);
         let shot = self.call("Page.captureScreenshot", params)?;
         shot["data"]
@@ -1107,7 +1254,9 @@ impl Page {
             return Err(reason);
         }
         let deadline = Instant::now() + timeout;
-        let _metrics = lock(&self.metrics_lock);
+        let Some(_metrics) = self.metrics_lock.lock_until(deadline) else {
+            return Err("the browser did not answer in time".into());
+        };
         let _suppress = SuppressFrames::new(self);
         let previous_viewport = {
             let mut viewport = lock(&self.viewport);
@@ -1148,6 +1297,7 @@ impl Page {
             );
             return Err(error);
         }
+        lock(&self.viewport).pending_recovery_seq = None;
         Ok(())
     }
 
@@ -1218,6 +1368,7 @@ impl Page {
                 .set_streaming(&self.connection, &self.target_id, false);
             return Err(error);
         }
+        lock(&self.viewport).pending_recovery_seq = None;
         Ok(())
     }
 
@@ -1316,8 +1467,9 @@ mod tests {
         let connection = Arc::new(Connection::offline());
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
-        let metrics_lock = Arc::new(Mutex::new(()));
+        let metrics_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
+        let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         listen(
             &connection,
             "page",
@@ -1325,6 +1477,7 @@ mod tests {
             Arc::downgrade(&viewport),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
+            Arc::downgrade(&last_location),
             Arc::new(|_| {}),
         );
         let elsewhere = cdp::CdpEvent {
@@ -1564,8 +1717,9 @@ mod tests {
         let connection = Arc::new(Connection::offline());
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
-        let metrics_lock = Arc::new(Mutex::new(()));
+        let metrics_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
+        let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         let (sender, frames) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         listen(
@@ -1575,6 +1729,7 @@ mod tests {
             Arc::downgrade(&viewport),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
+            Arc::downgrade(&last_location),
             Arc::new(move |event| {
                 if let PageEvent::Frame { width, height, .. } = event {
                     let _ = lock(&sender).send((width, height));
@@ -1606,8 +1761,9 @@ mod tests {
         let connection = Arc::new(Connection::offline());
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
-        let metrics_lock = Arc::new(Mutex::new(()));
+        let metrics_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
+        let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         let (sender, frames) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         listen(
@@ -1617,12 +1773,20 @@ mod tests {
             Arc::downgrade(&viewport),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
+            Arc::downgrade(&last_location),
             Arc::new(move |event| {
                 if let PageEvent::Frame { width, height, .. } = event {
                     let _ = lock(&sender).send((width, height));
                 }
             }),
         );
+        let suppress = SuppressFrames {
+            connection: &connection,
+            session: "page",
+            metrics_lock: &metrics_lock,
+            viewport: &viewport,
+            dialog: &dialog,
+        };
         lock(&viewport).suppress = 1;
         let data = STANDARD.encode([0xffu8, 0xd8, 0xff, 0xd9]);
         connection.report(&cdp::CdpEvent {
@@ -1642,6 +1806,154 @@ mod tests {
         assert_eq!(lock(&viewport).pending_recovery_seq, Some(0));
         assert!(!lock(&viewport).retry_scheduled);
         assert!(frames.try_recv().is_err());
+
+        drop(suppress);
+        assert_eq!(lock(&viewport).suppress, 0);
+        assert_eq!(lock(&viewport).pending_recovery_seq, None);
+        assert!(lock(&viewport).retry_scheduled);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).retry_scheduled {
+            assert!(Instant::now() < deadline, "scheduled retry did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock(&viewport).recovered_at.is_some());
+    }
+
+    #[test]
+    fn suppress_guard_drop_with_scheduled_retry_preserves_and_reschedules_recovery() {
+        let connection = Arc::new(Connection::offline());
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let metrics_lock = Arc::new(TimedLock::new());
+        let dialog = Arc::new(Mutex::new(None));
+        let metrics_weak = Arc::downgrade(&metrics_lock);
+        let dialog_weak = Arc::downgrade(&dialog);
+
+        lock(&viewport).suppress = 1;
+        lock(&viewport).retry_scheduled = true;
+        let suppress = SuppressFrames {
+            connection: &connection,
+            session: "page",
+            metrics_lock: &metrics_lock,
+            viewport: &viewport,
+            dialog: &dialog,
+        };
+        let clear = ClearRetry {
+            connection: &connection,
+            session: "page",
+            metrics_lock: &metrics_weak,
+            viewport: &viewport,
+            dialog: &dialog_weak,
+        };
+
+        // Scheduled retry runs while suppression is active and defers recovery.
+        recover_viewport(
+            &connection,
+            "page",
+            &metrics_lock,
+            &viewport,
+            &dialog_weak,
+            Some(0),
+        );
+        assert_eq!(lock(&viewport).pending_recovery_seq, Some(0));
+
+        // Suppression ends before ClearRetry drops: pending recovery must not be dropped.
+        drop(suppress);
+        assert_eq!(lock(&viewport).suppress, 0);
+        assert!(lock(&viewport).retry_scheduled);
+        assert_eq!(lock(&viewport).pending_recovery_seq, Some(0));
+
+        // ClearRetry drops and hands off the pending recovery to a new retry.
+        drop(clear);
+        assert_eq!(lock(&viewport).pending_recovery_seq, None);
+        assert!(lock(&viewport).retry_scheduled);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).retry_scheduled {
+            assert!(
+                Instant::now() < deadline,
+                "rescheduled retry did not finish"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock(&viewport).recovered_at.is_some());
+    }
+
+    #[test]
+    fn apply_metrics_respects_deadline_under_metrics_lock_contention() {
+        let connection = Arc::new(Connection::offline());
+        let metrics_lock = Arc::new(TimedLock::new());
+        let page = Page {
+            connection,
+            screen: Arc::default(),
+            target_id: "t".into(),
+            session_id: "s".into(),
+            refs: Refs::default(),
+            dialog: Arc::default(),
+            viewport: Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE))),
+            metrics_lock: metrics_lock.clone(),
+            last_location: Arc::default(),
+            acted_at: None,
+            acted: false,
+            console: Arc::default(),
+            size: DEFAULT_SIZE,
+            zoom: 1.0,
+            scale: 1.0,
+        };
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = thread::spawn(move || {
+            let _guard = metrics_lock.lock();
+            let _ = locked_tx.send(());
+            thread::sleep(Duration::from_millis(350));
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let started = Instant::now();
+        let result = page.apply_metrics_within(Duration::from_millis(50));
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err());
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "apply_metrics_within blocked past its deadline: {elapsed:?}"
+        );
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn screen_sync_respects_deadline_under_rpc_lock_contention() {
+        let connection = Arc::new(Connection::offline());
+        let screen = Arc::new(Screen::default());
+        {
+            let mut state = lock(&screen.state);
+            state.id = Some("screen-1".into());
+            state.pages.insert(
+                "target-1".into(),
+                PageScreen {
+                    dpr: 2.0,
+                    size: DEFAULT_SIZE,
+                    streaming: true,
+                    token: 1,
+                },
+            );
+        }
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let held_screen = screen.clone();
+        let holder = thread::spawn(move || {
+            let _guard = held_screen.rpc.lock();
+            let _ = locked_tx.send(());
+            thread::sleep(Duration::from_millis(350));
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let started = Instant::now();
+        screen.sync_within(&connection, Duration::from_millis(50));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "sync_within blocked past its deadline: {elapsed:?}"
+        );
+        holder.join().unwrap();
     }
 
     #[test]
