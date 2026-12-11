@@ -417,6 +417,10 @@ fn shown_branch_falls_back_to_a_cleaned_threads_pull_request_head_branch() {
         })
     );
 
+    let mut open = pull_request(PullRequestState::Open);
+    open.head_branch = "feat/open".into();
+    assert_eq!(shown_branch(&cleaned, Some(&open)), None);
+
     pr.head_branch.clear();
     assert_eq!(shown_branch(&cleaned, Some(&pr)), None);
     assert_eq!(shown_branch(&cleaned, None), None);

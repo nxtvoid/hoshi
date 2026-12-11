@@ -281,6 +281,10 @@ struct State {
     origins_read: HashSet<String>,
     /// The branch each project's root folder is on, as last read.
     root_branches: HashMap<String, Option<String>>,
+    /// In-flight off-lock forge checks for root branch switches, keyed by thread id.
+    branch_checks: HashMap<String, (String, String)>,
+    /// Previous finished pull request number for threads that re-checked out its branch name.
+    reused_branches: HashMap<String, u32>,
     pull_requests: PullRequestSync,
     /// The files of the pull request last read for each thread, with their patches, so the
     /// UI can ask for one patch at a time.
@@ -698,6 +702,8 @@ impl Engine {
             repositories: HashMap::new(),
             origins_read: HashSet::new(),
             root_branches: HashMap::new(),
+            branch_checks: HashMap::new(),
+            reused_branches: HashMap::new(),
             pull_requests,
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
@@ -1017,6 +1023,21 @@ fn follow_session_move(
         let Some(shared) = state.upgrade() else {
             return;
         };
+        let keep_finished = if in_root {
+            let candidate = {
+                let state = lock(&shared);
+                state.model.thread(&thread_id).and_then(|thread| {
+                    let old = thread.branch.as_deref()?;
+                    let pr = state.pull_requests.get(&thread_id)?;
+                    let new = branch.as_deref()?;
+                    (pr.state.is_finished() && pr.head_branch == old && pr.base_branch == new)
+                        .then(|| old.to_owned())
+                })
+            };
+            candidate.is_some_and(|old| git::branch_tip(root, &old).is_none())
+        } else {
+            false
+        };
         let mut state = lock(&shared);
         if state.session_moves.get(&thread_id) != Some(&path) {
             return;
@@ -1026,14 +1047,20 @@ fn follow_session_move(
             return;
         }
         let events = if in_root {
-            record_worktree_left(&state.model, &thread_id, branch)
+            let next_branch = (!keep_finished).then_some(branch).flatten();
+            record_worktree_left(&state.model, &thread_id, next_branch)
         } else {
             record_worktree(&state.model, &thread_id, path, branch, true)
         };
         if events.is_empty() {
             return;
         }
-        state.pull_requests.check_soon(&thread_id);
+        if keep_finished {
+            state.stop_watching(&thread_id);
+        } else {
+            state.pull_requests.check_soon(&thread_id);
+            state.wake_sync();
+        }
         if let Err(error) = state.commit(&events, &now()) {
             eprintln!("hoshi: failed to follow the agent's session: {error}");
             return;
@@ -1222,19 +1249,95 @@ fn end_idle_lingering(state: Weak<Mutex<State>>) {
     });
 }
 
+fn local_default_branch(dir: &str) -> Option<String> {
+    let branch = diff::default_branch(dir).ok()?;
+    Some(branch.strip_prefix("origin/").unwrap_or(&branch).to_owned())
+}
+
 fn read_branches(state: &Weak<Mutex<State>>, thread_ids: &[String]) {
     for thread_id in thread_ids {
         let Some(shared) = state.upgrade() else {
             return;
         };
         loop {
-            let cwd = lock(&shared).model.thread_cwd(thread_id).map(str::to_owned);
-            let Some(cwd) = cwd else { break };
+            let (cwd, old_branch, check_return) = {
+                let state = lock(&shared);
+                let Some(cwd) = state.model.thread_cwd(thread_id).map(str::to_owned) else {
+                    break;
+                };
+                let thread = state.model.thread(thread_id);
+                let old_branch = thread.and_then(|thread| thread.branch.clone());
+                let is_root = thread.is_some_and(|thread| thread.worktree_path.is_none());
+                let has_finished_pr = state
+                    .pull_requests
+                    .get(thread_id)
+                    .is_some_and(|pr| pr.state.is_finished());
+                let check_return = is_root && (old_branch.is_some() || has_finished_pr);
+                (cwd, old_branch, check_return)
+            };
             let branch = git::current_branch(&cwd);
-            if lock(&shared).record_branch_read(thread_id, &cwd, branch) {
-                break;
+            let (old_deleted, default_branch) = if check_return && old_branch != branch {
+                let old_deleted = old_branch
+                    .as_deref()
+                    .is_some_and(|old| git::branch_tip(&cwd, old).is_none());
+                (old_deleted, local_default_branch(&cwd))
+            } else {
+                (false, None)
+            };
+            let plan = lock(&shared).plan_branch_read(
+                thread_id,
+                &cwd,
+                old_branch.as_deref(),
+                branch,
+                old_deleted,
+                default_branch,
+            );
+            match plan {
+                state::BranchRead::Retry => continue,
+                state::BranchRead::Done => break,
+                state::BranchRead::CheckPullRequest(check) => {
+                    let state = state.clone();
+                    let thread_id = thread_id.clone();
+                    thread::spawn(move || {
+                        verify_branch_pull_request(state, thread_id, cwd, check);
+                    });
+                    break;
+                }
             }
         }
+    }
+}
+
+fn verify_branch_pull_request(
+    state: Weak<Mutex<State>>,
+    thread_id: String,
+    cwd: String,
+    check: state::BranchPullRequestCheck,
+) {
+    let result = match check.number {
+        Some(number) => check
+            .forge
+            .pull_request(&check.repository, number)
+            .map(Some),
+        None => check
+            .forge
+            .pull_request_for_branch(&check.repository, &check.old),
+    };
+    let old_deleted = git::branch_tip(&cwd, &check.old).is_none();
+    let current_branch = git::current_branch(&cwd);
+    let Some(shared) = state.upgrade() else {
+        return;
+    };
+    let retry = !lock(&shared).finish_branch_pull_request_check(
+        &thread_id,
+        &cwd,
+        check,
+        old_deleted,
+        current_branch,
+        result,
+    );
+    if retry {
+        read_branches(&state, std::slice::from_ref(&thread_id));
     }
 }
 
@@ -1349,27 +1452,48 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                 let result = job
                     .forge
                     .pull_request_for_branch(&job.repository, &job.branch);
+                let confirmed_none = matches!(result, Ok(None));
                 let watch = {
                     let mut state = lock(&shared);
                     state.record_pull_request(&job, result);
                     state.watch_due(&job.thread_id)
                 };
-                let Some((pull_request, viewer)) = watch else {
-                    continue;
-                };
-                let viewer = viewer.or_else(|| job.forge.viewer().ok());
-                match job
-                    .forge
-                    .pull_request_detail(&job.repository, pull_request.number)
+                if let Some((pull_request, viewer)) = watch {
+                    let viewer = viewer.or_else(|| job.forge.viewer().ok());
+                    match job
+                        .forge
+                        .pull_request_detail(&job.repository, pull_request.number)
+                    {
+                        Ok(detail) => lock(&shared).observe_watch(
+                            &job.thread_id,
+                            job.repository.forge,
+                            &pull_request,
+                            &detail,
+                            viewer,
+                        ),
+                        Err(error) => {
+                            eprintln!("hoshi: couldn't read a watched pull request: {error}")
+                        }
+                    }
+                }
+                let maybe_reconcile = lock(&shared).deleted_root_branch_after_sync(
+                    &job.thread_id,
+                    &job.branch,
+                    confirmed_none,
+                );
+                if let Some((root, head, replace_with)) = maybe_reconcile
+                    && git::branch_tip(&root, &head).is_none()
                 {
-                    Ok(detail) => lock(&shared).observe_watch(
-                        &job.thread_id,
-                        job.repository.forge,
-                        &pull_request,
-                        &detail,
-                        viewer,
-                    ),
-                    Err(error) => eprintln!("hoshi: couldn't read a watched pull request: {error}"),
+                    let mut state = lock(&shared);
+                    if state.model.thread(&job.thread_id).is_some_and(|thread| {
+                        thread.worktree_path.is_none()
+                            && thread.branch.as_deref() == Some(head.as_str())
+                    }) {
+                        match replace_with {
+                            None => state.commit_branch_cleared(&job.thread_id),
+                            Some(next) => state.commit_branch_read(&job.thread_id, Some(next)),
+                        }
+                    }
                 }
             }
         }

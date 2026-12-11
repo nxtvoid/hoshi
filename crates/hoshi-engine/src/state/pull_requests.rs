@@ -90,6 +90,16 @@ impl State {
             return;
         }
         let working = thread.status == ThreadStatus::Working || thread.watching_pull_request;
+        let stale_reused = self.reused_branches.get(&job.thread_id).copied();
+        let is_stale_reused = stale_reused.is_some_and(|number| {
+            matches!(
+                &result,
+                Ok(Some(pr)) if pr.number == number && pr.state.is_finished()
+            )
+        });
+        if result.is_ok() && !is_stale_reused {
+            self.reused_branches.remove(&job.thread_id);
+        }
         let changed = self.pull_requests.record(
             &job.thread_id,
             job.repository.forge,
