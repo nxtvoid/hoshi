@@ -63,6 +63,7 @@ struct PageScreen {
     dpr: f64,
     size: (u32, u32),
     streaming: bool,
+    token: u64,
 }
 
 /// The headless browser's virtual screen, kept at the highest DPR any streaming page paints at
@@ -78,6 +79,7 @@ struct ScreenState {
     initial_size: (u32, u32),
     applied_size: (u32, u32),
     applied_dpr: f64,
+    next_token: u64,
     pages: HashMap<String, PageScreen>,
 }
 
@@ -88,6 +90,7 @@ impl Default for ScreenState {
             initial_size: SCREEN_SIZE,
             applied_size: SCREEN_SIZE,
             applied_dpr: 1.0,
+            next_token: 0,
             pages: HashMap::new(),
         }
     }
@@ -126,6 +129,9 @@ impl ScreenState {
 
 impl Screen {
     fn discover(connection: &Connection) -> Self {
+        if cfg!(target_os = "macos") {
+            return Self::default();
+        }
         let info = connection
             .call_within(
                 "Emulation.getScreenInfos",
@@ -163,55 +169,84 @@ impl Screen {
                 initial_size,
                 applied_size: initial_size,
                 applied_dpr,
+                next_token: 0,
                 pages: HashMap::new(),
             }),
             rpc: Mutex::new(()),
         }
     }
 
-    fn set_page(
-        &self,
-        connection: &Connection,
+    fn set_page_within(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
         target_id: &str,
         size: (u32, u32),
         dpr: f64,
-    ) -> Option<PageScreen> {
+        timeout: Duration,
+    ) -> (u64, Option<PageScreen>) {
         let dpr = dpr.clamp(1.0, MAX_SCALE);
-        let previous = {
+        let (token, previous) = {
             let mut state = lock(&self.state);
+            state.next_token = state.next_token.wrapping_add(1);
+            let token = state.next_token;
             let streaming = state
                 .pages
                 .get(target_id)
                 .is_some_and(|page| page.streaming);
-            state.pages.insert(
+            let previous = state.pages.insert(
                 target_id.to_owned(),
                 PageScreen {
                     dpr,
                     size,
                     streaming,
+                    token,
                 },
-            )
+            );
+            (token, previous)
         };
-        self.sync(connection);
-        previous
+        self.sync_within(connection, timeout);
+        (token, previous)
     }
 
-    fn restore_page(&self, connection: &Connection, target_id: &str, previous: Option<PageScreen>) {
-        {
+    fn restore_page_within(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        target_id: &str,
+        token: u64,
+        previous: Option<PageScreen>,
+        timeout: Duration,
+    ) {
+        let restored = {
             let mut state = lock(&self.state);
-            match previous {
-                Some(page) => {
-                    state.pages.insert(target_id.to_owned(), page);
+            if state
+                .pages
+                .get(target_id)
+                .is_none_or(|current| current.token != token)
+            {
+                false
+            } else {
+                match previous {
+                    Some(page) => {
+                        state.pages.insert(target_id.to_owned(), page);
+                    }
+                    None => {
+                        state.pages.remove(target_id);
+                    }
                 }
-                None => {
-                    state.pages.remove(target_id);
-                }
+                true
             }
+        };
+        if restored {
+            self.sync_within(connection, timeout);
         }
-        self.sync(connection);
     }
 
-    fn set_streaming(&self, connection: &Connection, target_id: &str, streaming: bool) {
+    fn set_streaming(
+        self: &Arc<Self>,
+        connection: &Arc<Connection>,
+        target_id: &str,
+        streaming: bool,
+    ) {
         let changed = {
             let mut state = lock(&self.state);
             match state.pages.get_mut(target_id) {
@@ -223,26 +258,48 @@ impl Screen {
             }
         };
         if changed {
-            self.sync(connection);
+            self.sync_within(connection, RECOVERY_TIMEOUT);
         }
     }
 
-    fn release(&self, connection: &Connection, target_id: &str) {
+    fn release(self: &Arc<Self>, connection: &Arc<Connection>, target_id: &str) {
         let removed = lock(&self.state).pages.remove(target_id).is_some();
         if removed {
-            self.sync(connection);
+            self.sync_within(connection, RECOVERY_TIMEOUT);
         }
     }
 
-    fn sync(&self, connection: &Connection) {
+    fn sync_within(self: &Arc<Self>, connection: &Arc<Connection>, timeout: Duration) {
         if lock(&self.state).needed().is_none() {
             return;
         }
+        if timeout.is_zero() {
+            let screen = self.clone();
+            let connection = Arc::downgrade(connection);
+            thread::spawn(move || {
+                if let Some(connection) = connection.upgrade() {
+                    screen.sync_within(&connection, RECOVERY_TIMEOUT);
+                }
+            });
+            return;
+        }
+        let deadline = Instant::now() + timeout;
         let _rpc = lock(&self.rpc);
         loop {
             let Some((id, size, dpr)) = lock(&self.state).needed() else {
                 return;
             };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let screen = self.clone();
+                let connection = Arc::downgrade(connection);
+                thread::spawn(move || {
+                    if let Some(connection) = connection.upgrade() {
+                        screen.sync_within(&connection, RECOVERY_TIMEOUT);
+                    }
+                });
+                return;
+            }
             match connection.call_within(
                 "Emulation.updateScreen",
                 json!({
@@ -252,7 +309,7 @@ impl Screen {
                     "devicePixelRatio": dpr,
                 }),
                 None,
-                RECOVERY_TIMEOUT,
+                remaining,
             ) {
                 Ok(_) => {
                     let mut state = lock(&self.state);
@@ -262,6 +319,8 @@ impl Screen {
                 Err(error) => {
                     if error.contains("wasn't found") || error.contains("not implemented") {
                         lock(&self.state).id = None;
+                    } else if connection.is_open() {
+                        eprintln!("hoshi: browser screen update failed: {error}");
                     }
                     return;
                 }
@@ -278,6 +337,7 @@ struct Viewport {
     good_frame_seq: u64,
     recovered_at: Option<Instant>,
     retry_scheduled: bool,
+    pending_recovery_seq: Option<u64>,
 }
 
 impl Viewport {
@@ -290,6 +350,7 @@ impl Viewport {
             good_frame_seq: 0,
             recovered_at: None,
             retry_scheduled: false,
+            pending_recovery_seq: None,
         }
     }
 
@@ -306,19 +367,62 @@ impl Viewport {
     }
 }
 
-struct SuppressFrames<'a>(&'a Mutex<Viewport>);
+struct SuppressFrames<'a> {
+    connection: &'a Arc<Connection>,
+    session: &'a str,
+    metrics_lock: &'a Arc<Mutex<()>>,
+    viewport: &'a Arc<Mutex<Viewport>>,
+    dialog: &'a Arc<Mutex<Option<Dialog>>>,
+}
 
 impl<'a> SuppressFrames<'a> {
-    fn new(viewport: &'a Mutex<Viewport>) -> Self {
-        lock(viewport).suppress += 1;
-        Self(viewport)
+    fn new(page: &'a Page) -> Self {
+        lock(&page.viewport).suppress += 1;
+        Self {
+            connection: &page.connection,
+            session: &page.session_id,
+            metrics_lock: &page.metrics_lock,
+            viewport: &page.viewport,
+            dialog: &page.dialog,
+        }
     }
 }
 
 impl Drop for SuppressFrames<'_> {
     fn drop(&mut self) {
-        let mut viewport = lock(self.0);
-        viewport.suppress = viewport.suppress.saturating_sub(1);
+        let pending = {
+            let mut viewport = lock(self.viewport);
+            viewport.suppress = viewport.suppress.saturating_sub(1);
+            if viewport.suppress == 0 {
+                viewport.pending_recovery_seq.take().and_then(|seq| {
+                    if viewport.good_frame_seq == seq && !viewport.retry_scheduled {
+                        viewport.retry_scheduled = true;
+                        let delay = viewport
+                            .recovered_at
+                            .and_then(|at| METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed()))
+                            .unwrap_or(Duration::from_millis(50));
+                        Some((delay, seq))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((delay, seq)) = pending {
+            let metrics_lock = Arc::downgrade(self.metrics_lock);
+            let dialog = Arc::downgrade(self.dialog);
+            schedule_viewport_recovery(
+                self.connection,
+                self.session,
+                &metrics_lock,
+                self.viewport,
+                &dialog,
+                delay,
+                seq,
+            );
+        }
     }
 }
 
@@ -472,7 +576,11 @@ fn recover_viewport(
     let _metrics = lock(metrics_lock);
     let params = {
         let mut state = lock(viewport);
-        if seen_good_seq.is_some_and(|seq| state.good_frame_seq != seq) || state.suppress > 0 {
+        if seen_good_seq.is_some_and(|seq| state.good_frame_seq != seq) {
+            return;
+        }
+        if state.suppress > 0 {
+            state.pending_recovery_seq = seen_good_seq.or(Some(state.good_frame_seq));
             return;
         }
         state.recovered_at = Some(Instant::now());
@@ -593,8 +701,12 @@ fn listen(
                                     let remaining = state.recovered_at.and_then(|at| {
                                         METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed())
                                     });
-                                    if held_lock.is_some()
-                                        && state.suppress == 0
+                                    if state.suppress > 0 {
+                                        if !dialog_open {
+                                            state.pending_recovery_seq = Some(state.good_frame_seq);
+                                        }
+                                        None
+                                    } else if held_lock.is_some()
                                         && !dialog_open
                                         && remaining.is_none()
                                     {
@@ -914,7 +1026,7 @@ impl Page {
                 "scale": shrunk / self.scale,
             });
         }
-        let _suppress = SuppressFrames::new(&self.viewport);
+        let _suppress = SuppressFrames::new(self);
         let shot = self.call("Page.captureScreenshot", params)?;
         shot["data"]
             .as_str()
@@ -994,8 +1106,9 @@ impl Page {
         if let Some(reason) = lock(&self.dialog).as_ref().map(Dialog::says) {
             return Err(reason);
         }
+        let deadline = Instant::now() + timeout;
         let _metrics = lock(&self.metrics_lock);
-        let _suppress = SuppressFrames::new(&self.viewport);
+        let _suppress = SuppressFrames::new(self);
         let previous_viewport = {
             let mut viewport = lock(&self.viewport);
             let prev = (viewport.size, viewport.zoom, viewport.scale);
@@ -1004,22 +1117,35 @@ impl Page {
             viewport.scale = scale;
             prev
         };
-        let previous_screen = self.screen.set_page(
+        let (screen_token, previous_screen) = self.screen.set_page_within(
             &self.connection,
             &self.target_id,
             layout_pixels(size, zoom),
             zoom * scale,
+            deadline.saturating_duration_since(Instant::now()),
         );
-        if let Err(error) = self.call_within(
-            "Emulation.setDeviceMetricsOverride",
-            metrics_params(size, zoom, scale),
-            timeout,
-        ) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let applied = if remaining.is_zero() {
+            Err("the browser did not answer in time".into())
+        } else {
+            self.call_within(
+                "Emulation.setDeviceMetricsOverride",
+                metrics_params(size, zoom, scale),
+                remaining,
+            )
+            .map(|_| ())
+        };
+        if let Err(error) = applied {
             let mut viewport = lock(&self.viewport);
             (viewport.size, viewport.zoom, viewport.scale) = previous_viewport;
             drop(viewport);
-            self.screen
-                .restore_page(&self.connection, &self.target_id, previous_screen);
+            self.screen.restore_page_within(
+                &self.connection,
+                &self.target_id,
+                screen_token,
+                previous_screen,
+                deadline.saturating_duration_since(Instant::now()),
+            );
             return Err(error);
         }
         Ok(())
@@ -1096,13 +1222,27 @@ impl Page {
     }
 
     pub fn stop_screencast(&self) {
-        self.screen
-            .set_streaming(&self.connection, &self.target_id, false);
-        let _ = self.call("Page.stopScreencast", json!({}));
+        let stopped = self.connection.call_within(
+            "Page.stopScreencast",
+            json!({}),
+            Some(&self.session_id),
+            RECOVERY_TIMEOUT,
+        );
+        let gone = matches!(&stopped, Err(error) if error == "Session with given id not found.")
+            || !self.connection.is_open();
+        if stopped.is_ok() || gone {
+            self.screen
+                .set_streaming(&self.connection, &self.target_id, false);
+        }
     }
 
     pub fn restart_screencast(&self) -> Result<(), String> {
-        let _ = self.call("Page.stopScreencast", json!({}));
+        let _ = self.connection.call_within(
+            "Page.stopScreencast",
+            json!({}),
+            Some(&self.session_id),
+            RECOVERY_TIMEOUT,
+        );
         self.start_screencast()
     }
 
@@ -1364,6 +1504,7 @@ mod tests {
             initial_size: (800, 600),
             applied_size: (800, 600),
             applied_dpr: 1.0,
+            next_token: 2,
             pages: HashMap::new(),
         };
         assert_eq!(state.wanted(), (SCREEN_SIZE, 1.0));
@@ -1373,6 +1514,7 @@ mod tests {
                 dpr: 2.0,
                 size: (1280, 800),
                 streaming: false,
+                token: 1,
             },
         );
         // No page streaming yet: falls back to all open pages.
@@ -1383,6 +1525,7 @@ mod tests {
                 dpr: 1.0,
                 size: (2560, 1440),
                 streaming: true,
+                token: 2,
             },
         );
         // Only streaming page B is considered for DPR; size covers all pages.
@@ -1394,6 +1537,26 @@ mod tests {
         state.applied_size = (2560, 1440);
         state.applied_dpr = 1.0;
         assert!(state.needed().is_none());
+    }
+
+    #[test]
+    fn screen_rollback_ignores_target_released_during_resize() {
+        let connection = Arc::new(Connection::offline());
+        let screen = Arc::new(Screen::default());
+        let (first_token, _) =
+            screen.set_page_within(&connection, "target-1", (1280, 800), 2.0, RECOVERY_TIMEOUT);
+        let (second_token, previous) =
+            screen.set_page_within(&connection, "target-1", (1600, 900), 1.5, RECOVERY_TIMEOUT);
+        assert_ne!(first_token, second_token);
+        screen.release(&connection, "target-1");
+        screen.restore_page_within(
+            &connection,
+            "target-1",
+            second_token,
+            previous,
+            RECOVERY_TIMEOUT,
+        );
+        assert!(!lock(&screen.state).pages.contains_key("target-1"));
     }
 
     #[test]
@@ -1439,6 +1602,49 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_mismatch_remains_pending_until_suppression_ends() {
+        let connection = Arc::new(Connection::offline());
+        let console = Arc::new(Mutex::new(VecDeque::new()));
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let metrics_lock = Arc::new(Mutex::new(()));
+        let dialog = Arc::new(Mutex::new(None));
+        let (sender, frames) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        listen(
+            &connection,
+            "page",
+            Arc::downgrade(&console),
+            Arc::downgrade(&viewport),
+            Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&dialog),
+            Arc::new(move |event| {
+                if let PageEvent::Frame { width, height, .. } = event {
+                    let _ = lock(&sender).send((width, height));
+                }
+            }),
+        );
+        lock(&viewport).suppress = 1;
+        let data = STANDARD.encode([0xffu8, 0xd8, 0xff, 0xd9]);
+        connection.report(&cdp::CdpEvent {
+            method: "Page.screencastFrame".into(),
+            params: json!({
+                "sessionId": 1,
+                "data": data,
+                "metadata": { "deviceWidth": 426, "deviceHeight": 266 }
+            }),
+            session_id: Some("page".into()),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).pending_recovery_seq.is_none() {
+            assert!(Instant::now() < deadline, "mismatch was not recorded");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&viewport).pending_recovery_seq, Some(0));
+        assert!(!lock(&viewport).retry_scheduled);
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
     fn screencast_stays_full_size_across_screenshots_and_pdf_round_trip() {
         let Some(executable) = find_browser() else {
             eprintln!("no Chromium-based browser here; skipping");
@@ -1447,7 +1653,7 @@ mod tests {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let address = server.server_addr().to_ip().unwrap();
         let base = format!("http://{address}");
-        let pdf: &'static [u8] = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer << /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+        let pdf: &'static [u8] = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer << /Size 4 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n";
         let html: &'static [u8] = b"<!doctype html><html><body style='margin:0;background:#3366cc;height:1600px'>Page</body></html>";
         let serving = server.clone();
         let server_thread = thread::spawn(move || {
@@ -1483,7 +1689,12 @@ mod tests {
             .unwrap();
         page.navigate(&format!("{base}/start"), Duration::from_secs(10))
             .unwrap();
-        assert_eq!(page.evaluate("devicePixelRatio").unwrap(), json!(1));
+        let dpr = page.evaluate("devicePixelRatio").unwrap().as_f64().unwrap();
+        if cfg!(target_os = "macos") {
+            assert!((dpr - 1.0).abs() < 0.001, "dpr={dpr}");
+        } else {
+            assert_eq!(dpr, 1.0);
+        }
         page.start_screencast().unwrap();
         let initial = frames.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(
@@ -1492,10 +1703,14 @@ mod tests {
         );
 
         assert!(!page.screenshot().unwrap().is_empty());
+        while frames.try_recv().is_ok() {}
         page.navigate(&format!("{base}/doc.pdf"), Duration::from_secs(10))
             .unwrap();
+        let on_pdf = frames.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(on_pdf, (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1));
         assert!(!page.screenshot().unwrap().is_empty());
         page.go(-1, Duration::from_secs(10)).unwrap();
+        assert!(page.location().unwrap().0.ends_with("/start"));
         while frames.try_recv().is_ok() {}
         page.evaluate("document.body.style.background = '#22aa55'")
             .unwrap();

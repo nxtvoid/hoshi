@@ -267,7 +267,7 @@ impl Browsing {
                 if was_fitted {
                     self.resize_page(thread_id, page, wanted)?;
                 } else {
-                    self.apply_page_size(thread_id, page, wanted)?;
+                    self.refresh_or_resize_page(thread_id, page, wanted)?;
                 }
             }
             self.announce(thread_id, page.as_deref(), false, None, false);
@@ -362,6 +362,24 @@ impl Browsing {
         page.resize(wanted)?;
         if self.state().viewing.contains(thread_id) {
             page.restart_screencast()?;
+        }
+        Ok(())
+    }
+
+    fn refresh_or_resize_page(
+        &self,
+        thread_id: &str,
+        page: &mut Page,
+        wanted: (u32, u32),
+    ) -> Result<(), String> {
+        if page.size() != wanted {
+            return self.apply_page_size(thread_id, page, wanted);
+        }
+        if page.dialog_says().is_none() {
+            let _ = page.apply_metrics_within(super::RECOVERY_TIMEOUT);
+            if self.state().viewing.contains(thread_id) {
+                let _ = page.restart_screencast();
+            }
         }
         Ok(())
     }
@@ -575,7 +593,7 @@ impl Browsing {
             self.state().fits.remove(thread_id);
             let page = self.page(thread_id)?;
             let mut page = lock(&page);
-            self.apply_page_size(thread_id, &mut page, wanted)?;
+            self.refresh_or_resize_page(thread_id, &mut page, wanted)?;
             self.announce(thread_id, Some(&page), false, None, false);
             Ok(())
         })
@@ -824,7 +842,7 @@ impl Browsing {
             "preview_resize" => {
                 let wanted = size(arguments, page.size());
                 self.state().fits.remove(caller);
-                self.apply_page_size(caller, page, wanted)?;
+                self.refresh_or_resize_page(caller, page, wanted)?;
                 Ok(json!({ "width": wanted.0, "height": wanted.1 }))
             }
             "preview_set_appearance" => {

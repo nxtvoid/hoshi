@@ -133,7 +133,11 @@ fn start(executable: &Path, profile: &Path) -> Result<BrowserProcess, StartError
             "--window-size={},{}",
             super::DEFAULT_SIZE.0,
             super::DEFAULT_SIZE.1
-        ))
+        ));
+    // On macOS, Emulation.updateScreen does not update NSWindow's backing scale for screencasts.
+    #[cfg(target_os = "macos")]
+    command.arg(format!("--force-device-scale-factor={}", super::MAX_SCALE));
+    command
         .args([
             "--no-first-run",
             "--no-default-browser-check",
