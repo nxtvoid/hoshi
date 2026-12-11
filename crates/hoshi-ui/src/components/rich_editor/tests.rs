@@ -725,3 +725,135 @@ fn relabel_tokens_defers_before_validating_temporary_ime_boundaries(cx: &mut Tes
         [(0..9, "attachment:1".to_owned(), "image.png".to_owned())]
     );
 }
+
+#[gpui_kit::test]
+fn code_blocks_have_no_dead_scroll_space_below_their_last_line(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    let lines = (0..10)
+        .map(|i| format!("val item{i}: Int? = null,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!("before\n\n```kotlin\n{lines}\n```\n\nafter");
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown(&text, window, cx);
+        editor.focus_block(1, super::Caret::End, window, cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let code = h
+        .editor
+        .read_with(&h.cx, |editor, _| match &editor.blocks[1].input {
+            super::BlockInput::Code(state) => state.clone(),
+            super::BlockInput::Text(_) => panic!("expected code block"),
+        });
+    assert_eq!(
+        code.read_with(&h.cx, |state, _| state.scroll_offset().y),
+        px(0.)
+    );
+
+    code.update(&mut h.cx, |state, cx| {
+        state.set_scroll_offset(gpui_kit::point(px(0.), px(-200.)), cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        code.read_with(&h.cx, |state, _| state.scroll_offset().y),
+        px(0.),
+        "code block should not scroll into empty space below its last line"
+    );
+}
+
+#[gpui_kit::test]
+fn wrapped_code_blocks_grow_to_fit_without_internal_scroll(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    let long_line = format!("let value = \"{}\";", "a".repeat(200));
+    let text = format!("```rust\n{long_line}\n```");
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown(&text, window, cx);
+        editor.focus_block(0, super::Caret::End, window, cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let (code, rows) = h
+        .editor
+        .read_with(&h.cx, |editor, cx| match &editor.blocks[0].input {
+            super::BlockInput::Code(state) => (state.clone(), editor.blocks[0].input.rows(cx)),
+            super::BlockInput::Text(_) => panic!("expected code block"),
+        });
+    assert!(rows > 1, "expected long line to wrap, got {rows} row(s)");
+
+    code.update(&mut h.cx, |state, cx| {
+        state.set_scroll_offset(gpui_kit::point(px(0.), px(-200.)), cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let (offset_y, height, line_height) = code.read_with(&h.cx, |state, _| {
+        (
+            state.scroll_offset().y,
+            state.input_bounds().size.height,
+            state.line_height().unwrap(),
+        )
+    });
+    assert!(
+        height >= line_height * rows as f32,
+        "code block height {height:?} should fit {rows} rows of {line_height:?}"
+    );
+    assert_eq!(offset_y, px(0.));
+}
+
+#[gpui_kit::test]
+fn pasted_code_with_custom_composer_font_has_no_dead_scroll_space(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.update(|_, cx| {
+        crate::theme::set_fonts(
+            crate::theme::Fonts {
+                composer: Some(("Arial".into(), px(18.))),
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    h.cx.simulate_input("```kotlin");
+    h.cx.simulate_keystrokes("enter");
+    let pasted = (0..10)
+        .map(|i| format!("val item{i}: Int? = null,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.insert_text(&pasted, window, cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let code = h
+        .editor
+        .read_with(&h.cx, |editor, _| match &editor.blocks[0].input {
+            super::BlockInput::Code(state) => state.clone(),
+            super::BlockInput::Text(_) => panic!("expected code block"),
+        });
+    code.update(&mut h.cx, |state, cx| {
+        state.set_scroll_offset(gpui_kit::point(px(0.), px(-200.)), cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let (offset_y, height, line_height) = code.read_with(&h.cx, |state, _| {
+        (
+            state.scroll_offset().y,
+            state.input_bounds().size.height,
+            state.line_height().unwrap(),
+        )
+    });
+    assert!(
+        line_height > px(20.),
+        "line height should scale with custom composer font: {line_height:?}"
+    );
+    assert_eq!(height, line_height * 10.);
+    assert_eq!(offset_y, px(0.));
+}

@@ -53,8 +53,8 @@ struct Block {
     kind: BlockKind,
     input: BlockInput,
     _subscription: Subscription,
-    /// Redraws the editor when the caret moves, which folds or unfolds the marks around it.
-    _caret: Option<Subscription>,
+    /// Redraws when a prose block's caret moves (to fold marks) or a code block's wrapped rows change.
+    _observer: Subscription,
 }
 
 pub struct RichEditor {
@@ -213,18 +213,28 @@ impl RichEditor {
                 })
             }
         };
-        let caret = input.as_text().map(|state| {
-            cx.observe(state, |this, _, cx| {
+        let observer = match &input {
+            BlockInput::Text(state) => cx.observe(state, |this, _, cx| {
                 this.flush_pending_relabels(cx);
                 cx.notify();
-            })
-        });
+            }),
+            BlockInput::Code(state) => {
+                let mut rows = state.read(cx).display_map().wrap_row_count().max(1);
+                cx.observe(state, move |_, state, cx| {
+                    let next = state.read(cx).display_map().wrap_row_count().max(1);
+                    if next != rows {
+                        rows = next;
+                        cx.notify();
+                    }
+                })
+            }
+        };
         Block {
             id,
             kind,
             input,
             _subscription: subscription,
-            _caret: caret,
+            _observer: observer,
         }
     }
 
@@ -1423,7 +1433,7 @@ impl Render for RichEditor {
                         Some((_, size)) => *size * prompt_scale(&block.kind),
                         None => window.rem_size() * 0.75,
                     };
-                    let line_height = window.rem_size() * 1.25;
+                    let line_height = (size * (1.25 / 0.75)).ceil();
                     let height = line_height * block.input.rows(cx) as f32;
                     let mut editor = code_editor(state)
                         .appearance(false)

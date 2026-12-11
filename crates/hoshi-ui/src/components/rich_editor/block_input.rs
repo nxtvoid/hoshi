@@ -39,6 +39,8 @@ impl BlockInput {
                 .auto_close(false)
                 .smart_indent(false)
                 .searchable(false)
+                .scroll_beyond_last_line(Some(0))
+                .cursor_surrounding_lines(Some(0))
         }))
     }
 
