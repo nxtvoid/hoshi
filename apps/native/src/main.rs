@@ -68,14 +68,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hoshi_core::ThreadStatus;
 use hoshi_ui::prelude::{
-    Button, ButtonSize, ButtonVariant, Dialog, IconName, InitialFocus, OpenChange, Side, Tooltip,
-    WindowControls,
+    Button, ButtonSize, ButtonVariant, Dialog, DialogLayer, IconName, InitialFocus, OpenChange,
+    Side, Tooltip, WindowControls,
 };
 use hoshi_ui::theme::{self, ActiveTheme};
 use panel::RightPanel;
 use settings::{Section, SettingsView};
 use sidebar::{Sidebar, SidebarEvent};
 use state::Workspace;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use terminal::TerminalDrawer;
@@ -265,6 +266,7 @@ impl HoshiWindow {
         });
         let merge_back = cx.new(|cx| fork::MergeBack::new(workspace.clone(), cx));
         let toasts = toast::install(cx);
+        Self::install_shortcuts(window.window_handle(), cx.weak_entity(), cx);
         Self {
             workspace,
             transcript: None,
@@ -296,6 +298,87 @@ impl HoshiWindow {
             _rewinds: None,
             _sign_ins: None,
         }
+    }
+
+    fn install_shortcuts(
+        window_handle: AnyWindowHandle,
+        this: WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) {
+        on_window_action::<palette::TogglePalette>(
+            window_handle,
+            this.clone(),
+            |this, window, cx| this.toggle_palette(window, cx),
+            cx,
+        );
+        on_window_action::<terminal::ToggleTerminal>(
+            window_handle,
+            this.clone(),
+            |this, window, cx| {
+                if DialogLayer::open_count(window, cx) == 0 {
+                    this.toggle_terminal(cx);
+                }
+            },
+            cx,
+        );
+        on_window_action::<thread_header::TogglePanel>(
+            window_handle,
+            this.clone(),
+            |this, window, cx| {
+                if DialogLayer::open_count(window, cx) == 0 {
+                    this.toggle_panel(cx);
+                }
+            },
+            cx,
+        );
+        on_window_action::<sidebar::NextThread>(
+            window_handle,
+            this.clone(),
+            |this, window, cx| this.step_sidebar(1, false, window, cx),
+            cx,
+        );
+        on_window_action::<sidebar::PreviousThread>(
+            window_handle,
+            this.clone(),
+            |this, window, cx| this.step_sidebar(-1, false, window, cx),
+            cx,
+        );
+        on_window_action::<sidebar::NextAttention>(
+            window_handle,
+            this.clone(),
+            |this, window, cx| this.step_sidebar(1, true, window, cx),
+            cx,
+        );
+        on_window_action::<sidebar::PreviousAttention>(
+            window_handle,
+            this,
+            |this, window, cx| this.step_sidebar(-1, true, window, cx),
+            cx,
+        );
+    }
+
+    fn step_sidebar(
+        &mut self,
+        step: isize,
+        attention: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if DialogLayer::open_count(window, cx) == 0 {
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.step(step, attention, cx));
+        }
+    }
+
+    fn close_settings(&mut self, cx: &mut App) {
+        if self.settings.take().is_some() {
+            look::set_preview(None, cx);
+        }
+    }
+
+    fn close_pages(&mut self, cx: &mut App) {
+        self.close_settings(cx);
+        self.usage = None;
     }
 
     fn open_settings(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
@@ -389,15 +472,18 @@ impl HoshiWindow {
                 palette::PaletteEvent::Close => this.palette = None,
                 palette::PaletteEvent::OpenSettings(section) => {
                     this.palette = None;
+                    this.usage = None;
                     this.open_settings(*section, window, cx);
                 }
                 palette::PaletteEvent::ShowView { view, project_id } => {
                     let (view, project_id) = (*view, project_id.clone());
+                    this.close_pages(cx);
                     this.sidebar
                         .update(cx, |sidebar, cx| sidebar.show(view, project_id, cx));
                 }
                 palette::PaletteEvent::OpenUsage => {
                     this.palette = None;
+                    this.close_settings(cx);
                     this.open_usage(window, cx);
                 }
             }
@@ -410,9 +496,13 @@ impl HoshiWindow {
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
             cx.notify();
-        } else {
-            self.open_palette(palette::Mode::Commands, window, cx);
+            return;
         }
+        let pages = usize::from(self.settings.is_some()) + usize::from(self.usage.is_some());
+        if DialogLayer::open_count(window, cx) > pages {
+            return;
+        }
+        self.open_palette(palette::Mode::Commands, window, cx);
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -524,6 +614,39 @@ impl HoshiWindow {
     }
 }
 
+fn on_window_action<A: Action>(
+    window_handle: AnyWindowHandle,
+    this: WeakEntity<HoshiWindow>,
+    run: impl Fn(&mut HoshiWindow, &mut Window, &mut Context<HoshiWindow>) + 'static,
+    cx: &mut App,
+) {
+    let run = Rc::new(run);
+    cx.on_action(move |_: &A, cx| {
+        if let Some(active) = cx.active_window()
+            && active != window_handle
+        {
+            cx.propagate();
+            return;
+        }
+        let Some(shown) = this.upgrade() else {
+            cx.propagate();
+            return;
+        };
+        let run = run.clone();
+        cx.defer(move |cx| {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    shown.update(cx, |this, cx| {
+                        if this.onboarding.is_none() {
+                            run(this, window, cx);
+                        }
+                    });
+                })
+                .ok();
+        });
+    });
+}
+
 fn thread_working(workspace: &Workspace, thread_id: &str) -> bool {
     workspace.model.thread(thread_id).is_some_and(|thread| {
         matches!(
@@ -604,18 +727,9 @@ impl Render for HoshiWindow {
                 .open_thread_id(cx)
                 .is_some_and(|id| self.panel.read(cx).is_maximized(&id));
 
-        sidebar::shortcuts(div(), &self.sidebar)
+        div()
             .size_full()
             .flex()
-            .on_action(
-                cx.listener(|this, _: &terminal::ToggleTerminal, _, cx| this.toggle_terminal(cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &thread_header::TogglePanel, _, cx| this.toggle_panel(cx)),
-            )
-            .on_action(cx.listener(|this, _: &palette::TogglePalette, window, cx| {
-                this.toggle_palette(window, cx)
-            }))
             .font_family(gpui_kit::component::Theme::global(cx).font_family.clone())
             .bg(colors.background)
             .text_color(colors.foreground)
@@ -877,4 +991,128 @@ fn main() {
             }
             cx.on_window_closed(|cx, _| cx.quit()).detach();
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        HoshiWindow, Section, Workspace, look, palette, sidebar, state, terminal, thread_header,
+    };
+    use gpui_kit::component::theme::ThemeMode;
+    use gpui_kit::{
+        AppContext as _, Bounds, Point, TestAppContext, VisualTestContext, WindowBounds,
+        WindowOptions, px, size,
+    };
+    use hoshi_ui::prelude::{ConfirmRequest, DialogLayer};
+    use std::sync::Arc;
+
+    fn redraw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    fn palette_key() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        }
+    }
+
+    #[gpui_kit::test]
+    fn palette_shortcut_works_without_focus_and_over_settings(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let home =
+            std::env::temp_dir().join(format!("hoshi-native-shortcuts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (notify, notifications) = state::channel();
+        let engine = Arc::new(hoshi_engine::Engine::open(&home, notify).unwrap());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            terminal::init(cx);
+            thread_header::init(cx);
+            sidebar::init(cx);
+            palette::init(cx);
+            DialogLayer::init(cx);
+            cx.set_global(hoshi_ui::TooltipProvider::default());
+            hoshi_ui::theme::apply(ThemeMode::Light, cx);
+        });
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::new(engine, notifications, cx)));
+        let (window, shown) = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(1000.), px(700.)),
+                })),
+                ..Default::default()
+            };
+            let mut shown = None;
+            let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
+                look::init(None, window, cx);
+                let view = cx.new(|cx| HoshiWindow::new(workspace.clone(), window, cx));
+                shown = Some(view.clone());
+                view
+            })
+            .unwrap();
+            (window, shown.unwrap())
+        });
+        let mut cx = VisualTestContext::from_window(window, cx);
+        redraw(&mut cx);
+
+        let palette_open =
+            |cx: &VisualTestContext| shown.read_with(cx, |window, _| window.palette.is_some());
+
+        assert!(cx.update(|window, cx| window.focused(cx).is_none()));
+        cx.simulate_keystrokes(palette_key());
+        redraw(&mut cx);
+        assert!(palette_open(&cx), "opens even when nothing is focused");
+
+        cx.update(|window, cx| window.blur(cx));
+        redraw(&mut cx);
+        cx.simulate_keystrokes(palette_key());
+        redraw(&mut cx);
+        assert!(
+            !palette_open(&cx),
+            "closes even when palette input lost focus"
+        );
+
+        cx.update(|window, cx| {
+            shown.update(cx, |this, cx| {
+                this.open_settings(Section::General, window, cx)
+            })
+        });
+        redraw(&mut cx);
+        cx.simulate_keystrokes(palette_key());
+        redraw(&mut cx);
+        assert!(
+            palette_open(&cx),
+            "opens while focus is inside settings dialog"
+        );
+
+        cx.simulate_keystrokes("escape");
+        redraw(&mut cx);
+        assert!(!palette_open(&cx));
+        cx.simulate_keystrokes("escape");
+        redraw(&mut cx);
+
+        let confirm = cx.update(|window, cx| {
+            DialogLayer::confirm(ConfirmRequest::new("Confirm", "Confirm"), window, cx)
+        });
+        redraw(&mut cx);
+        cx.simulate_keystrokes(palette_key());
+        redraw(&mut cx);
+        assert!(!palette_open(&cx), "stays closed over a confirm dialog");
+
+        cx.simulate_keystrokes("escape");
+        redraw(&mut cx);
+        drop(confirm);
+        cx.simulate_keystrokes(palette_key());
+        redraw(&mut cx);
+        assert!(palette_open(&cx), "opens after a dialog closes and blurs");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

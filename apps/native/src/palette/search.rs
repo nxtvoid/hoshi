@@ -3,7 +3,7 @@
 use crate::sections::PullRequests;
 use hoshi_core::{Project, Thread};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const THREAD_LIMIT: usize = 8;
 const RECENT_LIMIT: usize = 6;
@@ -105,6 +105,13 @@ pub fn search<'a>(
     pull_requests: &PullRequests,
     action_label: impl Fn(Action) -> String,
 ) -> Results<'a> {
+    let ids: HashSet<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
+    let listed = |thread: &&Thread| {
+        thread
+            .parent_thread_id
+            .as_deref()
+            .is_none_or(|parent| !ids.contains(parent))
+    };
     let words: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -114,6 +121,7 @@ pub fn search<'a>(
         let mut recent: Vec<&Thread> = threads
             .iter()
             .copied()
+            .filter(listed)
             .filter(|thread| !thread.archived)
             .collect();
         recent.sort_by(|a, b| newest(a, b));
@@ -152,7 +160,12 @@ pub fn search<'a>(
         }
         fields
     };
-    let mut found_threads = ranked(threads.iter().copied(), thread_fields, &words, newest);
+    let mut found_threads = ranked(
+        threads.iter().copied().filter(listed),
+        thread_fields,
+        &words,
+        newest,
+    );
     found_threads.truncate(THREAD_LIMIT);
     let mut found_projects = ranked(
         projects.iter().copied(),
@@ -332,6 +345,62 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn delegated_tasks_are_excluded_from_recent_and_search() {
+        let mut parent = thread("parent", "Cache improvements", "2026-02-01T00:00:00Z");
+        parent.branch = Some("feat/cache-v2".into());
+        let mut child_a = thread("child-a", "Audit cache review", "2026-03-01T00:00:00Z");
+        child_a.branch = Some("feat/cache-v2".into());
+        child_a.parent_thread_id = Some("parent".into());
+        let mut child_b = thread("child-b", "Audit cache review", "2026-03-02T00:00:00Z");
+        child_b.branch = Some("feat/cache-v2".into());
+        child_b.parent_thread_id = Some("parent".into());
+        let mut orphan = thread("orphan", "Orphaned task", "2026-01-01T00:00:00Z");
+        orphan.parent_thread_id = Some("gone".into());
+
+        let threads = [parent, child_a, child_b, orphan];
+        let refs: Vec<&Thread> = threads.iter().collect();
+        let mut pull_requests = PullRequests::new();
+        for id in ["parent", "child-a", "child-b"] {
+            pull_requests.insert(
+                id.into(),
+                PullRequest {
+                    number: 42,
+                    title: "Cache improvements".into(),
+                    head_branch: "feat/cache-v2".into(),
+                    ..pull_request_defaults()
+                },
+            );
+        }
+
+        let recent: Vec<&str> = search(" ", &refs, &[], &pull_requests, label)
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(recent, ["parent", "orphan"]);
+
+        let by_branch: Vec<&str> = search("feat/cache-v2", &refs, &[], &pull_requests, label)
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(by_branch, ["parent"]);
+
+        assert!(
+            search("audit", &refs, &[], &pull_requests, label)
+                .threads
+                .is_empty()
+        );
+
+        let by_pr: Vec<&str> = search("#42", &refs, &[], &pull_requests, label)
+            .threads
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(by_pr, ["parent"]);
     }
 
     fn pull_request_defaults() -> PullRequest {
