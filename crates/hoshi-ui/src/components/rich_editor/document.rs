@@ -184,15 +184,26 @@ pub fn from_markdown(markdown: &str) -> Vec<BlockData> {
             continue;
         }
         if line.trim().is_empty() {
-            let between_paragraphs = blocks
-                .last()
-                .is_some_and(|block: &BlockData| block.kind == BlockKind::Paragraph)
-                && lines.peek().is_some_and(|next| {
-                    !next.trim().is_empty()
-                        && shortcut(next).is_none()
-                        && fence_language(next).is_none()
-                });
-            if between_paragraphs {
+            let mut blank_lines = 1usize;
+            while lines.peek().is_some_and(|next| next.trim().is_empty()) {
+                lines.next();
+                blank_lines += 1;
+            }
+            let Some(&next) = lines.peek() else {
+                continue;
+            };
+            let Some(previous) = blocks.last() else {
+                continue;
+            };
+            let prev_is_paragraph = previous.kind == BlockKind::Paragraph;
+            let next_is_paragraph =
+                next != ">" && shortcut(next).is_none() && fence_language(next).is_none();
+            let empty_paragraphs = match (prev_is_paragraph, next_is_paragraph) {
+                (true, true) => blank_lines,
+                (true, false) | (false, true) => blank_lines.saturating_sub(1),
+                (false, false) => blank_lines.saturating_sub(2),
+            };
+            for _ in 0..empty_paragraphs {
                 blocks.push(BlockData::paragraph(""));
             }
             continue;
@@ -251,6 +262,25 @@ mod tests {
             ]
         );
         assert_eq!(from_markdown(""), vec![BlockData::paragraph("")]);
+    }
+
+    #[test]
+    fn blank_lines_around_code_blocks_and_between_blocks_round_trip() {
+        let blocks = vec![
+            BlockData::paragraph("above"),
+            BlockData::paragraph(""),
+            BlockData::new(BlockKind::Code("tsx".into()), "const a = 1;"),
+            BlockData::paragraph(""),
+            BlockData::paragraph("below"),
+            BlockData::paragraph(""),
+            BlockData::paragraph(""),
+            BlockData::paragraph("end"),
+            BlockData::new(BlockKind::Code("rs".into()), "fn main() {}"),
+            BlockData::paragraph(""),
+            BlockData::new(BlockKind::Code("sh".into()), "echo hi"),
+        ];
+        let written = to_markdown(&blocks);
+        assert_eq!(from_markdown(&written), blocks);
     }
 
     #[test]

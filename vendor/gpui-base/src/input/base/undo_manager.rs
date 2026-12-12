@@ -364,6 +364,14 @@ impl UndoManager {
         Some(replay)
     }
 
+    pub(super) fn can_undo(&self) -> bool {
+        !self.undo_transactions.is_empty() || self.has_open_transaction()
+    }
+
+    pub(super) fn can_redo(&self) -> bool {
+        !self.redo_transactions.is_empty()
+    }
+
     #[cfg(test)]
     pub(super) fn has_undos(&self) -> bool {
         !self.undo_transactions.is_empty()

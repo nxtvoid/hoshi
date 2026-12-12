@@ -1,7 +1,9 @@
 //! A block's text input: a textarea for prose, which holds chips, or a code editor for a
 //! fenced block, which highlights its language. Code editors take no chips.
 
-use gpui_kit::component::input::{EditorState, InlineToken, InlineTokenSpan, TextareaState};
+use gpui_kit::component::input::{
+    EditorState, InlineToken, InlineTokenSpan, InputContent, TextareaState,
+};
 use gpui_kit::*;
 use std::ops::Range;
 
@@ -90,6 +92,18 @@ impl BlockInput {
 
     pub(super) fn text_revision(&self, cx: &App) -> u64 {
         each!(self, |state| state.read(cx).text_revision())
+    }
+
+    pub(super) fn last_edit_span(&self, cx: &App) -> Option<(Range<usize>, usize)> {
+        each!(self, |state| state.read(cx).last_edit_span())
+    }
+
+    pub(super) fn can_undo(&self, cx: &App) -> bool {
+        each!(self, |state| state.read(cx).can_undo())
+    }
+
+    pub(super) fn can_redo(&self, cx: &App) -> bool {
+        each!(self, |state| state.read(cx).can_redo())
     }
 
     pub(super) fn index_for_mouse_position(
@@ -209,12 +223,13 @@ impl BlockInput {
     ) {
         match self {
             Self::Text(state) => state.update(cx, |input, cx| {
-                input.set_value(text.to_owned(), window, cx);
+                let mut content = InputContent::new(text.to_owned());
                 for (range, token) in tokens {
-                    input
-                        .replace_range_with_token(range, token, window, cx)
-                        .ok();
+                    if let Ok(next) = content.clone().with_token(range, token) {
+                        content = next;
+                    }
                 }
+                input.set_value(content, window, cx);
                 input.set_selected_range(caret..caret, cx);
             }),
             Self::Code(state) => state.update(cx, |input, cx| {

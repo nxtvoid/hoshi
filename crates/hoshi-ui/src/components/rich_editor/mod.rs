@@ -59,14 +59,34 @@ struct DocHit {
     line_end_affinity: bool,
 }
 
+const MAX_DOC_UNDO: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocSelection {
     anchor: DocPoint,
     focus: DocPoint,
     focus_target: usize,
     focus_revision: u64,
+    projected_range: Range<usize>,
+    focus_snapshot: BlockSnapshot,
     block_revisions: Vec<(u64, u64)>,
     whole_document: bool,
+}
+
+#[derive(Clone)]
+struct DocUndoBefore {
+    blocks: Vec<BlockSnapshot>,
+    selection: Option<(DocPoint, DocPoint)>,
+    caret: (usize, usize),
+}
+
+#[derive(Clone)]
+struct DocUndoEntry {
+    before_blocks: Vec<BlockSnapshot>,
+    before_selection: Option<(DocPoint, DocPoint)>,
+    before_caret: (usize, usize),
+    after_blocks: Vec<BlockSnapshot>,
+    after_caret: (usize, usize),
 }
 
 impl DocSelection {
@@ -92,6 +112,38 @@ fn clamp_char_boundary(text: &str, offset: usize) -> usize {
         at -= 1;
     }
     at
+}
+
+fn parse_pasted_markdown(markdown: &str) -> Vec<BlockData> {
+    if markdown.chars().all(|c| c == '\n') {
+        return vec![BlockData::paragraph(""); markdown.len() + 1];
+    }
+    let mut blocks = from_markdown(markdown);
+    let leading = markdown.bytes().take_while(|&b| b == b'\n').count();
+    let leading_empty = if blocks
+        .first()
+        .is_some_and(|block| block.kind == BlockKind::Paragraph)
+    {
+        leading
+    } else {
+        leading.saturating_sub(1)
+    };
+    for _ in 0..leading_empty {
+        blocks.insert(0, BlockData::paragraph(""));
+    }
+    let trailing = markdown.bytes().rev().take_while(|&b| b == b'\n').count();
+    let trailing_empty = if blocks
+        .last()
+        .is_some_and(|block| block.kind == BlockKind::Paragraph)
+    {
+        trailing
+    } else {
+        trailing.saturating_sub(1)
+    };
+    for _ in 0..trailing_empty {
+        blocks.push(BlockData::paragraph(""));
+    }
+    blocks
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,6 +211,9 @@ pub struct RichEditor {
     min_height: Pixels,
     /// Chip renames deferred while an IME composition blocked `set_tokens`.
     pending_relabels: HashMap<String, SharedString>,
+    /// Document-level undo/redo stack for structural cross-block edits.
+    doc_undo: Vec<DocUndoEntry>,
+    doc_redo: Vec<DocUndoEntry>,
     _language_search: Subscription,
 }
 
@@ -214,6 +269,8 @@ impl RichEditor {
             inset: (px(10.), px(8.)),
             min_height: px(0.),
             pending_relabels: HashMap::new(),
+            doc_undo: Vec::new(),
+            doc_redo: Vec::new(),
             _language_search: search_events,
         };
         let first = editor.new_block(BlockKind::Paragraph, window, cx);
@@ -329,10 +386,30 @@ impl RichEditor {
         {
             let current_revision = self.blocks[index].input.text_revision(cx);
             if index == selection.focus_target {
-                if current_revision == selection.focus_revision && index == selection.focus.block {
-                    selection.focus.offset = self.blocks[index].input.cursor(cx);
-                    selection.whole_document = self.is_whole_document_selected(&selection, cx);
-                    self.selection = Some(selection);
+                if current_revision == selection.focus_revision {
+                    let input = &self.blocks[index].input;
+                    let range = input.selected_range(cx);
+                    let reversed = input.is_selection_reversed(cx);
+                    let len = input.value(cx).len();
+                    if index == selection.focus.block {
+                        let forward = selection.focus >= selection.anchor;
+                        let extends = if forward {
+                            range.start == 0 && !reversed
+                        } else {
+                            range.end == len && (range.is_empty() || reversed)
+                        };
+                        if !extends {
+                            self.clear_selection(cx);
+                        } else {
+                            selection.focus.offset = input.cursor(cx);
+                            selection.projected_range = range;
+                            selection.whole_document =
+                                self.is_whole_document_selected(&selection, cx);
+                            self.selection = Some(selection);
+                        }
+                    } else if range != selection.projected_range {
+                        self.clear_selection(cx);
+                    }
                 }
             } else if selection.block_changed(id, current_revision) {
                 self.clear_selection(cx);
@@ -381,14 +458,26 @@ impl RichEditor {
                         if current_revision == selection.focus_revision {
                             return;
                         }
-                        self.finish_edit_over_selection(selection, index, window, cx);
-                        return;
+                        let replaces_projection = self.blocks[index]
+                            .input
+                            .last_edit_span(cx)
+                            .is_some_and(|(old_range, _)| {
+                                old_range.start <= selection.projected_range.start
+                                    && old_range.end >= selection.projected_range.end
+                            });
+                        if replaces_projection {
+                            self.finish_edit_over_selection(selection, index, window, cx);
+                            return;
+                        }
+                        self.clear_selection(cx);
+                    } else {
+                        if !selection.block_changed(id, current_revision) {
+                            return;
+                        }
+                        self.clear_selection(cx);
                     }
-                    if !selection.block_changed(id, current_revision) {
-                        return;
-                    }
-                    self.clear_selection(cx);
                 }
+                self.doc_redo.clear();
                 self.active = index;
                 self.flush_pending_relabels(cx);
                 self.apply_shortcut(index, window, cx);
@@ -413,6 +502,13 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         self.selection = None;
+        let mut before_blocks = self.snapshot(cx);
+        if let Some(slot) = before_blocks.get_mut(edited_block) {
+            *slot = selection.focus_snapshot.clone();
+        }
+        let before_selection = Some((selection.anchor, selection.focus));
+        let before_caret = (edited_block, selection.projected_range.end);
+
         if selection.whole_document {
             let edited = edited_block.min(self.blocks.len() - 1);
             let kept = self.blocks.remove(edited);
@@ -424,6 +520,7 @@ impl RichEditor {
             }
             self.flush_pending_relabels(cx);
             self.apply_shortcut(0, window, cx);
+            self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
             self.changed(window, cx);
             return;
         }
@@ -524,9 +621,32 @@ impl RichEditor {
                 self.blocks.drain(s..edited_block);
                 self.focus_block(s, Caret::At(tail_caret), window, cx);
             }
+        } else {
+            let edited_input = self.blocks[edited_block].input.clone();
+            let edited_text = edited_input.value(cx).to_string();
+            let (ins_start, ins_end) = edited_input
+                .last_edit_span(cx)
+                .map(|(old_range, new_end)| {
+                    let from = clamp_char_boundary(&edited_text, old_range.start);
+                    let to = clamp_char_boundary(&edited_text, new_end).max(from);
+                    (from, to)
+                })
+                .unwrap_or((0, 0));
+            let inserted = edited_text[ins_start..ins_end].to_owned();
+            let inserted_tokens =
+                Self::tokens_in(&edited_input, ins_start..ins_end, -(ins_start as isize), cx);
+            Self::restore_block_snapshot(&edited_input, &selection.focus_snapshot, window, cx);
+            let replacement = self.new_block(BlockKind::Paragraph, window, cx);
+            let caret = inserted.len();
+            replacement
+                .input
+                .set_text(&inserted, inserted_tokens, caret, window, cx);
+            self.blocks.splice(s..=e, std::iter::once(replacement));
+            self.focus_block(s, Caret::At(caret), window, cx);
         }
         self.flush_pending_relabels(cx);
         self.apply_shortcut(self.active, window, cx);
+        self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
         self.changed(window, cx);
     }
 
@@ -612,35 +732,160 @@ impl RichEditor {
             .collect()
     }
 
+    fn block_snapshot(&self, index: usize, cx: &App) -> BlockSnapshot {
+        let block = &self.blocks[index];
+        let input = &block.input;
+        BlockSnapshot {
+            kind: block.kind.clone(),
+            text: input.value(cx).to_string(),
+            chips: input
+                .tokens(cx)
+                .iter()
+                .map(|span| {
+                    let id = span.token().id().to_string();
+                    let label = self
+                        .pending_relabels
+                        .get(&id)
+                        .unwrap_or_else(|| span.token().label())
+                        .to_string();
+                    ChipData {
+                        range: span.range(),
+                        id,
+                        text: span.token().text().to_string(),
+                        label,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn restore_block_snapshot(
+        input: &BlockInput,
+        snapshot: &BlockSnapshot,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let caret = snapshot.text.len();
+        let chips = snapshot
+            .chips
+            .iter()
+            .filter(|chip| {
+                chip.range.end <= snapshot.text.len()
+                    && snapshot.text.get(chip.range.clone()) == Some(chip.text.as_str())
+            })
+            .map(|chip| {
+                (
+                    chip.range.clone(),
+                    InlineToken::new(chip.id.clone(), chip.text.clone())
+                        .with_label(chip.label.clone()),
+                )
+            })
+            .collect();
+        input.set_text(&snapshot.text, chips, caret, window, cx);
+    }
+
+    fn record_doc_undo(
+        &mut self,
+        before_blocks: Vec<BlockSnapshot>,
+        before_selection: Option<(DocPoint, DocPoint)>,
+        before_caret: (usize, usize),
+        cx: &App,
+    ) {
+        let after_blocks = self.snapshot(cx);
+        let after_caret = (
+            self.active.min(self.blocks.len().saturating_sub(1)),
+            self.active_block().cursor(cx),
+        );
+        self.doc_undo.push(DocUndoEntry {
+            before_blocks,
+            before_selection,
+            before_caret,
+            after_blocks,
+            after_caret,
+        });
+        if self.doc_undo.len() > MAX_DOC_UNDO {
+            self.doc_undo.remove(0);
+        }
+        self.doc_redo.clear();
+    }
+
+    fn undo_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_block().can_undo(cx) {
+            return false;
+        }
+        let Some(entry) = self.doc_undo.last() else {
+            return false;
+        };
+        if self.snapshot(cx) != entry.after_blocks {
+            return false;
+        }
+        let entry = self.doc_undo.pop().expect("checked above");
+        self.restore_blocks(entry.before_blocks.clone(), window, cx);
+        if let Some((anchor, focus)) = entry.before_selection {
+            self.apply_doc_selection(anchor, focus, window, cx);
+        } else {
+            self.focus_block(
+                entry.before_caret.0,
+                Caret::At(entry.before_caret.1),
+                window,
+                cx,
+            );
+        }
+        self.doc_redo.push(entry);
+        self.changed(window, cx);
+        true
+    }
+
+    fn redo_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active_block().can_redo(cx) {
+            return false;
+        }
+        let Some(entry) = self.doc_redo.last() else {
+            return false;
+        };
+        if self.snapshot(cx) != entry.before_blocks {
+            return false;
+        }
+        let entry = self.doc_redo.pop().expect("checked above");
+        self.restore_blocks(entry.after_blocks.clone(), window, cx);
+        self.focus_block(
+            entry.after_caret.0,
+            Caret::At(entry.after_caret.1),
+            window,
+            cx,
+        );
+        self.doc_undo.push(entry);
+        self.changed(window, cx);
+        true
+    }
+
+    fn restore_blocks(
+        &mut self,
+        blocks: Vec<BlockSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection = None;
+        self.drag = None;
+        self.pending_relabels.clear();
+        self.blocks.clear();
+        for item in blocks {
+            let block = self.new_block(item.kind.clone(), window, cx);
+            Self::restore_block_snapshot(&block.input, &item, window, cx);
+            self.blocks.push(block);
+        }
+        if self.blocks.is_empty() {
+            let paragraph = self.new_block(BlockKind::Paragraph, window, cx);
+            self.blocks.push(paragraph);
+        }
+        self.active = self.blocks.len() - 1;
+        self.picking_language = None;
+    }
+
     /// The blocks with their chips, for [`RichEditor::restore`].
     pub fn snapshot(&self, cx: &App) -> Vec<BlockSnapshot> {
-        self.blocks
-            .iter()
-            .map(|block| {
-                let input = &block.input;
-                BlockSnapshot {
-                    kind: block.kind.clone(),
-                    text: input.value(cx).to_string(),
-                    chips: input
-                        .tokens(cx)
-                        .iter()
-                        .map(|span| {
-                            let id = span.token().id().to_string();
-                            let label = self
-                                .pending_relabels
-                                .get(&id)
-                                .unwrap_or_else(|| span.token().label())
-                                .to_string();
-                            ChipData {
-                                range: span.range(),
-                                id,
-                                text: span.token().text().to_string(),
-                                label,
-                            }
-                        })
-                        .collect(),
-                }
-            })
+        (0..self.blocks.len())
+            .map(|index| self.block_snapshot(index, cx))
             .collect()
     }
 
@@ -656,32 +901,9 @@ impl RichEditor {
             return;
         }
         let focused = self.is_focused(window, cx);
-        self.selection = None;
-        self.drag = None;
-        self.pending_relabels.clear();
-        self.blocks.clear();
-        for item in blocks {
-            let block = self.new_block(item.kind, window, cx);
-            let caret = item.text.len();
-            let chips = item
-                .chips
-                .into_iter()
-                .filter(|chip| {
-                    chip.range.end <= item.text.len()
-                        && item.text.get(chip.range.clone()) == Some(chip.text.as_str())
-                })
-                .map(|chip| {
-                    (
-                        chip.range,
-                        InlineToken::new(chip.id, chip.text).with_label(chip.label),
-                    )
-                })
-                .collect();
-            block.input.set_text(&item.text, chips, caret, window, cx);
-            self.blocks.push(block);
-        }
-        self.active = self.blocks.len() - 1;
-        self.picking_language = None;
+        self.doc_undo.clear();
+        self.doc_redo.clear();
+        self.restore_blocks(blocks, window, cx);
         if focused {
             self.focus_block(self.active, Caret::End, window, cx);
         }
@@ -707,6 +929,8 @@ impl RichEditor {
         self.selection = None;
         self.drag = None;
         self.pending_relabels.clear();
+        self.doc_undo.clear();
+        self.doc_redo.clear();
         let data = from_markdown(markdown);
         self.blocks.clear();
         for item in data {
@@ -1067,7 +1291,8 @@ impl RichEditor {
         }
     }
 
-    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+    /// Drops any active cross-block selection without altering the text.
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         if self.selection.take().is_some() {
             let active = self.active.min(self.blocks.len().saturating_sub(1));
             self.collapse_other_selections(Some(active), cx);
@@ -1156,6 +1381,7 @@ impl RichEditor {
             .text_block_near(focus.block, forward)
             .unwrap_or(self.active.min(last));
         let focus_revision = self.blocks[focus_target].input.text_revision(cx);
+        let focus_snapshot = self.block_snapshot(focus_target, cx);
         let block_revisions = self
             .blocks
             .iter()
@@ -1171,11 +1397,25 @@ impl RichEditor {
             && end.block == last
             && (!self.blocks[last].kind.has_text()
                 || end.offset >= self.blocks[last].input.value(cx).len());
+        let focus_len = self.blocks[focus_target].input.value(cx).len();
+        let projected_range = if focus_target < start.block {
+            focus_len..focus_len
+        } else if focus_target > end.block {
+            0..0
+        } else if focus_target == start.block {
+            start.offset.min(focus_len)..focus_len
+        } else if focus_target == end.block {
+            0..end.offset.min(focus_len)
+        } else {
+            0..focus_len
+        };
         let selection = DocSelection {
             anchor,
             focus,
             focus_target,
             focus_revision,
+            projected_range,
+            focus_snapshot,
             block_revisions,
             whole_document,
         };
@@ -1187,11 +1427,24 @@ impl RichEditor {
             }
             let input = block.input.clone();
             let len = input.value(cx).len();
-            let (range, reversed, affinity) = if index < start.block || index > end.block {
-                if input.selected_range(cx).is_empty() {
-                    continue;
+            let (range, reversed, affinity) = if index < start.block {
+                if index == focus_target {
+                    (len..len, false, false)
+                } else {
+                    if input.selected_range(cx).is_empty() {
+                        continue;
+                    }
+                    (0..0, false, false)
                 }
-                (0..0, false, false)
+            } else if index > end.block {
+                if index == focus_target {
+                    (0..0, false, false)
+                } else {
+                    if input.selected_range(cx).is_empty() {
+                        continue;
+                    }
+                    (0..0, false, false)
+                }
             } else if index == start.block {
                 let affinity = if index == focus.block {
                     focus_affinity
@@ -1289,11 +1542,33 @@ impl RichEditor {
 
     /// Deletes the active cross-block selection, merging the remaining start and end blocks.
     fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_selection_recorded(true, window, cx);
+    }
+
+    fn delete_selection_recorded(
+        &mut self,
+        record_undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(selection) = self.selection.take() else {
             return;
         };
+        let before = record_undo.then(|| {
+            (
+                self.snapshot(cx),
+                Some((selection.anchor, selection.focus)),
+                (
+                    self.active.min(self.blocks.len().saturating_sub(1)),
+                    self.active_block().cursor(cx),
+                ),
+            )
+        });
         if self.is_whole_document_selected(&selection, cx) {
-            self.clear_all(window, cx);
+            self.clear_all_inner(window, cx);
+            if let Some((blocks, sel, caret)) = before {
+                self.record_doc_undo(blocks, sel, caret, cx);
+            }
             return;
         }
         let (start, end) = selection.ordered();
@@ -1355,11 +1630,26 @@ impl RichEditor {
                 self.focus_block(target, Caret::Start, window, cx);
             }
         }
+        if let Some((blocks, sel, caret)) = before {
+            self.record_doc_undo(blocks, sel, caret, cx);
+        }
         self.changed(window, cx);
     }
 
     /// Empties the document into the block the caret is in, which keeps the focus.
+    #[cfg(test)]
     fn clear_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before_blocks = self.snapshot(cx);
+        let before_selection = self.selection.as_ref().map(|sel| (sel.anchor, sel.focus));
+        let before_caret = (
+            self.active.min(self.blocks.len().saturating_sub(1)),
+            self.active_block().cursor(cx),
+        );
+        self.clear_all_inner(window, cx);
+        self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
+    }
+
+    fn clear_all_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selection = None;
         self.drag = None;
         self.pending_relabels.clear();
@@ -1577,7 +1867,7 @@ impl RichEditor {
                 }
                 Some(true)
             }
-            "home" | "end" if !modifiers.shift && !control && !modifiers.alt => {
+            "left" | "right" | "up" | "down" | "home" | "end" if !modifiers.shift => {
                 self.clear_selection(cx);
                 None
             }
@@ -1968,6 +2258,11 @@ impl RichEditor {
                     cx.emit(RichEditorEvent::Submit);
                 }
                 true
+            }
+            "z" if control && !modifiers.shift && !modifiers.alt => self.undo_doc(window, cx),
+            "z" if control && modifiers.shift && !modifiers.alt => self.redo_doc(window, cx),
+            "y" if control && !modifiers.shift && !modifiers.alt && !cfg!(target_os = "macos") => {
+                self.redo_doc(window, cx)
             }
             "a" if control && !modifiers.shift && !modifiers.alt && self.blocks.len() > 1 => {
                 self.select_all(window, cx);
@@ -2374,11 +2669,243 @@ impl RichEditor {
 }
 
 impl RichEditor {
+    fn paste_clipboard(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = item.text().filter(|text| !text.is_empty()) else {
+            return false;
+        };
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        if !normalized.contains('\n') {
+            return false;
+        }
+        if let Some(selection) = self.selection.clone() {
+            let start_block = selection.ordered().0.block.min(self.blocks.len() - 1);
+            if !selection.whole_document && self.blocks[start_block].input.is_code() {
+                return false;
+            }
+            let before = DocUndoBefore {
+                blocks: self.snapshot(cx),
+                selection: Some((selection.anchor, selection.focus)),
+                caret: (
+                    self.active.min(self.blocks.len().saturating_sub(1)),
+                    self.active_block().cursor(cx),
+                ),
+            };
+            self.delete_selection_recorded(false, window, cx);
+            self.paste_markdown_recorded(&normalized, Some(before), window, cx);
+            return true;
+        }
+        if self.active_block().is_code() {
+            return false;
+        }
+        self.paste_markdown_recorded(&normalized, None, window, cx);
+        true
+    }
+
+    fn paste_markdown_recorded(
+        &mut self,
+        markdown: &str,
+        before: Option<DocUndoBefore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut parsed = parse_pasted_markdown(markdown);
+        if parsed.is_empty() {
+            return;
+        }
+        let DocUndoBefore {
+            blocks: before_blocks,
+            selection: before_selection,
+            caret: before_caret,
+        } = before.unwrap_or_else(|| DocUndoBefore {
+            blocks: self.snapshot(cx),
+            selection: None,
+            caret: (
+                self.active.min(self.blocks.len().saturating_sub(1)),
+                self.active_block().cursor(cx),
+            ),
+        });
+        let index = self.active.min(self.blocks.len() - 1);
+        let input = self.blocks[index].input.clone();
+        let text = input.value(cx).to_string();
+        let range = input.selected_range(cx);
+        let s_off = clamp_char_boundary(&text, range.start);
+        let e_off = clamp_char_boundary(&text, range.end).max(s_off);
+        let head = text[..s_off].to_owned();
+        let tail = text[e_off..].to_owned();
+        let head_tokens = Self::tokens_in(&input, 0..s_off, 0, cx);
+        let tail_tokens = Self::tokens_in(&input, e_off..text.len(), -(e_off as isize), cx);
+
+        if parsed.len() == 1 {
+            let only = parsed.remove(0);
+            if head.is_empty() && tail.is_empty() {
+                let len = only.text.len();
+                let is_rule = only.kind == BlockKind::Rule;
+                let block = self.new_block(only.kind, window, cx);
+                if !only.text.is_empty() {
+                    block
+                        .input
+                        .set_text(&only.text, Vec::new(), len, window, cx);
+                }
+                self.blocks[index] = block;
+                if is_rule {
+                    if index + 1 >= self.blocks.len() || !self.blocks[index + 1].kind.has_text() {
+                        let next = self.new_block(BlockKind::Paragraph, window, cx);
+                        self.blocks.insert(index + 1, next);
+                    }
+                    self.focus_block(index + 1, Caret::Start, window, cx);
+                } else {
+                    self.focus_block(index, Caret::At(len), window, cx);
+                }
+            } else if only.kind == BlockKind::Paragraph {
+                let mut tokens = head_tokens;
+                let caret = head.len() + only.text.len();
+                tokens.extend(
+                    tail_tokens
+                        .into_iter()
+                        .map(|(r, token)| ((r.start + caret)..(r.end + caret), token)),
+                );
+                let joined = format!("{head}{}{tail}", only.text);
+                input.set_text(&joined, tokens, caret, window, cx);
+                self.focus_block(index, Caret::At(caret), window, cx);
+            } else {
+                let len = only.text.len();
+                let is_rule = only.kind == BlockKind::Rule;
+                let only_block = self.new_block(only.kind, window, cx);
+                if !only.text.is_empty() {
+                    only_block
+                        .input
+                        .set_text(&only.text, Vec::new(), len, window, cx);
+                }
+                let block_at = if head.is_empty() {
+                    self.blocks[index] = only_block;
+                    index
+                } else {
+                    input.set_text(&head, head_tokens, head.len(), window, cx);
+                    self.blocks.insert(index + 1, only_block);
+                    index + 1
+                };
+                if !tail.is_empty() {
+                    let after = self.new_block(BlockKind::Paragraph, window, cx);
+                    after.input.set_text(&tail, tail_tokens, 0, window, cx);
+                    self.blocks.insert(block_at + 1, after);
+                    self.focus_block(block_at + 1, Caret::Start, window, cx);
+                } else if is_rule {
+                    if block_at + 1 >= self.blocks.len()
+                        || !self.blocks[block_at + 1].kind.has_text()
+                    {
+                        let next = self.new_block(BlockKind::Paragraph, window, cx);
+                        self.blocks.insert(block_at + 1, next);
+                    }
+                    self.focus_block(block_at + 1, Caret::Start, window, cx);
+                } else {
+                    self.focus_block(block_at, Caret::At(len), window, cx);
+                }
+            }
+            self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
+            self.changed(window, cx);
+            return;
+        }
+
+        let first = parsed.remove(0);
+        let last = parsed.pop().expect("parsed has at least two blocks");
+        let mut insert_at = index + 1;
+
+        if head.is_empty() {
+            if first.kind == self.blocks[index].kind {
+                input.set_text(&first.text, Vec::new(), first.text.len(), window, cx);
+            } else {
+                let block = self.new_block(first.kind, window, cx);
+                if !first.text.is_empty() {
+                    block
+                        .input
+                        .set_text(&first.text, Vec::new(), first.text.len(), window, cx);
+                }
+                self.blocks[index] = block;
+            }
+        } else if first.kind == BlockKind::Paragraph {
+            let joined = format!("{head}{}", first.text);
+            let caret = joined.len();
+            input.set_text(&joined, head_tokens, caret, window, cx);
+        } else {
+            input.set_text(&head, head_tokens, head.len(), window, cx);
+            let block = self.new_block(first.kind, window, cx);
+            if !first.text.is_empty() {
+                block
+                    .input
+                    .set_text(&first.text, Vec::new(), first.text.len(), window, cx);
+            }
+            self.blocks.insert(insert_at, block);
+            insert_at += 1;
+        }
+
+        for item in parsed {
+            let block = self.new_block(item.kind, window, cx);
+            if !item.text.is_empty() {
+                block.input.set_text(&item.text, Vec::new(), 0, window, cx);
+            }
+            self.blocks.insert(insert_at, block);
+            insert_at += 1;
+        }
+
+        let last_len = last.text.len();
+        if tail.is_empty() {
+            let is_rule = last.kind == BlockKind::Rule;
+            let block = self.new_block(last.kind, window, cx);
+            if !last.text.is_empty() {
+                block
+                    .input
+                    .set_text(&last.text, Vec::new(), last_len, window, cx);
+            }
+            self.blocks.insert(insert_at, block);
+            if is_rule {
+                if insert_at + 1 >= self.blocks.len() || !self.blocks[insert_at + 1].kind.has_text()
+                {
+                    let next = self.new_block(BlockKind::Paragraph, window, cx);
+                    self.blocks.insert(insert_at + 1, next);
+                }
+                self.focus_block(insert_at + 1, Caret::Start, window, cx);
+            } else {
+                self.focus_block(insert_at, Caret::At(last_len), window, cx);
+            }
+        } else if !matches!(last.kind, BlockKind::Code(_) | BlockKind::Rule) {
+            let shifted: Vec<_> = tail_tokens
+                .into_iter()
+                .map(|(r, token)| ((r.start + last_len)..(r.end + last_len), token))
+                .collect();
+            let block = self.new_block(last.kind, window, cx);
+            let joined = format!("{}{tail}", last.text);
+            block.input.set_text(&joined, shifted, last_len, window, cx);
+            self.blocks.insert(insert_at, block);
+            self.focus_block(insert_at, Caret::At(last_len), window, cx);
+        } else {
+            let block = self.new_block(last.kind, window, cx);
+            if !last.text.is_empty() {
+                block
+                    .input
+                    .set_text(&last.text, Vec::new(), last_len, window, cx);
+            }
+            self.blocks.insert(insert_at, block);
+            let after = self.new_block(BlockKind::Paragraph, window, cx);
+            after.input.set_text(&tail, tail_tokens, 0, window, cx);
+            self.blocks.insert(insert_at + 1, after);
+            self.focus_block(insert_at + 1, Caret::Start, window, cx);
+        }
+
+        self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
+        self.changed(window, cx);
+    }
+
     fn render_text(
         &self,
         state: &Entity<TextareaState>,
         kind: &BlockKind,
         own_font: Option<&(SharedString, Pixels)>,
+        cx: &Context<Self>,
     ) -> Textarea {
         let mut textarea = text_area(state)
             .appearance(false)
@@ -2398,9 +2925,18 @@ impl RichEditor {
                     .into_any_element(),
             }
         });
-        if let Some(paste) = self.paste_handler.clone() {
-            textarea = textarea.on_paste(move |item, window, cx| paste(item, window, cx));
-        }
+        let paste = self.paste_handler.clone();
+        let this = cx.weak_entity();
+        textarea = textarea.on_paste(move |item, window, cx| {
+            if paste
+                .as_ref()
+                .is_some_and(|handler| handler(item, window, cx))
+            {
+                return true;
+            }
+            this.update(cx, |editor, cx| editor.paste_clipboard(item, window, cx))
+                .unwrap_or(false)
+        });
         if let Some(click) = self.token_click.clone() {
             textarea = textarea.on_token_click(move |event, window, cx| {
                 if !is_mark_token(event.token()) {
@@ -2625,7 +3161,7 @@ impl Render for RichEditor {
                         state.set_decorations(decorations, cx);
                         state.set_tokens(content, cx).ok();
                     });
-                    self.render_text(state, &block.kind, own_font.as_ref())
+                    self.render_text(state, &block.kind, own_font.as_ref(), cx)
                         .into_any_element()
                 }
                 BlockInput::Code(state) => {
@@ -2645,9 +3181,18 @@ impl Render for RichEditor {
                         .text_size(size)
                         .line_height(line_height)
                         .h(height);
-                    if let Some(paste) = self.paste_handler.clone() {
-                        editor = editor.on_paste(move |item, window, cx| paste(item, window, cx));
-                    }
+                    let paste = self.paste_handler.clone();
+                    let this = cx.weak_entity();
+                    editor = editor.on_paste(move |item, window, cx| {
+                        if paste
+                            .as_ref()
+                            .is_some_and(|handler| handler(item, window, cx))
+                        {
+                            return true;
+                        }
+                        this.update(cx, |editor, cx| editor.paste_clipboard(item, window, cx))
+                            .unwrap_or(false)
+                    });
                     div()
                         .h(height)
                         .overflow_hidden()

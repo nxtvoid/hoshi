@@ -3603,6 +3603,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.text_revision
     }
 
+    /// Byte range `(start..old_end, new_end)` of the last single committed edit, if any.
+    pub fn last_edit_span(&self) -> Option<(Range<usize>, usize)> {
+        let [(edit, _)] = self.last_input_edits.as_slice() else {
+            return None;
+        };
+        Some((edit.start_byte..edit.old_end_byte, edit.new_end_byte))
+    }
+
+    /// Whether this input has an undo transaction of its own to replay.
+    pub fn can_undo(&self) -> bool {
+        self.undo_manager.can_undo()
+    }
+
+    /// Whether this input has a redo transaction of its own to replay.
+    pub fn can_redo(&self) -> bool {
+        self.undo_manager.can_redo()
+    }
+
     /// Whether the active caret sticks to the end of a wrapped visual row.
     pub fn cursor_line_end_affinity(&self) -> bool {
         self.cursor_line_end_affinity

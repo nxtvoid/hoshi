@@ -519,6 +519,8 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.editor
+            .update(cx, |editor, cx| editor.clear_selection(cx));
         let mut placed = Vec::new();
         let Some(input) = self.input(cx) else {
             return;
