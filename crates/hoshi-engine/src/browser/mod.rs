@@ -48,6 +48,65 @@ fn layout_pixels(size: (u32, u32), zoom: f64) -> (u32, u32) {
     (side(size.0), side(size.1))
 }
 
+fn expected_frame_pixels(size: (u32, u32), zoom: f64, scale: f64, screen_dpr: f64) -> (u32, u32) {
+    let (layout_w, layout_h) = layout_pixels(size, zoom);
+    let dsf = (zoom * scale).min(screen_dpr);
+    let surface_w = f64::from(layout_w) * dsf;
+    let surface_h = f64::from(layout_h) * dsf;
+    let (max_w, max_h) = device_pixels(size, scale);
+    let fit = 1.0_f64
+        .min(f64::from(max_w) / surface_w)
+        .min(f64::from(max_h) / surface_h);
+    (
+        (surface_w * fit).round().max(1.0) as u32,
+        (surface_h * fit).round().max(1.0) as u32,
+    )
+}
+
+/// The width and height of a JPEG, from its frame header.
+fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if jpeg.len() < 4 || jpeg[0] != 0xff || jpeg[1] != 0xd8 {
+        return None;
+    }
+    let mut at = 2;
+    while at + 1 < jpeg.len() {
+        while at < jpeg.len() && jpeg[at] != 0xff {
+            at += 1;
+        }
+        while at < jpeg.len() && jpeg[at] == 0xff {
+            at += 1;
+        }
+        if at >= jpeg.len() {
+            return None;
+        }
+        let marker = jpeg[at];
+        at += 1;
+        if marker == 0x00 || marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xd9 || marker == 0xda {
+            return None;
+        }
+        if at + 2 > jpeg.len() {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes([jpeg[at], jpeg[at + 1]]));
+        if length < 2 || at + length > jpeg.len() {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        );
+        if is_sof && length >= 7 {
+            let side = |from: usize| u32::from(u16::from_be_bytes([jpeg[from], jpeg[from + 1]]));
+            return Some((side(at + 5), side(at + 3)));
+        }
+        at += length;
+    }
+    None
+}
+
 fn metrics_params(size: (u32, u32), zoom: f64, scale: f64) -> Value {
     let (width, height) = layout_pixels(size, zoom);
     json!({
@@ -349,6 +408,13 @@ impl Screen {
         }
     }
 
+    fn applied_dpr(&self) -> Option<f64> {
+        if cfg!(target_os = "macos") {
+            return Some(MAX_SCALE);
+        }
+        lock(&self.state).applied.map(|(_, dpr)| dpr)
+    }
+
     fn spawn_sync(self: &Arc<Self>, connection: &Arc<Connection>) {
         let screen = self.clone();
         let connection = Arc::downgrade(connection);
@@ -438,6 +504,45 @@ impl Viewport {
             && height > 0
             && width.abs_diff(expected_w) <= 2
             && height.abs_diff(expected_h) <= 2
+    }
+
+    fn matches_pixels(&self, pixels: Option<(u32, u32)>, screen_dpr: Option<f64>) -> bool {
+        let Some((width, height)) = pixels else {
+            return true;
+        };
+        let within = |dpr: f64| {
+            let (expected_w, expected_h) =
+                expected_frame_pixels(self.size, self.zoom, self.scale, dpr);
+            width > 0
+                && height > 0
+                && width.abs_diff(expected_w) <= 1
+                && height.abs_diff(expected_h) <= 1
+        };
+        match screen_dpr {
+            Some(dpr) => within(dpr),
+            None => within(MAX_SCALE) || within(1.0),
+        }
+    }
+
+    fn defer_recovery(&mut self, dialog_open: bool) -> Option<(Duration, u64)> {
+        if dialog_open {
+            return None;
+        }
+        if self.suppress > 0 {
+            self.pending_recovery_seq = Some(self.good_frame_seq);
+            return None;
+        }
+        if !self.retry_scheduled {
+            self.retry_scheduled = true;
+            let remaining = self
+                .recovered_at
+                .and_then(|at| METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed()));
+            let delay = remaining.unwrap_or(METRICS_RECOVERY_COOLDOWN);
+            Some((delay, self.good_frame_seq))
+        } else {
+            self.pending_recovery_seq = Some(self.good_frame_seq);
+            None
+        }
     }
 
     fn metrics(&self) -> Value {
@@ -581,6 +686,7 @@ impl Browser {
             &session_id,
             Arc::downgrade(&console),
             Arc::downgrade(&viewport),
+            Arc::downgrade(&self.screen),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
@@ -769,6 +875,7 @@ fn listen(
     session: &str,
     console: Weak<Mutex<VecDeque<String>>>,
     viewport: Weak<Mutex<Viewport>>,
+    screen: Weak<Screen>,
     metrics_lock: Weak<TimedLock>,
     dialog: Weak<Mutex<Option<Dialog>>>,
     last_location: Weak<Mutex<(String, String)>>,
@@ -803,94 +910,105 @@ fn listen(
                             .map_or(0, |value| value.round() as u32)
                     };
                     let (width, height) = (side("deviceWidth"), side("deviceHeight"));
-                    if let Some(viewport) = viewport.upgrade() {
-                        let matched = {
-                            let mut state = lock(&viewport);
+                    let viewport_arc = viewport.upgrade();
+                    if let Some(viewport) = viewport_arc.as_ref()
+                        && !lock(viewport).matches(width, height)
+                    {
+                        let metrics_guard = metrics_lock.upgrade();
+                        let held_lock = metrics_guard.as_deref().and_then(TimedLock::try_lock);
+                        let action = {
+                            let mut state = lock(viewport);
                             if state.matches(width, height) {
-                                state.good_frame_seq = state.good_frame_seq.wrapping_add(1);
-                                true
+                                None
                             } else {
-                                false
+                                let dialog_open =
+                                    dialog.upgrade().is_some_and(|held| lock(&held).is_some());
+                                let remaining = state.recovered_at.and_then(|at| {
+                                    METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed())
+                                });
+                                if state.suppress > 0 {
+                                    if !dialog_open {
+                                        state.pending_recovery_seq = Some(state.good_frame_seq);
+                                    }
+                                    None
+                                } else if held_lock.is_some() && !dialog_open && remaining.is_none()
+                                {
+                                    state.pending_recovery_seq = None;
+                                    state.recovered_at = Some(Instant::now());
+                                    Some(Err(state.metrics()))
+                                } else {
+                                    state.defer_recovery(dialog_open).map(Ok)
+                                }
                             }
                         };
-                        if !matched {
-                            let metrics_guard = metrics_lock.upgrade();
-                            let held_lock = metrics_guard.as_deref().and_then(TimedLock::try_lock);
-                            let action = {
-                                let mut state = lock(&viewport);
-                                if state.matches(width, height) {
-                                    None
-                                } else {
-                                    let dialog_open =
-                                        dialog.upgrade().is_some_and(|held| lock(&held).is_some());
-                                    let remaining = state.recovered_at.and_then(|at| {
-                                        METRICS_RECOVERY_COOLDOWN.checked_sub(at.elapsed())
-                                    });
-                                    if state.suppress > 0 {
-                                        if !dialog_open {
-                                            state.pending_recovery_seq = Some(state.good_frame_seq);
-                                        }
-                                        None
-                                    } else if held_lock.is_some()
-                                        && !dialog_open
-                                        && remaining.is_none()
-                                    {
-                                        state.pending_recovery_seq = None;
-                                        state.recovered_at = Some(Instant::now());
-                                        Some(Err(state.metrics()))
-                                    } else if !dialog_open {
-                                        if !state.retry_scheduled {
-                                            state.retry_scheduled = true;
-                                            let delay =
-                                                remaining.unwrap_or(METRICS_RECOVERY_COOLDOWN);
-                                            Some(Ok((delay, state.good_frame_seq)))
-                                        } else {
-                                            state.pending_recovery_seq = Some(state.good_frame_seq);
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                }
-                            };
-                            match action {
-                                Some(Err(params)) => {
-                                    let held = || {
-                                        dialog
-                                            .upgrade()
-                                            .and_then(|d| lock(&d).as_ref().map(Dialog::says))
-                                    };
-                                    if held().is_none() {
-                                        let _ = connection.call_unless(
-                                            "Emulation.setDeviceMetricsOverride",
-                                            params,
-                                            Some(&session),
-                                            RECOVERY_TIMEOUT,
-                                            held,
-                                        );
-                                    }
-                                }
-                                Some(Ok((delay, seq))) => {
-                                    drop(held_lock);
-                                    schedule_viewport_recovery(
-                                        &connection,
-                                        &session,
-                                        &metrics_lock,
-                                        &viewport,
-                                        &dialog,
-                                        delay,
-                                        seq,
+                        match action {
+                            Some(Err(params)) => {
+                                let held = || {
+                                    dialog
+                                        .upgrade()
+                                        .and_then(|d| lock(&d).as_ref().map(Dialog::says))
+                                };
+                                if held().is_none() {
+                                    let _ = connection.call_unless(
+                                        "Emulation.setDeviceMetricsOverride",
+                                        params,
+                                        Some(&session),
+                                        RECOVERY_TIMEOUT,
+                                        held,
                                     );
                                 }
-                                None => {}
                             }
-                            continue;
+                            Some(Ok((delay, seq))) => {
+                                drop(held_lock);
+                                schedule_viewport_recovery(
+                                    &connection,
+                                    &session,
+                                    &metrics_lock,
+                                    viewport,
+                                    &dialog,
+                                    delay,
+                                    seq,
+                                );
+                            }
+                            None => {}
                         }
+                        continue;
                     }
                     let data = event.params["data"].as_str().unwrap_or_default();
                     let Ok(jpeg) = STANDARD.decode(data) else {
                         continue;
                     };
+                    if let Some(viewport) = viewport_arc.as_ref() {
+                        let pixels = jpeg_size(&jpeg);
+                        let screen_dpr = screen.upgrade().and_then(|screen| screen.applied_dpr());
+                        let deferred = {
+                            let mut state = lock(viewport);
+                            if state.matches(width, height)
+                                && state.matches_pixels(pixels, screen_dpr)
+                            {
+                                state.good_frame_seq = state.good_frame_seq.wrapping_add(1);
+                                None
+                            } else {
+                                let dialog_open =
+                                    dialog.upgrade().is_some_and(|held| lock(&held).is_some());
+                                Some(state.defer_recovery(dialog_open))
+                            }
+                        };
+                        if let Some(retry) = deferred {
+                            if let Some((delay, seq)) = retry {
+                                schedule_viewport_recovery(
+                                    &connection,
+                                    &session,
+                                    &metrics_lock,
+                                    viewport,
+                                    &dialog,
+                                    delay,
+                                    seq,
+                                );
+                            }
+                            continue;
+                        }
+                    }
                     observer(PageEvent::Frame {
                         jpeg,
                         width,
@@ -1474,6 +1592,7 @@ mod tests {
         let connection = Arc::new(Connection::offline());
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
@@ -1482,6 +1601,7 @@ mod tests {
             "page",
             Arc::downgrade(&console),
             Arc::downgrade(&viewport),
+            Arc::downgrade(&screen),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
@@ -1577,22 +1697,6 @@ mod tests {
         assert_eq!(device_pixels((0, 0), 2.0), (1, 1));
     }
 
-    /// The width and height of a JPEG, from its frame header.
-    fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
-        let mut at = 2;
-        while at + 9 < jpeg.len() {
-            let marker = jpeg[at + 1];
-            let length = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
-            if matches!(marker, 0xc0 | 0xc2) {
-                let side =
-                    |from: usize| u32::from(u16::from_be_bytes([jpeg[from], jpeg[from + 1]]));
-                return Some((side(at + 7), side(at + 5)));
-            }
-            at += 2 + length;
-        }
-        None
-    }
-
     #[test]
     fn a_scaled_page_streams_device_pixels_and_screenshots_at_its_size() {
         let Some(executable) = find_browser() else {
@@ -1655,6 +1759,53 @@ mod tests {
         viewport.zoom = 1.25;
         assert!(viewport.matches(1024, 640));
         assert!(!viewport.matches(1280, 800));
+    }
+
+    #[test]
+    fn jpeg_size_parses_sof_and_ignores_incomplete_data() {
+        let sof = |marker: u8, width: u16, height: u16| {
+            let [wh, wl] = width.to_be_bytes();
+            let [hh, hl] = height.to_be_bytes();
+            vec![
+                0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xff, marker, 0x00, 0x0b,
+                0x08, hh, hl, wh, wl, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+            ]
+        };
+        assert_eq!(jpeg_size(&sof(0xc0, 1280, 800)), Some((1280, 800)));
+        assert_eq!(jpeg_size(&sof(0xc2, 1278, 798)), Some((1278, 798)));
+        assert_eq!(jpeg_size(&[0xff, 0xd8, 0xff, 0xd9]), None);
+        assert_eq!(jpeg_size(&[0xff, 0xd8, 0xff, 0xda, 0x00, 0x02]), None);
+        assert_eq!(jpeg_size(&[0xff, 0xd8, 0xff, 0xc0, 0x00, 0x05]), None);
+        assert_eq!(jpeg_size(&[]), None);
+    }
+
+    #[test]
+    fn viewport_rejects_mismatched_jpeg_pixel_dimensions() {
+        let mut viewport = Viewport::new(DEFAULT_SIZE);
+        assert!(viewport.matches_pixels(Some((1280, 800)), Some(3.0)));
+        assert!(viewport.matches_pixels(Some((1279, 800)), Some(3.0)));
+        assert!(!viewport.matches_pixels(Some((1278, 798)), Some(3.0)));
+        assert!(!viewport.matches_pixels(Some((1280, 674)), Some(3.0)));
+        assert!(!viewport.matches_pixels(Some((0, 0)), Some(3.0)));
+        assert!(viewport.matches_pixels(None, Some(3.0)));
+
+        viewport.zoom = 1.1;
+        viewport.scale = 1.25;
+        assert!(viewport.matches_pixels(Some((1600, 999)), Some(3.0)));
+
+        let mut zoomed = Viewport::new((802, 600));
+        zoomed.zoom = 2.0;
+        zoomed.scale = 2.0;
+        assert!(zoomed.matches_pixels(Some((1203, 900)), Some(3.0)));
+
+        let mut scaled = Viewport::new((400, 300));
+        scaled.scale = 1.5;
+        assert!(scaled.matches_pixels(Some((400, 300)), Some(1.0)));
+        assert!(!scaled.matches_pixels(Some((600, 450)), Some(1.0)));
+        assert!(scaled.matches_pixels(Some((600, 450)), Some(1.5)));
+        assert!(scaled.matches_pixels(Some((600, 450)), None));
+        assert!(scaled.matches_pixels(Some((400, 300)), None));
+        assert!(!scaled.matches_pixels(Some((398, 298)), None));
     }
 
     #[test]
@@ -1722,6 +1873,7 @@ mod tests {
         let connection = Arc::new(Connection::offline());
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
@@ -1732,6 +1884,7 @@ mod tests {
             "page",
             Arc::downgrade(&console),
             Arc::downgrade(&viewport),
+            Arc::downgrade(&screen),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
@@ -1762,10 +1915,11 @@ mod tests {
     }
 
     #[test]
-    fn suppressed_mismatch_remains_pending_until_suppression_ends() {
+    fn a_page_s_listener_drops_frames_whose_jpeg_size_mismatches_viewport() {
         let connection = Arc::new(Connection::offline());
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
@@ -1776,6 +1930,65 @@ mod tests {
             "page",
             Arc::downgrade(&console),
             Arc::downgrade(&viewport),
+            Arc::downgrade(&screen),
+            Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&dialog),
+            Arc::downgrade(&last_location),
+            Arc::new(move |event| {
+                if let PageEvent::Frame {
+                    jpeg,
+                    width,
+                    height,
+                } = event
+                {
+                    let _ = lock(&sender).send((jpeg_size(&jpeg), width, height));
+                }
+            }),
+        );
+        let fake_jpeg = |width: u16, height: u16| {
+            let [wh, wl] = width.to_be_bytes();
+            let [hh, hl] = height.to_be_bytes();
+            STANDARD.encode([
+                0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, hh, hl, wh, wl, 0x01, 0x01, 0x11, 0x00,
+                0xff, 0xd9,
+            ])
+        };
+        for (jpeg_w, jpeg_h) in [(1278, 798), (1280, 674), (1078, 674), (1280, 800)] {
+            connection.report(&cdp::CdpEvent {
+                method: "Page.screencastFrame".into(),
+                params: json!({
+                    "sessionId": 1,
+                    "data": fake_jpeg(jpeg_w, jpeg_h),
+                    "metadata": { "deviceWidth": 1280, "deviceHeight": 800 }
+                }),
+                session_id: Some("page".into()),
+            });
+        }
+        assert_eq!(
+            frames.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (Some((1280, 800)), 1280, 800)
+        );
+        assert!(frames.try_recv().is_err());
+        assert_eq!(lock(&viewport).good_frame_seq, 1);
+    }
+
+    #[test]
+    fn suppressed_mismatch_remains_pending_until_suppression_ends() {
+        let connection = Arc::new(Connection::offline());
+        let console = Arc::new(Mutex::new(VecDeque::new()));
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let screen = Arc::new(Screen::default());
+        let metrics_lock = Arc::new(TimedLock::new());
+        let dialog = Arc::new(Mutex::new(None));
+        let last_location = Arc::new(Mutex::new((String::new(), String::new())));
+        let (sender, frames) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        listen(
+            &connection,
+            "page",
+            Arc::downgrade(&console),
+            Arc::downgrade(&viewport),
+            Arc::downgrade(&screen),
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
