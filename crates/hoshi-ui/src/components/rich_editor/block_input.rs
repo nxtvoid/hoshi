@@ -21,17 +21,24 @@ macro_rules! each {
 }
 
 impl BlockInput {
-    pub(super) fn text(window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn text(selection_focus: FocusHandle, window: &mut Window, cx: &mut App) -> Self {
         Self::Text(cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut state = TextareaState::new(window, cx)
                 .auto_grow(1, 10_000)
-                .submit_on_enter(true)
+                .submit_on_enter(true);
+            state.set_selection_focus(Some(selection_focus), cx);
+            state
         }))
     }
 
-    pub(super) fn code(language: &str, window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn code(
+        language: &str,
+        selection_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         Self::Code(cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language(SharedString::from(language.to_owned()))
                 .line_number(false)
                 .folding(false)
@@ -40,7 +47,9 @@ impl BlockInput {
                 .smart_indent(false)
                 .searchable(false)
                 .scroll_beyond_last_line(Some(0))
-                .cursor_surrounding_lines(Some(0))
+                .cursor_surrounding_lines(Some(0));
+            state.set_selection_focus(Some(selection_focus), cx);
+            state
         }))
     }
 
@@ -69,6 +78,21 @@ impl BlockInput {
 
     pub(super) fn selected_range(&self, cx: &App) -> Range<usize> {
         each!(self, |state| state.read(cx).selected_range())
+    }
+
+    pub(super) fn is_selection_reversed(&self, cx: &App) -> bool {
+        each!(self, |state| state.read(cx).is_selection_reversed())
+    }
+
+    pub(super) fn index_for_mouse_position(&self, position: Point<Pixels>, cx: &App) -> usize {
+        each!(self, |state| state
+            .read(cx)
+            .index_for_mouse_position(position)
+            .0)
+    }
+
+    pub(super) fn input_bounds(&self, cx: &App) -> Bounds<Pixels> {
+        each!(self, |state| state.read(cx).input_bounds())
     }
 
     pub(super) fn tokens(&self, cx: &App) -> Vec<InlineTokenSpan> {
@@ -101,6 +125,17 @@ impl BlockInput {
             .update(cx, |state, cx| state.set_selected_range(range, cx)))
     }
 
+    pub(super) fn set_selected_range_with_direction(
+        &self,
+        range: Range<usize>,
+        reversed: bool,
+        cx: &mut App,
+    ) {
+        each!(self, |state| state.update(cx, |state, cx| {
+            state.set_selected_range_with_direction(range, reversed, cx)
+        }))
+    }
+
     pub(super) fn set_placeholder(&self, text: SharedString, window: &mut Window, cx: &mut App) {
         each!(self, |state| state.update(cx, |state, cx| state
             .set_placeholder(text, window, cx)))
@@ -120,7 +155,12 @@ impl BlockInput {
 
     /// Rows the text takes as laid out, wrapped lines counted.
     pub(super) fn rows(&self, cx: &App) -> usize {
-        each!(self, |state| state.read(cx).display_map().wrap_row_count()).max(1)
+        each!(self, |state| {
+            let state = state.read(cx);
+            let lines = state.value().split('\n').count();
+            state.display_map().wrap_row_count().max(lines)
+        })
+        .max(1)
     }
 
     pub(super) fn set_language(&self, language: &str, cx: &mut App) {

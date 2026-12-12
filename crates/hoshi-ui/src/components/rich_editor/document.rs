@@ -75,6 +75,11 @@ impl BlockData {
 
 /// The blocks as the markdown the agent reads.
 pub fn to_markdown(blocks: &[BlockData]) -> String {
+    to_markdown_raw(blocks).trim().to_owned()
+}
+
+/// The blocks as markdown without trimming leading or trailing spaces, for copying a slice.
+pub(super) fn to_markdown_raw(blocks: &[BlockData]) -> String {
     let mut out = String::new();
     let mut number = 0;
     for (index, block) in blocks.iter().enumerate() {
@@ -123,7 +128,7 @@ pub fn to_markdown(blocks: &[BlockData]) -> String {
             BlockKind::Rule => out.push_str("---"),
         }
     }
-    out.trim().to_owned()
+    out
 }
 
 /// The language of an opening fence typed on its own line, like ```tsx; `None` otherwise.

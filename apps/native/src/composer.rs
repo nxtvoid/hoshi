@@ -38,7 +38,7 @@ use hoshi_core::{
     ThreadItem, ThreadStatus,
 };
 use hoshi_ui::prelude::*;
-use hoshi_ui::prelude::{LanguageLabels, RichEditor, RichEditorEvent};
+use hoshi_ui::prelude::{CaretPosition, LanguageLabels, RichEditor, RichEditorEvent};
 use request_panel::SecretField;
 use std::collections::{HashMap, HashSet};
 use suggestions::{Scope, Suggestion};
@@ -48,6 +48,20 @@ use trigger::Trigger;
 const DOCKED_LINE: Pixels = px(32.);
 
 const DROP_GROUP: &str = "composer-drop";
+
+/// Scroll step for a pointer dragged past the top or bottom of `view`; positive scrolls up.
+fn drag_scroll_delta(y: Pixels, view: Bounds<Pixels>) -> Option<Pixels> {
+    if view.is_empty() {
+        return None;
+    }
+    if y < view.top() {
+        Some(((view.top() - y) * 0.35).clamp(px(4.), px(28.)))
+    } else if y > view.bottom() {
+        Some(-((y - view.bottom()) * 0.35).clamp(px(4.), px(28.)))
+    } else {
+        None
+    }
+}
 
 /// A command's failure as the composer says it.
 pub(crate) fn command_error_message(error: &CommandError) -> String {
@@ -88,9 +102,10 @@ pub struct Composer {
     status: Option<SharedString>,
     suggestion_scroll: ScrollHandle,
     editor_scroll: ScrollHandle,
-    /// Where the caret was within the scrolled text at the last frame.
-    caret_at: Option<Point<Pixels>>,
+    /// Where the caret was in the document at the last frame.
+    caret_at: Option<CaretPosition>,
     reveal_caret: bool,
+    drag_scroll: Option<Task<()>>,
     active: usize,
     search: u64,
     commands: HashMap<Scope, Vec<SlashCommand>>,
@@ -218,6 +233,7 @@ impl Composer {
             editor_scroll: ScrollHandle::new(),
             caret_at: None,
             reveal_caret: false,
+            drag_scroll: None,
             active: 0,
             search: 0,
             commands: HashMap::new(),
@@ -354,25 +370,32 @@ impl Composer {
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
-    /// Scrolls the text to the caret after it moves or the text changes, once laid out.
+    /// Scrolls the text to the caret after it moves or the text changes, once laid out,
+    /// and auto-scrolls while the user drags a selection past the viewport's top or bottom edge.
     fn caret_follower(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let editor = self.editor.clone();
         let scroll = self.editor_scroll.clone();
+        let drag_this = this.clone();
+        let drag_editor = editor.clone();
+        let drag_scroll = scroll.clone();
         canvas(
             move |_, _, cx| {
-                let Some(caret) = editor.read(cx).caret_bounds(cx) else {
-                    return;
+                let (position, caret) = {
+                    let editor = editor.read(cx);
+                    let Some(caret) = editor.caret_bounds(cx) else {
+                        return;
+                    };
+                    (editor.caret_position(cx), caret)
                 };
-                let offset = scroll.offset();
-                let at = point(caret.left(), caret.top() - offset.y);
                 this.update(cx, |this, cx| {
-                    let moved = this.caret_at != Some(at);
-                    this.caret_at = Some(at);
+                    let moved = this.caret_at != Some(position);
+                    this.caret_at = Some(position);
                     let requested = std::mem::take(&mut this.reveal_caret);
-                    if !(moved || requested) {
+                    if this.drag_scroll.is_some() || !(moved || requested) {
                         return;
                     }
+                    let offset = scroll.offset();
                     let view = scroll.bounds();
                     let margin = px(4.);
                     let mut y = offset.y;
@@ -389,10 +412,80 @@ impl Composer {
                 })
                 .ok();
             },
-            |_, _, _, _| {},
+            move |_, _, window, _| {
+                let moved = drag_this.clone();
+                let editor = drag_editor.clone();
+                let scroll = drag_scroll.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if !phase.bubble() || event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    if !editor.read(cx).is_dragging() {
+                        return;
+                    }
+                    let delta = drag_scroll_delta(event.position.y, scroll.bounds());
+                    moved
+                        .update(cx, |this, cx| {
+                            if delta.is_some() {
+                                this.start_drag_scroll(window, cx);
+                            } else {
+                                this.drag_scroll = None;
+                            }
+                        })
+                        .ok();
+                });
+                let released = drag_this.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() && event.button == MouseButton::Left {
+                        released.update(cx, |this, _| this.drag_scroll = None).ok();
+                    }
+                });
+            },
         )
         .absolute()
         .size_0()
+    }
+
+    fn start_drag_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_scroll.is_some() {
+            return;
+        }
+        self.drag_scroll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let keep = this
+                    .update_in(cx, |this, window, cx| {
+                        let Some(position) = this.editor.read(cx).drag_position() else {
+                            this.drag_scroll = None;
+                            return false;
+                        };
+                        let Some(delta) =
+                            drag_scroll_delta(position.y, this.editor_scroll.bounds())
+                        else {
+                            this.drag_scroll = None;
+                            return false;
+                        };
+                        let offset = this.editor_scroll.offset();
+                        let next_y =
+                            (offset.y + delta).clamp(-this.editor_scroll.max_offset().y, px(0.));
+                        if next_y == offset.y {
+                            return true;
+                        }
+                        this.editor_scroll.set_offset(point(offset.x, next_y));
+                        this.editor.update(cx, |editor, cx| {
+                            editor.continue_drag(position, window, cx);
+                        });
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Shows a note for a few seconds where errors show.
@@ -825,8 +918,10 @@ impl Render for Composer {
         } else {
             (px(6.), DOCKED_LINE)
         };
-        self.editor
-            .update(cx, |editor, _| editor.set_inset(px(10.), inset_y));
+        self.editor.update(cx, |editor, _| {
+            editor.set_inset(px(10.), inset_y);
+            editor.set_min_height(min_height);
+        });
         let measured = cx.weak_entity();
         let editor = div()
             .id("composer-editor")
@@ -834,7 +929,11 @@ impl Render for Composer {
             .flex_1()
             .min_w_0()
             .cursor_text()
-            .on_click(cx.listener(|this, _, window, cx| this.focus(window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !this.editor.read(cx).is_focused(window, cx) {
+                    this.focus(window, cx);
+                }
+            }))
             .child(
                 div()
                     .id("composer-scroll")

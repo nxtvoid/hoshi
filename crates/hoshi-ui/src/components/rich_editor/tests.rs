@@ -961,3 +961,287 @@ fn code_block_height_rounds_up_to_physical_pixels_at_fractional_scales() {
     }
     assert_eq!(super::code_block_height(3, px(26.), 1.25), px(78.4));
 }
+
+fn draw(h: &mut Harness) {
+    h.cx.run_until_parked();
+    for _ in 0..2 {
+        h.cx.update(|window, cx| window.draw(cx).clear(cx));
+        h.cx.run_until_parked();
+    }
+}
+
+fn block_bounds(h: &mut Harness, index: usize) -> Bounds<gpui_kit::Pixels> {
+    h.editor.read_with(&h.cx, |editor, cx| {
+        editor.blocks[index].input.input_bounds(cx)
+    })
+}
+
+fn drag(h: &mut Harness, from: Point<gpui_kit::Pixels>, to: Point<gpui_kit::Pixels>) {
+    h.cx.simulate_mouse_down(
+        from,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_move(
+        to,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_up(
+        to,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    draw(h);
+}
+
+#[gpui_kit::test]
+fn dragging_within_a_single_block_selects_text(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("hello world");
+    draw(&mut h);
+
+    let bounds = block_bounds(&mut h, 0);
+    let y = bounds.center().y;
+    drag(
+        &mut h,
+        gpui_kit::point(bounds.left() + px(2.), y),
+        gpui_kit::point(bounds.right() - px(2.), y),
+    );
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("hello world"));
+
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "");
+}
+
+#[gpui_kit::test]
+fn dragging_across_blocks_selects_copies_and_deletes_the_slice(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("alpha\n\n> quoted\n\ngamma", window, cx);
+        editor.focus(window, cx);
+    });
+    draw(&mut h);
+
+    let first = block_bounds(&mut h, 0);
+    let last = block_bounds(&mut h, 2);
+    drag(
+        &mut h,
+        gpui_kit::point(first.left() + px(1.), first.center().y),
+        gpui_kit::point(last.right() - px(1.), last.center().y),
+    );
+
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("alpha\n\n> quoted\n\ngamma"));
+
+    h.cx.simulate_keystrokes(&primary("c"));
+    draw(&mut h);
+    let copied = h.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("alpha\n\n> quoted\n\ngamma"));
+
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
+}
+
+#[gpui_kit::test]
+fn dragging_upward_across_blocks_and_back_into_anchor_block(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("one");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("two");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("three");
+    draw(&mut h);
+
+    let first = block_bounds(&mut h, 0);
+    let last = block_bounds(&mut h, 2);
+    let start = gpui_kit::point(last.right() - px(1.), last.center().y);
+    let up = gpui_kit::point(first.left() + px(1.), first.center().y);
+    let back = gpui_kit::point(last.left() + px(1.), last.center().y);
+
+    h.cx.simulate_mouse_down(
+        start,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_move(
+        up,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::default(),
+    );
+    draw(&mut h);
+    let across = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(across.as_deref(), Some("one\ntwo\nthree"));
+
+    h.cx.simulate_mouse_move(
+        back,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_up(
+        back,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    draw(&mut h);
+    let single = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(single.as_deref(), Some("three"));
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.selection.is_none()),
+        "returning to the starting block drops cross-block selection"
+    );
+}
+
+#[gpui_kit::test]
+fn dragging_from_below_the_last_block_selects_text(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor
+        .update(&mut h.cx, |editor, _| editor.set_min_height(px(120.)));
+    h.cx.simulate_input("first");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("second");
+    draw(&mut h);
+
+    let first = block_bounds(&mut h, 0);
+    let second = block_bounds(&mut h, 1);
+    drag(
+        &mut h,
+        gpui_kit::point(second.right(), second.bottom() + px(30.)),
+        gpui_kit::point(first.left() + px(1.), first.center().y),
+    );
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("first\nsecond"));
+}
+
+#[gpui_kit::test]
+fn shift_click_extends_selection_across_blocks(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("first");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("second");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("third");
+    draw(&mut h);
+
+    let first = block_bounds(&mut h, 0);
+    let third = block_bounds(&mut h, 2);
+    h.cx.simulate_click(
+        gpui_kit::point(first.left() + px(1.), first.center().y),
+        gpui_kit::Modifiers::none(),
+    );
+    draw(&mut h);
+    h.cx.simulate_click(
+        gpui_kit::point(third.right() - px(1.), third.center().y),
+        gpui_kit::Modifiers::shift(),
+    );
+    draw(&mut h);
+
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("first\nsecond\nthird"));
+}
+
+#[gpui_kit::test]
+fn shift_arrows_extend_selection_across_blocks_and_replace_on_type(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("ef");
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes("shift-left shift-left shift-left shift-left");
+    draw(&mut h);
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("d\nef"));
+
+    h.cx.simulate_input("Z");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab\ncZ");
+
+    h.cx.simulate_keystrokes("home shift-left shift-left");
+    draw(&mut h);
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("b\n"));
+
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "acZ");
+}
+
+#[gpui_kit::test]
+fn cross_block_delete_keeps_chips_outside_the_selection(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "[image:1] keep".into(),
+                    chips: vec![super::ChipData {
+                        range: 0..9,
+                        id: "attachment:1".into(),
+                        text: "[image:1]".into(),
+                        label: "one.png".into(),
+                    }],
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "drop [image:2]".into(),
+                    chips: vec![super::ChipData {
+                        range: 5..14,
+                        id: "attachment:2".into(),
+                        text: "[image:2]".into(),
+                        label: "two.png".into(),
+                    }],
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 10,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 5,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+
+    let snapshot = h.editor.read_with(&h.cx, |editor, cx| editor.snapshot(cx));
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].text, "[image:1] [image:2]");
+    assert_eq!(snapshot[0].chips.len(), 2);
+    assert_eq!(snapshot[0].chips[0].range, 0..9);
+    assert_eq!(snapshot[0].chips[1].range, 10..19);
+}

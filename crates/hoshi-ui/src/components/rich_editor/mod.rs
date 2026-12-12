@@ -31,6 +31,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -38,6 +39,63 @@ use std::rc::Rc;
 type TokenRenderer = Rc<dyn Fn(&InlineTokenContext, &mut Window, &mut App) -> AnyElement>;
 type TokenClick = Rc<dyn Fn(&InlineToken, &mut Window, &mut App)>;
 type PasteHandler = Rc<dyn Fn(&ClipboardItem, &mut Window, &mut App) -> bool>;
+
+/// Where the active caret sits in the document, independent of scroll or window position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaretPosition {
+    block_id: u64,
+    cursor: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DocPoint {
+    block: usize,
+    offset: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DocSelection {
+    anchor: DocPoint,
+    focus: DocPoint,
+    /// Value of the focused block when this selection was applied, to tell stale async
+    /// `InputEvent::Change` events from real edits (such as IME input) over the selection.
+    focus_text: SharedString,
+}
+
+impl DocSelection {
+    fn new(anchor: DocPoint, focus: DocPoint, focus_text: SharedString) -> Self {
+        Self {
+            anchor,
+            focus,
+            focus_text,
+        }
+    }
+
+    fn ordered(&self) -> (DocPoint, DocPoint) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DragState {
+    anchor: DocPoint,
+    anchor_range: Option<(usize, usize, usize)>,
+    /// True when the press was a double/triple click and `anchor_range` should be read once
+    /// the child input has processed the press.
+    capture_word_range: bool,
+    started_in_block: Option<usize>,
+    last_position: Point<Pixels>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BlockLayout {
+    id: u64,
+    bounds: Bounds<Pixels>,
+}
 
 /// What the editor tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +119,7 @@ pub struct RichEditor {
     blocks: Vec<Block>,
     active: usize,
     next_id: u64,
+    focus_handle: FocusHandle,
     placeholder: SharedString,
     /// The placeholder the first block shows now: `placeholder` while the document is empty.
     shown_placeholder: SharedString,
@@ -71,12 +130,19 @@ pub struct RichEditor {
     token_click: Option<TokenClick>,
     /// The code block whose language picker is open, by block id.
     picking_language: Option<u64>,
-    /// Ctrl+A selected the whole document, past the block the caret is in.
-    all_selected: bool,
+    /// Active selection spanning across blocks, or covering a non-text block.
+    selection: Option<DocSelection>,
+    /// Suppresses selection clearing while programmatically moving focus across blocks.
+    updating_selection: bool,
+    /// Active pointer drag gesture inside the editor.
+    drag: Option<DragState>,
+    /// Last laid-out window bounds of each block, recorded in prepaint.
+    block_layouts: Rc<RefCell<Vec<Option<BlockLayout>>>>,
     language_search: Entity<InputState>,
     labels: LanguageLabels,
     /// Room around the text: horizontal, vertical.
     inset: (Pixels, Pixels),
+    min_height: Pixels,
     /// Chip renames deferred while an IME composition blocked `set_tokens`.
     pending_relabels: HashMap<String, SharedString>,
     _language_search: Subscription,
@@ -117,6 +183,7 @@ impl RichEditor {
             blocks: Vec::new(),
             active: 0,
             next_id: 0,
+            focus_handle: cx.focus_handle().tab_stop(false),
             placeholder: SharedString::default(),
             shown_placeholder: SharedString::default(),
             placeholder_owner: None,
@@ -124,10 +191,14 @@ impl RichEditor {
             paste_handler: None,
             token_click: None,
             picking_language: None,
-            all_selected: false,
+            selection: None,
+            updating_selection: false,
+            drag: None,
+            block_layouts: Rc::new(RefCell::new(Vec::new())),
             language_search,
             labels: LanguageLabels::default(),
             inset: (px(10.), px(8.)),
+            min_height: px(0.),
             pending_relabels: HashMap::new(),
             _language_search: search_events,
         };
@@ -166,6 +237,11 @@ impl RichEditor {
         self.inset = (x, y);
     }
 
+    /// Minimum height of the editor area, so clicks and drags below the last block reach it.
+    pub fn set_min_height(&mut self, height: Pixels) {
+        self.min_height = height;
+    }
+
     pub fn placeholder(&self) -> &SharedString {
         &self.placeholder
     }
@@ -197,9 +273,10 @@ impl RichEditor {
     fn new_block(&mut self, kind: BlockKind, window: &mut Window, cx: &mut Context<Self>) -> Block {
         self.next_id += 1;
         let id = self.next_id;
+        let selection_focus = self.focus_handle.clone();
         let input = match &kind {
-            BlockKind::Code(language) => BlockInput::code(language, window, cx),
-            _ => BlockInput::text(window, cx),
+            BlockKind::Code(language) => BlockInput::code(language, selection_focus, window, cx),
+            _ => BlockInput::text(selection_focus, window, cx),
         };
         let subscription = match &input {
             BlockInput::Text(state) => {
@@ -213,12 +290,14 @@ impl RichEditor {
                 })
             }
         };
-        let caret = input.as_text().map(|state| {
-            cx.observe(state, |this, _, cx| {
-                this.flush_pending_relabels(cx);
-                cx.notify();
-            })
-        });
+        let caret = match &input {
+            BlockInput::Text(state) => Some(cx.observe(state, move |this, _, cx| {
+                this.on_block_state_changed(id, cx);
+            })),
+            BlockInput::Code(state) => Some(cx.observe(state, move |this, _, cx| {
+                this.on_block_state_changed(id, cx);
+            })),
+        };
         Block {
             id,
             kind,
@@ -226,6 +305,19 @@ impl RichEditor {
             _subscription: subscription,
             _caret: caret,
         }
+    }
+
+    fn on_block_state_changed(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.flush_pending_relabels(cx);
+        if !self.updating_selection
+            && let Some(mut selection) = self.selection.clone()
+            && let Some(index) = self.index_of(id)
+            && index == selection.focus.block
+        {
+            selection.focus.offset = self.blocks[index].input.cursor(cx);
+            self.selection = Some(selection);
+        }
+        cx.notify();
     }
 
     fn index_of(&self, id: u64) -> Option<usize> {
@@ -244,14 +336,36 @@ impl RichEditor {
         };
         match event {
             InputEvent::Focus => {
-                if index != self.active {
-                    self.all_selected = false;
+                if !self.blocks[index].input.is_focused(window, cx) {
+                    return;
+                }
+                let switched = index != self.active;
+                if switched && !self.updating_selection {
+                    self.selection = None;
+                    self.collapse_other_selections(Some(index), cx);
                 }
                 self.active = index;
-                cx.emit(RichEditorEvent::Change);
+                if switched {
+                    cx.emit(RichEditorEvent::Change);
+                }
                 cx.notify();
             }
             InputEvent::Change => {
+                if !self.updating_selection
+                    && let Some(selection) = self.selection.clone()
+                {
+                    let focus_block = selection.focus.block.min(self.blocks.len() - 1);
+                    let current_text = self.blocks[index].input.value(cx);
+                    if index == focus_block && current_text == selection.focus_text {
+                        return;
+                    }
+                    if index == focus_block {
+                        self.finish_edit_over_selection(selection, index, window, cx);
+                        return;
+                    }
+                    // Stale async change from a non-focused block (for example after restore).
+                    return;
+                }
                 self.active = index;
                 self.flush_pending_relabels(cx);
                 self.apply_shortcut(index, window, cx);
@@ -266,6 +380,75 @@ impl RichEditor {
         }
     }
 
+    /// Completes an edit (such as IME input or paste) that already replaced the selected part
+    /// of `edited_block`, removing the rest of `selection` across the other blocks.
+    fn finish_edit_over_selection(
+        &mut self,
+        selection: DocSelection,
+        edited_block: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection = None;
+        let (start, end) = selection.ordered();
+        let s = start.block.min(self.blocks.len() - 1);
+        let e = end.block.min(self.blocks.len() - 1);
+        if edited_block == s {
+            let head_input = self.blocks[s].input.clone();
+            let head_text = head_input.value(cx).to_string();
+            let caret = head_input.cursor(cx).min(head_text.len());
+            let mut tokens = Self::tokens_in(&head_input, 0..head_text.len(), 0, cx);
+            let tail = if e > s && self.blocks[e].kind.has_text() {
+                let tail_input = self.blocks[e].input.clone();
+                let tail_text = tail_input.value(cx).to_string();
+                let e_off = end.offset.min(tail_text.len());
+                tokens.extend(Self::tokens_in(
+                    &tail_input,
+                    e_off..tail_text.len(),
+                    head_text.len() as isize - e_off as isize,
+                    cx,
+                ));
+                tail_text[e_off..].to_owned()
+            } else {
+                String::new()
+            };
+            if e > s {
+                self.blocks.drain((s + 1)..=e);
+            }
+            if !tail.is_empty() {
+                let joined = format!("{head_text}{tail}");
+                head_input.set_text(&joined, tokens, caret, window, cx);
+            }
+            self.focus_block(s, Caret::At(caret), window, cx);
+        } else if edited_block == e {
+            let tail_input = self.blocks[e].input.clone();
+            let tail_text = tail_input.value(cx).to_string();
+            let tail_caret = tail_input.cursor(cx).min(tail_text.len());
+            if s < e && self.blocks[s].kind.has_text() {
+                let head_input = self.blocks[s].input.clone();
+                let head_text = head_input.value(cx).to_string();
+                let s_off = start.offset.min(head_text.len());
+                let mut tokens = Self::tokens_in(&head_input, 0..s_off, 0, cx);
+                tokens.extend(Self::tokens_in(
+                    &tail_input,
+                    0..tail_text.len(),
+                    s_off as isize,
+                    cx,
+                ));
+                let joined = format!("{}{}", &head_text[..s_off], tail_text);
+                self.blocks.drain((s + 1)..=e);
+                head_input.set_text(&joined, tokens, s_off + tail_caret, window, cx);
+                self.focus_block(s, Caret::At(s_off + tail_caret), window, cx);
+            } else if s < e {
+                self.blocks.drain(s..e);
+                self.focus_block(s, Caret::At(tail_caret), window, cx);
+            }
+        }
+        self.flush_pending_relabels(cx);
+        self.apply_shortcut(self.active, window, cx);
+        self.changed(window, cx);
+    }
+
     fn active_block(&self) -> &BlockInput {
         &self.blocks[self.active.min(self.blocks.len() - 1)].input
     }
@@ -277,6 +460,9 @@ impl RichEditor {
 
     /// Types `text` at the caret of the block it is in, code blocks included.
     pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.is_some() {
+            self.delete_selection(window, cx);
+        }
         let input = self.active_block().clone();
         let selected = input.selected_range(cx);
         input.replace_range(selected, text, window, cx);
@@ -296,9 +482,42 @@ impl RichEditor {
     }
 
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
-        self.blocks
-            .iter()
-            .any(|block| block.input.is_focused(window, cx))
+        self.focus_handle.contains_focused(window, cx)
+            || self
+                .blocks
+                .iter()
+                .any(|block| block.input.is_focused(window, cx))
+    }
+
+    /// Where the active caret sits in the document, independent of scroll or window position.
+    pub fn caret_position(&self, cx: &App) -> CaretPosition {
+        let block = &self.blocks[self.active.min(self.blocks.len() - 1)];
+        CaretPosition {
+            block_id: block.id,
+            cursor: block.input.cursor(cx),
+        }
+    }
+
+    /// Whether the user is dragging the pointer to select in this editor.
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Last pointer position seen during an active drag gesture.
+    pub fn drag_position(&self) -> Option<Point<Pixels>> {
+        self.drag.map(|drag| drag.last_position)
+    }
+
+    /// Extends an active pointer drag after the enclosing scroll container moved.
+    pub fn continue_drag(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag.is_some() {
+            self.on_drag_move(position, true, window, cx);
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,7 +575,8 @@ impl RichEditor {
             return;
         }
         let focused = self.is_focused(window, cx);
-        self.all_selected = false;
+        self.selection = None;
+        self.drag = None;
         self.pending_relabels.clear();
         self.blocks.clear();
         for item in blocks {
@@ -403,7 +623,8 @@ impl RichEditor {
     /// Shows `markdown` as blocks, the caret at its end. Chips come back as plain text.
     pub fn set_markdown(&mut self, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.is_focused(window, cx);
-        self.all_selected = false;
+        self.selection = None;
+        self.drag = None;
         self.pending_relabels.clear();
         let data = from_markdown(markdown);
         self.blocks.clear();
@@ -720,18 +941,270 @@ impl RichEditor {
         self.changed(window, cx);
     }
 
-    fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.all_selected = true;
-        for block in &self.blocks {
-            let length = block.input.value(cx).len();
-            block.input.set_selected_range(0..length, cx);
+    fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let last = self.blocks.len() - 1;
+        let last_len = self.blocks[last].input.value(cx).len();
+        self.apply_doc_selection(
+            DocPoint {
+                block: 0,
+                offset: 0,
+            },
+            DocPoint {
+                block: last,
+                offset: last_len,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn collapse_other_selections(&self, keep: Option<usize>, cx: &mut Context<Self>) {
+        for (index, block) in self.blocks.iter().enumerate() {
+            if Some(index) == keep || !block.kind.has_text() {
+                continue;
+            }
+            if !block.input.selected_range(cx).is_empty() {
+                let cursor = block.input.cursor(cx);
+                block.input.set_selected_range(cursor..cursor, cx);
+            }
+        }
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selection.take().is_some() {
+            let active = self.active.min(self.blocks.len().saturating_sub(1));
+            self.collapse_other_selections(Some(active), cx);
+            cx.notify();
+        }
+    }
+
+    fn text_block_near(&self, index: usize, prefer_backward: bool) -> Option<usize> {
+        if self.blocks.get(index).is_some_and(|b| b.kind.has_text()) {
+            return Some(index);
+        }
+        if prefer_backward {
+            (0..index)
+                .rev()
+                .find(|&at| self.blocks[at].kind.has_text())
+                .or_else(|| {
+                    (index + 1..self.blocks.len()).find(|&at| self.blocks[at].kind.has_text())
+                })
+        } else {
+            (index + 1..self.blocks.len())
+                .find(|&at| self.blocks[at].kind.has_text())
+                .or_else(|| (0..index).rev().find(|&at| self.blocks[at].kind.has_text()))
+        }
+    }
+
+    fn apply_doc_selection(
+        &mut self,
+        anchor: DocPoint,
+        focus: DocPoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let last = self.blocks.len() - 1;
+        let anchor = DocPoint {
+            block: anchor.block.min(last),
+            offset: anchor.offset,
+        };
+        let focus = DocPoint {
+            block: focus.block.min(last),
+            offset: focus.offset,
+        };
+        if anchor.block == focus.block && self.blocks[anchor.block].kind.has_text() {
+            self.updating_selection = true;
+            self.selection = None;
+            self.collapse_other_selections(Some(anchor.block), cx);
+            let input = self.blocks[anchor.block].input.clone();
+            let len = input.value(cx).len();
+            let a = anchor.offset.min(len);
+            let f = focus.offset.min(len);
+            let (range, reversed) = if f < a { (f..a, true) } else { (a..f, false) };
+            if input.selected_range(cx) != range || input.is_selection_reversed(cx) != reversed {
+                input.set_selected_range_with_direction(range, reversed, cx);
+            }
+            let switched = self.active != anchor.block;
+            self.active = anchor.block;
+            if !input.is_focused(window, cx) {
+                input.focus(window, cx);
+            }
+            self.updating_selection = false;
+            if switched {
+                cx.emit(RichEditorEvent::Change);
+            }
+            cx.notify();
+            return;
+        }
+
+        let forward = focus >= anchor;
+        let focus_target = self
+            .text_block_near(focus.block, forward)
+            .unwrap_or(self.active.min(last));
+        let focus_text = self.blocks[focus_target].input.value(cx);
+        let selection = DocSelection::new(anchor, focus, focus_text);
+        let (start, end) = selection.ordered();
+        self.updating_selection = true;
+        self.selection = Some(selection);
+        for (index, block) in self.blocks.iter().enumerate() {
+            if !block.kind.has_text() {
+                continue;
+            }
+            let input = block.input.clone();
+            let len = input.value(cx).len();
+            let (range, reversed) = if index < start.block || index > end.block {
+                if input.selected_range(cx).is_empty() {
+                    continue;
+                }
+                (0..0, false)
+            } else if index == start.block {
+                (start.offset.min(len)..len, !forward)
+            } else if index == end.block {
+                (0..end.offset.min(len), false)
+            } else {
+                (0..len, false)
+            };
+            if input.selected_range(cx) != range || input.is_selection_reversed(cx) != reversed {
+                input.set_selected_range_with_direction(range, reversed, cx);
+            }
+        }
+        let switched = self.active != focus_target;
+        self.active = focus_target;
+        let focus_input = self.blocks[focus_target].input.clone();
+        if !focus_input.is_focused(window, cx) {
+            focus_input.focus(window, cx);
+        }
+        self.updating_selection = false;
+        if switched {
+            cx.emit(RichEditorEvent::Change);
         }
         cx.notify();
     }
 
+    fn is_whole_document_selected(&self, selection: &DocSelection, cx: &App) -> bool {
+        let (start, end) = selection.ordered();
+        let last = self.blocks.len().saturating_sub(1);
+        start.block == 0
+            && start.offset == 0
+            && end.block == last
+            && (!self.blocks[last].kind.has_text()
+                || end.offset >= self.blocks[last].input.value(cx).len())
+    }
+
+    /// Markdown of the active selection, whether inside one block or spanning blocks.
+    pub fn selected_markdown(&self, cx: &App) -> Option<String> {
+        if let Some(selection) = &self.selection {
+            if self.is_whole_document_selected(selection, cx) {
+                return Some(self.markdown(cx));
+            }
+            let (start, end) = selection.ordered();
+            let mut slice = Vec::with_capacity(end.block - start.block + 1);
+            for (offset_index, block) in self.blocks[start.block..=end.block].iter().enumerate() {
+                let index = start.block + offset_index;
+                let text = block.input.value(cx);
+                let len = text.len();
+                let (kind, body) = if index == start.block {
+                    let from = start.offset.min(len);
+                    let kind = if from == 0 {
+                        block.kind.clone()
+                    } else {
+                        BlockKind::Paragraph
+                    };
+                    (kind, text[from..].to_owned())
+                } else if index == end.block {
+                    let to = end.offset.min(len);
+                    let kind = if to == 0 && block.kind != BlockKind::Paragraph {
+                        BlockKind::Paragraph
+                    } else {
+                        block.kind.clone()
+                    };
+                    (kind, text[..to].to_owned())
+                } else {
+                    (block.kind.clone(), text.to_string())
+                };
+                slice.push(BlockData::new(kind, body));
+            }
+            return Some(document::to_markdown_raw(&slice));
+        }
+        let input = self.active_block();
+        let range = input.selected_range(cx);
+        if range.is_empty() {
+            return None;
+        }
+        let text = input.value(cx);
+        let end = range.end.min(text.len());
+        let start = range.start.min(end);
+        Some(text[start..end].to_owned())
+    }
+
+    /// Deletes the active cross-block selection, merging the remaining start and end blocks.
+    fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection.take() else {
+            return;
+        };
+        if self.is_whole_document_selected(&selection, cx) {
+            self.clear_all(window, cx);
+            return;
+        }
+        let (start, end) = selection.ordered();
+        let s = start.block.min(self.blocks.len() - 1);
+        let e = end.block.min(self.blocks.len() - 1);
+        if self.blocks[s].kind.has_text() {
+            let head_input = self.blocks[s].input.clone();
+            let head_text = head_input.value(cx).to_string();
+            let s_off = start.offset.min(head_text.len());
+            let mut tokens = Self::tokens_in(&head_input, 0..s_off, 0, cx);
+            let tail = if self.blocks[e].kind.has_text() {
+                let tail_input = self.blocks[e].input.clone();
+                let tail_text = tail_input.value(cx).to_string();
+                let e_off = end.offset.min(tail_text.len());
+                tokens.extend(Self::tokens_in(
+                    &tail_input,
+                    e_off..tail_text.len(),
+                    s_off as isize - e_off as isize,
+                    cx,
+                ));
+                tail_text[e_off..].to_owned()
+            } else {
+                String::new()
+            };
+            let joined = format!("{}{}", &head_text[..s_off], tail);
+            self.blocks.drain((s + 1)..=e);
+            head_input.set_text(&joined, tokens, s_off, window, cx);
+            self.focus_block(s, Caret::At(s_off), window, cx);
+        } else if self.blocks[e].kind.has_text() {
+            let tail_input = self.blocks[e].input.clone();
+            let tail_text = tail_input.value(cx).to_string();
+            let e_off = end.offset.min(tail_text.len());
+            let tokens =
+                Self::tokens_in(&tail_input, e_off..tail_text.len(), -(e_off as isize), cx);
+            self.blocks.drain(s..e);
+            tail_input.set_text(&tail_text[e_off..], tokens, 0, window, cx);
+            self.focus_block(s, Caret::Start, window, cx);
+        } else {
+            self.blocks.drain(s..=e);
+            if self.blocks.is_empty() {
+                let paragraph = self.new_block(BlockKind::Paragraph, window, cx);
+                self.blocks.push(paragraph);
+            }
+            let target = self.text_block_near(s.min(self.blocks.len() - 1), true);
+            if let Some(target) = target {
+                self.focus_block(target, Caret::Start, window, cx);
+            }
+        }
+        self.changed(window, cx);
+    }
+
     /// Empties the document into the block the caret is in, which keeps the focus.
     fn clear_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.all_selected = false;
+        self.selection = None;
+        self.drag = None;
         self.pending_relabels.clear();
         let index = self.active.min(self.blocks.len() - 1);
         let kept = self.blocks.remove(index);
@@ -744,40 +1217,467 @@ impl RichEditor {
         self.changed(window, cx);
     }
 
-    /// Keys that act on the whole document while Ctrl+A has it selected; `None` lets the key
-    /// go on, the selection dropped.
-    fn whole_document_key(
+    fn current_anchor(&self, cx: &App) -> DocPoint {
+        if let Some(selection) = &self.selection {
+            return selection.anchor;
+        }
+        let index = self.active.min(self.blocks.len() - 1);
+        let input = &self.blocks[index].input;
+        let range = input.selected_range(cx);
+        let offset = if input.is_selection_reversed(cx) {
+            range.end
+        } else {
+            range.start
+        };
+        DocPoint {
+            block: index,
+            offset,
+        }
+    }
+
+    /// Keys that act while a cross-block selection is active; `None` lets the key go on,
+    /// the selection dropped.
+    fn selection_key(
         &mut self,
         keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
+        let selection = self.selection.clone()?;
         let modifiers = &keystroke.modifiers;
         let control = modifiers.control || modifiers.platform;
+        let (start, end) = selection.ordered();
+        let focus_block = selection.focus.block.min(self.blocks.len() - 1);
+        let focus_input = &self.blocks[focus_block].input;
+        let focus_cursor = focus_input.cursor(cx);
+        let focus_len = focus_input.value(cx).len();
+
         match keystroke.key.as_str() {
             "backspace" | "delete" if !control && !modifiers.alt => {
-                self.clear_all(window, cx);
+                self.delete_selection(window, cx);
                 Some(true)
             }
-            "a" if control => Some(true),
-            "c" | "x" if control && !modifiers.shift => {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.markdown(cx)));
-                if keystroke.key == "x" {
-                    self.clear_all(window, cx);
+            "a" if control && !modifiers.shift && !modifiers.alt => {
+                self.select_all(window, cx);
+                Some(true)
+            }
+            "c" | "x" if control && !modifiers.shift && !modifiers.alt => {
+                if let Some(text) = self.selected_markdown(cx) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
+                if keystroke.key == "x" {
+                    self.delete_selection(window, cx);
+                }
+                Some(true)
+            }
+            "v" if control && !modifiers.alt => {
+                self.delete_selection(window, cx);
+                Some(false)
+            }
+            "escape" if !control && !modifiers.alt && !modifiers.shift => {
+                let target = self
+                    .text_block_near(selection.focus.block, true)
+                    .unwrap_or(0);
+                let offset = if target == selection.focus.block {
+                    selection.focus.offset
+                } else {
+                    0
+                };
+                self.clear_selection(cx);
+                self.focus_block(target, Caret::At(offset), window, cx);
                 Some(true)
             }
             "shift" | "control" | "alt" | "platform" | "function" => Some(false),
-            _ => {
-                self.all_selected = false;
-                let typed = keystroke.key_char.is_some() && !control && !modifiers.alt;
-                if typed {
-                    self.clear_all(window, cx);
+            "home" if control && modifiers.shift && !modifiers.alt => {
+                self.apply_doc_selection(
+                    selection.anchor,
+                    DocPoint {
+                        block: 0,
+                        offset: 0,
+                    },
+                    window,
+                    cx,
+                );
+                Some(true)
+            }
+            "end" if control && modifiers.shift && !modifiers.alt => {
+                let last = self.blocks.len() - 1;
+                let last_len = self.blocks[last].input.value(cx).len();
+                self.apply_doc_selection(
+                    selection.anchor,
+                    DocPoint {
+                        block: last,
+                        offset: last_len,
+                    },
+                    window,
+                    cx,
+                );
+                Some(true)
+            }
+            "home" | "end" if modifiers.shift && !control && !modifiers.alt => Some(false),
+            "left" if modifiers.shift && !control && !modifiers.alt => {
+                if focus_cursor == 0 {
+                    if let Some(target) = (0..focus_block)
+                        .rev()
+                        .find(|&at| self.blocks[at].kind.has_text())
+                    {
+                        let offset = self.blocks[target].input.value(cx).len();
+                        self.apply_doc_selection(
+                            selection.anchor,
+                            DocPoint {
+                                block: target,
+                                offset,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Some(true)
+                } else {
+                    Some(false)
                 }
-                cx.notify();
+            }
+            "right" if modifiers.shift && !control && !modifiers.alt => {
+                if focus_cursor >= focus_len {
+                    if let Some(target) = (focus_block + 1..self.blocks.len())
+                        .find(|&at| self.blocks[at].kind.has_text())
+                    {
+                        self.apply_doc_selection(
+                            selection.anchor,
+                            DocPoint {
+                                block: target,
+                                offset: 0,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
+            "up" if modifiers.shift && !control && !modifiers.alt => {
+                if self.caret_line(cx).0 {
+                    if let Some(target) = (0..focus_block)
+                        .rev()
+                        .find(|&at| self.blocks[at].kind.has_text())
+                    {
+                        let offset = self.blocks[target].input.value(cx).len();
+                        self.apply_doc_selection(
+                            selection.anchor,
+                            DocPoint {
+                                block: target,
+                                offset,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
+            "down" if modifiers.shift && !control && !modifiers.alt => {
+                if self.caret_line(cx).1 {
+                    if let Some(target) = (focus_block + 1..self.blocks.len())
+                        .find(|&at| self.blocks[at].kind.has_text())
+                    {
+                        self.apply_doc_selection(
+                            selection.anchor,
+                            DocPoint {
+                                block: target,
+                                offset: 0,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    Some(true)
+                } else {
+                    Some(false)
+                }
+            }
+            "left" | "up" if !modifiers.shift && !control && !modifiers.alt => {
+                self.clear_selection(cx);
+                if let Some(target) = self.text_block_near(start.block, false) {
+                    let offset = if target == start.block {
+                        start.offset
+                    } else {
+                        0
+                    };
+                    self.focus_block(target, Caret::At(offset), window, cx);
+                }
+                Some(true)
+            }
+            "right" | "down" if !modifiers.shift && !control && !modifiers.alt => {
+                self.clear_selection(cx);
+                if let Some(target) = self.text_block_near(end.block, true) {
+                    let offset = if target == end.block {
+                        end.offset
+                    } else {
+                        self.blocks[target].input.value(cx).len()
+                    };
+                    self.focus_block(target, Caret::At(offset), window, cx);
+                }
+                Some(true)
+            }
+            "home" | "end" if !modifiers.shift && !control && !modifiers.alt => {
+                self.clear_selection(cx);
+                None
+            }
+            "enter" if modifiers.shift && !control && !modifiers.alt => {
+                self.delete_selection(window, cx);
+                self.split(window, cx);
+                Some(true)
+            }
+            _ => {
+                if keystroke.key_char.is_some() && !control && !modifiers.alt {
+                    self.delete_selection(window, cx);
+                }
                 None
             }
         }
+    }
+
+    fn hit_block_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
+        self.blocks.iter().enumerate().find_map(|(index, block)| {
+            (block.kind.has_text() && block.input.input_bounds(cx).contains(&position))
+                .then_some(index)
+        })
+    }
+
+    fn doc_point_for_position(&self, position: Point<Pixels>, cx: &App) -> Option<DocPoint> {
+        let layouts = self.block_layouts.borrow();
+        let mut measured: Vec<(usize, Bounds<Pixels>)> = layouts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let layout = (*slot)?;
+                let block = self.blocks.get(index)?;
+                (block.id == layout.id).then_some((index, layout.bounds))
+            })
+            .collect();
+        drop(layouts);
+        if measured.is_empty() {
+            for (index, block) in self.blocks.iter().enumerate() {
+                if block.kind.has_text() {
+                    let bounds = block.input.input_bounds(cx);
+                    if !bounds.is_empty() {
+                        measured.push((index, bounds));
+                    }
+                }
+            }
+        }
+        let &(first_index, first_bounds) = measured.first()?;
+        if position.y < first_bounds.top() {
+            let block = self
+                .text_block_near(first_index, false)
+                .unwrap_or(first_index);
+            return Some(DocPoint { block, offset: 0 });
+        }
+        let &(last_index, last_bounds) = measured.last()?;
+        if position.y > last_bounds.bottom() {
+            let block = self.text_block_near(last_index, true).unwrap_or(last_index);
+            let offset = self.blocks[block].input.value(cx).len();
+            return Some(DocPoint { block, offset });
+        }
+
+        for pair in measured.windows(2) {
+            let (i, a) = pair[0];
+            let (j, b) = pair[1];
+            if position.y >= a.top() && position.y <= a.bottom() {
+                return Some(self.point_in_block(i, position, cx));
+            }
+            if position.y > a.bottom() && position.y < b.top() {
+                let mid = (a.bottom() + b.top()) / 2.;
+                return if position.y <= mid {
+                    Some(self.point_in_block(i, point(position.x, a.bottom() - px(1.)), cx))
+                } else {
+                    Some(self.point_in_block(j, point(position.x, b.top() + px(1.)), cx))
+                };
+            }
+        }
+        Some(self.point_in_block(last_index, position, cx))
+    }
+
+    fn point_in_block(&self, index: usize, position: Point<Pixels>, cx: &App) -> DocPoint {
+        if !self.blocks[index].kind.has_text() {
+            return DocPoint {
+                block: index,
+                offset: 0,
+            };
+        }
+        let offset = self.blocks[index]
+            .input
+            .index_for_mouse_position(position, cx);
+        DocPoint {
+            block: index,
+            offset,
+        }
+    }
+
+    fn on_capture_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left || self.picking_language.is_some() {
+            return;
+        }
+        if self.in_code_header(event.position) {
+            return;
+        }
+        let hit_block = self.hit_block_at(event.position, cx);
+        if event.modifiers.shift {
+            if !self.is_focused(window, cx) {
+                return;
+            }
+            let Some(target) = self.doc_point_for_position(event.position, cx) else {
+                return;
+            };
+            let anchor = self.current_anchor(cx);
+            if target.block != anchor.block
+                || self.selection.is_some()
+                || hit_block != Some(anchor.block)
+            {
+                gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                self.apply_doc_selection(anchor, target, window, cx);
+                self.drag = Some(DragState {
+                    anchor,
+                    anchor_range: None,
+                    capture_word_range: false,
+                    started_in_block: None,
+                    last_position: event.position,
+                });
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if let Some(index) = hit_block {
+            let switched = self.active != index;
+            self.selection = None;
+            self.collapse_other_selections(Some(index), cx);
+            self.active = index;
+            let offset = self.blocks[index]
+                .input
+                .index_for_mouse_position(event.position, cx);
+            self.drag = Some(DragState {
+                anchor: DocPoint {
+                    block: index,
+                    offset,
+                },
+                anchor_range: None,
+                capture_word_range: event.click_count >= 2,
+                started_in_block: Some(index),
+                last_position: event.position,
+            });
+            if switched {
+                cx.emit(RichEditorEvent::Change);
+            }
+            return;
+        }
+
+        // Clicked in padding, a margin gap, a list marker, a rule, or below the last block.
+        gpui_kit::base::GlobalState::suppress_text_selection(cx);
+        self.selection = None;
+        self.collapse_other_selections(None, cx);
+        let Some(target) = self.doc_point_for_position(event.position, cx) else {
+            self.focus(window, cx);
+            return;
+        };
+        if let Some(focus_target) = self.text_block_near(target.block, true) {
+            let offset = if focus_target == target.block {
+                target.offset
+            } else {
+                self.blocks[focus_target].input.value(cx).len()
+            };
+            self.focus_block(focus_target, Caret::At(offset), window, cx);
+        }
+        self.drag = Some(DragState {
+            anchor: target,
+            anchor_range: None,
+            capture_word_range: false,
+            started_in_block: None,
+            last_position: event.position,
+        });
+    }
+
+    fn in_code_header(&self, position: Point<Pixels>) -> bool {
+        let layouts = self.block_layouts.borrow();
+        self.blocks.iter().enumerate().any(|(index, block)| {
+            if !matches!(block.kind, BlockKind::Code(_)) {
+                return false;
+            }
+            let Some(Some(layout)) = layouts.get(index) else {
+                return false;
+            };
+            layout.id == block.id
+                && layout.bounds.contains(&position)
+                && position.y < layout.bounds.top() + px(28.)
+        })
+    }
+
+    fn on_drag_move(
+        &mut self,
+        position: Point<Pixels>,
+        force_single: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut drag) = self.drag else {
+            return;
+        };
+        if drag.capture_word_range {
+            drag.capture_word_range = false;
+            if let Some(index) = drag.started_in_block
+                && index < self.blocks.len()
+            {
+                let range = self.blocks[index].input.selected_range(cx);
+                if !range.is_empty() {
+                    drag.anchor_range = Some((index, range.start, range.end));
+                }
+            }
+        }
+        drag.last_position = position;
+        self.drag = Some(drag);
+
+        let Some(target) = self.doc_point_for_position(position, cx) else {
+            return;
+        };
+        if target.block == drag.anchor.block {
+            if self.selection.is_some()
+                || force_single
+                || drag.started_in_block != Some(drag.anchor.block)
+            {
+                let anchor = match drag.anchor_range {
+                    Some((block, start, end)) if block == target.block => {
+                        let offset = if target.offset < start { end } else { start };
+                        DocPoint { block, offset }
+                    }
+                    _ => drag.anchor,
+                };
+                self.apply_doc_selection(anchor, target, window, cx);
+            }
+            return;
+        }
+
+        let anchor = match drag.anchor_range {
+            Some((block, start, end)) => {
+                let offset = if target.block < block { end } else { start };
+                DocPoint { block, offset }
+            }
+            None => drag.anchor,
+        };
+        self.apply_doc_selection(anchor, target, window, cx);
+    }
+
+    fn on_mouse_up(&mut self) {
+        self.drag = None;
     }
 
     /// Whether the caret is on the document's first line as shown.
@@ -823,8 +1723,8 @@ impl RichEditor {
         if !self.is_focused(window, cx) {
             return false;
         }
-        if self.all_selected
-            && let Some(handled) = self.whole_document_key(keystroke, window, cx)
+        if self.selection.is_some()
+            && let Some(handled) = self.selection_key(keystroke, window, cx)
         {
             return handled;
         }
@@ -877,7 +1777,35 @@ impl RichEditor {
                 true
             }
             "a" if control && !modifiers.shift && !modifiers.alt && self.blocks.len() > 1 => {
-                self.select_all(cx);
+                self.select_all(window, cx);
+                true
+            }
+            "home" if control && modifiers.shift && !modifiers.alt && self.blocks.len() > 1 => {
+                let anchor = self.current_anchor(cx);
+                self.apply_doc_selection(
+                    anchor,
+                    DocPoint {
+                        block: 0,
+                        offset: 0,
+                    },
+                    window,
+                    cx,
+                );
+                true
+            }
+            "end" if control && modifiers.shift && !modifiers.alt && self.blocks.len() > 1 => {
+                let anchor = self.current_anchor(cx);
+                let last = self.blocks.len() - 1;
+                let last_len = self.blocks[last].input.value(cx).len();
+                self.apply_doc_selection(
+                    anchor,
+                    DocPoint {
+                        block: last,
+                        offset: last_len,
+                    },
+                    window,
+                    cx,
+                );
                 true
             }
             _ if control || modifiers.alt => false,
@@ -900,6 +1828,74 @@ impl RichEditor {
             "delete" if cursor == length && !selected && index + 1 < self.blocks.len() => {
                 self.merge_into_previous(index + 1, window, cx);
                 true
+            }
+            "up" if modifiers.shift && index > 0 && self.caret_line(cx).0 => {
+                let target = (0..index).rev().find(|at| self.blocks[*at].kind.has_text());
+                target.is_some_and(|target| {
+                    let anchor = self.current_anchor(cx);
+                    let offset = self.blocks[target].input.value(cx).len();
+                    self.apply_doc_selection(
+                        anchor,
+                        DocPoint {
+                            block: target,
+                            offset,
+                        },
+                        window,
+                        cx,
+                    );
+                    true
+                })
+            }
+            "down" if modifiers.shift && index + 1 < self.blocks.len() && self.caret_line(cx).1 => {
+                let target =
+                    (index + 1..self.blocks.len()).find(|at| self.blocks[*at].kind.has_text());
+                target.is_some_and(|target| {
+                    let anchor = self.current_anchor(cx);
+                    self.apply_doc_selection(
+                        anchor,
+                        DocPoint {
+                            block: target,
+                            offset: 0,
+                        },
+                        window,
+                        cx,
+                    );
+                    true
+                })
+            }
+            "left" if modifiers.shift && cursor == 0 && index > 0 => {
+                let target = (0..index).rev().find(|at| self.blocks[*at].kind.has_text());
+                target.is_some_and(|target| {
+                    let anchor = self.current_anchor(cx);
+                    let offset = self.blocks[target].input.value(cx).len();
+                    self.apply_doc_selection(
+                        anchor,
+                        DocPoint {
+                            block: target,
+                            offset,
+                        },
+                        window,
+                        cx,
+                    );
+                    true
+                })
+            }
+            "right" if modifiers.shift && cursor == length && index + 1 < self.blocks.len() => {
+                let target =
+                    (index + 1..self.blocks.len()).find(|at| self.blocks[*at].kind.has_text());
+                target.is_some_and(|target| {
+                    let anchor = self.current_anchor(cx);
+                    self.apply_doc_selection(
+                        anchor,
+                        DocPoint {
+                            block: target,
+                            offset: 0,
+                        },
+                        window,
+                        cx,
+                    );
+                    true
+                })
             }
             "up" if !modifiers.shift && index > 0 && self.caret_line(cx).0 => {
                 let target = (0..index).rev().find(|at| self.blocks[*at].kind.has_text());
@@ -1410,10 +2406,14 @@ impl Render for RichEditor {
         let colors = cx.hoshi().clone();
         let mono = cx.theme().mono_font_family.clone();
         let own_font = crate::theme::fonts(cx).composer;
+        let layouts = Rc::new(RefCell::new(vec![None; self.blocks.len()]));
+        self.block_layouts = layouts.clone();
+        let selection_span = self.selection.as_ref().map(DocSelection::ordered);
         let mut number = 0;
         let mut children: Vec<AnyElement> = Vec::with_capacity(self.blocks.len());
         for index in 0..self.blocks.len() {
             let block = &self.blocks[index];
+            let block_id = block.id;
             let previous = index.checked_sub(1).map(|at| &self.blocks[at].kind);
             if previous != Some(&BlockKind::Ordered) {
                 number = 0;
@@ -1421,7 +2421,13 @@ impl Render for RichEditor {
             let textarea = match &block.input {
                 BlockInput::Text(state) => {
                     let focused = state.read(cx).focus_handle(cx).is_focused(window);
-                    let (decorations, content) = fold_marks(state.read(cx), focused, &colors);
+                    let partial_selection = self.selection.is_some() && {
+                        let input = state.read(cx);
+                        let range = input.selected_range();
+                        !range.is_empty() && range != (0..input.value().len())
+                    };
+                    let (decorations, content) =
+                        fold_marks(state.read(cx), focused || partial_selection, &colors);
                     state.update(cx, |state, cx| {
                         state.set_decorations(decorations, cx);
                         state.set_tokens(content, cx).ok();
@@ -1440,6 +2446,7 @@ impl Render for RichEditor {
                     let mut editor = code_editor(state)
                         .appearance(false)
                         .xsmall()
+                        .py_0()
                         .ml(px(-4.))
                         .mr(px(-4.))
                         .text_size(size)
@@ -1524,7 +2531,13 @@ impl Render for RichEditor {
                     .into_any_element(),
                 BlockKind::Rule => div().my_2().h_px().bg(colors.border).into_any_element(),
             };
-            let element = if self.all_selected && index != self.active {
+            let highlight_empty = selection_span.is_some_and(|(start, end)| {
+                index >= start.block
+                    && index <= end.block
+                    && (!block.kind.has_text()
+                        || (block.input.value(cx).is_empty() && index < end.block))
+            });
+            let element = if highlight_empty {
                 div()
                     .rounded_sm()
                     .bg(cx.theme().selection)
@@ -1533,14 +2546,82 @@ impl Render for RichEditor {
             } else {
                 element
             };
-            children.push(element);
+            let recorded = layouts.clone();
+            let measured = div()
+                .relative()
+                .child(element)
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            if let Some(slot) = recorded.borrow_mut().get_mut(index) {
+                                *slot = Some(BlockLayout {
+                                    id: block_id,
+                                    bounds,
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+                .into_any_element();
+            children.push(measured);
         }
+        let drag_entity = cx.weak_entity();
+        let drag_area = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, _| {
+                let pressed = drag_entity.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase.capture()
+                        && event.button == MouseButton::Left
+                        && hitbox.is_hovered_at(event.position, window)
+                    {
+                        pressed
+                            .update(cx, |this, cx| {
+                                this.on_capture_mouse_down(event, window, cx);
+                            })
+                            .ok();
+                    }
+                });
+                let moved = drag_entity.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.bubble() && event.pressed_button == Some(MouseButton::Left) {
+                        moved
+                            .update(cx, |this, cx| {
+                                if this.drag.is_some() {
+                                    this.on_drag_move(event.position, false, window, cx);
+                                }
+                            })
+                            .ok();
+                    }
+                });
+                let released = drag_entity.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() && event.button == MouseButton::Left {
+                        released.update(cx, |this, _| this.on_mouse_up()).ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
         div()
+            .relative()
+            .w_full()
+            .min_h(self.min_height)
             .flex()
             .flex_col()
             .px(self.inset.0)
             .py(self.inset.1)
+            .track_focus(&self.focus_handle)
             .when_some(own_font, |this, (family, _)| this.font_family(family))
+            .child(drag_area)
             .children(children)
     }
 }

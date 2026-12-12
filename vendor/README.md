@@ -22,8 +22,9 @@ composer can show bold, italic, inline code and strikethrough without their mark
   undo history; it rejects a token through any caret with `InlineTokenError::SplitsSelection` and
   bumps the document revision so the token layout is measured again. Undo of an edit inside a
   token set later drops that token instead of panicking, `restore_selections` in `state.rs`
-  keeps restored carets out of tokens, and `unmark_text` notifies observers when clearing an active
-  IME marked range so deferred token updates can retry.
+  keeps restored carets out of tokens, `unmark_text` notifies observers when clearing an active
+  IME marked range so deferred token updates can retry, and `index_for_mouse_position` is public
+  so a multi-block editor can map pointer coordinates to byte offsets across blocks.
 
 Upstream PRs: longbridge/gpui-kit#3970 (decorations) and #3971 (`set_tokens`).
 
