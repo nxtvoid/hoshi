@@ -2072,4 +2072,32 @@ fn undo_and_redo_restore_cross_block_delete_and_typed_replacement(cx: &mut TestA
             .as_deref(),
         Some("b\nc")
     );
+
+    // Whole-document typed replacement also undoes and redoes as one document transaction.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\ncd", window, cx);
+    });
+    draw(&mut h);
+    h.cx.simulate_keystrokes(&primary("a"));
+    draw(&mut h);
+    h.cx.simulate_input("Q");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "Q");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
+
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab\ncd");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph, BlockKind::Paragraph]);
+    assert_eq!(
+        h.editor
+            .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx))
+            .as_deref(),
+        Some("ab\ncd")
+    );
+
+    h.cx.simulate_keystrokes(redo);
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "Q");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
 }

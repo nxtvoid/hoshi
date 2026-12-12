@@ -520,6 +520,7 @@ impl RichEditor {
             }
             self.flush_pending_relabels(cx);
             self.apply_shortcut(0, window, cx);
+            self.reset_active_input_history(window, cx);
             self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
             self.changed(window, cx);
             return;
@@ -646,8 +647,21 @@ impl RichEditor {
         }
         self.flush_pending_relabels(cx);
         self.apply_shortcut(self.active, window, cx);
+        self.reset_active_input_history(window, cx);
         self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
         self.changed(window, cx);
+    }
+
+    fn reset_active_input_history(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active.min(self.blocks.len() - 1);
+        let input = self.blocks[active].input.clone();
+        if !input.can_undo(cx) {
+            return;
+        }
+        let text = input.value(cx).to_string();
+        let caret = clamp_char_boundary(&text, input.cursor(cx));
+        let tokens = Self::tokens_in(&input, 0..text.len(), 0, cx);
+        input.set_text(&text, tokens, caret, window, cx);
     }
 
     fn active_block(&self) -> &BlockInput {
