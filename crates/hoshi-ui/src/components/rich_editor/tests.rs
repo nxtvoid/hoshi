@@ -13,6 +13,10 @@ struct Harness {
 }
 
 fn harness(cx: &mut TestAppContext) -> Harness {
+    harness_with_width(cx, px(600.))
+}
+
+fn harness_with_width(cx: &mut TestAppContext, width: gpui_kit::Pixels) -> Harness {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::theme::apply(gpui_kit::component::theme::ThemeMode::Dark, cx);
@@ -22,7 +26,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: Point::default(),
-                size: size(px(600.), px(400.)),
+                size: size(width, px(400.)),
             })),
             ..Default::default()
         };
@@ -1244,4 +1248,392 @@ fn cross_block_delete_keeps_chips_outside_the_selection(cx: &mut TestAppContext)
     assert_eq!(snapshot[0].chips.len(), 2);
     assert_eq!(snapshot[0].chips[0].range, 0..9);
     assert_eq!(snapshot[0].chips[1].range, 10..19);
+}
+
+#[gpui_kit::test]
+fn cross_block_drag_preserves_wrap_boundary_affinity(cx: &mut TestAppContext) {
+    let mut h = harness_with_width(cx, px(220.));
+    h.cx.simulate_input("top");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("wordone wordtwo wordthree wordfour wordfive wordsix wordseven wordeight");
+    draw(&mut h);
+
+    let rows = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.blocks[1].input.rows(cx));
+    assert!(rows >= 2, "second block must wrap to test wrap affinity");
+
+    let first = block_bounds(&mut h, 0);
+    let second = block_bounds(&mut h, 1);
+    let start = gpui_kit::point(first.left() + px(1.), first.center().y);
+    let first_wrapped_row_end = gpui_kit::point(second.right() - px(1.), second.top() + px(4.));
+
+    h.cx.simulate_mouse_down(
+        start,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    h.cx.simulate_mouse_move(
+        first_wrapped_row_end,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::none(),
+    );
+    h.cx.simulate_mouse_up(
+        first_wrapped_row_end,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(&mut h);
+
+    let (expected_offset, expected_affinity) = h.editor.read_with(&h.cx, |editor, cx| {
+        editor.blocks[1]
+            .input
+            .index_for_mouse_position(first_wrapped_row_end, cx)
+    });
+    assert!(
+        expected_affinity,
+        "pointer past the last glyph of a wrapped row must report line-end affinity"
+    );
+    let (actual_offset, actual_affinity) = h.editor.read_with(&h.cx, |editor, cx| {
+        (
+            editor.blocks[1].input.cursor(cx),
+            editor.blocks[1].input.cursor_line_end_affinity(cx),
+        )
+    });
+    assert_eq!(actual_offset, expected_offset);
+    assert!(
+        actual_affinity,
+        "cross-block drag must preserve wrap-boundary affinity on the moving caret"
+    );
+}
+
+#[gpui_kit::test]
+fn committing_identical_text_over_cross_block_selection_still_replaces_it(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_input("c");
+    draw(&mut h);
+
+    assert_eq!(markdown(&mut h), "acd");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.selection.is_none())
+    );
+
+    // Also verify direct IME commit (`replace_text_in_range` without a keystroke) when the
+    // committed text matches the focus block's selected slice.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\ncd", window, cx);
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+        let focus = editor.blocks[1].input.as_text().unwrap().clone();
+        focus.update(cx, |state, cx| {
+            state.replace_text_in_range(None, "c", window, cx);
+        });
+    });
+    draw(&mut h);
+
+    assert_eq!(markdown(&mut h), "acd");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.selection.is_none())
+    );
+}
+
+#[gpui_kit::test]
+fn removing_token_in_non_focused_block_clears_selection_without_panic(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "[file:1] áéíóú".into(),
+                    chips: vec![super::ChipData {
+                        range: 0..8,
+                        id: "attachment:1".into(),
+                        text: "[file:1]".into(),
+                        label: "notes.txt".into(),
+                    }],
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "tail".into(),
+                    chips: Vec::new(),
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 11,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 2,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.remove_tokens("attachment:1", window, cx);
+    });
+    draw(&mut h);
+
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.selection.is_none()),
+        "removing a token while a cross-block selection is active must clear stale selection"
+    );
+    h.cx.simulate_keystrokes(&primary("c"));
+    draw(&mut h);
+
+    // Also verify direct edits to a non-focused block invalidate cross-block selections and
+    // never panic on multi-byte UTF-8 offsets.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 5,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 2,
+            },
+            window,
+            cx,
+        );
+        let first = editor.blocks[0].input.clone();
+        first.set_text("áé", Vec::new(), 0, window, cx);
+    });
+    draw(&mut h);
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.selection.is_none())
+    );
+    let _ = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+}
+
+#[gpui_kit::test]
+fn whole_document_copy_preserves_edge_whitespace(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "  first".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "second  ".into(),
+                    chips: Vec::new(),
+                },
+            ],
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes(&primary("a"));
+    draw(&mut h);
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("  first\nsecond  "));
+
+    h.cx.simulate_keystrokes(&primary("c"));
+    draw(&mut h);
+    let copied = h.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("  first\nsecond  "));
+    assert_eq!(markdown(&mut h), "first\nsecond");
+}
+
+#[gpui_kit::test]
+fn selected_markdown_includes_trailing_rule(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "abc".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Rule,
+                    text: String::new(),
+                    chips: Vec::new(),
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.focus_block(0, super::Caret::At(1), window, cx);
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes(&format!(
+        "{}-shift-end",
+        if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        }
+    ));
+    draw(&mut h);
+
+    let selected = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(selected.as_deref(), Some("bc\n\n---"));
+
+    h.cx.simulate_keystrokes(&primary("x"));
+    draw(&mut h);
+    let cut = h.cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(cut.as_deref(), Some("bc\n\n---"));
+    assert_eq!(markdown(&mut h), "a");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
+}
+
+#[gpui_kit::test]
+fn cross_block_delete_from_code_block_preserves_trailing_prose_chips(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Code("rust".into()),
+                    text: "let x = 1;".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "drop [image:1]".into(),
+                    chips: vec![super::ChipData {
+                        range: 5..14,
+                        id: "attachment:1".into(),
+                        text: "[image:1]".into(),
+                        label: "shot.png".into(),
+                    }],
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 4,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 5,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+
+    let snapshot = h.editor.read_with(&h.cx, |editor, cx| editor.snapshot(cx));
+    assert_eq!(snapshot.len(), 2);
+    assert_eq!(snapshot[0].kind, BlockKind::Code("rust".into()));
+    assert_eq!(snapshot[0].text, "let ");
+    assert_eq!(snapshot[1].kind, BlockKind::Paragraph);
+    assert_eq!(snapshot[1].text, "[image:1]");
+    assert_eq!(snapshot[1].chips.len(), 1);
+    assert_eq!(snapshot[1].chips[0].id, "attachment:1");
+    assert_eq!(snapshot[1].chips[0].range, 0..9);
+}
+
+#[gpui_kit::test]
+fn paste_over_cross_block_selection_preserves_draft_when_clipboard_empty(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("first");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("second");
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 2,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 3,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes(&primary("v"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "first\nsecond");
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.selection.is_some()),
+        "empty clipboard paste must leave selection and draft intact"
+    );
+
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("XYZ".into()));
+    h.cx.simulate_keystrokes(&primary("v"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "fiXYZond");
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.selection.is_none())
+    );
 }

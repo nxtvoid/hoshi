@@ -447,6 +447,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) replaying_history: bool,
     pub(super) validated_token_edit: bool,
     pub(super) document_revision: u64,
+    text_revision: u64,
     pub(super) token_presentation: super::InlineTokenPresentation,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
@@ -991,6 +992,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             replaying_history: false,
             validated_token_edit: false,
             document_revision: 0,
+            text_revision: 0,
             token_presentation: Default::default(),
             token_bounds: Default::default(),
             hovered_token: None,
@@ -3366,6 +3368,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         selection_after: Option<CursorSelection>,
     ) -> bool {
         self.document_revision = self.document_revision.wrapping_add(1);
+        self.text_revision = self.text_revision.wrapping_add(1);
         let token_delta = self.edit_tokens(range, new_text.len());
         if self.undo_manager.is_ignoring() {
             return false;
@@ -3595,6 +3598,16 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.set_selected_range_with_direction(range, false, cx);
     }
 
+    /// Monotonic counter incremented on every committed text edit, excluding token-only updates.
+    pub fn text_revision(&self) -> u64 {
+        self.text_revision
+    }
+
+    /// Whether the active caret sticks to the end of a wrapped visual row.
+    pub fn cursor_line_end_affinity(&self) -> bool {
+        self.cursor_line_end_affinity
+    }
+
     /// Set the selected UTF-8 byte range and the active caret direction.
     ///
     /// With `reversed`, the caret is at the start and the anchor is at the end.
@@ -3605,6 +3618,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         &mut self,
         range: Range<usize>,
         reversed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_selected_range_with_affinity(range, reversed, false, cx);
+    }
+
+    /// Like [`Self::set_selected_range_with_direction`], carrying wrap-boundary affinity for the
+    /// moving caret.
+    pub fn set_selected_range_with_affinity(
+        &mut self,
+        range: Range<usize>,
+        reversed: bool,
+        line_end_affinity: bool,
         cx: &mut Context<Self>,
     ) {
         let range = self.normalize_token_range(range);
@@ -3620,7 +3645,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.move_to(anchor, None, cx);
         self.active_selection_mut().reversed = false;
         self.selected_word_range = None;
-        self.select_to(head, cx);
+        self.select_to_with_affinity(head, line_end_affinity, cx);
     }
 
     /// Add `range` as an additional selection, keeping the existing ones —

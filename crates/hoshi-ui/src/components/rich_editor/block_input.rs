@@ -84,11 +84,22 @@ impl BlockInput {
         each!(self, |state| state.read(cx).is_selection_reversed())
     }
 
-    pub(super) fn index_for_mouse_position(&self, position: Point<Pixels>, cx: &App) -> usize {
+    pub(super) fn cursor_line_end_affinity(&self, cx: &App) -> bool {
+        each!(self, |state| state.read(cx).cursor_line_end_affinity())
+    }
+
+    pub(super) fn text_revision(&self, cx: &App) -> u64 {
+        each!(self, |state| state.read(cx).text_revision())
+    }
+
+    pub(super) fn index_for_mouse_position(
+        &self,
+        position: Point<Pixels>,
+        cx: &App,
+    ) -> (usize, bool) {
         each!(self, |state| state
             .read(cx)
-            .index_for_mouse_position(position)
-            .0)
+            .index_for_mouse_position(position))
     }
 
     pub(super) fn input_bounds(&self, cx: &App) -> Bounds<Pixels> {
@@ -125,14 +136,15 @@ impl BlockInput {
             .update(cx, |state, cx| state.set_selected_range(range, cx)))
     }
 
-    pub(super) fn set_selected_range_with_direction(
+    pub(super) fn set_selected_range_with_affinity(
         &self,
         range: Range<usize>,
         reversed: bool,
+        line_end_affinity: bool,
         cx: &mut App,
     ) {
         each!(self, |state| state.update(cx, |state, cx| {
-            state.set_selected_range_with_direction(range, reversed, cx)
+            state.set_selected_range_with_affinity(range, reversed, line_end_affinity, cx)
         }))
     }
 

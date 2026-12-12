@@ -53,24 +53,23 @@ struct DocPoint {
     offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DocHit {
+    point: DocPoint,
+    line_end_affinity: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DocSelection {
     anchor: DocPoint,
     focus: DocPoint,
-    /// Value of the focused block when this selection was applied, to tell stale async
-    /// `InputEvent::Change` events from real edits (such as IME input) over the selection.
-    focus_text: SharedString,
+    focus_target: usize,
+    focus_revision: u64,
+    block_revisions: Vec<(u64, u64)>,
+    whole_document: bool,
 }
 
 impl DocSelection {
-    fn new(anchor: DocPoint, focus: DocPoint, focus_text: SharedString) -> Self {
-        Self {
-            anchor,
-            focus,
-            focus_text,
-        }
-    }
-
     fn ordered(&self) -> (DocPoint, DocPoint) {
         if self.anchor <= self.focus {
             (self.anchor, self.focus)
@@ -78,6 +77,21 @@ impl DocSelection {
             (self.focus, self.anchor)
         }
     }
+
+    fn block_changed(&self, block_id: u64, revision: u64) -> bool {
+        self.block_revisions
+            .iter()
+            .find_map(|&(id, saved)| (id == block_id).then_some(saved != revision))
+            .unwrap_or(true)
+    }
+}
+
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut at = offset.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -312,10 +326,17 @@ impl RichEditor {
         if !self.updating_selection
             && let Some(mut selection) = self.selection.clone()
             && let Some(index) = self.index_of(id)
-            && index == selection.focus.block
         {
-            selection.focus.offset = self.blocks[index].input.cursor(cx);
-            self.selection = Some(selection);
+            let current_revision = self.blocks[index].input.text_revision(cx);
+            if index == selection.focus_target {
+                if current_revision == selection.focus_revision && index == selection.focus.block {
+                    selection.focus.offset = self.blocks[index].input.cursor(cx);
+                    selection.whole_document = self.is_whole_document_selected(&selection, cx);
+                    self.selection = Some(selection);
+                }
+            } else if selection.block_changed(id, current_revision) {
+                self.clear_selection(cx);
+            }
         }
         cx.notify();
     }
@@ -354,17 +375,19 @@ impl RichEditor {
                 if !self.updating_selection
                     && let Some(selection) = self.selection.clone()
                 {
-                    let focus_block = selection.focus.block.min(self.blocks.len() - 1);
-                    let current_text = self.blocks[index].input.value(cx);
-                    if index == focus_block && current_text == selection.focus_text {
-                        return;
-                    }
-                    if index == focus_block {
+                    let focus_target = selection.focus_target.min(self.blocks.len() - 1);
+                    let current_revision = self.blocks[index].input.text_revision(cx);
+                    if index == focus_target {
+                        if current_revision == selection.focus_revision {
+                            return;
+                        }
                         self.finish_edit_over_selection(selection, index, window, cx);
                         return;
                     }
-                    // Stale async change from a non-focused block (for example after restore).
-                    return;
+                    if !selection.block_changed(id, current_revision) {
+                        return;
+                    }
+                    self.clear_selection(cx);
                 }
                 self.active = index;
                 self.flush_pending_relabels(cx);
@@ -390,57 +413,115 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         self.selection = None;
+        if selection.whole_document {
+            let edited = edited_block.min(self.blocks.len() - 1);
+            let kept = self.blocks.remove(edited);
+            self.blocks.clear();
+            self.blocks.push(kept);
+            self.active = 0;
+            if self.blocks[0].kind != BlockKind::Paragraph {
+                self.set_kind(0, BlockKind::Paragraph, window, cx);
+            }
+            self.flush_pending_relabels(cx);
+            self.apply_shortcut(0, window, cx);
+            self.changed(window, cx);
+            return;
+        }
         let (start, end) = selection.ordered();
         let s = start.block.min(self.blocks.len() - 1);
         let e = end.block.min(self.blocks.len() - 1);
         if edited_block == s {
             let head_input = self.blocks[s].input.clone();
             let head_text = head_input.value(cx).to_string();
-            let caret = head_input.cursor(cx).min(head_text.len());
-            let mut tokens = Self::tokens_in(&head_input, 0..head_text.len(), 0, cx);
-            let tail = if e > s && self.blocks[e].kind.has_text() {
+            let caret = clamp_char_boundary(&head_text, head_input.cursor(cx));
+            if e > s && self.blocks[e].kind.has_text() {
                 let tail_input = self.blocks[e].input.clone();
                 let tail_text = tail_input.value(cx).to_string();
-                let e_off = end.offset.min(tail_text.len());
-                tokens.extend(Self::tokens_in(
-                    &tail_input,
-                    e_off..tail_text.len(),
-                    head_text.len() as isize - e_off as isize,
-                    cx,
-                ));
-                tail_text[e_off..].to_owned()
-            } else {
-                String::new()
-            };
-            if e > s {
+                let e_off = clamp_char_boundary(&tail_text, end.offset);
+                let tail_tokens =
+                    Self::tokens_in(&tail_input, e_off..tail_text.len(), -(e_off as isize), cx);
+                if head_input.is_code() && !tail_tokens.is_empty() {
+                    self.blocks.drain((s + 1)..e);
+                    tail_input.set_text(&tail_text[e_off..], tail_tokens, 0, window, cx);
+                } else {
+                    let mut tokens = Self::tokens_in(&head_input, 0..head_text.len(), 0, cx);
+                    tokens.extend(Self::tokens_in(
+                        &tail_input,
+                        e_off..tail_text.len(),
+                        head_text.len() as isize - e_off as isize,
+                        cx,
+                    ));
+                    let tail = &tail_text[e_off..];
+                    self.blocks.drain((s + 1)..=e);
+                    if !tail.is_empty() {
+                        let joined = format!("{head_text}{tail}");
+                        head_input.set_text(&joined, tokens, caret, window, cx);
+                    }
+                }
+            } else if e > s {
                 self.blocks.drain((s + 1)..=e);
-            }
-            if !tail.is_empty() {
-                let joined = format!("{head_text}{tail}");
-                head_input.set_text(&joined, tokens, caret, window, cx);
             }
             self.focus_block(s, Caret::At(caret), window, cx);
-        } else if edited_block == e {
-            let tail_input = self.blocks[e].input.clone();
-            let tail_text = tail_input.value(cx).to_string();
-            let tail_caret = tail_input.cursor(cx).min(tail_text.len());
-            if s < e && self.blocks[s].kind.has_text() {
+        } else if edited_block > s && edited_block <= e {
+            let edited_input = self.blocks[edited_block].input.clone();
+            if edited_block < e {
+                if self.blocks[e].kind.has_text() {
+                    let edited_text = edited_input.value(cx).to_string();
+                    let edited_caret = clamp_char_boundary(&edited_text, edited_input.cursor(cx));
+                    let tail_input = self.blocks[e].input.clone();
+                    let tail_text = tail_input.value(cx).to_string();
+                    let e_off = clamp_char_boundary(&tail_text, end.offset);
+                    let tail_tokens =
+                        Self::tokens_in(&tail_input, e_off..tail_text.len(), -(e_off as isize), cx);
+                    if edited_input.is_code() && !tail_tokens.is_empty() {
+                        self.blocks.drain((edited_block + 1)..e);
+                        tail_input.set_text(&tail_text[e_off..], tail_tokens, 0, window, cx);
+                    } else {
+                        let mut tokens =
+                            Self::tokens_in(&edited_input, 0..edited_text.len(), 0, cx);
+                        tokens.extend(Self::tokens_in(
+                            &tail_input,
+                            e_off..tail_text.len(),
+                            edited_text.len() as isize - e_off as isize,
+                            cx,
+                        ));
+                        let tail = &tail_text[e_off..];
+                        self.blocks.drain((edited_block + 1)..=e);
+                        if !tail.is_empty() {
+                            let joined = format!("{edited_text}{tail}");
+                            edited_input.set_text(&joined, tokens, edited_caret, window, cx);
+                        }
+                    }
+                } else {
+                    self.blocks.drain((edited_block + 1)..=e);
+                }
+            }
+            let tail_text = edited_input.value(cx).to_string();
+            let tail_caret = clamp_char_boundary(&tail_text, edited_input.cursor(cx));
+            if self.blocks[s].kind.has_text() {
                 let head_input = self.blocks[s].input.clone();
                 let head_text = head_input.value(cx).to_string();
-                let s_off = start.offset.min(head_text.len());
-                let mut tokens = Self::tokens_in(&head_input, 0..s_off, 0, cx);
-                tokens.extend(Self::tokens_in(
-                    &tail_input,
-                    0..tail_text.len(),
-                    s_off as isize,
-                    cx,
-                ));
-                let joined = format!("{}{}", &head_text[..s_off], tail_text);
-                self.blocks.drain((s + 1)..=e);
-                head_input.set_text(&joined, tokens, s_off + tail_caret, window, cx);
-                self.focus_block(s, Caret::At(s_off + tail_caret), window, cx);
-            } else if s < e {
-                self.blocks.drain(s..e);
+                let s_off = clamp_char_boundary(&head_text, start.offset);
+                let tail_tokens = Self::tokens_in(&edited_input, 0..tail_text.len(), 0, cx);
+                if head_input.is_code() && !tail_tokens.is_empty() {
+                    head_input.set_text(&head_text[..s_off], Vec::new(), s_off, window, cx);
+                    self.blocks.drain((s + 1)..edited_block);
+                    self.focus_block(s + 1, Caret::At(tail_caret), window, cx);
+                } else {
+                    let mut tokens = Self::tokens_in(&head_input, 0..s_off, 0, cx);
+                    tokens.extend(Self::tokens_in(
+                        &edited_input,
+                        0..tail_text.len(),
+                        s_off as isize,
+                        cx,
+                    ));
+                    let joined = format!("{}{}", &head_text[..s_off], tail_text);
+                    self.blocks.drain((s + 1)..=edited_block);
+                    head_input.set_text(&joined, tokens, s_off + tail_caret, window, cx);
+                    self.focus_block(s, Caret::At(s_off + tail_caret), window, cx);
+                }
+            } else {
+                self.blocks.drain(s..edited_block);
                 self.focus_block(s, Caret::At(tail_caret), window, cx);
             }
         }
@@ -657,6 +738,19 @@ impl RichEditor {
     /// Takes the chips with this id out of the text.
     pub fn remove_tokens(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_relabels.remove(id);
+        let has_target = self.blocks.iter().any(|block| {
+            block.input.as_text().is_some_and(|input| {
+                input
+                    .read(cx)
+                    .tokens()
+                    .iter()
+                    .any(|span| span.token().id().as_ref() == id)
+            })
+        });
+        if !has_target {
+            return;
+        }
+        self.clear_selection(cx);
         for block in &self.blocks {
             let Some(input) = block.input.as_text() else {
                 continue;
@@ -1006,6 +1100,17 @@ impl RichEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_doc_selection_with_affinity(anchor, focus, false, window, cx);
+    }
+
+    fn apply_doc_selection_with_affinity(
+        &mut self,
+        anchor: DocPoint,
+        focus: DocPoint,
+        focus_affinity: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.blocks.is_empty() {
             return;
         }
@@ -1027,8 +1132,11 @@ impl RichEditor {
             let a = anchor.offset.min(len);
             let f = focus.offset.min(len);
             let (range, reversed) = if f < a { (f..a, true) } else { (a..f, false) };
-            if input.selected_range(cx) != range || input.is_selection_reversed(cx) != reversed {
-                input.set_selected_range_with_direction(range, reversed, cx);
+            if input.selected_range(cx) != range
+                || input.is_selection_reversed(cx) != reversed
+                || input.cursor_line_end_affinity(cx) != focus_affinity
+            {
+                input.set_selected_range_with_affinity(range, reversed, focus_affinity, cx);
             }
             let switched = self.active != anchor.block;
             self.active = anchor.block;
@@ -1047,9 +1155,30 @@ impl RichEditor {
         let focus_target = self
             .text_block_near(focus.block, forward)
             .unwrap_or(self.active.min(last));
-        let focus_text = self.blocks[focus_target].input.value(cx);
-        let selection = DocSelection::new(anchor, focus, focus_text);
-        let (start, end) = selection.ordered();
+        let focus_revision = self.blocks[focus_target].input.text_revision(cx);
+        let block_revisions = self
+            .blocks
+            .iter()
+            .map(|block| (block.id, block.input.text_revision(cx)))
+            .collect();
+        let (start, end) = if anchor <= focus {
+            (anchor, focus)
+        } else {
+            (focus, anchor)
+        };
+        let whole_document = start.block == 0
+            && start.offset == 0
+            && end.block == last
+            && (!self.blocks[last].kind.has_text()
+                || end.offset >= self.blocks[last].input.value(cx).len());
+        let selection = DocSelection {
+            anchor,
+            focus,
+            focus_target,
+            focus_revision,
+            block_revisions,
+            whole_document,
+        };
         self.updating_selection = true;
         self.selection = Some(selection);
         for (index, block) in self.blocks.iter().enumerate() {
@@ -1058,20 +1187,33 @@ impl RichEditor {
             }
             let input = block.input.clone();
             let len = input.value(cx).len();
-            let (range, reversed) = if index < start.block || index > end.block {
+            let (range, reversed, affinity) = if index < start.block || index > end.block {
                 if input.selected_range(cx).is_empty() {
                     continue;
                 }
-                (0..0, false)
+                (0..0, false, false)
             } else if index == start.block {
-                (start.offset.min(len)..len, !forward)
+                let affinity = if index == focus.block {
+                    focus_affinity
+                } else {
+                    false
+                };
+                (start.offset.min(len)..len, !forward, affinity)
             } else if index == end.block {
-                (0..end.offset.min(len), false)
+                let affinity = if index == focus.block {
+                    focus_affinity
+                } else {
+                    false
+                };
+                (0..end.offset.min(len), false, affinity)
             } else {
-                (0..len, false)
+                (0..len, false, false)
             };
-            if input.selected_range(cx) != range || input.is_selection_reversed(cx) != reversed {
-                input.set_selected_range_with_direction(range, reversed, cx);
+            if input.selected_range(cx) != range
+                || input.is_selection_reversed(cx) != reversed
+                || input.cursor_line_end_affinity(cx) != affinity
+            {
+                input.set_selected_range_with_affinity(range, reversed, affinity, cx);
             }
         }
         let switched = self.active != focus_target;
@@ -1101,25 +1243,27 @@ impl RichEditor {
     pub fn selected_markdown(&self, cx: &App) -> Option<String> {
         if let Some(selection) = &self.selection {
             if self.is_whole_document_selected(selection, cx) {
-                return Some(self.markdown(cx));
+                return Some(document::to_markdown_raw(&self.blocks(cx)));
             }
             let (start, end) = selection.ordered();
-            let mut slice = Vec::with_capacity(end.block - start.block + 1);
-            for (offset_index, block) in self.blocks[start.block..=end.block].iter().enumerate() {
-                let index = start.block + offset_index;
+            let last = self.blocks.len().checked_sub(1)?;
+            let start_block = start.block.min(last);
+            let end_block = end.block.min(last);
+            let mut slice = Vec::with_capacity(end_block - start_block + 1);
+            for (offset_index, block) in self.blocks[start_block..=end_block].iter().enumerate() {
+                let index = start_block + offset_index;
                 let text = block.input.value(cx);
-                let len = text.len();
-                let (kind, body) = if index == start.block {
-                    let from = start.offset.min(len);
+                let (kind, body) = if index == start_block {
+                    let from = clamp_char_boundary(&text, start.offset);
                     let kind = if from == 0 {
                         block.kind.clone()
                     } else {
                         BlockKind::Paragraph
                     };
                     (kind, text[from..].to_owned())
-                } else if index == end.block {
-                    let to = end.offset.min(len);
-                    let kind = if to == 0 && block.kind != BlockKind::Paragraph {
+                } else if index == end_block {
+                    let to = clamp_char_boundary(&text, end.offset);
+                    let kind = if to == 0 && block.kind.has_text() {
                         BlockKind::Paragraph
                     } else {
                         block.kind.clone()
@@ -1138,8 +1282,8 @@ impl RichEditor {
             return None;
         }
         let text = input.value(cx);
-        let end = range.end.min(text.len());
-        let start = range.start.min(end);
+        let end = clamp_char_boundary(&text, range.end);
+        let start = clamp_char_boundary(&text, range.start).min(end);
         Some(text[start..end].to_owned())
     }
 
@@ -1158,35 +1302,48 @@ impl RichEditor {
         if self.blocks[s].kind.has_text() {
             let head_input = self.blocks[s].input.clone();
             let head_text = head_input.value(cx).to_string();
-            let s_off = start.offset.min(head_text.len());
-            let mut tokens = Self::tokens_in(&head_input, 0..s_off, 0, cx);
-            let tail = if self.blocks[e].kind.has_text() {
+            let s_off = clamp_char_boundary(&head_text, start.offset);
+            if e > s && self.blocks[e].kind.has_text() {
                 let tail_input = self.blocks[e].input.clone();
                 let tail_text = tail_input.value(cx).to_string();
-                let e_off = end.offset.min(tail_text.len());
-                tokens.extend(Self::tokens_in(
-                    &tail_input,
-                    e_off..tail_text.len(),
-                    s_off as isize - e_off as isize,
-                    cx,
-                ));
-                tail_text[e_off..].to_owned()
+                let e_off = clamp_char_boundary(&tail_text, end.offset);
+                let tail_tokens =
+                    Self::tokens_in(&tail_input, e_off..tail_text.len(), -(e_off as isize), cx);
+                if head_input.is_code() && !tail_tokens.is_empty() {
+                    self.blocks.drain((s + 1)..e);
+                    head_input.set_text(&head_text[..s_off], Vec::new(), s_off, window, cx);
+                    tail_input.set_text(&tail_text[e_off..], tail_tokens, 0, window, cx);
+                    self.focus_block(s, Caret::At(s_off), window, cx);
+                } else {
+                    let mut tokens = Self::tokens_in(&head_input, 0..s_off, 0, cx);
+                    tokens.extend(Self::tokens_in(
+                        &tail_input,
+                        e_off..tail_text.len(),
+                        s_off as isize - e_off as isize,
+                        cx,
+                    ));
+                    let joined = format!("{}{}", &head_text[..s_off], &tail_text[e_off..]);
+                    self.blocks.drain((s + 1)..=e);
+                    head_input.set_text(&joined, tokens, s_off, window, cx);
+                    self.focus_block(s, Caret::At(s_off), window, cx);
+                }
             } else {
-                String::new()
-            };
-            let joined = format!("{}{}", &head_text[..s_off], tail);
-            self.blocks.drain((s + 1)..=e);
-            head_input.set_text(&joined, tokens, s_off, window, cx);
-            self.focus_block(s, Caret::At(s_off), window, cx);
+                let tokens = Self::tokens_in(&head_input, 0..s_off, 0, cx);
+                if e > s {
+                    self.blocks.drain((s + 1)..=e);
+                }
+                head_input.set_text(&head_text[..s_off], tokens, s_off, window, cx);
+                self.focus_block(s, Caret::At(s_off), window, cx);
+            }
         } else if self.blocks[e].kind.has_text() {
             let tail_input = self.blocks[e].input.clone();
             let tail_text = tail_input.value(cx).to_string();
-            let e_off = end.offset.min(tail_text.len());
+            let e_off = clamp_char_boundary(&tail_text, end.offset);
             let tokens =
                 Self::tokens_in(&tail_input, e_off..tail_text.len(), -(e_off as isize), cx);
             self.blocks.drain(s..e);
             tail_input.set_text(&tail_text[e_off..], tokens, 0, window, cx);
-            self.focus_block(s, Caret::Start, window, cx);
+            self.focus_block(s, Caret::At(0), window, cx);
         } else {
             self.blocks.drain(s..=e);
             if self.blocks.is_empty() {
@@ -1270,10 +1427,7 @@ impl RichEditor {
                 }
                 Some(true)
             }
-            "v" if control && !modifiers.alt => {
-                self.delete_selection(window, cx);
-                Some(false)
-            }
+            "v" if control && !modifiers.alt => Some(false),
             "escape" if !control && !modifiers.alt && !modifiers.shift => {
                 let target = self
                     .text_block_near(selection.focus.block, true)
@@ -1432,12 +1586,8 @@ impl RichEditor {
                 self.split(window, cx);
                 Some(true)
             }
-            _ => {
-                if keystroke.key_char.is_some() && !control && !modifiers.alt {
-                    self.delete_selection(window, cx);
-                }
-                None
-            }
+            _ if keystroke.key_char.is_some() && !control && !modifiers.alt => Some(false),
+            _ => None,
         }
     }
 
@@ -1448,7 +1598,7 @@ impl RichEditor {
         })
     }
 
-    fn doc_point_for_position(&self, position: Point<Pixels>, cx: &App) -> Option<DocPoint> {
+    fn doc_point_for_position(&self, position: Point<Pixels>, cx: &App) -> Option<DocHit> {
         let layouts = self.block_layouts.borrow();
         let mut measured: Vec<(usize, Bounds<Pixels>)> = layouts
             .iter()
@@ -1475,13 +1625,19 @@ impl RichEditor {
             let block = self
                 .text_block_near(first_index, false)
                 .unwrap_or(first_index);
-            return Some(DocPoint { block, offset: 0 });
+            return Some(DocHit {
+                point: DocPoint { block, offset: 0 },
+                line_end_affinity: false,
+            });
         }
         let &(last_index, last_bounds) = measured.last()?;
         if position.y > last_bounds.bottom() {
             let block = self.text_block_near(last_index, true).unwrap_or(last_index);
             let offset = self.blocks[block].input.value(cx).len();
-            return Some(DocPoint { block, offset });
+            return Some(DocHit {
+                point: DocPoint { block, offset },
+                line_end_affinity: false,
+            });
         }
 
         for pair in measured.windows(2) {
@@ -1502,19 +1658,25 @@ impl RichEditor {
         Some(self.point_in_block(last_index, position, cx))
     }
 
-    fn point_in_block(&self, index: usize, position: Point<Pixels>, cx: &App) -> DocPoint {
+    fn point_in_block(&self, index: usize, position: Point<Pixels>, cx: &App) -> DocHit {
         if !self.blocks[index].kind.has_text() {
-            return DocPoint {
-                block: index,
-                offset: 0,
+            return DocHit {
+                point: DocPoint {
+                    block: index,
+                    offset: 0,
+                },
+                line_end_affinity: false,
             };
         }
-        let offset = self.blocks[index]
+        let (offset, line_end_affinity) = self.blocks[index]
             .input
             .index_for_mouse_position(position, cx);
-        DocPoint {
-            block: index,
-            offset,
+        DocHit {
+            point: DocPoint {
+                block: index,
+                offset,
+            },
+            line_end_affinity,
         }
     }
 
@@ -1539,12 +1701,18 @@ impl RichEditor {
                 return;
             };
             let anchor = self.current_anchor(cx);
-            if target.block != anchor.block
+            if target.point.block != anchor.block
                 || self.selection.is_some()
                 || hit_block != Some(anchor.block)
             {
                 gpui_kit::base::GlobalState::suppress_text_selection(cx);
-                self.apply_doc_selection(anchor, target, window, cx);
+                self.apply_doc_selection_with_affinity(
+                    anchor,
+                    target.point,
+                    target.line_end_affinity,
+                    window,
+                    cx,
+                );
                 self.drag = Some(DragState {
                     anchor,
                     anchor_range: None,
@@ -1563,7 +1731,7 @@ impl RichEditor {
             self.selection = None;
             self.collapse_other_selections(Some(index), cx);
             self.active = index;
-            let offset = self.blocks[index]
+            let (offset, _) = self.blocks[index]
                 .input
                 .index_for_mouse_position(event.position, cx);
             self.drag = Some(DragState {
@@ -1590,16 +1758,21 @@ impl RichEditor {
             self.focus(window, cx);
             return;
         };
-        if let Some(focus_target) = self.text_block_near(target.block, true) {
-            let offset = if focus_target == target.block {
-                target.offset
+        if let Some(focus_target) = self.text_block_near(target.point.block, true) {
+            let (offset, affinity) = if focus_target == target.point.block {
+                (target.point.offset, target.line_end_affinity)
             } else {
-                self.blocks[focus_target].input.value(cx).len()
+                (self.blocks[focus_target].input.value(cx).len(), false)
             };
             self.focus_block(focus_target, Caret::At(offset), window, cx);
+            if affinity {
+                self.blocks[focus_target]
+                    .input
+                    .set_selected_range_with_affinity(offset..offset, false, true, cx);
+            }
         }
         self.drag = Some(DragState {
-            anchor: target,
+            anchor: target.point,
             anchor_range: None,
             capture_word_range: false,
             started_in_block: None,
@@ -1649,31 +1822,51 @@ impl RichEditor {
         let Some(target) = self.doc_point_for_position(position, cx) else {
             return;
         };
-        if target.block == drag.anchor.block {
+        if target.point.block == drag.anchor.block {
             if self.selection.is_some()
                 || force_single
                 || drag.started_in_block != Some(drag.anchor.block)
             {
                 let anchor = match drag.anchor_range {
-                    Some((block, start, end)) if block == target.block => {
-                        let offset = if target.offset < start { end } else { start };
+                    Some((block, start, end)) if block == target.point.block => {
+                        let offset = if target.point.offset < start {
+                            end
+                        } else {
+                            start
+                        };
                         DocPoint { block, offset }
                     }
                     _ => drag.anchor,
                 };
-                self.apply_doc_selection(anchor, target, window, cx);
+                self.apply_doc_selection_with_affinity(
+                    anchor,
+                    target.point,
+                    target.line_end_affinity,
+                    window,
+                    cx,
+                );
             }
             return;
         }
 
         let anchor = match drag.anchor_range {
             Some((block, start, end)) => {
-                let offset = if target.block < block { end } else { start };
+                let offset = if target.point.block < block {
+                    end
+                } else {
+                    start
+                };
                 DocPoint { block, offset }
             }
             None => drag.anchor,
         };
-        self.apply_doc_selection(anchor, target, window, cx);
+        self.apply_doc_selection_with_affinity(
+            anchor,
+            target.point,
+            target.line_end_affinity,
+            window,
+            cx,
+        );
     }
 
     fn on_mouse_up(&mut self) {
