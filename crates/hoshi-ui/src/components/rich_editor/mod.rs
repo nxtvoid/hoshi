@@ -1246,6 +1246,17 @@ fn block_text_size<E: Styled>(
     }
 }
 
+/// Height of a code block rounded up to a whole physical pixel, so fractional display
+/// scaling never leaves the laid-out frame shorter than its lines.
+fn code_block_height(rows: usize, line_height: Pixels, scale: f32) -> Pixels {
+    let content = line_height * rows as f32;
+    if scale > 0. {
+        ((content * scale).ceil() / scale).max(content)
+    } else {
+        content
+    }
+}
+
 /// A block's text size against the prompt's own size, as the interface's sizes stand against
 /// `text-sm`.
 fn prompt_scale(kind: &BlockKind) -> f32 {
@@ -1423,8 +1434,9 @@ impl Render for RichEditor {
                         Some((_, size)) => *size * prompt_scale(&block.kind),
                         None => window.rem_size() * 0.75,
                     };
-                    let line_height = window.rem_size() * 1.25;
-                    let height = line_height * block.input.rows(cx) as f32;
+                    let line_height = (size * (1.25 / 0.75)).ceil();
+                    let height =
+                        code_block_height(block.input.rows(cx), line_height, window.scale_factor());
                     let mut editor = code_editor(state)
                         .appearance(false)
                         .xsmall()
