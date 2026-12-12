@@ -725,3 +725,239 @@ fn relabel_tokens_defers_before_validating_temporary_ime_boundaries(cx: &mut Tes
         [(0..9, "attachment:1".to_owned(), "image.png".to_owned())]
     );
 }
+
+fn code_editor_state(h: &Harness, index: usize) -> Entity<gpui_kit::component::input::EditorState> {
+    h.editor
+        .read_with(&h.cx, |editor, _| match &editor.blocks[index].input {
+            super::BlockInput::Code(state) => state.clone(),
+            super::BlockInput::Text(_) => panic!("expected code block at index {index}"),
+        })
+}
+
+#[gpui_kit::test]
+fn code_blocks_have_no_dead_scroll_space_below_their_last_line(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    let lines = (0..10)
+        .map(|i| format!("val item{i}: Int? = null,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!("before\n\n```kotlin\n{lines}\n```\n\nafter");
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown(&text, window, cx);
+        editor.focus_block(1, super::Caret::End, window, cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let code = code_editor_state(&h, 1);
+    assert_eq!(
+        code.read_with(&h.cx, |state, _| state.scroll_offset().y),
+        px(0.)
+    );
+
+    code.update(&mut h.cx, |state, cx| {
+        state.set_scroll_offset(gpui_kit::point(px(0.), px(-200.)), cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    assert_eq!(
+        code.read_with(&h.cx, |state, _| state.scroll_offset().y),
+        px(0.),
+        "code block should not scroll into empty space below its last line"
+    );
+}
+
+#[gpui_kit::test]
+fn wrapped_code_blocks_grow_to_fit_without_internal_scroll(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    let long_line = format!("let value = \"{}\";", "a".repeat(200));
+    let text = format!("```rust\n{long_line}\n```");
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown(&text, window, cx);
+        editor.focus_block(0, super::Caret::End, window, cx);
+    });
+    h.cx.run_until_parked();
+
+    let code = code_editor_state(&h, 0);
+    let rows = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.blocks[0].input.rows(cx));
+    assert!(rows > 1, "expected long line to wrap, got {rows} row(s)");
+
+    code.update(&mut h.cx, |state, cx| {
+        state.set_scroll_offset(gpui_kit::point(px(0.), px(-200.)), cx);
+    });
+    h.cx.run_until_parked();
+
+    let (offset_y, height, line_height) = code.read_with(&h.cx, |state, _| {
+        (
+            state.scroll_offset().y,
+            state.input_bounds().size.height,
+            state.line_height().unwrap(),
+        )
+    });
+    assert!(
+        height >= line_height * rows as f32,
+        "code block height {height:?} should fit {rows} rows of {line_height:?}"
+    );
+    assert_eq!(offset_y, px(0.));
+}
+
+#[gpui_kit::test]
+fn pasted_code_with_custom_composer_font_has_no_dead_scroll_space(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.update(|_, cx| {
+        crate::theme::set_fonts(
+            crate::theme::Fonts {
+                composer: Some((crate::theme::SANS.into(), px(18.))),
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    h.cx.simulate_input("```kotlin");
+    h.cx.simulate_keystrokes("enter");
+    let pasted = (0..10)
+        .map(|i| format!("val item{i}: Int? = null,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.insert_text(&pasted, window, cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let code = code_editor_state(&h, 0);
+    code.update(&mut h.cx, |state, cx| {
+        state.set_scroll_offset(gpui_kit::point(px(0.), px(-200.)), cx);
+    });
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    h.cx.run_until_parked();
+
+    let (offset_y, height, line_height) = code.read_with(&h.cx, |state, _| {
+        (
+            state.scroll_offset().y,
+            state.input_bounds().size.height,
+            state.line_height().unwrap(),
+        )
+    });
+    assert!(
+        line_height > px(20.),
+        "line height should scale with custom composer font: {line_height:?}"
+    );
+    assert_eq!(height, line_height * 10.);
+    assert_eq!(offset_y, px(0.));
+}
+
+#[gpui_kit::test]
+fn wheel_scrolling_over_a_code_block_scrolls_the_outer_container(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollDelta,
+        ScrollEvent, ScrollHandle, StatefulInteractiveElement as _, Styled as _, TouchPhase,
+        Window, div, point,
+    };
+
+    struct ScrolledEditor {
+        editor: Entity<RichEditor>,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for ScrolledEditor {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("outer-scroll")
+                .w_full()
+                .max_h(px(160.))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(self.editor.clone())
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::theme::apply(gpui_kit::component::theme::ThemeMode::Dark, cx);
+    });
+    let (window, wrapper) = cx.update(|cx| {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: Point::default(),
+                size: size(px(600.), px(400.)),
+            })),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| {
+            let editor = cx.new(|cx| RichEditor::new(window, cx));
+            cx.new(|_| ScrolledEditor {
+                editor,
+                scroll: ScrollHandle::new(),
+            })
+        })
+        .unwrap()
+    });
+    let mut cx = VisualTestContext::from_window(window, cx);
+    let lines = (0..12)
+        .map(|i| format!("val item{i}: Int? = null,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!("before\n\n```kotlin\n{lines}\n```\n\nafter");
+    let editor = wrapper.read_with(&cx, |view, _| view.editor.clone());
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.set_markdown(&text, window, cx);
+        editor.focus_block(1, super::Caret::Start, window, cx);
+    });
+    cx.run_until_parked();
+
+    let (code, center) = editor.read_with(&cx, |editor, cx| match &editor.blocks[1].input {
+        super::BlockInput::Code(state) => (state.clone(), state.read(cx).input_bounds().center()),
+        super::BlockInput::Text(_) => panic!("expected code block"),
+    });
+    let target = point(center.x, px(80.));
+    cx.simulate_event(ScrollEvent {
+        position: target,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        code.read_with(&cx, |state, _| state.scroll_offset().y),
+        px(0.),
+        "code block should not capture vertical wheel scroll"
+    );
+    let outer_y = wrapper.read_with(&cx, |view, _| view.scroll.offset().y);
+    assert!(
+        outer_y < px(0.),
+        "outer scroll container should scroll instead of the code block, got {outer_y:?}"
+    );
+}
+
+#[test]
+fn code_block_height_rounds_up_to_physical_pixels_at_fractional_scales() {
+    let round_half_toward_zero = |value: f32| {
+        let floor = value.floor();
+        if value - floor <= 0.5 {
+            floor
+        } else {
+            value.ceil()
+        }
+    };
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+        for line_height in 12..=32 {
+            let line_height = px(line_height as f32);
+            for rows in 1..=50 {
+                let height = super::code_block_height(rows, line_height, scale);
+                let snapped_physical = round_half_toward_zero(f32::from(height) * scale);
+                let snapped_logical = px(snapped_physical / scale);
+                let content = line_height * rows as f32;
+                assert!(
+                    snapped_logical >= content,
+                    "scale={scale}, line_height={line_height:?}, rows={rows}: snapped {snapped_logical:?} < {content:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(super::code_block_height(3, px(26.), 1.25), px(78.4));
+}
