@@ -257,18 +257,7 @@ impl CodexAdapter {
             }
         };
         let models = self.query(&std::env::temp_dir(), list_models)?;
-        let catalog = Catalog {
-            models: catalog::catalog(&models, Some(version), crate::today()),
-            fast_tiers: models
-                .iter()
-                .filter_map(|model| {
-                    Some((
-                        model["model"].as_str()?.to_owned(),
-                        catalog::fast_tier(model)?,
-                    ))
-                })
-                .collect(),
-        };
+        let catalog = Catalog::from_models(&models, Some(version), crate::today());
         lock(&self.cache).store_catalog(generation, catalog)
     }
 
@@ -525,6 +514,21 @@ impl ProviderAdapter for CodexAdapter {
 }
 
 impl Catalog {
+    fn from_models(models: &[Value], version: Option<Version>, today: i64) -> Self {
+        Self {
+            models: catalog::catalog(models, version, today),
+            fast_tiers: models
+                .iter()
+                .filter_map(|model| {
+                    Some((
+                        model["model"].as_str()?.to_owned(),
+                        catalog::fast_tier(model)?,
+                    ))
+                })
+                .collect(),
+        }
+    }
+
     /// Applies the catalog's default model to a new thread that didn't pick one.
     fn with_default_model(&self, mut request: TurnRequest) -> TurnRequest {
         if request.model.is_none() && request.resume_session_id.is_none() {

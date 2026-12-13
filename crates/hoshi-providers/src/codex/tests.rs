@@ -617,6 +617,60 @@ fn a_new_thread_uses_the_catalog_default_while_explicit_and_resumed_threads_keep
 }
 
 #[test]
+fn a_new_chat_before_discovery_completes_loads_models_to_apply_the_default() {
+    let empty = Catalog::default();
+    let mut fresh = request();
+    let loaded = resolve_new_thread_catalog(&mut fresh, &empty, || {
+        Some(vec![
+            json!({
+                "model": "gpt-6-astra",
+                "displayName": "GPT-6 Astra",
+                "isDefault": true,
+                "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }, { "reasoningEffort": "high" }],
+                "defaultReasoningEffort": "high",
+            }),
+            json!({
+                "model": "gpt-6.3-astra",
+                "displayName": "GPT-6.3 Astra",
+                "isDefault": false,
+                "serviceTiers": [{ "id": "priority", "name": "Fast" }],
+            }),
+        ])
+    })
+    .unwrap();
+    assert_eq!(fresh.model.as_deref(), Some("gpt-6.3-astra"));
+    fresh.fast_mode = true;
+    assert_eq!(
+        loaded.fast_tier("gpt-6.3-astra", &fresh).as_deref(),
+        Some("priority")
+    );
+
+    let mut failed = request();
+    assert!(resolve_new_thread_catalog(&mut failed, &empty, || None).is_none());
+    assert_eq!(failed.model, None);
+
+    let mut explicit = request();
+    explicit.model = Some("gpt-6-luna".into());
+    assert!(
+        resolve_new_thread_catalog(&mut explicit, &empty, || {
+            panic!("explicit model should not query model/list")
+        })
+        .is_none()
+    );
+    assert_eq!(explicit.model.as_deref(), Some("gpt-6-luna"));
+
+    let mut resumed = request();
+    resumed.resume_session_id = Some("t1".into());
+    assert!(
+        resolve_new_thread_catalog(&mut resumed, &empty, || {
+            panic!("resumed thread should not query model/list")
+        })
+        .is_none()
+    );
+    assert_eq!(resumed.model, None);
+}
+
+#[test]
 fn gpt_6_astra_sends_medium_when_effort_is_unset_without_overriding_explicit_choices() {
     let catalog = Catalog {
         models: catalog::catalog(

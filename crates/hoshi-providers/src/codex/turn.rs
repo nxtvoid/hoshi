@@ -589,12 +589,15 @@ impl Turn {
         if let Err(error) = initialize(connection) {
             return provider_failed(error.detail());
         }
+        let mut request = copy(request);
+        let loaded = resolve_new_thread_catalog(&mut request, catalog, || list_models(connection));
+        let active_catalog = loaded.as_ref().unwrap_or(catalog);
         let call = |method: &str, params| connection.call(method, params, THREAD_TIMEOUT);
         let resumes = request.resume_session_id.is_some()
             && request.resume_session_at.is_none()
             && !request.fork_session;
         self.startup_moved(|startup| startup.resuming = resumes);
-        let (thread_id, thread_model) = match open_thread(&call, request, CLOSING_WAIT) {
+        let (thread_id, thread_model) = match open_thread(&call, &request, CLOSING_WAIT) {
             Ok(thread) => thread,
             Err(reason) => return TurnOutcome::Failed { reason },
         };
@@ -607,7 +610,7 @@ impl Turn {
             startup.resuming = false;
             startup.open = true;
         });
-        self.turns(connection, request, catalog)
+        self.turns(connection, &request, active_catalog)
     }
 
     /// Runs the request's turns in the open thread.
@@ -858,6 +861,25 @@ fn retry_progress(message: &str) -> Option<(u32, u32)> {
             let max = number(&chars[first..last])?;
             (attempt >= 1 && max >= 1).then_some((attempt, max))
         })
+}
+
+/// Resolves the catalog default for a new chat when discovery hasn't populated the cache yet.
+pub(super) fn resolve_new_thread_catalog(
+    request: &mut TurnRequest,
+    catalog: &Catalog,
+    load_models: impl FnOnce() -> Option<Vec<Value>>,
+) -> Option<Catalog> {
+    if request.model.is_some() || request.resume_session_id.is_some() {
+        return None;
+    }
+    if catalog.models.default_model.is_some() {
+        request.model.clone_from(&catalog.models.default_model);
+        return None;
+    }
+    let models = load_models()?;
+    let loaded = Catalog::from_models(&models, None, crate::today());
+    request.model.clone_from(&loaded.models.default_model);
+    Some(loaded)
 }
 
 #[cfg(test)]
