@@ -240,7 +240,7 @@ fn select_all_spans_every_block_and_clears_them_at_once(cx: &mut TestAppContext)
     h.cx.simulate_input("first");
     h.cx.simulate_keystrokes("shift-enter");
     h.cx.simulate_input("> quoted");
-    h.cx.simulate_keystrokes("ctrl-a backspace");
+    h.cx.simulate_keystrokes(&format!("{} backspace", primary("a")));
     h.cx.run_until_parked();
     assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
     assert_eq!(markdown(&mut h), "");
@@ -248,13 +248,13 @@ fn select_all_spans_every_block_and_clears_them_at_once(cx: &mut TestAppContext)
     h.cx.simulate_input("one");
     h.cx.simulate_keystrokes("shift-enter");
     h.cx.simulate_input("two");
-    h.cx.simulate_keystrokes("ctrl-a x");
+    h.cx.simulate_keystrokes(&format!("{} x", primary("a")));
     h.cx.run_until_parked();
     assert_eq!(markdown(&mut h), "x");
 
     h.cx.simulate_keystrokes("shift-enter");
     h.cx.simulate_input("y");
-    h.cx.simulate_keystrokes("ctrl-a right z");
+    h.cx.simulate_keystrokes(&format!("{} right z", primary("a")));
     h.cx.run_until_parked();
     assert_eq!(markdown(&mut h), "x\nyz");
 }
@@ -2644,4 +2644,445 @@ fn noop_and_pending_ime_transactions_report_accurate_undo_redo_availability(
         });
     assert!(redo_before);
     assert!(!redo_after_real_mark);
+}
+
+#[gpui_kit::test]
+fn local_undo_with_cross_block_selection_does_not_delete_or_merge(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 2,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    let blocks = h.editor.read_with(&h.cx, |editor, cx| editor.blocks(cx));
+    assert_eq!(
+        blocks,
+        vec![
+            super::BlockData::paragraph("ab"),
+            super::BlockData::paragraph(""),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn canceled_ime_and_unmark_text_preserve_cross_block_editing(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\n\n---\n\n---", window, cx);
+        editor.focus_block(0, super::Caret::Start, window, cx);
+    });
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+        let input = editor.blocks[0].input.as_text().unwrap().clone();
+        input.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "x", None, window, cx);
+            state.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 1,
+                offset: 0,
+            },
+            super::DocPoint {
+                block: 2,
+                offset: 0,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_input("Y");
+    draw(&mut h);
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph, BlockKind::Paragraph]);
+    assert_eq!(markdown(&mut h), "ab\nY");
+
+    // Confirming an IME preedit directly via `unmark_text` over a cross-block selection must commit.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\ncd", window, cx);
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+        let input = editor.blocks[1].input.as_text().unwrap().clone();
+        input.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "X", None, window, cx);
+            state.unmark_text(window, cx);
+        });
+    });
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "aXd");
+}
+
+#[gpui_kit::test]
+fn upward_drag_held_past_autoscroll_tick_keeps_origin_block_highlight(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("first\nsecond", window, cx);
+    });
+    draw(&mut h);
+    draw(&mut h);
+
+    let (b0, b1) = h.editor.read_with(&h.cx, |editor, cx| {
+        (
+            editor.blocks[0].input.input_bounds(cx),
+            editor.blocks[1].input.input_bounds(cx),
+        )
+    });
+    let from = gpui_kit::point(b1.left() + px(24.), b1.center().y);
+    let to = gpui_kit::point(b0.left() + px(12.), b0.center().y);
+    h.cx.simulate_mouse_down(
+        from,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    h.cx.simulate_mouse_move(
+        to,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::none(),
+    );
+    draw(&mut h);
+    h.cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(60));
+    draw(&mut h);
+
+    let b1_range = h.editor.read_with(&h.cx, |editor, cx| {
+        editor.blocks[1].input.selected_range(cx)
+    });
+    assert!(
+        !b1_range.is_empty(),
+        "origin block highlight collapsed during upward drag: {b1_range:?}"
+    );
+    h.cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+}
+
+#[gpui_kit::test]
+fn insert_text_rule_over_cross_block_selection_focuses_following_paragraph(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\nc", window, cx);
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 0,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+        editor.insert_text("---", window, cx);
+    });
+    draw(&mut h);
+    assert_eq!(kinds(&mut h), [BlockKind::Rule, BlockKind::Paragraph]);
+    let active = h.editor.read_with(&h.cx, |editor, _| editor.active);
+    assert_eq!(active, 1);
+}
+
+#[gpui_kit::test]
+fn shift_enter_over_cross_block_selection_undoes_in_one_step(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\ncd", window, cx);
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes("shift-enter");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "a\nd");
+
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab\ncd");
+}
+
+#[gpui_kit::test]
+fn ctrl_shift_z_mark_shortcuts_and_identical_replacement_redo(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    // Mark shortcut over cross-block selection with empty projected_range must not corrupt text.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("first\nsecond", window, cx);
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 2,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 0,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.cx.simulate_keystrokes(&primary("b"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "first\nsecond");
+    assert!(h.editor.read_with(&h.cx, |e, _| e.selection.is_some()));
+
+    // Replacing a cross-block selection with identical text clears stale local redo.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\ncd", window, cx);
+        editor.focus_block(0, super::Caret::End, window, cx);
+    });
+    draw(&mut h);
+    h.cx.simulate_input("x");
+    draw(&mut h);
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab\ncd");
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 1,
+                offset: 2,
+            },
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.cx.simulate_input("b");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab");
+    let can_redo = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.blocks[0].input.can_redo(cx));
+    assert!(!can_redo);
+
+    // Primary+Shift+Z replays both structural redo and local redo across platforms.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("ab\ncd", window, cx);
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+    h.cx.simulate_input("Q");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "aQd");
+
+    h.cx.simulate_keystrokes(&primary("z"));
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab\ncd");
+
+    let shift_redo = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-shift-z"
+    };
+    h.cx.simulate_keystrokes(shift_redo);
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ad");
+    h.cx.simulate_keystrokes(shift_redo);
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "aQd");
+}
+
+#[gpui_kit::test]
+fn selection_edge_cases_word_drag_rules_and_code_paste(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    // Double-click word in block 1, drag to block 0, drag back inside anchor word keeps full word.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("first line\nalpha bravo charlie", window, cx);
+    });
+    draw(&mut h);
+    draw(&mut h);
+
+    let (b0, b1) = h.editor.read_with(&h.cx, |editor, cx| {
+        (
+            editor.blocks[0].input.input_bounds(cx),
+            editor.blocks[1].input.input_bounds(cx),
+        )
+    });
+    let on_bravo = gpui_kit::point(b1.left() + px(58.), b1.center().y);
+    let up = gpui_kit::point(b0.left() + px(12.), b0.center().y);
+    h.cx.simulate_event(gpui_kit::MouseDownEvent {
+        position: on_bravo,
+        button: gpui_kit::MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    draw(&mut h);
+    let word_range = h.editor.read_with(&h.cx, |editor, cx| {
+        editor.blocks[1].input.selected_range(cx)
+    });
+    assert!(!word_range.is_empty());
+
+    h.cx.simulate_mouse_move(
+        up,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::none(),
+    );
+    draw(&mut h);
+    h.cx.simulate_mouse_move(
+        on_bravo,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::none(),
+    );
+    draw(&mut h);
+    let after_return = h.editor.read_with(&h.cx, |editor, cx| {
+        editor.blocks[1].input.selected_range(cx)
+    });
+    assert_eq!(after_return, word_range);
+    h.cx.simulate_mouse_up(
+        on_bravo,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+
+    // Shift+Home/End/Up/Down when focus.block is a Rule keeps or extends selection cleanly.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("top\n\n---\n\nbottom", window, cx);
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 0,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 0,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.cx.simulate_keystrokes("shift-home");
+    draw(&mut h);
+    assert!(h.editor.read_with(&h.cx, |e, _| e.selection.is_some()));
+    h.cx.simulate_keystrokes("shift-down");
+    draw(&mut h);
+    let focus_block = h
+        .editor
+        .read_with(&h.cx, |e, _| e.selection.as_ref().map(|s| s.focus.block));
+    assert_eq!(focus_block, Some(2));
+
+    // Multi-line paste over Code -> Paragraph (with surviving chip) puts newlines inside Code.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Code("rust".into()),
+                    text: "let a = 1;".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "tail [image:1]".into(),
+                    chips: vec![super::ChipData {
+                        range: 5..14,
+                        id: "attachment:1".into(),
+                        text: "[image:1]".into(),
+                        label: "pic.png".into(),
+                    }],
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 4,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 5,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("x = 2;\ny = 3;".into()));
+    h.cx.simulate_keystrokes(&primary("v"));
+    draw(&mut h);
+    assert_eq!(
+        kinds(&mut h),
+        [BlockKind::Code("rust".into()), BlockKind::Paragraph]
+    );
+    let snap = h.editor.read_with(&h.cx, |editor, cx| editor.snapshot(cx));
+    assert_eq!(snap[0].text, "let x = 2;\ny = 3;");
+    assert_eq!(snap[1].text, "[image:1]");
+    assert_eq!(snap[1].chips.len(), 1);
+
+    // Whitespace-only leading and trailing lines survive parse_pasted_markdown.
+    let parsed = super::parse_pasted_markdown("  \nhello\n  ");
+    assert_eq!(
+        parsed,
+        vec![
+            super::BlockData::paragraph("  "),
+            super::BlockData::paragraph("hello"),
+            super::BlockData::paragraph("  "),
+        ]
+    );
 }

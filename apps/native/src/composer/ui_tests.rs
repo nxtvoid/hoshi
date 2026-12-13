@@ -2298,3 +2298,60 @@ fn wheel_scrolling_over_a_code_block_scrolls_the_composer(cx: &mut TestAppContex
         "wheel scroll over a code block should scroll the composer (before={before:?}, after={after:?})"
     );
 }
+
+#[gpui_kit::test]
+fn drag_autoscroll_scrolls_and_clears_when_mouse_moves_without_button(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "drag-autoscroll");
+    let lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.set_text(&lines.join("\n"), window, cx);
+        composer.focus(window, cx);
+    });
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let (view, before) = h.composer.read_with(&h.cx, |composer, _| {
+        (
+            composer.editor_scroll.bounds(),
+            composer.editor_scroll.offset().y,
+        )
+    });
+    assert!(before < px(0.));
+
+    let start = gpui_kit::point(view.left() + px(24.), view.bottom() - px(24.));
+    let above = gpui_kit::point(view.left() + px(24.), view.top() - px(40.));
+    h.cx.simulate_mouse_down(
+        start,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    h.cx.simulate_mouse_move(
+        above,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::none(),
+    );
+    redraw(&mut h);
+    h.cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(80));
+    redraw(&mut h);
+
+    let after = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+    assert!(
+        after > before,
+        "dragging above viewport should auto-scroll up (before={before:?}, after={after:?})"
+    );
+
+    // Moving without Left button pressed (e.g. MouseUp missed outside window) stops drag & auto-scroll.
+    h.cx.simulate_mouse_move(above, None, gpui_kit::Modifiers::none());
+    redraw(&mut h);
+    let (dragging, scrolling) = h.composer.read_with(&h.cx, |composer, cx| {
+        (
+            composer.editor.read(cx).is_dragging(),
+            composer.drag_scroll.is_some(),
+        )
+    });
+    assert!(!dragging);
+    assert!(!scrolling);
+}

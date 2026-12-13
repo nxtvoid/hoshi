@@ -417,7 +417,11 @@ impl Composer {
                 let editor = drag_editor.clone();
                 let scroll = drag_scroll.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if !phase.bubble() || event.pressed_button != Some(MouseButton::Left) {
+                    if !phase.bubble() {
+                        return;
+                    }
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        moved.update(cx, |this, _| this.drag_scroll = None).ok();
                         return;
                     }
                     if !editor.read(cx).is_dragging() {
@@ -451,6 +455,7 @@ impl Composer {
             return;
         }
         self.drag_scroll = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut scrolled_last_tick = false;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(16))
@@ -471,8 +476,16 @@ impl Composer {
                         let next_y =
                             (offset.y + delta).clamp(-this.editor_scroll.max_offset().y, px(0.));
                         if next_y == offset.y {
+                            if scrolled_last_tick {
+                                scrolled_last_tick = false;
+                                this.editor.update(cx, |editor, cx| {
+                                    editor.continue_drag(position, window, cx);
+                                });
+                                cx.notify();
+                            }
                             return true;
                         }
+                        scrolled_last_tick = true;
                         this.editor_scroll.set_offset(point(offset.x, next_y));
                         this.editor.update(cx, |editor, cx| {
                             editor.continue_drag(position, window, cx);

@@ -22,13 +22,16 @@ composer can show bold, italic, inline code and strikethrough without their mark
   undo history; it rejects a token through any caret with `InlineTokenError::SplitsSelection` and
   bumps the document revision so the token layout is measured again. Undo of an edit inside a
   token set later drops that token instead of panicking, `restore_selections` in `state.rs`
-  keeps restored carets out of tokens, `unmark_text` notifies observers when clearing an active
-  IME marked range so deferred token updates can retry, and `state.rs` / `undo_manager.rs` expose
-  `index_for_mouse_position`, `set_selected_range_with_affinity`, `cursor_line_end_affinity`,
-  `text_revision`, `last_edit_span`, `can_undo`, `can_redo`, `take_redo_history`, and
-  `restore_redo_history` so a multi-block editor can map pointer drags with wrap affinity,
-  distinguish replacement edits and IME compositions from insertions, and layer document-level undo
-  over per-block history.
+  keeps restored carets out of tokens, `unmark_text` and canceled IME compositions clear
+  `ime_original_text` / `ime_original_range` (emitting `Change` when text actually changed) and
+  notify observers so deferred token updates can retry, `on_blur` and `on_drag_move` stop
+  `AutoScroll` when unfocused or not overflowing vertically, `ctrl-shift-z` binds `Redo` on
+  non-macOS alongside `ctrl-y`, and `state.rs` / `undo_manager.rs` / `mod.rs` expose
+  `RedoHistory`, `index_for_mouse_position`, `set_selected_range_with_affinity`,
+  `cursor_line_end_affinity`, `text_revision`, `last_edit_span`, `can_undo`, `can_redo`,
+  `take_redo_history`, and `restore_redo_history` so a multi-block editor can map pointer drags
+  with wrap affinity, distinguish replacement edits and IME compositions from insertions, and
+  layer document-level undo over per-block history.
 
 Upstream PRs: longbridge/gpui-kit#3970 (decorations) and #3971 (`set_tokens`).
 

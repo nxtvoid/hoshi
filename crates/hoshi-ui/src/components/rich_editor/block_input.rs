@@ -1,6 +1,7 @@
 //! A block's text input: a textarea for prose, which holds chips, or a code editor for a
 //! fenced block, which highlights its language. Code editors take no chips.
 
+use gpui_kit::base::input::RopeExt;
 use gpui_kit::component::input::{
     EditorState, InlineToken, InlineTokenSpan, InputContent, TextareaState,
 };
@@ -72,6 +73,14 @@ impl BlockInput {
 
     pub(super) fn value(&self, cx: &App) -> SharedString {
         each!(self, |state| state.read(cx).value())
+    }
+
+    pub(super) fn len(&self, cx: &App) -> usize {
+        each!(self, |state| state.read(cx).text().len())
+    }
+
+    pub(super) fn is_empty(&self, cx: &App) -> bool {
+        self.len(cx) == 0
     }
 
     pub(super) fn cursor(&self, cx: &App) -> usize {
@@ -200,8 +209,10 @@ impl BlockInput {
     pub(super) fn rows(&self, cx: &App) -> usize {
         each!(self, |state| {
             let state = state.read(cx);
-            let lines = state.value().split('\n').count();
-            state.display_map().wrap_row_count().max(lines)
+            state
+                .display_map()
+                .wrap_row_count()
+                .max(state.text().lines_len())
         })
         .max(1)
     }

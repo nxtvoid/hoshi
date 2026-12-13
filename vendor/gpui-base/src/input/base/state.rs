@@ -325,6 +325,8 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-y", Redo, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-.", ToggleCodeActions, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -4089,6 +4091,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revealed_viewport = None;
+        self.auto_scroll.stop();
+        self.selecting = false;
         if M::is_context_menu_open(self, cx) {
             return;
         }
@@ -4168,10 +4172,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         if !self.focus_handle.is_focused(window) {
+            self.auto_scroll.stop();
+            self.selecting = false;
             return;
         }
 
         if !self.selecting {
+            self.auto_scroll.stop();
             return;
         }
 
@@ -4185,11 +4192,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.select_to_with_affinity(offset, line_end_affinity, cx);
         }
 
-        if !self.is_single_line() {
+        if self.overflows_vertically() {
             let delta = AutoScroll::compute_delta(event.position.y, self.input_bounds);
             // Input's ScrollHandle uses negative-y-is-down; negate the positive-towards-bottom delta.
             let scroll_delta = delta.map(|d| -d);
             self.auto_scroll.set(scroll_delta, cx, |delta, state, cx| {
+                if !state.selecting || !state.overflows_vertically() {
+                    state.auto_scroll.stop();
+                    return;
+                }
                 let current = state.scroll_handle.offset();
                 state.update_scroll_offset(Some(point(current.x, current.y + delta)), cx);
                 if let Some(pos) = state.auto_scroll.last_drag_position {
@@ -4203,6 +4214,8 @@ impl<M: InputModeKind> InputBaseState<M> {
                     }
                 }
             });
+        } else {
+            self.auto_scroll.stop();
         }
     }
 
@@ -4703,11 +4716,40 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ime_marked_range.take().is_some() {
+        let marked = self.ime_marked_range.take();
+        self.undo_manager.commit_transaction();
+        let original = self.ime_original_text.take();
+        let orig_range = self.ime_original_range.take();
+        if let Some(original) = original
+            && self.emit_events
+            && original != self.text
+        {
+            let new_end = marked
+                .map(|r| r.end)
+                .or_else(|| {
+                    orig_range.as_ref().map(|r| {
+                        r.start
+                            + self
+                                .text
+                                .len()
+                                .saturating_sub(original.len().saturating_sub(r.len()))
+                    })
+                })
+                .unwrap_or(self.text.len())
+                .min(self.text.len());
+            self.last_committed_span = orig_range.map(|r| (r, new_end));
+            self.last_input_edits = vec![(
+                Self::full_input_edit(&original, &self.text),
+                self.text.clone(),
+            )];
+            cx.emit(InputEditsEvent {
+                edits: self.last_input_edits.clone(),
+            });
+            cx.emit(InputEvent::Change);
+        }
+        if marked.is_some() {
             cx.notify();
         }
-        self.ime_original_range = None;
-        self.undo_manager.commit_transaction();
     }
 
     /// Replace text in range.
@@ -5104,6 +5146,23 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
         if new_text.is_empty() {
             self.undo_manager.commit_transaction();
+            let original = self.ime_original_text.take();
+            let orig_range = self.ime_original_range.take();
+            if let Some(original) = original
+                && self.emit_events
+                && original != self.text
+            {
+                let new_end = range.start.min(self.text.len());
+                self.last_committed_span = orig_range.map(|r| (r, new_end));
+                self.last_input_edits = vec![(
+                    Self::full_input_edit(&original, &self.text),
+                    self.text.clone(),
+                )];
+                cx.emit(InputEditsEvent {
+                    edits: self.last_input_edits.clone(),
+                });
+                cx.emit(InputEvent::Change);
+            }
         }
         cx.notify();
     }
