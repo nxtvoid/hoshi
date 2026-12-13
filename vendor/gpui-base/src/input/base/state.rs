@@ -1696,6 +1696,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             let orig_range = self.ime_original_range.take();
             self.last_committed_span = match (orig_range, self.last_input_edits.as_slice()) {
                 (Some(range), [(edit, _)]) => Some((range, edit.new_end_byte)),
+                (None, [(edit, _)]) => {
+                    Some((edit.start_byte..edit.old_end_byte, edit.new_end_byte))
+                }
                 _ => None,
             };
             self.last_input_edits = vec![(
@@ -4703,6 +4706,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         if self.ime_marked_range.take().is_some() {
             cx.notify();
         }
+        self.ime_original_range = None;
         self.undo_manager.commit_transaction();
     }
 

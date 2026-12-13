@@ -87,7 +87,7 @@ struct DocUndoEntry {
     before_caret: (usize, usize),
     after_blocks: Vec<BlockSnapshot>,
     after_caret: (usize, usize),
-    after_local_redo: Option<gpui_kit::base::input::RedoHistory>,
+    after_local_redo: Option<(usize, gpui_kit::base::input::RedoHistory)>,
 }
 
 impl DocSelection {
@@ -723,6 +723,8 @@ impl RichEditor {
                     .set_text(text, Vec::new(), caret, window, cx);
                 self.blocks.splice(s..=e, std::iter::once(replacement));
                 self.focus_block(s, Caret::At(caret), window, cx);
+                self.apply_shortcut(self.active, window, cx);
+                self.reset_active_input_history(window, cx);
                 self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
                 self.changed(window, cx);
                 return;
@@ -731,6 +733,7 @@ impl RichEditor {
             let input = self.active_block().clone();
             let selected = input.selected_range(cx);
             input.replace_range(selected, text, window, cx);
+            self.apply_shortcut(self.active, window, cx);
             self.reset_active_input_history(window, cx);
             self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
             self.changed(window, cx);
@@ -913,7 +916,19 @@ impl RichEditor {
             return false;
         }
         let labels = self.current_chip_labels(cx);
-        let saved_redo = self.active_block().take_redo_history(cx);
+        let source_block = self.active.min(self.blocks.len().saturating_sub(1));
+        let saved_redo = self.blocks[source_block]
+            .input
+            .take_redo_history(cx)
+            .map(|history| (source_block, history))
+            .or_else(|| {
+                self.blocks.iter().enumerate().find_map(|(index, block)| {
+                    block
+                        .input
+                        .take_redo_history(cx)
+                        .map(|history| (index, history))
+                })
+            });
         let mut entry = self.doc_undo.pop().expect("checked above");
         entry.after_local_redo = saved_redo;
         apply_chip_labels(&mut entry.before_blocks, &labels);
@@ -950,14 +965,25 @@ impl RichEditor {
         apply_chip_labels(&mut entry.before_blocks, &labels);
         apply_chip_labels(&mut entry.after_blocks, &labels);
         self.restore_blocks(entry.after_blocks.clone(), window, cx);
-        self.focus_block(
-            entry.after_caret.0,
-            Caret::At(entry.after_caret.1),
-            window,
-            cx,
-        );
-        if let Some(local_redo) = entry.after_local_redo.take() {
-            self.active_block().restore_redo_history(local_redo, cx);
+        if let Some((redo_block, local_redo)) = entry.after_local_redo.take()
+            && redo_block < self.blocks.len()
+        {
+            let caret = if redo_block == entry.after_caret.0 {
+                Caret::At(entry.after_caret.1)
+            } else {
+                Caret::End
+            };
+            self.focus_block(redo_block, caret, window, cx);
+            self.blocks[redo_block]
+                .input
+                .restore_redo_history(local_redo, cx);
+        } else {
+            self.focus_block(
+                entry.after_caret.0,
+                Caret::At(entry.after_caret.1),
+                window,
+                cx,
+            );
         }
         self.doc_undo.push(entry);
         self.changed(window, cx);
@@ -1108,6 +1134,20 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         let label = label.into();
+        let label_str = label.to_string();
+        for entry in self.doc_undo.iter_mut().chain(self.doc_redo.iter_mut()) {
+            for block in entry
+                .before_blocks
+                .iter_mut()
+                .chain(entry.after_blocks.iter_mut())
+            {
+                for chip in &mut block.chips {
+                    if chip.id == id {
+                        chip.label = label_str.clone();
+                    }
+                }
+            }
+        }
         if self.apply_relabel(id, &label, cx) {
             self.pending_relabels.insert(id.to_owned(), label);
         } else {

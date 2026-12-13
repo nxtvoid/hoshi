@@ -135,7 +135,7 @@ pub(super) fn to_markdown_raw(blocks: &[BlockData]) -> String {
 
 fn fence_delimiter(body: &str) -> String {
     let longest = body
-        .lines()
+        .split(['\n', '\r'])
         .filter_map(|line| {
             let trimmed = line.trim_start();
             let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
@@ -322,6 +322,22 @@ mod tests {
         let written = to_markdown(&blocks);
         assert!(written.contains("````md\n```ts\nconst x = 1;\n```\n````"));
         assert_eq!(from_markdown(&written), blocks);
+
+        // Bare `\r` splits into lines during clipboard normalization, so it must also bump the fence.
+        let cr_blocks = vec![BlockData::new(
+            BlockKind::Code("txt".into()),
+            "before\r```\rafter",
+        )];
+        let cr_written = to_markdown(&cr_blocks);
+        assert!(cr_written.starts_with("````txt\n"));
+        let normalized = cr_written.replace("\r\n", "\n").replace('\r', "\n");
+        assert_eq!(
+            from_markdown(&normalized),
+            vec![BlockData::new(
+                BlockKind::Code("txt".into()),
+                "before\n```\nafter",
+            )]
+        );
     }
 
     #[test]
