@@ -87,6 +87,7 @@ struct DocUndoEntry {
     before_caret: (usize, usize),
     after_blocks: Vec<BlockSnapshot>,
     after_caret: (usize, usize),
+    after_local_redo: Option<gpui_kit::base::input::RedoHistory>,
 }
 
 impl DocSelection {
@@ -114,9 +115,36 @@ fn clamp_char_boundary(text: &str, offset: usize) -> usize {
     at
 }
 
+fn snapshots_match_structure(a: &[BlockSnapshot], b: &[BlockSnapshot]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            left.kind == right.kind
+                && left.text == right.text
+                && left.chips.len() == right.chips.len()
+                && left
+                    .chips
+                    .iter()
+                    .zip(&right.chips)
+                    .all(|(lc, rc)| lc.range == rc.range && lc.id == rc.id && lc.text == rc.text)
+        })
+}
+
+fn apply_chip_labels(blocks: &mut [BlockSnapshot], labels: &HashMap<String, String>) {
+    if labels.is_empty() {
+        return;
+    }
+    for block in blocks {
+        for chip in &mut block.chips {
+            if let Some(current) = labels.get(&chip.id) {
+                chip.label = current.clone();
+            }
+        }
+    }
+}
+
 fn parse_pasted_markdown(markdown: &str) -> Vec<BlockData> {
-    if markdown.chars().all(|c| c == '\n') {
-        return vec![BlockData::paragraph(""); markdown.len() + 1];
+    if markdown.trim().is_empty() {
+        return markdown.split('\n').map(BlockData::paragraph).collect();
     }
     let mut blocks = from_markdown(markdown);
     let leading = markdown.bytes().take_while(|&b| b == b'\n').count();
@@ -675,8 +703,38 @@ impl RichEditor {
 
     /// Types `text` at the caret of the block it is in, code blocks included.
     pub fn insert_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.is_some() {
-            self.delete_selection(window, cx);
+        if let Some(selection) = self.selection.clone() {
+            let before_blocks = self.snapshot(cx);
+            let before_selection = Some((selection.anchor, selection.focus));
+            let before_caret = (
+                self.active.min(self.blocks.len().saturating_sub(1)),
+                self.active_block().cursor(cx),
+            );
+            let (start, end) = selection.ordered();
+            let last = self.blocks.len() - 1;
+            let s = start.block.min(last);
+            let e = end.block.min(last);
+            if !self.blocks[s].kind.has_text() && !self.blocks[e].kind.has_text() {
+                self.selection = None;
+                let replacement = self.new_block(BlockKind::Paragraph, window, cx);
+                let caret = text.len();
+                replacement
+                    .input
+                    .set_text(text, Vec::new(), caret, window, cx);
+                self.blocks.splice(s..=e, std::iter::once(replacement));
+                self.focus_block(s, Caret::At(caret), window, cx);
+                self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
+                self.changed(window, cx);
+                return;
+            }
+            self.delete_selection_recorded(false, window, cx);
+            let input = self.active_block().clone();
+            let selected = input.selected_range(cx);
+            input.replace_range(selected, text, window, cx);
+            self.reset_active_input_history(window, cx);
+            self.record_doc_undo(before_blocks, before_selection, before_caret, cx);
+            self.changed(window, cx);
+            return;
         }
         let input = self.active_block().clone();
         let selected = input.selected_range(cx);
@@ -816,11 +874,31 @@ impl RichEditor {
             before_caret,
             after_blocks,
             after_caret,
+            after_local_redo: None,
         });
         if self.doc_undo.len() > MAX_DOC_UNDO {
             self.doc_undo.remove(0);
         }
         self.doc_redo.clear();
+    }
+
+    fn current_chip_labels(&self, cx: &App) -> HashMap<String, String> {
+        let mut labels = HashMap::new();
+        for block in &self.blocks {
+            for span in block.input.tokens(cx) {
+                let id = span.token().id().to_string();
+                let label = self
+                    .pending_relabels
+                    .get(&id)
+                    .unwrap_or_else(|| span.token().label())
+                    .to_string();
+                labels.insert(id, label);
+            }
+        }
+        for (id, label) in &self.pending_relabels {
+            labels.insert(id.clone(), label.to_string());
+        }
+        labels
     }
 
     fn undo_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -830,10 +908,16 @@ impl RichEditor {
         let Some(entry) = self.doc_undo.last() else {
             return false;
         };
-        if self.snapshot(cx) != entry.after_blocks {
+        let current = self.snapshot(cx);
+        if !snapshots_match_structure(&current, &entry.after_blocks) {
             return false;
         }
-        let entry = self.doc_undo.pop().expect("checked above");
+        let labels = self.current_chip_labels(cx);
+        let saved_redo = self.active_block().take_redo_history(cx);
+        let mut entry = self.doc_undo.pop().expect("checked above");
+        entry.after_local_redo = saved_redo;
+        apply_chip_labels(&mut entry.before_blocks, &labels);
+        apply_chip_labels(&mut entry.after_blocks, &labels);
         self.restore_blocks(entry.before_blocks.clone(), window, cx);
         if let Some((anchor, focus)) = entry.before_selection {
             self.apply_doc_selection(anchor, focus, window, cx);
@@ -857,10 +941,14 @@ impl RichEditor {
         let Some(entry) = self.doc_redo.last() else {
             return false;
         };
-        if self.snapshot(cx) != entry.before_blocks {
+        let current = self.snapshot(cx);
+        if !snapshots_match_structure(&current, &entry.before_blocks) {
             return false;
         }
-        let entry = self.doc_redo.pop().expect("checked above");
+        let labels = self.current_chip_labels(cx);
+        let mut entry = self.doc_redo.pop().expect("checked above");
+        apply_chip_labels(&mut entry.before_blocks, &labels);
+        apply_chip_labels(&mut entry.after_blocks, &labels);
         self.restore_blocks(entry.after_blocks.clone(), window, cx);
         self.focus_block(
             entry.after_caret.0,
@@ -868,6 +956,9 @@ impl RichEditor {
             window,
             cx,
         );
+        if let Some(local_redo) = entry.after_local_redo.take() {
+            self.active_block().restore_redo_history(local_redo, cx);
+        }
         self.doc_undo.push(entry);
         self.changed(window, cx);
         true
@@ -2697,8 +2788,11 @@ impl RichEditor {
             return false;
         }
         if let Some(selection) = self.selection.clone() {
-            let start_block = selection.ordered().0.block.min(self.blocks.len() - 1);
-            if !selection.whole_document && self.blocks[start_block].input.is_code() {
+            let (start, end) = selection.ordered();
+            let last = self.blocks.len() - 1;
+            let s = start.block.min(last);
+            let e = end.block.min(last);
+            if !selection.whole_document && self.blocks[s].input.is_code() {
                 return false;
             }
             let before = DocUndoBefore {
@@ -2709,6 +2803,45 @@ impl RichEditor {
                     self.active_block().cursor(cx),
                 ),
             };
+            if !self.blocks[s].kind.has_text() && !self.blocks[e].kind.has_text() {
+                self.selection = None;
+                let parsed = parse_pasted_markdown(&normalized);
+                if parsed.is_empty() {
+                    return false;
+                }
+                let last_kind = parsed.last().map(|b| b.kind.clone());
+                let last_len = parsed.last().map(|b| b.text.len()).unwrap_or(0);
+                let count = parsed.len();
+                let new_blocks: Vec<Block> = parsed
+                    .into_iter()
+                    .map(|item| {
+                        let block = self.new_block(item.kind, window, cx);
+                        if !item.text.is_empty() {
+                            let len = item.text.len();
+                            block
+                                .input
+                                .set_text(&item.text, Vec::new(), len, window, cx);
+                        }
+                        block
+                    })
+                    .collect();
+                self.blocks.splice(s..=e, new_blocks);
+                let last_index = s + count - 1;
+                if last_kind == Some(BlockKind::Rule) {
+                    if last_index + 1 >= self.blocks.len()
+                        || !self.blocks[last_index + 1].kind.has_text()
+                    {
+                        let next = self.new_block(BlockKind::Paragraph, window, cx);
+                        self.blocks.insert(last_index + 1, next);
+                    }
+                    self.focus_block(last_index + 1, Caret::Start, window, cx);
+                } else {
+                    self.focus_block(last_index, Caret::At(last_len), window, cx);
+                }
+                self.record_doc_undo(before.blocks, before.selection, before.caret, cx);
+                self.changed(window, cx);
+                return true;
+            }
             self.delete_selection_recorded(false, window, cx);
             self.paste_markdown_recorded(&normalized, Some(before), window, cx);
             return true;

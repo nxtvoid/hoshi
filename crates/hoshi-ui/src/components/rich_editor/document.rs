@@ -119,11 +119,13 @@ pub(super) fn to_markdown_raw(blocks: &[BlockData]) -> String {
                 out.push_str(&block.text);
             }
             BlockKind::Code(language) => {
-                out.push_str("```");
+                let fence = fence_delimiter(&block.text);
+                out.push_str(&fence);
                 out.push_str(language);
                 out.push('\n');
                 out.push_str(&block.text);
-                out.push_str("\n```");
+                out.push('\n');
+                out.push_str(&fence);
             }
             BlockKind::Rule => out.push_str("---"),
         }
@@ -131,12 +133,39 @@ pub(super) fn to_markdown_raw(blocks: &[BlockData]) -> String {
     out
 }
 
-/// The language of an opening fence typed on its own line, like ```tsx; `None` otherwise.
-pub fn fence_language(line: &str) -> Option<String> {
-    let rest = line.trim().strip_prefix("```")?;
+fn fence_delimiter(body: &str) -> String {
+    let longest = body
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start();
+            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            (ticks >= 3).then_some(ticks)
+        })
+        .max()
+        .unwrap_or(0);
+    "`".repeat((longest + 1).max(3))
+}
+
+fn opening_fence(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim();
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let rest = &trimmed[ticks..];
     rest.chars()
         .all(|char| char.is_alphanumeric() || "_+#.-".contains(char))
-        .then(|| rest.to_owned())
+        .then(|| (ticks, rest.to_owned()))
+}
+
+fn is_closing_fence(line: &str, ticks: usize) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= ticks && trimmed.bytes().all(|b| b == b'`')
+}
+
+/// The language of an opening fence typed on its own line, like ```tsx; `None` otherwise.
+pub fn fence_language(line: &str) -> Option<String> {
+    opening_fence(line).map(|(_, language)| language)
 }
 
 fn ordered_marker(line: &str) -> Option<&str> {
@@ -172,10 +201,10 @@ pub fn from_markdown(markdown: &str) -> Vec<BlockData> {
     let mut blocks = Vec::new();
     let mut lines = markdown.lines().peekable();
     while let Some(line) = lines.next() {
-        if let Some(language) = fence_language(line) {
+        if let Some((ticks, language)) = opening_fence(line) {
             let mut code = Vec::new();
             for inner in lines.by_ref() {
-                if inner.trim() == "```" {
+                if is_closing_fence(inner, ticks) {
                     break;
                 }
                 code.push(inner);
@@ -280,6 +309,18 @@ mod tests {
             BlockData::new(BlockKind::Code("sh".into()), "echo hi"),
         ];
         let written = to_markdown(&blocks);
+        assert_eq!(from_markdown(&written), blocks);
+    }
+
+    #[test]
+    fn code_blocks_containing_fence_lines_round_trip_with_longer_delimiter() {
+        let blocks = vec![
+            BlockData::paragraph("before"),
+            BlockData::new(BlockKind::Code("md".into()), "```ts\nconst x = 1;\n```"),
+            BlockData::paragraph("after"),
+        ];
+        let written = to_markdown(&blocks);
+        assert!(written.contains("````md\n```ts\nconst x = 1;\n```\n````"));
         assert_eq!(from_markdown(&written), blocks);
     }
 

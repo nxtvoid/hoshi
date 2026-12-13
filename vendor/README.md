@@ -23,11 +23,12 @@ composer can show bold, italic, inline code and strikethrough without their mark
   bumps the document revision so the token layout is measured again. Undo of an edit inside a
   token set later drops that token instead of panicking, `restore_selections` in `state.rs`
   keeps restored carets out of tokens, `unmark_text` notifies observers when clearing an active
-  IME marked range so deferred token updates can retry, and `state.rs` exposes
+  IME marked range so deferred token updates can retry, and `state.rs` / `undo_manager.rs` expose
   `index_for_mouse_position`, `set_selected_range_with_affinity`, `cursor_line_end_affinity`,
-  `text_revision`, `last_edit_span`, `can_undo`, and `can_redo` so a multi-block editor can map
-  pointer drags with wrap affinity, distinguish replacement edits from insertions, and layer
-  document-level undo over per-block history.
+  `text_revision`, `last_edit_span`, `can_undo`, `can_redo`, `take_redo_history`, and
+  `restore_redo_history` so a multi-block editor can map pointer drags with wrap affinity,
+  distinguish replacement edits and IME compositions from insertions, and layer document-level undo
+  over per-block history.
 
 Upstream PRs: longbridge/gpui-kit#3970 (decorations) and #3971 (`set_tokens`).
 

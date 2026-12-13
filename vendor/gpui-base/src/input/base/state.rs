@@ -484,6 +484,10 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) ime_marked_range: Option<CursorSelection>,
     /// Text before an unannounced IME composition, until the next change.
     ime_original_text: Option<Rope>,
+    /// Byte range targeted when the current IME composition began.
+    ime_original_range: Option<Range<usize>>,
+    /// Byte span `(start..old_end, new_end)` of the last single committed edit.
+    last_committed_span: Option<(Range<usize>, usize)>,
     pub(super) last_layout: Option<LastLayout>,
     /// Fresh caret geometry stashed during prepaint for caret-anchored popups.
     ///
@@ -1003,6 +1007,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             selected_word_range: None,
             ime_marked_range: None,
             ime_original_text: None,
+            ime_original_range: None,
+            last_committed_span: None,
             input_bounds: Bounds::default(),
             selecting: false,
             touch_selection: Default::default(),
@@ -1292,6 +1298,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.emit_events = false;
         self.replace_text(content.text().clone(), window, cx);
         self.ime_original_text = None;
+        self.ime_original_range = None;
+        self.last_committed_span = None;
         self.install_tokens(content);
         self.undo_manager.set_ignoring(false);
         self.emit_events = true;
@@ -1685,10 +1693,21 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Report the change with its own snapshot before the legacy notification.
     fn emit_change(&mut self, cx: &mut Context<Self>) {
         if let Some(original) = self.ime_original_text.take() {
+            let orig_range = self.ime_original_range.take();
+            self.last_committed_span = match (orig_range, self.last_input_edits.as_slice()) {
+                (Some(range), [(edit, _)]) => Some((range, edit.new_end_byte)),
+                _ => None,
+            };
             self.last_input_edits = vec![(
                 Self::full_input_edit(&original, &self.text),
                 self.text.clone(),
             )];
+        } else {
+            self.ime_original_range = None;
+            self.last_committed_span = match self.last_input_edits.as_slice() {
+                [(edit, _)] => Some((edit.start_byte..edit.old_end_byte, edit.new_end_byte)),
+                _ => None,
+            };
         }
         cx.emit(InputEditsEvent {
             edits: self.last_input_edits.clone(),
@@ -3605,10 +3624,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Byte range `(start..old_end, new_end)` of the last single committed edit, if any.
     pub fn last_edit_span(&self) -> Option<(Range<usize>, usize)> {
-        let [(edit, _)] = self.last_input_edits.as_slice() else {
-            return None;
-        };
-        Some((edit.start_byte..edit.old_end_byte, edit.new_end_byte))
+        self.last_committed_span.clone()
     }
 
     /// Whether this input has an undo transaction of its own to replay.
@@ -3619,6 +3635,16 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Whether this input has a redo transaction of its own to replay.
     pub fn can_redo(&self) -> bool {
         self.undo_manager.can_redo()
+    }
+
+    /// Detaches any pending local redo transactions so they can be restored later.
+    pub fn take_redo_history(&mut self) -> Option<super::RedoHistory> {
+        self.undo_manager.take_redo_history()
+    }
+
+    /// Reinstalls a redo stack previously detached by [`Self::take_redo_history`].
+    pub fn restore_redo_history(&mut self, history: super::RedoHistory) {
+        self.undo_manager.restore_redo_history(history);
     }
 
     /// Whether the active caret sticks to the end of a wrapped visual row.
@@ -5011,6 +5037,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         if self.ime_original_text.is_none() {
             self.ime_original_text = Some(old_text.clone());
+            self.ime_original_range = Some(range.clone());
         }
         M::adjust_annotations(self, &range, new_text.len());
         if let Some(diagnostics) = self.mode.diagnostics_mut() {

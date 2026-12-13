@@ -106,6 +106,23 @@ impl BlockInput {
         each!(self, |state| state.read(cx).can_redo())
     }
 
+    pub(super) fn take_redo_history(
+        &self,
+        cx: &mut App,
+    ) -> Option<gpui_kit::base::input::RedoHistory> {
+        each!(self, |state| state
+            .update(cx, |state, _| state.take_redo_history()))
+    }
+
+    pub(super) fn restore_redo_history(
+        &self,
+        history: gpui_kit::base::input::RedoHistory,
+        cx: &mut App,
+    ) {
+        each!(self, |state| state
+            .update(cx, |state, _| state.restore_redo_history(history)))
+    }
+
     pub(super) fn index_for_mouse_position(
         &self,
         position: Point<Pixels>,

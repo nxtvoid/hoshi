@@ -14,7 +14,7 @@ pub(crate) enum EditIntent {
     Atomic,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct UndoTransaction {
     intent: EditIntent,
     changes: Vec<Change>,
@@ -45,6 +45,11 @@ struct PendingTransaction {
     auto_closed_pairs_before: Option<AutoClosedPairs>,
     auto_closed_pairs_after: Option<AutoClosedPairs>,
 }
+
+/// Opaque snapshot of an input's local redo stack so a multi-block editor can
+/// preserve it across a structural undo/redo boundary.
+#[derive(Clone, Debug)]
+pub struct RedoHistory(Vec<UndoTransaction>);
 
 /// One transaction handed back to be replayed, with the cursors to restore
 /// once the changes have been applied.
@@ -364,12 +369,29 @@ impl UndoManager {
         Some(replay)
     }
 
+    fn has_replayable_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !pending.changes.is_empty() && !is_noop_batch(&pending.changes))
+    }
+
     pub(super) fn can_undo(&self) -> bool {
-        !self.undo_transactions.is_empty() || self.has_open_transaction()
+        !self.undo_transactions.is_empty() || self.has_replayable_pending()
     }
 
     pub(super) fn can_redo(&self) -> bool {
-        !self.redo_transactions.is_empty()
+        !self.redo_transactions.is_empty() && !self.has_replayable_pending()
+    }
+
+    pub(super) fn take_redo_history(&mut self) -> Option<RedoHistory> {
+        if self.redo_transactions.is_empty() || self.has_replayable_pending() {
+            return None;
+        }
+        Some(RedoHistory(std::mem::take(&mut self.redo_transactions)))
+    }
+
+    pub(super) fn restore_redo_history(&mut self, history: RedoHistory) {
+        self.redo_transactions = history.0;
     }
 
     #[cfg(test)]

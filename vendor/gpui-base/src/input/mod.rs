@@ -130,3 +130,4 @@ pub use ropey::Rope;
 pub use search::{SearchMatcher, SearchSession};
 pub use state::*;
 pub use textarea::{Textarea, TextareaState};
+pub use undo_manager::RedoHistory;

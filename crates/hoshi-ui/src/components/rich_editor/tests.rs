@@ -2101,3 +2101,373 @@ fn undo_and_redo_restore_cross_block_delete_and_typed_replacement(cx: &mut TestA
     assert_eq!(markdown(&mut h), "Q");
     assert_eq!(kinds(&mut h), [BlockKind::Paragraph]);
 }
+
+#[gpui_kit::test]
+fn pasting_whitespace_only_multiline_text_preserves_spaces_and_newlines(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(" \n ".into()));
+    h.cx.simulate_keystrokes(&primary("v"));
+    draw(&mut h);
+
+    let texts: Vec<String> = h.editor.read_with(&h.cx, |editor, cx| {
+        editor
+            .blocks(cx)
+            .into_iter()
+            .map(|block| block.text)
+            .collect()
+    });
+    assert_eq!(texts, ["a ", " d"]);
+}
+
+#[gpui_kit::test]
+fn copy_and_paste_code_block_with_literal_backticks_preserves_body(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "intro".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Code("md".into()),
+                    text: "```ts\nconst x = 1;\n```".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "outro".into(),
+                    chips: Vec::new(),
+                },
+            ],
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes(&primary("a"));
+    draw(&mut h);
+    h.cx.simulate_keystrokes(&primary("c"));
+    draw(&mut h);
+    h.cx.simulate_keystrokes(&primary("v"));
+    draw(&mut h);
+
+    assert_eq!(
+        kinds(&mut h),
+        [
+            BlockKind::Paragraph,
+            BlockKind::Code("md".into()),
+            BlockKind::Paragraph,
+        ]
+    );
+    let code_body = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.blocks[1].input.value(cx));
+    assert_eq!(code_body, "```ts\nconst x = 1;\n```");
+}
+
+#[gpui_kit::test]
+fn ime_composition_and_multiline_paste_over_rule_only_selection_replace_rules_cleanly(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "a".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Rule,
+                    text: String::new(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Rule,
+                    text: String::new(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "z".into(),
+                    chips: Vec::new(),
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 1,
+                offset: 0,
+            },
+            super::DocPoint {
+                block: 2,
+                offset: 0,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    // IME mark + commit must extract only "X", never duplicating neighbor "a".
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+        let neighbor = editor.blocks[0].input.as_text().unwrap().clone();
+        neighbor.update(cx, |state, cx| {
+            state.replace_and_mark_text_in_range(None, "x", None, window, cx);
+            state.replace_text_in_range(None, "X", window, cx);
+        });
+    });
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "a\nX\nz");
+
+    // Multi-line paste over trailing rules splices at the rule range, not at fallback caret.
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "abc".into(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Rule,
+                    text: String::new(),
+                    chips: Vec::new(),
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Rule,
+                    text: String::new(),
+                    chips: Vec::new(),
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 1,
+                offset: 0,
+            },
+            super::DocPoint {
+                block: 2,
+                offset: 0,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("X\nY".into()));
+    h.cx.simulate_keystrokes(&primary("v"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "abc\nX\nY");
+}
+
+#[gpui_kit::test]
+fn insert_text_over_cross_block_selection_undoes_in_one_step(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+        editor.insert_text("Q", window, cx);
+    });
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "aQd");
+
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab\ncd");
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph, BlockKind::Paragraph]);
+}
+
+#[gpui_kit::test]
+fn chip_relabel_and_local_redo_survive_structural_undo_redo(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "[image:1] ab".into(),
+                    chips: vec![super::ChipData {
+                        range: 0..9,
+                        id: "attachment:1".into(),
+                        text: "[image:1]".into(),
+                        label: "shot.bmp".into(),
+                    }],
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "cd".into(),
+                    chips: Vec::new(),
+                },
+            ],
+            window,
+            cx,
+        );
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 11,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "[image:1] ad");
+
+    // Rename chip after structural deletion, then type "Q" locally.
+    h.editor.update_in(&mut h.cx, |editor, _, cx| {
+        editor.relabel_tokens("attachment:1", "shot.png", cx);
+    });
+    h.cx.simulate_input("Q");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "[image:1] aQd");
+
+    // First undo removes local "Q"; second undo restores both blocks keeping "shot.png".
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "[image:1] ad");
+
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    let snap = h.editor.read_with(&h.cx, |editor, cx| editor.snapshot(cx));
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[0].chips[0].label, "shot.png");
+
+    // First redo reapplies deletion; second redo restores local "Q"!
+    let redo = if cfg!(target_os = "macos") {
+        "cmd-shift-z"
+    } else {
+        "ctrl-y"
+    };
+    h.cx.simulate_keystrokes(redo);
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "[image:1] ad");
+    let snap = h.editor.read_with(&h.cx, |editor, cx| editor.snapshot(cx));
+    assert_eq!(snap[0].chips[0].label, "shot.png");
+
+    h.cx.simulate_keystrokes(redo);
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "[image:1] aQd");
+}
+
+#[gpui_kit::test]
+fn noop_and_pending_ime_transactions_report_accurate_undo_redo_availability(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx);
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    draw(&mut h);
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.apply_doc_selection(
+            super::DocPoint {
+                block: 0,
+                offset: 1,
+            },
+            super::DocPoint {
+                block: 1,
+                offset: 1,
+            },
+            window,
+            cx,
+        );
+    });
+    draw(&mut h);
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ad");
+
+    // A no-op IME composition marking the same selected text must not report can_undo == true.
+    let can_undo = h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        use gpui_kit::EntityInputHandler as _;
+        let input = editor.blocks[0].input.as_text().unwrap().clone();
+        input.update(cx, |state, cx| {
+            state.set_selected_range(0..1, cx);
+            state.replace_and_mark_text_in_range(None, "a", None, window, cx);
+            state.can_undo()
+        })
+    });
+    assert!(!can_undo);
+
+    // Undo a real edit, then verify pending edit hides can_redo while empty composition does not.
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "ab\ncd");
+
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("hello", window, cx);
+    });
+    draw(&mut h);
+    h.cx.simulate_input("!");
+    draw(&mut h);
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    let (redo_before, redo_after_real_mark) =
+        h.editor.update_in(&mut h.cx, |editor, window, cx| {
+            use gpui_kit::EntityInputHandler as _;
+            let input = editor.blocks[0].input.as_text().unwrap().clone();
+            input.update(cx, |state, cx| {
+                let before = state.can_redo();
+                state.replace_and_mark_text_in_range(None, "x", None, window, cx);
+                let after = state.can_redo();
+                (before, after)
+            })
+        });
+    assert!(redo_before);
+    assert!(!redo_after_real_mark);
+}
