@@ -733,7 +733,7 @@ fn model_row<H: PickerHost>(
                             .flex_none()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(m::model_update_required()),
+                            .child(m::model_update_required(provider_label(&provider))),
                     )
                 })
                 .when(selected, |row| {

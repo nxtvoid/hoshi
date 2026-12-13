@@ -7,6 +7,7 @@ mod catalog;
 pub(crate) mod install;
 mod items;
 pub(crate) mod login;
+mod models;
 mod requests;
 
 use crate::jsonrpc::{Connection, Incoming, RpcError, stderr_tail};
@@ -204,10 +205,10 @@ impl CodexAdapter {
         if let Some(catalog) = lock(&self.catalog).clone() {
             return Some(catalog);
         }
-        self.version()?;
+        let version = self.version()?;
         let models = self.query(&std::env::temp_dir(), list_models)?;
         let catalog = Catalog {
-            models: catalog::catalog(&models),
+            models: catalog::catalog(&models, Some(version), crate::today()),
             fast_tiers: models
                 .iter()
                 .filter_map(|model| {

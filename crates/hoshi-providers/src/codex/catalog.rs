@@ -2,11 +2,14 @@
 
 use super::PROVIDER;
 use super::items::effort;
+use super::models::{Manifest, manifest, model_family};
+use crate::version::Version;
 use hoshi_core::{
-    BankedGrant, BankedResets, ExtraUsage, ModelInfo, ProviderAccount, ProviderModels,
+    BankedGrant, BankedResets, Effort, ExtraUsage, ModelInfo, ProviderAccount, ProviderModels,
     ProviderPlan, ResetKind, SpendUnit, UsageLimits, UsageWindow, UsageWindowKind,
 };
 use serde_json::Value;
+use std::collections::HashSet;
 
 const SESSION_MINUTES: u32 = 5 * 60;
 const WEEK_MINUTES: u32 = 7 * 24 * 60;
@@ -15,24 +18,80 @@ const MONTH_MINUTES: u32 = 30 * 24 * 60;
 pub(crate) const ULTRA_EFFORT: &str = "ultra";
 /// The service tiers that make a model faster.
 const FAST_TIERS: [&str; 2] = ["fast", "priority"];
+/// Current chat defaults tried before Codex's own `isDefault` when the manifest default is absent.
+const PREFERRED_CURRENT_DEFAULTS: [&str; 1] = ["gpt-6-astra"];
+/// Legacy chat defaults tried only when Codex names no `isDefault` of its own.
+const PREFERRED_FALLBACK_DEFAULTS: [&str; 2] = ["gpt-5.6-sol", "gpt-5.6-terra"];
 
-/// The models `model/list` offered, hidden ones left out.
-pub(crate) fn catalog(models: &[Value]) -> ProviderModels {
-    let models: Vec<&Value> = models
+/// The models `model/list` offered, hidden ones left out, classified by the bundled manifest
+/// and preceded by current models that need a newer Codex CLI.
+pub(crate) fn catalog(models: &[Value], version: Option<Version>, today: i64) -> ProviderModels {
+    catalog_with(models, manifest(), version, today)
+}
+
+fn catalog_with(
+    models: &[Value],
+    manifest: &Manifest,
+    version: Option<Version>,
+    today: i64,
+) -> ProviderModels {
+    let visible: Vec<&Value> = models
         .iter()
         .filter(|model| model["hidden"] != true)
         .collect();
-    let default_model = models
+    let discovered: Vec<ModelInfo> = visible
         .iter()
-        .find(|model| model["isDefault"] == true)
-        .or(models.first())
-        .and_then(|model| slug(model));
+        .filter_map(|model| model_info(model, manifest, today))
+        .collect();
+    let default_model = pick_default(&visible, &discovered, manifest);
+    let mut listed = match version {
+        Some(installed) => {
+            let families: HashSet<&str> = discovered
+                .iter()
+                .map(|model| model_family(&model.slug))
+                .collect();
+            manifest.update_required(installed, &families, today)
+        }
+        None => Vec::new(),
+    };
+    listed.extend(discovered);
     ProviderModels {
         provider: PROVIDER.into(),
         default_model,
-        models: models.into_iter().filter_map(model_info).collect(),
+        models: listed,
         ..ProviderModels::default()
     }
+}
+
+fn pick_default(
+    visible: &[&Value],
+    discovered: &[ModelInfo],
+    manifest: &Manifest,
+) -> Option<String> {
+    let find = |wanted: &str| {
+        discovered
+            .iter()
+            .find(|model| model.slug == wanted)
+            .or_else(|| {
+                let family = model_family(wanted);
+                discovered
+                    .iter()
+                    .find(|model| model_family(&model.slug) == family)
+            })
+            .map(|model| model.slug.clone())
+    };
+    manifest
+        .default_chat()
+        .and_then(find)
+        .or_else(|| PREFERRED_CURRENT_DEFAULTS.into_iter().find_map(find))
+        .or_else(|| {
+            visible
+                .iter()
+                .find(|model| model["isDefault"] == true)
+                .and_then(|model| slug(model))
+        })
+        .or_else(|| PREFERRED_FALLBACK_DEFAULTS.into_iter().find_map(find))
+        .or_else(|| discovered.first().map(|model| model.slug.clone()))
 }
 
 fn slug(model: &Value) -> Option<String> {
@@ -43,29 +102,42 @@ fn slug(model: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn model_info(model: &Value) -> Option<ModelInfo> {
+fn model_info(model: &Value, manifest: &Manifest, today: i64) -> Option<ModelInfo> {
     let slug = slug(model)?;
+    let entry = manifest.find(&slug);
     let name = model["displayName"]
         .as_str()
         .filter(|name| !name.is_empty())
+        .or_else(|| entry.map(|entry| entry.name.as_str()))
         .unwrap_or(&slug)
         .to_owned();
+    let short_name = entry
+        .and_then(|entry| entry.short_name.clone())
+        .unwrap_or_else(|| name.clone());
     let supported: Vec<&str> = model["supportedReasoningEfforts"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|option| option["reasoningEffort"].as_str())
         .collect();
+    let efforts: Vec<Effort> = supported.iter().filter_map(|value| effort(value)).collect();
+    let default_effort =
+        if model_family(&slug) == "gpt-6-astra" && efforts.contains(&Effort::Medium) {
+            Some(Effort::Medium)
+        } else {
+            model["defaultReasoningEffort"].as_str().and_then(effort)
+        };
+    let legacy = entry.is_some_and(super::models::ManifestModel::is_legacy);
     Some(ModelInfo {
-        short_name: name.clone(),
+        short_name,
         name,
         slug,
-        legacy: false,
+        legacy,
         secondary: false,
-        is_new: false,
+        is_new: !legacy && entry.is_some_and(|entry| entry.is_new(today)),
         update_required: false,
-        efforts: supported.iter().filter_map(|value| effort(value)).collect(),
-        default_effort: model["defaultReasoningEffort"].as_str().and_then(effort),
+        efforts,
+        default_effort,
         fast_mode: fast_tier(model).is_some(),
         ultracode: supported.contains(&ULTRA_EFFORT),
     })
@@ -326,13 +398,14 @@ mod tests {
     fn the_model_list_becomes_the_catalog() {
         let response: Value = serde_json::from_str(r#"{"data":[{"id":"gpt-6-luna","model":"gpt-6-luna","displayName":"GPT-6-Luna","description":"Fast and affordable model for easier tasks.","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Fast"},{"reasoningEffort":"medium","description":"Balanced"},{"reasoningEffort":"xhigh","description":"Extra high"},{"reasoningEffort":"max","description":"Maximum"}],"defaultReasoningEffort":"medium","inputModalities":["text","image"],"additionalSpeedTiers":[],"serviceTiers":[],"defaultServiceTier":null,"isDefault":true},{"id":"gpt-5.6-terra","model":"gpt-5.6-terra","displayName":"GPT-5.6-Terra","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low","description":""},{"reasoningEffort":"ultra","description":"Maximum reasoning with automatic task delegation"}],"defaultReasoningEffort":"low","serviceTiers":[{"id":"priority","name":"Fast","description":""}],"isDefault":false},{"id":"codex-internal","model":"codex-internal","displayName":"Internal","hidden":true,"supportedReasoningEfforts":[],"defaultReasoningEffort":"low","isDefault":false}],"nextCursor":null}"#).unwrap();
 
-        let catalog = catalog(response["data"].as_array().unwrap());
+        let catalog = catalog(response["data"].as_array().unwrap(), Some((0, 177, 3)), 0);
 
         assert_eq!(catalog.provider, "codex");
         assert_eq!(catalog.default_model.as_deref(), Some("gpt-6-luna"));
         assert_eq!(catalog.models.len(), 2);
         let luna = &catalog.models[0];
         assert_eq!(luna.name, "GPT-6-Luna");
+        assert!(!luna.legacy && !luna.update_required);
         assert_eq!(
             luna.efforts,
             [Effort::Low, Effort::Medium, Effort::Xhigh, Effort::Max]
@@ -340,9 +413,90 @@ mod tests {
         assert_eq!(luna.default_effort, Some(Effort::Medium));
         assert!(!luna.fast_mode && !luna.ultracode);
         let terra = &catalog.models[1];
+        assert!(terra.legacy && !terra.update_required);
         assert_eq!(terra.efforts, [Effort::Low]);
         assert!(terra.fast_mode && terra.ultracode);
         assert_eq!(fast_tier(&response["data"][1]).as_deref(), Some("priority"));
+    }
+
+    #[test]
+    fn gpt_6_3_astra_is_the_default_and_older_clis_ask_for_an_update() {
+        let with_astra = vec![
+            json!({
+                "model": "gpt-6-astra",
+                "displayName": "GPT-6 Astra",
+                "isDefault": true,
+                "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }, { "reasoningEffort": "high" }],
+                "defaultReasoningEffort": "high",
+            }),
+            json!({
+                "model": "gpt-6.3-astra",
+                "displayName": "GPT-6.3 Astra",
+                "isDefault": false,
+                "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }, { "reasoningEffort": "high" }],
+                "defaultReasoningEffort": "high",
+            }),
+        ];
+        let latest = catalog(&with_astra, Some((0, 177, 3)), 0);
+        assert_eq!(latest.default_model.as_deref(), Some("gpt-6.3-astra"));
+        assert!(latest.models.iter().all(|model| !model.update_required));
+        let astra6 = latest
+            .models
+            .iter()
+            .find(|model| model.slug == "gpt-6-astra")
+            .unwrap();
+        assert_eq!(astra6.default_effort, Some(Effort::Medium));
+        let astra63 = latest
+            .models
+            .iter()
+            .find(|model| model.slug == "gpt-6.3-astra")
+            .unwrap();
+        assert_eq!(astra63.default_effort, Some(Effort::High));
+
+        let without_astra = vec![
+            json!({ "model": "gpt-6.1-sol", "displayName": "GPT-6.1 Sol", "isDefault": true }),
+            json!({ "model": "gpt-6-astra", "displayName": "GPT-6 Astra", "isDefault": false }),
+            json!({ "model": "gpt-6-luna", "displayName": "GPT-6 Luna", "isDefault": false }),
+            json!({ "model": "gpt-6-sol", "displayName": "GPT-6 Sol", "isDefault": false }),
+            json!({ "model": "gpt-6.4-nova", "displayName": "GPT-6.4 Nova", "isDefault": false }),
+        ];
+        let older = catalog(&without_astra, Some((0, 177, 2)), 0);
+        assert_eq!(older.default_model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(older.models[0].slug, "gpt-6.3-astra");
+        assert_eq!(older.models[0].name, "GPT-6.3 Astra");
+        assert!(older.models[0].update_required && !older.models[0].legacy);
+        let sol6 = older
+            .models
+            .iter()
+            .find(|model| model.slug == "gpt-6-sol")
+            .unwrap();
+        assert!(sol6.legacy);
+        let nova = older
+            .models
+            .iter()
+            .find(|model| model.slug == "gpt-6.4-nova")
+            .unwrap();
+        assert!(!nova.legacy && !nova.update_required);
+
+        let up_to_date = catalog(&without_astra, Some((0, 177, 3)), 0);
+        assert!(!up_to_date.models.iter().any(|model| model.update_required));
+
+        let prefixed = vec![json!({
+            "model": "openai.gpt-6.3-astra",
+            "displayName": "GPT-6.3 Astra",
+            "isDefault": false,
+        })];
+        let gateway = catalog(&prefixed, Some((0, 177, 2)), 0);
+        assert_eq!(
+            gateway.default_model.as_deref(),
+            Some("openai.gpt-6.3-astra")
+        );
+        assert!(
+            !gateway
+                .models
+                .iter()
+                .any(|model| model.slug == "gpt-6.3-astra" && model.update_required)
+        );
     }
 
     #[test]

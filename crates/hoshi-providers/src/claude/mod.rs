@@ -126,7 +126,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn models(&self) -> ProviderModels {
-        manifest().catalog(self.version(), today())
+        manifest().catalog(self.version(), crate::today())
     }
 
     fn offline_models(&self) -> Option<ProviderModels> {
@@ -134,7 +134,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             .version
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Some(manifest().catalog(known.flatten(), today()))
+        Some(manifest().catalog(known.flatten(), crate::today()))
     }
 
     fn reports_usage_limits(&self) -> bool {
@@ -317,11 +317,6 @@ fn unix_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or_default()
-}
-
-/// Days since the Unix epoch.
-fn today() -> i64 {
-    (unix_millis() / 86_400_000) as i64
 }
 
 #[cfg(test)]

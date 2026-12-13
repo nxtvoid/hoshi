@@ -1412,7 +1412,7 @@
   "no_favorite_models": "Marca un modelo con la estrella para tenerlo aquí",
   "no_models": "No hay modelos disponibles",
   "model_new": "Nuevo",
-  "model_update_required": "Actualiza Claude Code",
+  "model_update_required": "Actualiza {provider}",
   "add_favorite": "Añadir a favoritos",
   "remove_favorite": "Quitar de favoritos",
   "model_show_more": "Mostrar más",
