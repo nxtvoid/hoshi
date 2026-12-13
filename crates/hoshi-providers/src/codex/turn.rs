@@ -218,7 +218,12 @@ impl Turn {
 
     /// Runs the thread's next turn in the server a completed turn kept; `false` when it
     /// can't, as when the request asks for a thread opened otherwise.
-    pub(super) fn continue_with(self: &Arc<Self>, request: &TurnRequest, launch: &Launch) -> bool {
+    pub(super) fn continue_with(
+        self: &Arc<Self>,
+        request: &TurnRequest,
+        launch: &Launch,
+        adapter_catalog: Option<Catalog>,
+    ) -> bool {
         let fits = *launch == Launch::of(request)
             && request.resume_session_at.is_none()
             && !request.fork_session
@@ -242,7 +247,7 @@ impl Turn {
         drop(slot);
         self.startup_moved(|startup| startup.told = None);
         let (turn, request) = (self.clone(), copy(request));
-        let catalog = lock(&self.catalog).clone();
+        let catalog = self.retained_catalog(adapter_catalog);
         thread::spawn(move || {
             let outcome = turn.turns(&connection, &request, &catalog);
             turn.end(outcome);
@@ -618,10 +623,22 @@ impl Turn {
         catalog: &Catalog,
         load_models: impl FnOnce() -> Option<Vec<Value>>,
     ) -> Catalog {
-        let active = resolve_new_thread_catalog(request, catalog, load_models)
-            .unwrap_or_else(|| catalog.clone());
+        let active =
+            resolve_turn_catalog(request, catalog, load_models).unwrap_or_else(|| catalog.clone());
         *lock(&self.catalog) = active.clone();
         active
+    }
+
+    /// Returns this server's retained catalog, adopting `adapter_catalog` if the server started
+    /// on a cold cache and discovery has since finished.
+    pub(super) fn retained_catalog(&self, adapter_catalog: Option<Catalog>) -> Catalog {
+        let mut stored = lock(&self.catalog);
+        if stored.models.models.is_empty()
+            && let Some(cached) = adapter_catalog.filter(|cached| !cached.models.models.is_empty())
+        {
+            *stored = cached;
+        }
+        stored.clone()
     }
 
     /// Runs the request's turns in the open thread.
@@ -662,9 +679,18 @@ impl Turn {
             .clone()
             .or_else(|| lock(&self.thread_model).clone())
             .unwrap_or_default();
+        let active_catalog = if catalog.models.models.is_empty()
+            && needs_catalog_metadata(request, (!model.is_empty()).then_some(model.as_str()))
+        {
+            let mut probe_request = copy(request);
+            probe_request.model = (!model.is_empty()).then(|| model.clone());
+            self.resolve_catalog(&mut probe_request, catalog, || list_models(connection))
+        } else {
+            catalog.clone()
+        };
         let settings = TurnSettings {
-            effort: catalog.effective_effort(&model, request),
-            fast_tier: catalog.fast_tier(&model, request),
+            effort: active_catalog.effective_effort(&model, request),
+            fast_tier: active_catalog.fast_tier(&model, request),
             model,
             access: request.access_mode,
             cwd: request.cwd.clone(),
@@ -874,22 +900,36 @@ fn retry_progress(message: &str) -> Option<(u32, u32)> {
         })
 }
 
-/// Resolves the catalog default for a new chat when discovery hasn't populated the cache yet.
-pub(super) fn resolve_new_thread_catalog(
+/// Whether a turn needs model metadata from `model/list` when no catalog is cached yet.
+pub(super) fn needs_catalog_metadata(request: &TurnRequest, model: Option<&str>) -> bool {
+    request.fast_mode
+        || (request.effort.is_none()
+            && !request.ultracode
+            && model.is_some_and(|model| models::model_family(model) == "gpt-6-astra"))
+}
+
+/// Resolves the catalog for a turn when discovery hasn't populated the cache yet: sets the
+/// default model for new chats without one, and loads capabilities when the turn needs them.
+pub(super) fn resolve_turn_catalog(
     request: &mut TurnRequest,
     catalog: &Catalog,
     load_models: impl FnOnce() -> Option<Vec<Value>>,
 ) -> Option<Catalog> {
-    if request.model.is_some() || request.resume_session_id.is_some() {
+    let needs_default = request.model.is_none() && request.resume_session_id.is_none();
+    if needs_default && catalog.models.default_model.is_some() {
+        request.model.clone_from(&catalog.models.default_model);
         return None;
     }
-    if catalog.models.default_model.is_some() {
-        request.model.clone_from(&catalog.models.default_model);
+    if !catalog.models.models.is_empty()
+        || (!needs_default && !needs_catalog_metadata(request, request.model.as_deref()))
+    {
         return None;
     }
     let models = load_models()?;
     let loaded = Catalog::from_models(&models, None, crate::today());
-    request.model.clone_from(&loaded.models.default_model);
+    if needs_default {
+        request.model.clone_from(&loaded.models.default_model);
+    }
     Some(loaded)
 }
 

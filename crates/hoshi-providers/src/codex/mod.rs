@@ -95,7 +95,7 @@ pub struct CodexAdapter {
     binary_path: Option<String>,
     /// Set as `CODEX_HOME` on every process; `None` leaves Codex's own default.
     codex_home: Option<String>,
-    cache: Mutex<Cache>,
+    cache: Arc<Mutex<Cache>>,
     session_approvals: Arc<Mutex<SessionApprovals>>,
 }
 
@@ -131,13 +131,16 @@ impl Cache {
         Ok(version)
     }
 
-    fn store_catalog(&mut self, generation: u64, catalog: Catalog) -> Option<Catalog> {
-        if self.generation == generation {
-            self.catalog = Some(catalog.clone());
-            Some(catalog)
-        } else {
-            None
+    /// `Ok(catalog)` when stored for `generation`; `Err(())` when `forget()` ran meanwhile.
+    fn store_catalog(&mut self, generation: u64, catalog: Catalog) -> Result<Catalog, ()> {
+        if self.generation != generation {
+            return Err(());
         }
+        if let Some(existing) = &self.catalog {
+            return Ok(existing.clone());
+        }
+        self.catalog = Some(catalog.clone());
+        Ok(catalog)
     }
 }
 
@@ -184,7 +187,7 @@ impl CodexAdapter {
         Self {
             binary_path: binary_path.filter(|path| !path.trim().is_empty()),
             codex_home: codex_home.filter(|home| !home.trim().is_empty()),
-            cache: Mutex::default(),
+            cache: Arc::default(),
             session_approvals: Arc::default(),
         }
     }
@@ -257,23 +260,46 @@ impl CodexAdapter {
     }
 
     fn catalog(&self) -> Option<Catalog> {
-        let (generation, cached_version) = {
-            let cache = lock(&self.cache);
-            if let Some(catalog) = &cache.catalog {
-                return Some(catalog.clone());
+        self.resolve_catalog(
+            || self.probe_version(),
+            || self.query(&std::env::temp_dir(), list_models),
+        )
+    }
+
+    fn resolve_catalog(
+        &self,
+        mut probe_version: impl FnMut() -> Option<Version>,
+        mut load_models: impl FnMut() -> Option<Vec<Value>>,
+    ) -> Option<Catalog> {
+        loop {
+            let (generation, cached_version) = {
+                let cache = lock(&self.cache);
+                if let Some(catalog) = &cache.catalog {
+                    return Some(catalog.clone());
+                }
+                (cache.generation, cache.version)
+            };
+            let version = match cached_version {
+                Some(version) => version?,
+                None => {
+                    let probed = probe_version();
+                    match lock(&self.cache).store_version(generation, probed) {
+                        Ok(version) => version?,
+                        Err(()) => continue,
+                    }
+                }
+            };
+            let Some(models) = load_models() else {
+                if lock(&self.cache).generation != generation {
+                    continue;
+                }
+                return None;
+            };
+            let catalog = Catalog::from_models(&models, Some(version), crate::today());
+            if let Ok(catalog) = lock(&self.cache).store_catalog(generation, catalog) {
+                return Some(catalog);
             }
-            (cache.generation, cache.version)
-        };
-        let version = match cached_version {
-            Some(version) => version?,
-            None => {
-                let probed = self.probe_version();
-                lock(&self.cache).store_version(generation, probed).ok()??
-            }
-        };
-        let models = self.query(&std::env::temp_dir(), list_models)?;
-        let catalog = Catalog::from_models(&models, Some(version), crate::today());
-        lock(&self.cache).store_catalog(generation, catalog)
+        }
     }
 
     /// One tool-less, read-only run of the quick model that answers `prompt`.
@@ -522,6 +548,7 @@ impl ProviderAdapter for CodexAdapter {
             turn,
             server,
             launch,
+            cache: self.cache.clone(),
         }))
     }
 }
@@ -532,12 +559,7 @@ impl Catalog {
             models: catalog::catalog(models, version, today),
             fast_tiers: models
                 .iter()
-                .filter_map(|model| {
-                    Some((
-                        model["model"].as_str()?.to_owned(),
-                        catalog::fast_tier(model)?,
-                    ))
-                })
+                .filter_map(|model| Some((catalog::slug(model)?, catalog::fast_tier(model)?)))
                 .collect(),
         }
     }
@@ -588,7 +610,14 @@ impl Catalog {
         } else {
             self.models.default_model.as_deref()?
         };
-        self.fast_tiers.get(model).cloned()
+        if let Some(tier) = self.fast_tiers.get(model) {
+            return Some(tier.clone());
+        }
+        let family = models::model_family(model);
+        self.fast_tiers
+            .iter()
+            .find(|(slug, _)| models::model_family(slug) == family)
+            .map(|(_, tier)| tier.clone())
     }
 }
 
@@ -753,6 +782,7 @@ struct CodexTurn {
     turn: Arc<Turn>,
     server: Arc<Server>,
     launch: Launch,
+    cache: Arc<Mutex<Cache>>,
 }
 
 impl RunningTurn for CodexTurn {
@@ -797,7 +827,8 @@ impl RunningTurn for CodexTurn {
     }
 
     fn continue_with(&self, request: &TurnRequest) -> bool {
-        self.turn.continue_with(request, &self.launch)
+        let cached = lock(&self.cache).catalog.clone();
+        self.turn.continue_with(request, &self.launch, cached)
     }
 
     fn close(&self) {

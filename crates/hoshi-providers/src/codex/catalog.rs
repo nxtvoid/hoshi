@@ -94,7 +94,7 @@ fn pick_default(
         .or_else(|| discovered.first().map(|model| model.slug.clone()))
 }
 
-fn slug(model: &Value) -> Option<String> {
+pub(crate) fn slug(model: &Value) -> Option<String> {
     model["model"]
         .as_str()
         .or_else(|| model["id"].as_str())
