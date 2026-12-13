@@ -766,6 +766,8 @@ fn forgetting_the_version_discards_an_in_flight_catalog_load() {
         cache.store_version(generation, Some((0, 177, 2))),
         Ok(Some((0, 177, 2)))
     );
+    assert_eq!(cache.store_version(generation, None), Ok(Some((0, 177, 2))));
+    assert_eq!(cache.version, Some(Some((0, 177, 2))));
 
     cache.forget();
 

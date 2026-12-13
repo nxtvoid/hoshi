@@ -121,12 +121,14 @@ impl Cache {
         generation: u64,
         version: Option<Version>,
     ) -> Result<Option<Version>, ()> {
-        if self.generation == generation {
-            self.version = Some(version);
-            Ok(version)
-        } else {
-            Err(())
+        if self.generation != generation {
+            return Err(());
         }
+        if let Some(Some(existing)) = self.version {
+            return Ok(Some(existing));
+        }
+        self.version = Some(version);
+        Ok(version)
     }
 
     fn store_catalog(&mut self, generation: u64, catalog: Catalog) -> Option<Catalog> {
