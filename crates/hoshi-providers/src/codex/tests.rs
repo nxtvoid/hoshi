@@ -618,15 +618,17 @@ fn a_new_thread_uses_the_catalog_default_while_explicit_and_resumed_threads_keep
 
 #[test]
 fn a_new_chat_before_discovery_completes_loads_models_to_apply_the_default() {
+    let (sink, _) = recorded();
+    let turn = Turn::new(sink, Arc::default());
     let empty = Catalog::default();
     let mut fresh = request();
-    let loaded = resolve_new_thread_catalog(&mut fresh, &empty, || {
+    let loaded = turn.resolve_catalog(&mut fresh, &empty, || {
         Some(vec![
             json!({
                 "model": "gpt-6-astra",
                 "displayName": "GPT-6 Astra",
                 "isDefault": true,
-                "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }, { "reasoningEffort": "high" }],
+                "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
                 "defaultReasoningEffort": "high",
             }),
             json!({
@@ -636,14 +638,21 @@ fn a_new_chat_before_discovery_completes_loads_models_to_apply_the_default() {
                 "serviceTiers": [{ "id": "priority", "name": "Fast" }],
             }),
         ])
-    })
-    .unwrap();
+    });
     assert_eq!(fresh.model.as_deref(), Some("gpt-6.3-astra"));
     fresh.fast_mode = true;
     assert_eq!(
         loaded.fast_tier("gpt-6.3-astra", &fresh).as_deref(),
         Some("priority")
     );
+    let retained = lock(&turn.catalog).clone();
+    assert_eq!(
+        retained.fast_tier("gpt-6.3-astra", &fresh).as_deref(),
+        Some("priority")
+    );
+    let mut unset = request();
+    unset.effort = None;
+    assert_eq!(retained.effective_effort("gpt-6-astra", &unset), None);
 
     let mut failed = request();
     assert!(resolve_new_thread_catalog(&mut failed, &empty, || None).is_none());
@@ -714,6 +723,25 @@ fn gpt_6_astra_sends_medium_when_effort_is_unset_without_overriding_explicit_cho
     );
     assert_eq!(catalog.effective_effort("gpt-6.3-astra", &unset), None);
 
+    let high_only = Catalog {
+        models: catalog::catalog(
+            &[json!({
+                "model": "gpt-6-astra",
+                "displayName": "GPT-6 Astra",
+                "supportedReasoningEfforts": [{ "reasoningEffort": "high" }],
+                "defaultReasoningEffort": "high",
+            })],
+            Some((0, 177, 3)),
+            0,
+        ),
+        fast_tiers: HashMap::new(),
+    };
+    assert_eq!(high_only.effective_effort("gpt-6-astra", &unset), None);
+    assert_eq!(
+        high_only.effective_effort("openai.gpt-6-astra", &unset),
+        None
+    );
+
     let explicit = request();
     assert_eq!(
         catalog
@@ -736,7 +764,7 @@ fn forgetting_the_version_discards_an_in_flight_catalog_load() {
     let generation = cache.generation;
     assert_eq!(
         cache.store_version(generation, Some((0, 177, 2))),
-        Some((0, 177, 2))
+        Ok(Some((0, 177, 2)))
     );
 
     cache.forget();
@@ -747,7 +775,7 @@ fn forgetting_the_version_discards_an_in_flight_catalog_load() {
     };
     assert!(cache.store_catalog(generation, stale).is_none());
     assert!(cache.catalog.is_none());
-    assert!(cache.store_version(generation, Some((0, 177, 2))).is_none());
+    assert!(cache.store_version(generation, Some((0, 177, 2))).is_err());
     assert!(cache.version.is_none());
 
     let fresh_generation = cache.generation;
@@ -757,4 +785,22 @@ fn forgetting_the_version_discards_an_in_flight_catalog_load() {
     };
     assert!(cache.store_catalog(fresh_generation, fresh).is_some());
     assert!(cache.catalog.is_some());
+}
+
+#[test]
+fn an_invalidated_version_probe_retries_instead_of_reporting_missing() {
+    let adapter = CodexAdapter::new(None, None);
+    let mut probes = 0;
+    let version = adapter.resolve_version(|| {
+        probes += 1;
+        if probes == 1 {
+            adapter.forget_version();
+            Some((0, 177, 2))
+        } else {
+            Some((0, 177, 3))
+        }
+    });
+    assert_eq!(probes, 2);
+    assert_eq!(version, Some((0, 177, 3)));
+    assert_eq!(lock(&adapter.cache).version, Some(Some((0, 177, 3))));
 }

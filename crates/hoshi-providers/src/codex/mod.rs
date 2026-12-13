@@ -115,12 +115,17 @@ impl Cache {
         self.catalog = None;
     }
 
-    fn store_version(&mut self, generation: u64, version: Option<Version>) -> Option<Version> {
+    /// `Ok(version)` when stored for `generation`; `Err(())` when `forget()` ran meanwhile.
+    fn store_version(
+        &mut self,
+        generation: u64,
+        version: Option<Version>,
+    ) -> Result<Option<Version>, ()> {
         if self.generation == generation {
             self.version = Some(version);
-            version
+            Ok(version)
         } else {
-            None
+            Err(())
         }
     }
 
@@ -208,15 +213,23 @@ impl CodexAdapter {
     }
 
     fn version(&self) -> Option<Version> {
-        let generation = {
-            let cache = lock(&self.cache);
-            if let Some(version) = cache.version {
+        self.resolve_version(|| self.probe_version())
+    }
+
+    fn resolve_version(&self, mut probe: impl FnMut() -> Option<Version>) -> Option<Version> {
+        loop {
+            let generation = {
+                let cache = lock(&self.cache);
+                if let Some(version) = cache.version {
+                    return version;
+                }
+                cache.generation
+            };
+            let probed = probe();
+            if let Ok(version) = lock(&self.cache).store_version(generation, probed) {
                 return version;
             }
-            cache.generation
-        };
-        let probed = self.probe_version();
-        lock(&self.cache).store_version(generation, probed)
+        }
     }
 
     fn server(&self, cwd: &Path, environment: &[(String, String)]) -> Result<Server, TurnFailure> {
@@ -253,7 +266,7 @@ impl CodexAdapter {
             Some(version) => version?,
             None => {
                 let probed = self.probe_version();
-                lock(&self.cache).store_version(generation, probed)?
+                lock(&self.cache).store_version(generation, probed).ok()??
             }
         };
         let models = self.query(&std::env::temp_dir(), list_models)?;
@@ -499,16 +512,14 @@ impl ProviderAdapter for CodexAdapter {
         *lock(&turn.server) = Some(server.clone());
         let launch = Launch::of(&request);
         let worker = turn.clone();
-        let run_catalog = catalog.clone();
         thread::spawn(move || {
-            let outcome = worker.run(&connection, &request, &run_catalog);
+            let outcome = worker.run(&connection, &request, &catalog);
             worker.end(outcome);
         });
         Ok(Box::new(CodexTurn {
             turn,
             server,
             launch,
-            catalog,
         }))
     }
 }
@@ -546,7 +557,8 @@ impl Catalog {
         if let Some(effort) = request.effort {
             return Some(effort.as_str().to_owned());
         }
-        if models::model_family(model) != "gpt-6-astra" {
+        let family = models::model_family(model);
+        if family != "gpt-6-astra" {
             return None;
         }
         let supports_medium = self
@@ -554,6 +566,12 @@ impl Catalog {
             .models
             .iter()
             .find(|entry| entry.slug == model)
+            .or_else(|| {
+                self.models
+                    .models
+                    .iter()
+                    .find(|entry| models::model_family(&entry.slug) == family)
+            })
             .is_none_or(|entry| entry.efforts.contains(&Effort::Medium));
         supports_medium.then(|| Effort::Medium.as_str().to_owned())
     }
@@ -733,8 +751,6 @@ struct CodexTurn {
     turn: Arc<Turn>,
     server: Arc<Server>,
     launch: Launch,
-    /// The models as the server's first turn knew them.
-    catalog: Catalog,
 }
 
 impl RunningTurn for CodexTurn {
@@ -779,8 +795,7 @@ impl RunningTurn for CodexTurn {
     }
 
     fn continue_with(&self, request: &TurnRequest) -> bool {
-        self.turn
-            .continue_with(request, &self.launch, self.catalog.clone())
+        self.turn.continue_with(request, &self.launch)
     }
 
     fn close(&self) {

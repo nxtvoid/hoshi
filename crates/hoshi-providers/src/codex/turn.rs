@@ -24,6 +24,8 @@ pub(super) struct Turn {
     access: Mutex<AccessMode>,
     /// The model the thread runs, as opening it said.
     thread_model: Mutex<Option<String>>,
+    /// The catalog resolved for this server, retained for continuation turns.
+    pub(super) catalog: Mutex<Catalog>,
     /// What came before the thread was open and shows once it is.
     early: Mutex<Vec<(String, Value)>>,
     /// The turn completed and the server stays, for the thread's next turn and the commands
@@ -85,6 +87,7 @@ impl Turn {
             session_approvals,
             access: Mutex::default(),
             thread_model: Mutex::default(),
+            catalog: Mutex::default(),
             early: Mutex::default(),
             lingering: AtomicBool::new(false),
             server: Mutex::default(),
@@ -215,12 +218,7 @@ impl Turn {
 
     /// Runs the thread's next turn in the server a completed turn kept; `false` when it
     /// can't, as when the request asks for a thread opened otherwise.
-    pub(super) fn continue_with(
-        self: &Arc<Self>,
-        request: &TurnRequest,
-        launch: &Launch,
-        catalog: Catalog,
-    ) -> bool {
+    pub(super) fn continue_with(self: &Arc<Self>, request: &TurnRequest, launch: &Launch) -> bool {
         let fits = *launch == Launch::of(request)
             && request.resume_session_at.is_none()
             && !request.fork_session
@@ -244,6 +242,7 @@ impl Turn {
         drop(slot);
         self.startup_moved(|startup| startup.told = None);
         let (turn, request) = (self.clone(), copy(request));
+        let catalog = lock(&self.catalog).clone();
         thread::spawn(move || {
             let outcome = turn.turns(&connection, &request, &catalog);
             turn.end(outcome);
@@ -590,8 +589,8 @@ impl Turn {
             return provider_failed(error.detail());
         }
         let mut request = copy(request);
-        let loaded = resolve_new_thread_catalog(&mut request, catalog, || list_models(connection));
-        let active_catalog = loaded.as_ref().unwrap_or(catalog);
+        let active_catalog =
+            self.resolve_catalog(&mut request, catalog, || list_models(connection));
         let call = |method: &str, params| connection.call(method, params, THREAD_TIMEOUT);
         let resumes = request.resume_session_id.is_some()
             && request.resume_session_at.is_none()
@@ -610,7 +609,19 @@ impl Turn {
             startup.resuming = false;
             startup.open = true;
         });
-        self.turns(connection, &request, active_catalog)
+        self.turns(connection, &request, &active_catalog)
+    }
+
+    pub(super) fn resolve_catalog(
+        &self,
+        request: &mut TurnRequest,
+        catalog: &Catalog,
+        load_models: impl FnOnce() -> Option<Vec<Value>>,
+    ) -> Catalog {
+        let active = resolve_new_thread_catalog(request, catalog, load_models)
+            .unwrap_or_else(|| catalog.clone());
+        *lock(&self.catalog) = active.clone();
+        active
     }
 
     /// Runs the request's turns in the open thread.
