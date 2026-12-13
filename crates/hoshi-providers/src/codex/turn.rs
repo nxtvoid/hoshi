@@ -219,7 +219,7 @@ impl Turn {
         self: &Arc<Self>,
         request: &TurnRequest,
         launch: &Launch,
-        fast_tier: Option<String>,
+        catalog: Catalog,
     ) -> bool {
         let fits = *launch == Launch::of(request)
             && request.resume_session_at.is_none()
@@ -245,7 +245,7 @@ impl Turn {
         self.startup_moved(|startup| startup.told = None);
         let (turn, request) = (self.clone(), copy(request));
         thread::spawn(move || {
-            let outcome = turn.turns(&connection, &request, fast_tier);
+            let outcome = turn.turns(&connection, &request, &catalog);
             turn.end(outcome);
         });
         true
@@ -584,7 +584,7 @@ impl Turn {
         &self,
         connection: &Connection,
         request: &TurnRequest,
-        fast_tier: Option<String>,
+        catalog: &Catalog,
     ) -> TurnOutcome {
         if let Err(error) = initialize(connection) {
             return provider_failed(error.detail());
@@ -607,7 +607,7 @@ impl Turn {
             startup.resuming = false;
             startup.open = true;
         });
-        self.turns(connection, request, fast_tier)
+        self.turns(connection, request, catalog)
     }
 
     /// Runs the request's turns in the open thread.
@@ -615,7 +615,7 @@ impl Turn {
         &self,
         connection: &Connection,
         request: &TurnRequest,
-        fast_tier: Option<String>,
+        catalog: &Catalog,
     ) -> TurnOutcome {
         let Some(thread_id) = self.thread_id() else {
             return provider_failed(String::new());
@@ -643,18 +643,15 @@ impl Turn {
             None => request.prompt.clone(),
         };
         let mut input = user_input(&prompt, &request.attachments, &skills);
+        let model = request
+            .model
+            .clone()
+            .or_else(|| lock(&self.thread_model).clone())
+            .unwrap_or_default();
         let settings = TurnSettings {
-            model: request
-                .model
-                .clone()
-                .or_else(|| lock(&self.thread_model).clone())
-                .unwrap_or_default(),
-            effort: if request.ultracode {
-                Some(ULTRA_EFFORT.to_owned())
-            } else {
-                request.effort.map(|effort| effort.as_str().to_owned())
-            },
-            fast_tier,
+            effort: catalog.effective_effort(&model, request),
+            fast_tier: catalog.fast_tier(&model, request),
+            model,
             access: request.access_mode,
             cwd: request.cwd.clone(),
         };

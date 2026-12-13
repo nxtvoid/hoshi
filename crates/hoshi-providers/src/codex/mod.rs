@@ -21,7 +21,7 @@ use crate::{
 };
 use catalog::ULTRA_EFFORT;
 use hoshi_core::{
-    AccessMode, ApprovalDecision, BankedResetFailure, BankedResetSpend, ContextHandoff,
+    AccessMode, ApprovalDecision, BankedResetFailure, BankedResetSpend, ContextHandoff, Effort,
     ItemContent, MessageAttachment, ProviderAccountStatus, ProviderModels, ProviderOutput,
     RequestResponse, RequestStatus, SlashCommand, StartupPhase, TurnFailure, TurnOutcome,
     UsageLimits,
@@ -95,11 +95,43 @@ pub struct CodexAdapter {
     binary_path: Option<String>,
     /// Set as `CODEX_HOME` on every process; `None` leaves Codex's own default.
     codex_home: Option<String>,
-    /// Read once, from `model/list`.
-    catalog: Mutex<Option<Catalog>>,
-    /// `None` until asked; then `Some(None)` when the CLI can't be run.
-    version: Mutex<Option<Option<Version>>>,
+    cache: Mutex<Cache>,
     session_approvals: Arc<Mutex<SessionApprovals>>,
+}
+
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    /// Read once, from `model/list`.
+    catalog: Option<Catalog>,
+    /// `None` until asked; then `Some(None)` when the CLI can't be run.
+    version: Option<Option<Version>>,
+}
+
+impl Cache {
+    fn forget(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.version = None;
+        self.catalog = None;
+    }
+
+    fn store_version(&mut self, generation: u64, version: Option<Version>) -> Option<Version> {
+        if self.generation == generation {
+            self.version = Some(version);
+            version
+        } else {
+            None
+        }
+    }
+
+    fn store_catalog(&mut self, generation: u64, catalog: Catalog) -> Option<Catalog> {
+        if self.generation == generation {
+            self.catalog = Some(catalog.clone());
+            Some(catalog)
+        } else {
+            None
+        }
+    }
 }
 
 /// The kinds of approval the user accepted for the session, by Codex thread, with the access
@@ -145,8 +177,7 @@ impl CodexAdapter {
         Self {
             binary_path: binary_path.filter(|path| !path.trim().is_empty()),
             codex_home: codex_home.filter(|home| !home.trim().is_empty()),
-            catalog: Mutex::default(),
-            version: Mutex::default(),
+            cache: Mutex::default(),
             session_approvals: Arc::default(),
         }
     }
@@ -166,17 +197,26 @@ impl CodexAdapter {
         Some(command)
     }
 
+    fn probe_version(&self) -> Option<Version> {
+        let mut command = self.command()?;
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let output = command.output().ok()?;
+        parse_version(&String::from_utf8_lossy(&output.stdout))
+    }
+
     fn version(&self) -> Option<Version> {
-        let mut version = lock(&self.version);
-        *version.get_or_insert_with(|| {
-            let mut command = self.command()?;
-            command
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            let output = command.output().ok()?;
-            parse_version(&String::from_utf8_lossy(&output.stdout))
-        })
+        let generation = {
+            let cache = lock(&self.cache);
+            if let Some(version) = cache.version {
+                return version;
+            }
+            cache.generation
+        };
+        let probed = self.probe_version();
+        lock(&self.cache).store_version(generation, probed)
     }
 
     fn server(&self, cwd: &Path, environment: &[(String, String)]) -> Result<Server, TurnFailure> {
@@ -202,10 +242,20 @@ impl CodexAdapter {
     }
 
     fn catalog(&self) -> Option<Catalog> {
-        if let Some(catalog) = lock(&self.catalog).clone() {
-            return Some(catalog);
-        }
-        let version = self.version()?;
+        let (generation, cached_version) = {
+            let cache = lock(&self.cache);
+            if let Some(catalog) = &cache.catalog {
+                return Some(catalog.clone());
+            }
+            (cache.generation, cache.version)
+        };
+        let version = match cached_version {
+            Some(version) => version?,
+            None => {
+                let probed = self.probe_version();
+                lock(&self.cache).store_version(generation, probed)?
+            }
+        };
         let models = self.query(&std::env::temp_dir(), list_models)?;
         let catalog = Catalog {
             models: catalog::catalog(&models, Some(version), crate::today()),
@@ -219,14 +269,14 @@ impl CodexAdapter {
                 })
                 .collect(),
         };
-        *lock(&self.catalog) = Some(catalog.clone());
-        Some(catalog)
+        lock(&self.cache).store_catalog(generation, catalog)
     }
 
     /// One tool-less, read-only run of the quick model that answers `prompt`.
     fn exec(&self, prompt: &str, model: Option<&str>, timeout: Duration) -> Option<String> {
         let model = model.map(str::to_owned).or_else(|| {
-            lock(&self.catalog)
+            lock(&self.cache)
+                .catalog
                 .as_ref()
                 .and_then(|catalog| catalog.models.default_model.clone())
         });
@@ -370,8 +420,7 @@ impl ProviderAdapter for CodexAdapter {
     }
 
     fn forget_version(&self) {
-        *lock(&self.version) = None;
-        *lock(&self.catalog) = None;
+        lock(&self.cache).forget();
     }
 
     fn account_status(&self) -> ProviderAccountStatus {
@@ -447,8 +496,8 @@ impl ProviderAdapter for CodexAdapter {
         sink: OutputSink,
     ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
         let mut server = self.server(Path::new(&request.cwd), &request.environment)?;
-        let fast_tiers = lock(&self.catalog).clone().unwrap_or_default();
-        let fast_tier = fast_tiers.fast_tier(&request);
+        let catalog = lock(&self.cache).catalog.clone().unwrap_or_default();
+        let request = catalog.with_default_model(request);
         let turn = Arc::new(Turn::new(sink, self.session_approvals.clone()));
         let stderr = server.stderr();
         let (reader, gone) = (turn.clone(), turn.clone());
@@ -461,29 +510,60 @@ impl ProviderAdapter for CodexAdapter {
         *lock(&turn.server) = Some(server.clone());
         let launch = Launch::of(&request);
         let worker = turn.clone();
+        let run_catalog = catalog.clone();
         thread::spawn(move || {
-            let outcome = worker.run(&connection, &request, fast_tier);
+            let outcome = worker.run(&connection, &request, &run_catalog);
             worker.end(outcome);
         });
         Ok(Box::new(CodexTurn {
             turn,
             server,
             launch,
-            catalog: fast_tiers,
+            catalog,
         }))
     }
 }
 
 impl Catalog {
+    /// Applies the catalog's default model to a new thread that didn't pick one.
+    fn with_default_model(&self, mut request: TurnRequest) -> TurnRequest {
+        if request.model.is_none() && request.resume_session_id.is_none() {
+            request.model.clone_from(&self.models.default_model);
+        }
+        request
+    }
+
+    /// The effort sent for `model`: ultracode, explicit choice, or hoshi's override when its
+    /// default differs from Codex's own.
+    fn effective_effort(&self, model: &str, request: &TurnRequest) -> Option<String> {
+        if request.ultracode {
+            return Some(ULTRA_EFFORT.to_owned());
+        }
+        if let Some(effort) = request.effort {
+            return Some(effort.as_str().to_owned());
+        }
+        if models::model_family(model) != "gpt-6-astra" {
+            return None;
+        }
+        let supports_medium = self
+            .models
+            .models
+            .iter()
+            .find(|entry| entry.slug == model)
+            .is_none_or(|entry| entry.efforts.contains(&Effort::Medium));
+        supports_medium.then(|| Effort::Medium.as_str().to_owned())
+    }
+
     /// The service tier a fast run of `request` asks for.
-    fn fast_tier(&self, request: &TurnRequest) -> Option<String> {
+    fn fast_tier(&self, model: &str, request: &TurnRequest) -> Option<String> {
         if !request.fast_mode {
             return None;
         }
-        let model = request
-            .model
-            .as_ref()
-            .or(self.models.default_model.as_ref())?;
+        let model = if !model.is_empty() {
+            model
+        } else {
+            self.models.default_model.as_deref()?
+        };
         self.fast_tiers.get(model).cloned()
     }
 }
@@ -696,7 +776,7 @@ impl RunningTurn for CodexTurn {
 
     fn continue_with(&self, request: &TurnRequest) -> bool {
         self.turn
-            .continue_with(request, &self.launch, self.catalog.fast_tier(request))
+            .continue_with(request, &self.launch, self.catalog.clone())
     }
 
     fn close(&self) {

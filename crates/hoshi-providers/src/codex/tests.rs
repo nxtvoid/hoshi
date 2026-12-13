@@ -589,3 +589,118 @@ fn a_turn_that_ends_otherwise_keeps_nothing_running() {
         }]
     );
 }
+
+#[test]
+fn a_new_thread_uses_the_catalog_default_while_explicit_and_resumed_threads_keep_theirs() {
+    let catalog = Catalog {
+        models: ProviderModels {
+            provider: PROVIDER.into(),
+            default_model: Some("gpt-6.3-astra".into()),
+            ..ProviderModels::default()
+        },
+        fast_tiers: HashMap::new(),
+    };
+
+    let fresh = catalog.with_default_model(request());
+    assert_eq!(fresh.model.as_deref(), Some("gpt-6.3-astra"));
+
+    let mut explicit = request();
+    explicit.model = Some("gpt-6-luna".into());
+    assert_eq!(
+        catalog.with_default_model(explicit).model.as_deref(),
+        Some("gpt-6-luna")
+    );
+
+    let mut resumed = request();
+    resumed.resume_session_id = Some("t1".into());
+    assert_eq!(catalog.with_default_model(resumed).model, None);
+}
+
+#[test]
+fn gpt_6_astra_sends_medium_when_effort_is_unset_without_overriding_explicit_choices() {
+    let catalog = Catalog {
+        models: catalog::catalog(
+            &[
+                json!({
+                    "model": "gpt-6-astra",
+                    "displayName": "GPT-6 Astra",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "medium" },
+                        { "reasoningEffort": "high" },
+                    ],
+                    "defaultReasoningEffort": "high",
+                }),
+                json!({
+                    "model": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3 Astra",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "medium" },
+                        { "reasoningEffort": "high" },
+                    ],
+                    "defaultReasoningEffort": "high",
+                }),
+            ],
+            Some((0, 177, 3)),
+            0,
+        ),
+        fast_tiers: HashMap::new(),
+    };
+
+    let mut unset = request();
+    unset.effort = None;
+    assert_eq!(
+        catalog.effective_effort("gpt-6-astra", &unset).as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        catalog
+            .effective_effort("openai.gpt-6-astra", &unset)
+            .as_deref(),
+        Some("medium")
+    );
+    assert_eq!(catalog.effective_effort("gpt-6.3-astra", &unset), None);
+
+    let explicit = request();
+    assert_eq!(
+        catalog
+            .effective_effort("gpt-6-astra", &explicit)
+            .as_deref(),
+        Some("high")
+    );
+
+    let mut ultra = unset;
+    ultra.ultracode = true;
+    assert_eq!(
+        catalog.effective_effort("gpt-6-astra", &ultra).as_deref(),
+        Some(ULTRA_EFFORT)
+    );
+}
+
+#[test]
+fn forgetting_the_version_discards_an_in_flight_catalog_load() {
+    let mut cache = Cache::default();
+    let generation = cache.generation;
+    assert_eq!(
+        cache.store_version(generation, Some((0, 177, 2))),
+        Some((0, 177, 2))
+    );
+
+    cache.forget();
+
+    let stale = Catalog {
+        models: catalog::catalog(&[], Some((0, 177, 2)), 0),
+        fast_tiers: HashMap::new(),
+    };
+    assert!(cache.store_catalog(generation, stale).is_none());
+    assert!(cache.catalog.is_none());
+    assert!(cache.store_version(generation, Some((0, 177, 2))).is_none());
+    assert!(cache.version.is_none());
+
+    let fresh_generation = cache.generation;
+    let fresh = Catalog {
+        models: catalog::catalog(&[], Some((0, 177, 3)), 0),
+        fast_tiers: HashMap::new(),
+    };
+    assert!(cache.store_catalog(fresh_generation, fresh).is_some());
+    assert!(cache.catalog.is_some());
+}
