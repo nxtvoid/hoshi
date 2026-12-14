@@ -37,7 +37,7 @@ use hoshi_core::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use updater::{
     UpdateFailure, UpdateOptions, UpdateProgress, Updater, run as run_update, shell_path,
     warm_search_path,
@@ -531,6 +531,31 @@ fn cut_texts(value: &serde_json::Value, limit: usize) -> serde_json::Value {
             .collect(),
         other => other.clone(),
     }
+}
+
+/// Days since the Unix epoch.
+pub(crate) fn today() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default();
+    (millis / 86_400_000) as i64
+}
+
+/// Days since the Unix epoch for a `YYYY-MM-DD` date.
+pub(crate) fn days_since_epoch(date: &str) -> Option<i64> {
+    let mut parts = date.get(..10)?.split('-').map(str::parse::<i64>);
+    let (Some(Ok(year)), Some(Ok(month)), Some(Ok(day))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
 }
 
 #[cfg(test)]

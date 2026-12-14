@@ -1412,7 +1412,7 @@
   "no_favorite_models": "Star a model to keep it here",
   "no_models": "No models available",
   "model_new": "New",
-  "model_update_required": "Update Claude Code",
+  "model_update_required": "Update {provider}",
   "add_favorite": "Add to favorites",
   "remove_favorite": "Remove from favorites",
   "model_show_more": "Show more",
