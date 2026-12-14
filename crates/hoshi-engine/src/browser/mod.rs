@@ -2328,20 +2328,39 @@ mod tests {
         page.go(-1, Duration::from_secs(10)).unwrap();
         assert!(page.location().unwrap().0.ends_with("/start"));
         while frames.try_recv().is_ok() {}
-        page.evaluate("document.body.style.background = '#22aa55'")
-            .unwrap();
-        let (_, after_pdf_size, after_pdf_w, after_pdf_h) =
-            frames.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert_eq!(
-            (after_pdf_size, after_pdf_w, after_pdf_h),
-            (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-        );
-        for (_, size, width, height) in frames.try_iter() {
-            assert_eq!(
-                (size, width, height),
-                (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-            );
-        }
+        let expect_repaint = |page: &Page, expected, colors: [[u8; 3]; 2]| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            for [r, g, b] in colors.into_iter().cycle() {
+                assert!(Instant::now() < deadline, "no repaint for {colors:?}");
+                page.evaluate(&format!(
+                    "document.body.style.background = 'rgb({r},{g},{b})'"
+                ))
+                .unwrap();
+                let (jpeg, size, width, height) =
+                    match frames.recv_timeout(Duration::from_millis(500)) {
+                        Ok(frame) => frame,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(error) => panic!("{error}"),
+                    };
+                assert_eq!(size, Some(expected));
+                assert_eq!((width, height), DEFAULT_SIZE);
+                let frame = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+                    .unwrap()
+                    .to_rgb8();
+                let pixel = frame.get_pixel(frame.width() / 2, frame.height() / 2);
+                if colors
+                    .iter()
+                    .any(|color| pixel.0.iter().zip(color).all(|(a, b)| a.abs_diff(*b) < 12))
+                {
+                    break;
+                }
+            }
+            for (_, size, width, height) in frames.try_iter() {
+                assert_eq!(size, Some(expected));
+                assert_eq!((width, height), DEFAULT_SIZE);
+            }
+        };
+        expect_repaint(&page, DEFAULT_SIZE, [[34, 170, 85], [34, 221, 85]]);
 
         page.set_scale(1.25).unwrap();
         page.stop_screencast();
@@ -2365,20 +2384,7 @@ mod tests {
         );
         while frames.try_recv().is_ok() {}
         assert!(!page.screenshot().unwrap().is_empty());
-        page.evaluate("document.body.style.background = '#cc4444'")
-            .unwrap();
-        let (_, after_clip_size, after_clip_w, after_clip_h) =
-            frames.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert_eq!(
-            (after_clip_size, after_clip_w, after_clip_h),
-            (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-        );
-        for (_, size, width, height) in frames.try_iter() {
-            assert_eq!(
-                (size, width, height),
-                (Some((1600, 1000)), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-            );
-        }
+        expect_repaint(&page, (1600, 1000), [[204, 68, 68], [255, 68, 68]]);
 
         page.close();
     }
