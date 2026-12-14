@@ -1448,15 +1448,18 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
             lock(&shared).start_waiting_switches();
             lock(&shared).resume_limited_threads(unix_millis());
             let jobs = lock(&shared).due_pull_request_jobs();
-            for job in jobs {
+            for (job, revision) in jobs {
                 let result = job
                     .forge
                     .pull_request_for_branch(&job.repository, &job.branch);
                 let confirmed_none = matches!(result, Ok(None));
-                let watch = {
+                let (revision, watch) = {
                     let mut state = lock(&shared);
-                    state.record_pull_request(&job, result);
-                    state.watch_due(&job.thread_id)
+                    let Some(revision) = state.apply_pull_request_sync(&job, revision, result)
+                    else {
+                        continue;
+                    };
+                    (revision, state.watch_due(&job.thread_id))
                 };
                 if let Some((pull_request, viewer)) = watch {
                     let viewer = viewer.or_else(|| job.forge.viewer().ok());
@@ -1464,13 +1467,19 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                         .forge
                         .pull_request_detail(&job.repository, pull_request.number)
                     {
-                        Ok(detail) => lock(&shared).observe_watch(
-                            &job.thread_id,
-                            job.repository.forge,
-                            &pull_request,
-                            &detail,
-                            viewer,
-                        ),
+                        Ok(detail) => {
+                            let mut state = lock(&shared);
+                            if state.pull_requests.revision(&job.thread_id) != revision {
+                                continue;
+                            }
+                            state.observe_watch(
+                                &job.thread_id,
+                                job.repository.forge,
+                                &pull_request,
+                                &detail,
+                                viewer,
+                            )
+                        }
                         Err(error) => {
                             eprintln!("hoshi: couldn't read a watched pull request: {error}")
                         }
@@ -1485,10 +1494,12 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                     && git::branch_tip(&root, &head).is_none()
                 {
                     let mut state = lock(&shared);
-                    if state.model.thread(&job.thread_id).is_some_and(|thread| {
-                        thread.worktree_path.is_none()
-                            && thread.branch.as_deref() == Some(head.as_str())
-                    }) {
+                    if state.pull_requests.revision(&job.thread_id) == revision
+                        && state.model.thread(&job.thread_id).is_some_and(|thread| {
+                            thread.worktree_path.is_none()
+                                && thread.branch.as_deref() == Some(head.as_str())
+                        })
+                    {
                         match replace_with {
                             None => state.commit_branch_cleared(&job.thread_id),
                             Some(next) => state.commit_branch_read(&job.thread_id, Some(next)),
