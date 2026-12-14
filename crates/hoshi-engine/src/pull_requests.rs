@@ -51,6 +51,7 @@ pub fn next_interval(
 /// What was last read for each thread, and when each one is read next.
 #[derive(Default)]
 pub struct PullRequestSync {
+    revisions: HashMap<String, u64>,
     known: HashMap<String, PullRequest>,
     next_check: HashMap<String, Instant>,
     last_check: HashMap<String, Instant>,
@@ -59,6 +60,14 @@ pub struct PullRequestSync {
 }
 
 impl PullRequestSync {
+    pub fn revision(&self, thread_id: &str) -> u64 {
+        self.revisions.get(thread_id).copied().unwrap_or_default()
+    }
+
+    fn advance_revision(&mut self, thread_id: &str) {
+        *self.revisions.entry(thread_id.to_owned()).or_default() += 1;
+    }
+
     pub fn new(known: impl IntoIterator<Item = (String, PullRequest)>) -> Self {
         Self {
             known: known.into_iter().collect(),
@@ -111,6 +120,7 @@ impl PullRequestSync {
         error: &ForgeError,
         now: Instant,
     ) {
+        self.advance_revision(thread_id);
         self.last_check.insert(thread_id.to_owned(), now);
         let wait = self.backoff(forge, error, now);
         let until = now + wait;
@@ -166,6 +176,7 @@ impl PullRequestSync {
     }
 
     pub fn forget(&mut self, thread_id: &str) {
+        self.advance_revision(thread_id);
         self.known.remove(thread_id);
         self.next_check.remove(thread_id);
         self.last_check.remove(thread_id);
@@ -182,6 +193,7 @@ impl PullRequestSync {
         now: Instant,
         now_utc: DateTime<Utc>,
     ) -> Option<Option<PullRequest>> {
+        self.advance_revision(thread_id);
         self.last_check.insert(thread_id.to_owned(), now);
         let wait = match result {
             Ok(pull_request) => {

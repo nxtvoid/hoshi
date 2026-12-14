@@ -175,6 +175,45 @@ fn wait_branch_checks(harness: &Harness) {
 }
 
 #[test]
+fn late_empty_sync_preserves_new_pull_request_and_pending_check() {
+    let repo = git::tests::temp_repository("engine-late-sync");
+    let harness = Harness::new(
+        "late-sync",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    attach_forge(&harness, Arc::new(StubForge::new()));
+    let mut state = lock(&harness.engine.state);
+    state.pull_requests.check_soon("t");
+    let (job, revision) = state.due_pull_request_jobs().pop().unwrap();
+    let empty = job
+        .forge
+        .pull_request_for_branch(&job.repository, &job.branch);
+    assert!(matches!(empty, Ok(None)));
+    let open = pull_request(42, &job.branch, "base", PullRequestState::Open);
+    state.record_pull_request(&job, Ok(Some(open.clone())));
+    state.pull_requests.check_soon("t");
+    assert!(
+        state
+            .apply_pull_request_sync(&job, revision, empty)
+            .is_none()
+    );
+    assert_eq!(state.pull_requests.get("t"), Some(&open));
+    let (fresh, revision) = state.due_pull_request_jobs().pop().unwrap();
+    assert!(
+        state
+            .apply_pull_request_sync(&fresh, revision, Ok(None))
+            .is_some()
+    );
+    assert!(state.pull_requests.get("t").is_none());
+}
+
+#[test]
 fn merging_and_returning_to_base_mid_turn_keeps_the_merged_pull_request() {
     let repo = git::tests::temp_repository("engine-merged-return");
     let harness = Harness::new(
@@ -190,12 +229,12 @@ fn merging_and_returning_to_base_mid_turn_keeps_the_merged_pull_request() {
     let forge = Arc::new(StubForge::new());
     attach_forge(&harness, forge.clone());
 
+    let open = pull_request(42, "fix/cache-key", "main", PullRequestState::Open);
+    forge.set_pull_request(open.clone());
     git_in(&harness.root, &["switch", "-c", "fix/cache-key"]);
     read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
     assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/cache-key"));
 
-    let open = pull_request(42, "fix/cache-key", "main", PullRequestState::Open);
-    forge.set_pull_request(open.clone());
     cache_pull_request(&harness, "t", open);
     lock(&harness.engine.state).watch_pull_request("t").unwrap();
     assert!(harness.thread("t").watching_pull_request);

@@ -56,7 +56,7 @@ impl State {
         Some((forge, repository))
     }
 
-    pub(crate) fn due_pull_request_jobs(&self) -> Vec<PullRequestJob> {
+    pub(crate) fn due_pull_request_jobs(&self) -> Vec<(PullRequestJob, u64)> {
         let now = Instant::now();
         self.model
             .threads()
@@ -65,16 +65,32 @@ impl State {
                 let branch = thread.branch.clone()?;
                 let repository = self.repositories.get(thread.project_id.as_ref()?)?.clone();
                 let forge = self.forges.get(&repository.forge)?.clone();
-                self.pull_requests
-                    .is_due(&thread.id, repository.forge, now)
-                    .then(|| PullRequestJob {
-                        thread_id: thread.id.clone(),
-                        branch,
-                        repository,
-                        forge,
-                    })
+                if !self.pull_requests.is_due(&thread.id, repository.forge, now) {
+                    return None;
+                }
+                let job = PullRequestJob {
+                    thread_id: thread.id.clone(),
+                    branch,
+                    repository,
+                    forge,
+                };
+                Some((job, self.pull_requests.revision(&thread.id)))
             })
             .collect()
+    }
+
+    pub(crate) fn apply_pull_request_sync(
+        &mut self,
+        job: &PullRequestJob,
+        revision: u64,
+        result: Result<Option<hoshi_core::PullRequest>, hoshi_forge::ForgeError>,
+    ) -> Option<u64> {
+        if self.pull_requests.revision(&job.thread_id) != revision {
+            return None;
+        }
+        self.record_pull_request(job, result);
+        let current = self.pull_requests.revision(&job.thread_id);
+        (current != revision).then_some(current)
     }
 
     pub(crate) fn record_pull_request(
