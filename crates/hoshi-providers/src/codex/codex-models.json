@@ -8,6 +8,7 @@
     {
       "slug": "gpt-6.3-astra",
       "name": "GPT-6.3 Astra",
+      "releasedAt": "2026-12-11",
       "status": "current",
       "adapter": {
         "codex": {

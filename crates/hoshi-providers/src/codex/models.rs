@@ -162,6 +162,16 @@ mod tests {
     }
 
     #[test]
+    fn astra_is_new_only_during_its_first_week() {
+        let astra = manifest().find("gpt-6.3-astra").unwrap();
+        let launch = days_since_epoch("2026-12-11").unwrap();
+        assert!(!astra.is_new(launch - 1));
+        assert!(astra.is_new(launch));
+        assert!(astra.is_new(launch + 6));
+        assert!(!astra.is_new(launch + 7));
+    }
+
+    #[test]
     fn model_family_strips_openai_gpt_prefix_only() {
         assert_eq!(model_family("openai.gpt-6.3-astra"), "gpt-6.3-astra");
         assert_eq!(model_family("gpt-6.3-astra"), "gpt-6.3-astra");

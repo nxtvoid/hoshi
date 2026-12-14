@@ -554,9 +554,9 @@ impl PickerList {
 fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel]) -> Pixels {
     const PADDING: f32 = 8.;
     const HEADING: f32 = 26.;
-    const ROW: f32 = 34.;
+    const ROW: f32 = 40.;
     const EMPTY: f32 = 64.;
-    const TOGGLE: f32 = 26.;
+    const TOGGLE: f32 = 28.;
     const MAX: f32 = 240.;
     let tabs = std::iter::once(ModelTab::Favorites).chain(
         catalogs
@@ -850,6 +850,17 @@ mod tests {
             default_model: Some("opus".into()),
             ..ProviderModels::default()
         }
+    }
+
+    #[test]
+    fn three_models_fit_without_scrolling_with_or_without_the_legacy_toggle() {
+        let mut models = catalog();
+        assert_eq!(
+            rows_height(std::slice::from_ref(&models), &[]),
+            gpui_kit::px(182.)
+        );
+        models.models.truncate(3);
+        assert_eq!(rows_height(&[models], &[]), gpui_kit::px(154.));
     }
 
     #[test]
