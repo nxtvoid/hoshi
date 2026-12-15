@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::auto_close::AutoClosedPairs;
 use crate::input::change::Change;
 
@@ -14,7 +16,7 @@ pub(crate) enum EditIntent {
     Atomic,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct UndoTransaction {
     intent: EditIntent,
     changes: Vec<Change>,
@@ -46,6 +48,19 @@ struct PendingTransaction {
     auto_closed_pairs_after: Option<AutoClosedPairs>,
 }
 
+/// Local transactions belonging to one specific input snapshot.
+#[derive(Clone, Debug, Default)]
+pub struct LocalHistory {
+    undo: Arc<Vec<Arc<UndoTransaction>>>,
+    redo: Arc<Vec<Arc<UndoTransaction>>>,
+}
+
+impl LocalHistory {
+    fn last_mut(&mut self) -> Option<&mut UndoTransaction> {
+        Arc::make_mut(&mut self.undo).last_mut().map(Arc::make_mut)
+    }
+}
+
 /// One transaction handed back to be replayed, with the cursors to restore
 /// once the changes have been applied.
 pub(crate) struct Replay {
@@ -64,8 +79,7 @@ pub(crate) struct Replay {
 /// several already-bracketed edits into one undo entry.
 #[derive(Debug)]
 pub(crate) struct UndoManager {
-    undo_transactions: Vec<UndoTransaction>,
-    redo_transactions: Vec<UndoTransaction>,
+    history: LocalHistory,
     ignoring: bool,
     transaction_depth: usize,
     pending: Option<PendingTransaction>,
@@ -76,8 +90,7 @@ pub(crate) struct UndoManager {
 impl UndoManager {
     pub(super) fn new() -> Self {
         Self {
-            undo_transactions: Vec::new(),
-            redo_transactions: Vec::new(),
+            history: LocalHistory::default(),
             ignoring: false,
             transaction_depth: 0,
             pending: None,
@@ -168,7 +181,7 @@ impl UndoManager {
         }
         // These snapshots were recorded with the edits. Commit them even when
         // replay has just enabled ignoring to flush an open IME transaction.
-        if let Some(transaction) = self.undo_transactions.last_mut() {
+        if let Some(transaction) = self.history.last_mut() {
             if let Some(before) = pending.auto_closed_pairs_before {
                 transaction.auto_closed_pairs_before.get_or_insert(before);
             }
@@ -185,10 +198,12 @@ impl UndoManager {
             return;
         }
 
-        self.redo_transactions.clear();
+        if !self.history.redo.is_empty() {
+            Arc::make_mut(&mut self.history.redo).clear();
+        }
         let can_coalesce = !self.coalescing_boundary
             && intent != EditIntent::Atomic
-            && self.undo_transactions.last().is_some_and(|previous| {
+            && self.history.undo.last().is_some_and(|previous| {
                 previous.intent == intent
                     && previous.last_batch_len == changes.len()
                     && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
@@ -197,7 +212,7 @@ impl UndoManager {
 
         if can_coalesce {
             let previous = self
-                .undo_transactions
+                .history
                 .last_mut()
                 .expect("coalescing requires a previous transaction");
             previous.last_batch_len = changes.len();
@@ -219,10 +234,11 @@ impl UndoManager {
             return;
         }
 
-        if self.undo_transactions.len() >= MAX_UNDO_TRANSACTIONS {
-            self.undo_transactions.remove(0);
+        let undo = Arc::make_mut(&mut self.history.undo);
+        if undo.len() >= MAX_UNDO_TRANSACTIONS {
+            undo.remove(0);
         }
-        self.undo_transactions.push(UndoTransaction {
+        undo.push(Arc::new(UndoTransaction {
             intent,
             last_batch_len: changes.len(),
             recorded_changes: changes.len(),
@@ -231,7 +247,7 @@ impl UndoManager {
             selections_after: None,
             auto_closed_pairs_before: None,
             auto_closed_pairs_after: None,
-        });
+        }));
         self.coalescing_boundary = intent == EditIntent::Atomic;
     }
 
@@ -262,7 +278,7 @@ impl UndoManager {
         }
         if let Some(pending) = self.pending.as_mut() {
             pending.auto_closed_pairs_before.get_or_insert(before);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.history.last_mut() {
             transaction.auto_closed_pairs_before.get_or_insert(before);
         }
         self.record_auto_closed_pairs_after(after);
@@ -274,7 +290,7 @@ impl UndoManager {
         }
         if let Some(pending) = self.pending.as_mut() {
             pending.auto_closed_pairs_after = Some(after);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.history.last_mut() {
             transaction.auto_closed_pairs_after = Some(after);
         }
     }
@@ -282,7 +298,7 @@ impl UndoManager {
     fn record_selections_before(&mut self, before: Vec<CursorSelection>) {
         if let Some(pending) = self.pending.as_mut() {
             pending.selections_before.get_or_insert(before);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.history.last_mut() {
             transaction.selections_before.get_or_insert(before);
         }
     }
@@ -290,7 +306,7 @@ impl UndoManager {
     fn record_selections_after(&mut self, after: Vec<CursorSelection>) {
         if let Some(pending) = self.pending.as_mut() {
             pending.selections_after = Some(after);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.history.last_mut() {
             transaction.selections_after = Some(after);
         }
     }
@@ -330,8 +346,7 @@ impl UndoManager {
     }
 
     pub(super) fn clear(&mut self) {
-        self.undo_transactions.clear();
-        self.redo_transactions.clear();
+        self.history = LocalHistory::default();
         self.transaction_depth = 0;
         self.pending = None;
         self.pending_intent = None;
@@ -340,38 +355,76 @@ impl UndoManager {
 
     pub(super) fn undo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
-        let transaction = self.undo_transactions.pop()?;
+        let transaction = Arc::make_mut(&mut self.history.undo).pop()?;
         let replay = Replay {
             changes: transaction.changes.iter().rev().cloned().collect(),
             selections: transaction.selections_before.clone(),
             auto_closed_pairs: transaction.auto_closed_pairs_before.clone(),
         };
-        self.redo_transactions.push(transaction);
+        Arc::make_mut(&mut self.history.redo).push(transaction);
         self.coalescing_boundary = true;
         Some(replay)
     }
 
     pub(super) fn redo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
-        let transaction = self.redo_transactions.pop()?;
+        let transaction = Arc::make_mut(&mut self.history.redo).pop()?;
         let replay = Replay {
             changes: transaction.changes.clone(),
             selections: transaction.selections_after.clone(),
             auto_closed_pairs: transaction.auto_closed_pairs_after.clone(),
         };
-        self.undo_transactions.push(transaction);
+        Arc::make_mut(&mut self.history.undo).push(transaction);
         self.coalescing_boundary = true;
         Some(replay)
     }
 
+    fn has_replayable_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !pending.changes.is_empty() && !is_noop_batch(&pending.changes))
+    }
+
+    pub(super) fn can_undo(&self) -> bool {
+        !self.history.undo.is_empty() || self.has_replayable_pending()
+    }
+
+    pub(super) fn can_redo(&self) -> bool {
+        !self.history.redo.is_empty() && !self.has_replayable_pending()
+    }
+
+    pub(super) fn checkpoint(&mut self) -> LocalHistory {
+        self.break_transaction_coalescing();
+        self.history.clone()
+    }
+
+    pub(super) fn take_history(
+        &mut self,
+        checkpoint: Option<&LocalHistory>,
+        keep_redo: bool,
+    ) -> Option<LocalHistory> {
+        self.commit_all_transactions();
+        let current = std::mem::take(&mut self.history);
+        let mut history = checkpoint.cloned().unwrap_or(current);
+        if !keep_redo && !history.redo.is_empty() {
+            history.redo = Arc::default();
+        }
+        (!history.undo.is_empty() || !history.redo.is_empty()).then_some(history)
+    }
+
+    pub(super) fn restore_history(&mut self, history: LocalHistory) {
+        self.history = history;
+        self.break_transaction_coalescing();
+    }
+
     #[cfg(test)]
     pub(super) fn has_undos(&self) -> bool {
-        !self.undo_transactions.is_empty()
+        !self.history.undo.is_empty()
     }
 
     #[cfg(test)]
     pub(super) fn undo_count(&self) -> usize {
-        self.undo_transactions.len()
+        self.history.undo.len()
     }
 }
 
@@ -469,6 +522,43 @@ mod tests {
     fn typing_change(offset: usize, text: &str) -> Change {
         let end = offset + text.len();
         Change::new(offset..offset, "", offset..end, text)
+    }
+
+    #[test]
+    fn checkpoint_survives_an_undone_edit_and_a_new_branch() {
+        let mut manager = UndoManager::new();
+        manager.record_transaction(typing_change(0, "P"), EditIntent::Typing);
+        let checkpoint = manager.checkpoint();
+        manager.record_transaction(typing_change(1, "E"), EditIntent::Typing);
+        manager.undo().unwrap();
+        manager.record_transaction(typing_change(1, "F"), EditIntent::Typing);
+        let history = manager.take_history(Some(&checkpoint), false).unwrap();
+        manager.restore_history(history);
+        assert_eq!(manager.undo().unwrap().changes, [typing_change(0, "P")]);
+        assert!(manager.undo().is_none());
+    }
+
+    #[test]
+    fn checkpoint_retains_the_oldest_entry_at_capacity() {
+        let mut manager = UndoManager::new();
+        for offset in 0..MAX_UNDO_TRANSACTIONS {
+            manager.record_transaction(typing_change(offset, "x"), EditIntent::Atomic);
+        }
+        let checkpoint = manager.checkpoint();
+        manager.record_transaction(
+            typing_change(MAX_UNDO_TRANSACTIONS, "y"),
+            EditIntent::Atomic,
+        );
+        assert_eq!(manager.undo_count(), MAX_UNDO_TRANSACTIONS);
+        let history = manager.take_history(Some(&checkpoint), false).unwrap();
+        manager.restore_history(history);
+        for offset in (0..MAX_UNDO_TRANSACTIONS).rev() {
+            assert_eq!(
+                manager.undo().unwrap().changes,
+                [typing_change(offset, "x")]
+            );
+        }
+        assert!(manager.undo().is_none());
     }
 
     #[test]

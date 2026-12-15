@@ -430,6 +430,28 @@ fn a_pasted_image_with_file_and_bitmap_entries_attaches_only_once(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn empty_paste_as_text_preserves_the_cross_block_selection(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "empty-paste");
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    h.cx.simulate_keystrokes("secondary-a");
+    redraw(&mut h);
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+    h.cx.simulate_keystrokes("ctrl-shift-v");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "ab\ncd");
+    let selected = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).selected_markdown(cx)
+    });
+    assert_eq!(selected.as_deref(), Some("ab\ncd"));
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("replacement".into()));
+    h.cx.simulate_keystrokes("ctrl-shift-v");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "replacement");
+}
+
+#[gpui_kit::test]
 fn a_large_paste_goes_as_a_file_unless_pasted_as_text(cx: &mut TestAppContext) {
     let mut h = harness(cx, "large-paste");
     let large = "x".repeat(super::attachments::PASTED_TEXT_ATTACHMENT_BYTES);
@@ -2161,4 +2183,210 @@ fn a_pending_provider_switch_shows_in_the_composer_until_cancelled(cx: &mut Test
         Some("sonnet"),
         "the current model went back"
     );
+}
+
+#[gpui_kit::test]
+fn pointer_drag_selects_and_deletes_across_blocks_in_the_composer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "drag-select");
+    h.cx.simulate_input("first line");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("second line");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("third line");
+    redraw(&mut h);
+
+    let view = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.bounds());
+    let from = gpui_kit::point(view.left() + px(4.), view.top() + px(12.));
+    let to = gpui_kit::point(view.right() - px(4.), view.bottom() - px(4.));
+    h.cx.simulate_mouse_down(
+        from,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_move(
+        to,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_up(
+        to,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    redraw(&mut h);
+
+    let selected = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).selected_markdown(cx)
+    });
+    assert_eq!(
+        selected.as_deref(),
+        Some("first line\nsecond line\nthird line")
+    );
+
+    h.cx.simulate_keystrokes("backspace");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "");
+}
+
+#[gpui_kit::test]
+fn wheel_scrolling_with_fractional_offsets_never_snaps_back_to_caret(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "wheel-fractional");
+    for line in 0..30 {
+        if line > 0 {
+            h.cx.simulate_keystrokes("shift-enter");
+        }
+        h.cx.simulate_input("line with enough content to scroll smoothly");
+        h.cx.run_until_parked();
+    }
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let max_y = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.max_offset().y);
+    assert!(
+        max_y > px(100.),
+        "expected scrollable content, got {max_y:?}"
+    );
+
+    for step in [
+        px(-17.3),
+        px(-53.7),
+        px(-121.6),
+        px(-0.5),
+        px(-188.9),
+        px(-42.1),
+    ] {
+        let target = step.clamp(-max_y, px(0.));
+        h.composer.read_with(&h.cx, |composer, _| {
+            composer
+                .editor_scroll
+                .set_offset(gpui_kit::point(px(0.), target))
+        });
+        redraw(&mut h);
+        redraw(&mut h);
+        let actual = h
+            .composer
+            .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+        assert_eq!(
+            actual, target,
+            "scroll offset snapped away from {target:?} to {actual:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn wheel_scrolling_over_a_code_block_scrolls_the_composer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "wheel-code");
+    let mut md = String::from("```rust\n");
+    for i in 0..25 {
+        md.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    md.push_str("```\n\nafter");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.set_text(&md, window, cx);
+        composer.focus(window, cx);
+    });
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let (view, before) = h.composer.read_with(&h.cx, |composer, _| {
+        (
+            composer.editor_scroll.bounds(),
+            composer.editor_scroll.offset().y,
+        )
+    });
+    assert!(
+        before < px(0.),
+        "caret at bottom should start scrolled down"
+    );
+
+    h.cx.simulate_event(gpui_kit::ScrollEvent {
+        position: view.center(),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(80.))),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        ..Default::default()
+    });
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let after = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+    assert!(
+        after > before,
+        "wheel scroll over a code block should scroll the composer (before={before:?}, after={after:?})"
+    );
+}
+
+#[gpui_kit::test]
+fn drag_autoscroll_scrolls_and_clears_when_mouse_moves_without_button(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "drag-autoscroll");
+    let lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.set_text(&lines.join("\n"), window, cx);
+        composer.focus(window, cx);
+    });
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let (view, before) = h.composer.read_with(&h.cx, |composer, _| {
+        (
+            composer.editor_scroll.bounds(),
+            composer.editor_scroll.offset().y,
+        )
+    });
+    assert!(before < px(0.));
+
+    let start = gpui_kit::point(view.left() + px(24.), view.bottom() - px(24.));
+    let above = gpui_kit::point(view.left() + px(24.), view.top() - px(40.));
+    h.cx.simulate_mouse_down(
+        start,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    redraw(&mut h);
+    let origin = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).active_input().unwrap().clone()
+    });
+    h.cx.simulate_mouse_move(
+        above,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::none(),
+    );
+    redraw(&mut h);
+    let selected = origin.read_with(&h.cx, |input, _| input.selected_range());
+    assert!(!selected.is_empty());
+    let before_tick = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+    h.cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(80));
+    redraw(&mut h);
+
+    let after = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+    assert!(
+        after > before_tick,
+        "dragging above viewport should auto-scroll up (before={before_tick:?}, after={after:?})"
+    );
+    assert_eq!(
+        origin.read_with(&h.cx, |input, _| input.selected_range()),
+        selected
+    );
+
+    // Moving without Left button pressed (e.g. MouseUp missed outside window) stops drag & auto-scroll.
+    h.cx.simulate_mouse_move(above, None, gpui_kit::Modifiers::none());
+    redraw(&mut h);
+    let (dragging, scrolling) = h.composer.read_with(&h.cx, |composer, cx| {
+        (
+            composer.editor.read(cx).is_dragging(),
+            composer.drag_scroll.is_some(),
+        )
+    });
+    assert!(!dragging);
+    assert!(!scrolling);
 }

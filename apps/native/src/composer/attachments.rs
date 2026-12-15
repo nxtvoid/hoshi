@@ -387,8 +387,10 @@ impl Composer {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
-        self.editor
-            .update(cx, |editor, cx| editor.insert_text(&text, window, cx));
+        if !text.is_empty() {
+            self.editor
+                .update(cx, |editor, cx| editor.insert_text(&text, window, cx));
+        }
         true
     }
 
@@ -519,10 +521,15 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut placed = Vec::new();
+        if chips.is_empty() {
+            return;
+        }
         let Some(input) = self.input(cx) else {
             return;
         };
+        self.editor
+            .update(cx, |editor, cx| editor.clear_selection(cx));
+        let mut placed = Vec::new();
         input.update(cx, |editor, cx| {
             for chip in chips {
                 let cursor = editor.cursor();
