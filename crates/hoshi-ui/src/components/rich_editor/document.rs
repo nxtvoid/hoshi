@@ -212,10 +212,17 @@ pub(super) fn parse_pasted_markdown(markdown: &str) -> Vec<BlockData> {
 
 fn parse_blocks<'a>(
     lines: impl Iterator<Item = &'a str> + Clone,
-    preserve_edges: bool,
+    clipboard: bool,
 ) -> Vec<BlockData> {
     let mut blocks = Vec::new();
     let mut lines = lines.peekable();
+    let is_blank = |line: &str| {
+        if clipboard {
+            line.is_empty()
+        } else {
+            line.trim().is_empty()
+        }
+    };
     while let Some(line) = lines.next() {
         if let Some((ticks, language)) = opening_fence(line) {
             let mut code = Vec::new();
@@ -228,15 +235,15 @@ fn parse_blocks<'a>(
             blocks.push(BlockData::new(BlockKind::Code(language), code.join("\n")));
             continue;
         }
-        if line.trim().is_empty() {
+        if is_blank(line) {
             let blank = std::iter::once(line).chain(lines.clone());
             let mut blank_lines = 1usize;
-            while lines.peek().is_some_and(|next| next.trim().is_empty()) {
+            while lines.peek().is_some_and(|next| is_blank(next)) {
                 lines.next();
                 blank_lines += 1;
             }
             let Some(&next) = lines.peek() else {
-                if preserve_edges {
+                if clipboard {
                     let separator = blocks
                         .last()
                         .is_some_and(|block| block.kind != BlockKind::Paragraph);
@@ -247,7 +254,7 @@ fn parse_blocks<'a>(
             let next_is_paragraph =
                 next != ">" && shortcut(next).is_none() && fence_language(next).is_none();
             let Some(previous) = blocks.last() else {
-                if preserve_edges {
+                if clipboard {
                     let count = blank_lines - usize::from(!next_is_paragraph);
                     blocks.extend(blank.take(count).map(BlockData::paragraph));
                 }

@@ -33,7 +33,8 @@ composer can show bold, italic, inline code and strikethrough without their mark
   `history_checkpoint`, `take_history`, `restore_history`, `undo_local`, and `last_edit_was_replay`
   so a multi-block editor can map pointer drags
   with wrap affinity, distinguish replacement edits and IME compositions from insertions, and
-  layer document-level undo over per-block history. `inline_tokens.rs` adds
+  layer document-level undo over per-block history. Checkpoints share the undo and redo
+  stacks until a write so a provisional replacement cannot evict older transactions. `inline_tokens.rs` adds
   `InputContent::with_atomic_token` to rebuild existing chips next to combining characters.
 
 Upstream PRs: longbridge/gpui-kit#3970 (decorations) and #3971 (`set_tokens`).

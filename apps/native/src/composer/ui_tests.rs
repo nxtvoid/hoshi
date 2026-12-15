@@ -430,6 +430,28 @@ fn a_pasted_image_with_file_and_bitmap_entries_attaches_only_once(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn empty_paste_as_text_preserves_the_cross_block_selection(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "empty-paste");
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    h.cx.simulate_keystrokes("secondary-a");
+    redraw(&mut h);
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+    h.cx.simulate_keystrokes("ctrl-shift-v");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "ab\ncd");
+    let selected = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).selected_markdown(cx)
+    });
+    assert_eq!(selected.as_deref(), Some("ab\ncd"));
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("replacement".into()));
+    h.cx.simulate_keystrokes("ctrl-shift-v");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "replacement");
+}
+
+#[gpui_kit::test]
 fn a_large_paste_goes_as_a_file_unless_pasted_as_text(cx: &mut TestAppContext) {
     let mut h = harness(cx, "large-paste");
     let large = "x".repeat(super::attachments::PASTED_TEXT_ATTACHMENT_BYTES);

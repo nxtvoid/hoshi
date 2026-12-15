@@ -63,13 +63,13 @@ struct DocHit {
 
 const MAX_DOC_UNDO: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 struct DocSelection {
     anchor: DocPoint,
     focus: DocPoint,
     focus_target: usize,
     focus_revision: u64,
-    focus_history: u64,
+    focus_history: gpui_kit::base::input::LocalHistory,
     projected_range: Range<usize>,
     focus_snapshot: BlockSnapshot,
     block_revisions: Vec<(u64, u64)>,
@@ -874,7 +874,7 @@ impl RichEditor {
             .filter_map(|(index, block)| {
                 let checkpoint = selection
                     .filter(|sel| sel.focus_target == index)
-                    .map(|sel| sel.focus_history);
+                    .map(|sel| &sel.focus_history);
                 block
                     .input
                     .take_history(checkpoint, keep_redo, cx)
@@ -1165,18 +1165,25 @@ impl RichEditor {
         cx: &mut Context<Self>,
     ) {
         let label = label.into();
-        let label_str = label.to_string();
-        for entry in self.doc_undo.iter_mut().chain(self.doc_redo.iter_mut()) {
-            for block in entry
-                .before
-                .blocks
-                .iter_mut()
-                .chain(entry.after_blocks.iter_mut())
-            {
-                for chip in &mut block.chips {
-                    if chip.id == id {
-                        chip.label = label_str.clone();
-                    }
+        let history = self
+            .doc_undo
+            .iter_mut()
+            .chain(&mut self.doc_redo)
+            .flat_map(|entry| {
+                entry
+                    .before
+                    .blocks
+                    .iter_mut()
+                    .chain(&mut entry.after_blocks)
+            });
+        let selected = self
+            .selection
+            .iter_mut()
+            .map(|selection| &mut selection.focus_snapshot);
+        for block in history.chain(selected) {
+            for chip in &mut block.chips {
+                if chip.id == id {
+                    chip.label = label.to_string();
                 }
             }
         }
@@ -1357,6 +1364,20 @@ impl RichEditor {
         self.focus_block(index, Caret::Start, window, cx);
         self.changed(window, cx);
         true
+    }
+
+    fn navigate_to(
+        &mut self,
+        index: usize,
+        caret: Caret,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.active;
+        self.focus_block(index, caret, window, cx);
+        if previous != self.active {
+            cx.emit(RichEditorEvent::Change);
+        }
     }
 
     fn focus_block(
@@ -1699,7 +1720,9 @@ impl RichEditor {
                 let text = block.input.value(cx);
                 let (kind, body) = if index == start_block {
                     let from = clamp_char_boundary(&text, start.offset);
-                    let kind = if from == 0 {
+                    let kind = if !block.kind.has_text()
+                        || (from < text.len() && (from == 0 || block.input.is_code()))
+                    {
                         block.kind.clone()
                     } else {
                         BlockKind::Paragraph
@@ -1803,14 +1826,14 @@ impl RichEditor {
             self.focus_block(s, Caret::At(0), window, cx);
         } else {
             self.blocks.drain(s..=e);
-            if self.blocks.is_empty() {
-                let paragraph = self.new_block(BlockKind::Paragraph, window, cx);
-                self.blocks.push(paragraph);
-            }
-            let target = self.text_block_near(s.min(self.blocks.len() - 1), true);
-            if let Some(target) = target {
-                self.focus_block(target, Caret::Start, window, cx);
-            }
+            let target = self
+                .text_block_near(s.min(self.blocks.len().saturating_sub(1)), true)
+                .unwrap_or_else(|| {
+                    let paragraph = self.new_block(BlockKind::Paragraph, window, cx);
+                    self.blocks.insert(s, paragraph);
+                    s
+                });
+            self.focus_block(target, Caret::Start, window, cx);
         }
         if let Some(before) = before {
             self.record_doc_undo(before, cx);
@@ -1919,7 +1942,7 @@ impl RichEditor {
                     0
                 };
                 self.clear_selection(cx);
-                self.focus_block(target, Caret::At(offset), window, cx);
+                self.navigate_to(target, Caret::At(offset), window, cx);
                 Some(true)
             }
             "shift" | "control" | "alt" | "platform" | "function" => Some(false),
@@ -2070,7 +2093,7 @@ impl RichEditor {
                     } else {
                         0
                     };
-                    self.focus_block(target, Caret::At(offset), window, cx);
+                    self.navigate_to(target, Caret::At(offset), window, cx);
                 }
                 Some(true)
             }
@@ -2082,7 +2105,7 @@ impl RichEditor {
                     } else {
                         self.blocks[target].input.len(cx)
                     };
-                    self.focus_block(target, Caret::At(offset), window, cx);
+                    self.navigate_to(target, Caret::At(offset), window, cx);
                 }
                 Some(true)
             }
@@ -2313,7 +2336,7 @@ impl RichEditor {
             } else {
                 (self.blocks[focus_target].input.len(cx), false)
             };
-            self.focus_block(focus_target, Caret::At(offset), window, cx);
+            self.navigate_to(focus_target, Caret::At(offset), window, cx);
             if affinity {
                 self.blocks[focus_target]
                     .input
@@ -2727,7 +2750,7 @@ impl RichEditor {
                 let target = (0..index).rev().find(|at| self.blocks[*at].kind.has_text());
                 match target {
                     Some(target) => {
-                        self.focus_block(target, Caret::End, window, cx);
+                        self.navigate_to(target, Caret::End, window, cx);
                         true
                     }
                     None => false,
@@ -2754,7 +2777,7 @@ impl RichEditor {
                     (index + 1..self.blocks.len()).find(|at| self.blocks[*at].kind.has_text());
                 match target {
                     Some(target) => {
-                        self.focus_block(target, Caret::Start, window, cx);
+                        self.navigate_to(target, Caret::Start, window, cx);
                         true
                     }
                     None => false,
@@ -2763,7 +2786,7 @@ impl RichEditor {
             "left" if !modifiers.shift && cursor == 0 && !selected && index > 0 => {
                 let target = (0..index).rev().find(|at| self.blocks[*at].kind.has_text());
                 target.is_some_and(|target| {
-                    self.focus_block(target, Caret::End, window, cx);
+                    self.navigate_to(target, Caret::End, window, cx);
                     true
                 })
             }
@@ -2771,7 +2794,7 @@ impl RichEditor {
                 let target =
                     (index + 1..self.blocks.len()).find(|at| self.blocks[*at].kind.has_text());
                 target.is_some_and(|target| {
-                    self.focus_block(target, Caret::Start, window, cx);
+                    self.navigate_to(target, Caret::Start, window, cx);
                     true
                 })
             }

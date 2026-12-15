@@ -124,14 +124,14 @@ impl BlockInput {
             .update(cx, |state, cx| state.undo_local(window, cx)))
     }
 
-    pub(super) fn history_checkpoint(&self, cx: &mut App) -> u64 {
+    pub(super) fn history_checkpoint(&self, cx: &mut App) -> gpui_kit::base::input::LocalHistory {
         each!(self, |state| state
             .update(cx, |state, _| state.history_checkpoint()))
     }
 
     pub(super) fn take_history(
         &self,
-        checkpoint: Option<u64>,
+        checkpoint: Option<&gpui_kit::base::input::LocalHistory>,
         keep_redo: bool,
         cx: &mut App,
     ) -> Option<gpui_kit::base::input::LocalHistory> {

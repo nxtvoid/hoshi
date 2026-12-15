@@ -3294,3 +3294,149 @@ fn backspace_ends_a_drag_only_when_its_anchor_block_disappears_or_moves(cx: &mut
         draw(&mut h);
     }
 }
+
+#[test]
+fn clipboard_whitespace_is_content_but_empty_fence_separators_are_not() {
+    use super::{BlockData, parse_pasted_markdown};
+    let paragraph = |line: &str| BlockData::paragraph(line);
+    let code = BlockData::new(BlockKind::Code("txt".into()), "x");
+    assert_eq!(
+        parse_pasted_markdown("a\n \n\t\nb"),
+        [
+            paragraph("a"),
+            paragraph(" "),
+            paragraph("\t"),
+            paragraph("b")
+        ]
+    );
+    for separator in ["\n", "\n\n"] {
+        let text = format!(" {separator}```txt\nx\n```{separator}\t");
+        assert_eq!(
+            parse_pasted_markdown(&text),
+            [paragraph(" "), code.clone(), paragraph("\t")]
+        );
+    }
+    assert_eq!(parse_pasted_markdown("\n```txt\nx\n```\n"), [code]);
+}
+
+#[gpui_kit::test]
+fn switching_blocks_by_keyboard_emits_one_change(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("```txt\ncode\n```\n\nprose", window, cx);
+        editor.focus_block(1, super::Caret::Start, window, cx);
+    });
+    draw(&mut h);
+    let changes = Rc::new(RefCell::new(0));
+    let counter = changes.clone();
+    h.cx.update(|_, cx| {
+        cx.subscribe(&h.editor, move |_, event: &RichEditorEvent, _| {
+            if *event == RichEditorEvent::Change {
+                *counter.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+    h.cx.simulate_keystrokes("left");
+    draw(&mut h);
+    assert!(
+        h.editor
+            .read_with(&h.cx, |editor, _| editor.in_code_block())
+    );
+    assert_eq!(*changes.borrow(), 1);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.navigate_to(0, super::Caret::End, window, cx);
+    });
+    draw(&mut h);
+    assert_eq!(*changes.borrow(), 1);
+    h.cx.simulate_keystrokes("right");
+    draw(&mut h);
+    assert_eq!(*changes.borrow(), 2);
+}
+
+#[gpui_kit::test]
+fn copying_a_partial_code_block_keeps_literal_markdown_fenced(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("```txt\nhead\n---\n```\n\ntail", window, cx);
+    });
+    select_blocks(&mut h, (0, 5), (1, 4));
+    h.cx.simulate_keystrokes(&primary("x"));
+    draw(&mut h);
+    let copied = h.cx.read_from_clipboard().unwrap().text().unwrap();
+    assert_eq!(
+        super::parse_pasted_markdown(&copied),
+        [
+            super::BlockData::new(BlockKind::Code("txt".into()), "---"),
+            super::BlockData::paragraph("tail"),
+        ]
+    );
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    select_blocks(&mut h, (0, 8), (1, 4));
+    let empty_start = h
+        .editor
+        .read_with(&h.cx, |editor, cx| editor.selected_markdown(cx));
+    assert_eq!(empty_start.as_deref(), Some("\ntail"));
+}
+
+#[gpui_kit::test]
+fn deleting_the_last_editable_block_leaves_a_caret_at_the_cut(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.set_markdown("---\n\nab\n\n---\n\n---", window, cx);
+        editor.focus_block(1, super::Caret::End, window, cx);
+    });
+    select_blocks(&mut h, (0, 0), (2, 0));
+    h.cx.simulate_keystrokes("backspace");
+    draw(&mut h);
+    assert_eq!(kinds(&mut h), [BlockKind::Paragraph, BlockKind::Rule]);
+    h.cx.simulate_input("Q");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "Q\n\n---");
+    for _ in 0..2 {
+        h.cx.simulate_keystrokes(&primary("z"));
+        draw(&mut h);
+    }
+    assert_eq!(markdown(&mut h), "---\n\nab\n\n---\n\n---");
+}
+
+#[gpui_kit::test]
+fn undo_keeps_a_chip_renamed_after_selection_before_typing(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    h.editor.update_in(&mut h.cx, |editor, window, cx| {
+        editor.restore(
+            vec![
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "ab".into(),
+                    chips: vec![],
+                },
+                super::BlockSnapshot {
+                    kind: BlockKind::Paragraph,
+                    text: "[image:1]cd".into(),
+                    chips: vec![super::ChipData {
+                        range: 0..9,
+                        id: "attachment:1".into(),
+                        text: "[image:1]".into(),
+                        label: "draft.bmp".into(),
+                    }],
+                },
+            ],
+            window,
+            cx,
+        );
+    });
+    select_blocks(&mut h, (0, 1), (1, 9));
+    h.editor.update_in(&mut h.cx, |editor, _, cx| {
+        editor.relabel_tokens("attachment:1", "photo.png", cx)
+    });
+    draw(&mut h);
+    h.cx.simulate_input("Q");
+    draw(&mut h);
+    assert_eq!(markdown(&mut h), "aQcd");
+    h.cx.simulate_keystrokes(&primary("z"));
+    draw(&mut h);
+    let restored = h.editor.read_with(&h.cx, |editor, cx| editor.snapshot(cx));
+    assert_eq!(restored[1].chips[0].label, "photo.png");
+}

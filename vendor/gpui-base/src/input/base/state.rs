@@ -3654,14 +3654,14 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// Start a new undo group and return the boundary before it.
-    pub fn history_checkpoint(&mut self) -> u64 {
+    pub fn history_checkpoint(&mut self) -> super::LocalHistory {
         self.undo_manager.checkpoint()
     }
 
     /// Move local history out of an input, excluding any edits since the checkpoint.
     pub fn take_history(
         &mut self,
-        checkpoint: Option<u64>,
+        checkpoint: Option<&super::LocalHistory>,
         keep_redo: bool,
     ) -> Option<super::LocalHistory> {
         self.undo_manager.take_history(checkpoint, keep_redo)
