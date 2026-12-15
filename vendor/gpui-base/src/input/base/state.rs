@@ -450,6 +450,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) validated_token_edit: bool,
     pub(super) document_revision: u64,
     text_revision: u64,
+    replay_revision: Option<u64>,
     pub(super) token_presentation: super::InlineTokenPresentation,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
@@ -999,6 +1000,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             validated_token_edit: false,
             document_revision: 0,
             text_revision: 0,
+            replay_revision: None,
             token_presentation: Default::default(),
             token_bounds: Default::default(),
             hovered_token: None,
@@ -3485,6 +3487,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.undo_manager.set_ignoring(false);
         self.replaying_history = false;
+        self.replay_revision = Some(self.text_revision);
         self.emit_events = emit_events;
         if token_aware {
             if emit_events {
@@ -3642,14 +3645,30 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.can_redo()
     }
 
-    /// Detaches any pending local redo transactions so they can be restored later.
-    pub fn take_redo_history(&mut self) -> Option<super::RedoHistory> {
-        self.undo_manager.take_redo_history()
+    pub fn last_edit_was_replay(&self) -> bool {
+        self.replay_revision == Some(self.text_revision)
     }
 
-    /// Reinstalls a redo stack previously detached by [`Self::take_redo_history`].
-    pub fn restore_redo_history(&mut self, history: super::RedoHistory) {
-        self.undo_manager.restore_redo_history(history);
+    pub fn undo_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replay_history(true, window, cx);
+    }
+
+    /// Start a new undo group and return the boundary before it.
+    pub fn history_checkpoint(&mut self) -> u64 {
+        self.undo_manager.checkpoint()
+    }
+
+    /// Move local history out of an input, excluding any edits since the checkpoint.
+    pub fn take_history(
+        &mut self,
+        checkpoint: Option<u64>,
+        keep_redo: bool,
+    ) -> Option<super::LocalHistory> {
+        self.undo_manager.take_history(checkpoint, keep_redo)
+    }
+
+    pub fn restore_history(&mut self, history: super::LocalHistory) {
+        self.undo_manager.restore_history(history);
     }
 
     /// Whether the active caret sticks to the end of a wrapped visual row.
@@ -4722,7 +4741,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         let orig_range = self.ime_original_range.take();
         if let Some(original) = original
             && self.emit_events
-            && original != self.text
+            && (original != self.text || marked.is_some())
         {
             let new_end = marked
                 .map(|r| r.end)
@@ -4738,6 +4757,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 .unwrap_or(self.text.len())
                 .min(self.text.len());
             self.last_committed_span = orig_range.map(|r| (r, new_end));
+            if original == self.text {
+                self.last_input_edits.clear();
+                cx.emit(InputEvent::Change);
+                cx.notify();
+                return;
+            }
             self.last_input_edits = vec![(
                 Self::full_input_edit(&original, &self.text),
                 self.text.clone(),

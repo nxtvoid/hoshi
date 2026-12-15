@@ -119,11 +119,16 @@ pub(super) fn to_markdown_raw(blocks: &[BlockData]) -> String {
                 out.push_str(&block.text);
             }
             BlockKind::Code(language) => {
-                let fence = fence_delimiter(&block.text);
+                let body = if block.text.contains('\r') {
+                    std::borrow::Cow::Owned(block.text.replace("\r\n", "\n").replace('\r', "\n"))
+                } else {
+                    std::borrow::Cow::Borrowed(block.text.as_str())
+                };
+                let fence = fence_delimiter(&body);
                 out.push_str(&fence);
                 out.push_str(language);
                 out.push('\n');
-                out.push_str(&block.text);
+                out.push_str(&body);
                 out.push('\n');
                 out.push_str(&fence);
             }
@@ -198,8 +203,19 @@ pub fn shortcut(text: &str) -> Option<(BlockKind, &str)> {
 
 /// Markdown as blocks: the way a sent prompt comes back to be edited.
 pub fn from_markdown(markdown: &str) -> Vec<BlockData> {
+    parse_blocks(markdown.lines(), false)
+}
+
+pub(super) fn parse_pasted_markdown(markdown: &str) -> Vec<BlockData> {
+    parse_blocks(markdown.split('\n'), true)
+}
+
+fn parse_blocks<'a>(
+    lines: impl Iterator<Item = &'a str> + Clone,
+    preserve_edges: bool,
+) -> Vec<BlockData> {
     let mut blocks = Vec::new();
-    let mut lines = markdown.lines().peekable();
+    let mut lines = lines.peekable();
     while let Some(line) = lines.next() {
         if let Some((ticks, language)) = opening_fence(line) {
             let mut code = Vec::new();
@@ -213,20 +229,31 @@ pub fn from_markdown(markdown: &str) -> Vec<BlockData> {
             continue;
         }
         if line.trim().is_empty() {
+            let blank = std::iter::once(line).chain(lines.clone());
             let mut blank_lines = 1usize;
             while lines.peek().is_some_and(|next| next.trim().is_empty()) {
                 lines.next();
                 blank_lines += 1;
             }
             let Some(&next) = lines.peek() else {
+                if preserve_edges {
+                    let separator = blocks
+                        .last()
+                        .is_some_and(|block| block.kind != BlockKind::Paragraph);
+                    blocks.extend(blank.skip(usize::from(separator)).map(BlockData::paragraph));
+                }
                 continue;
             };
+            let next_is_paragraph =
+                next != ">" && shortcut(next).is_none() && fence_language(next).is_none();
             let Some(previous) = blocks.last() else {
+                if preserve_edges {
+                    let count = blank_lines - usize::from(!next_is_paragraph);
+                    blocks.extend(blank.take(count).map(BlockData::paragraph));
+                }
                 continue;
             };
             let prev_is_paragraph = previous.kind == BlockKind::Paragraph;
-            let next_is_paragraph =
-                next != ">" && shortcut(next).is_none() && fence_language(next).is_none();
             let empty_paragraphs = match (prev_is_paragraph, next_is_paragraph) {
                 (true, true) => blank_lines,
                 (true, false) | (false, true) => blank_lines.saturating_sub(1),

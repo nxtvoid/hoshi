@@ -2325,12 +2325,21 @@ fn drag_autoscroll_scrolls_and_clears_when_mouse_moves_without_button(cx: &mut T
         gpui_kit::MouseButton::Left,
         gpui_kit::Modifiers::none(),
     );
+    redraw(&mut h);
+    let origin = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).active_input().unwrap().clone()
+    });
     h.cx.simulate_mouse_move(
         above,
         Some(gpui_kit::MouseButton::Left),
         gpui_kit::Modifiers::none(),
     );
     redraw(&mut h);
+    let selected = origin.read_with(&h.cx, |input, _| input.selected_range());
+    assert!(!selected.is_empty());
+    let before_tick = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
     h.cx.background_executor
         .advance_clock(std::time::Duration::from_millis(80));
     redraw(&mut h);
@@ -2339,8 +2348,12 @@ fn drag_autoscroll_scrolls_and_clears_when_mouse_moves_without_button(cx: &mut T
         .composer
         .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
     assert!(
-        after > before,
-        "dragging above viewport should auto-scroll up (before={before:?}, after={after:?})"
+        after > before_tick,
+        "dragging above viewport should auto-scroll up (before={before_tick:?}, after={after:?})"
+    );
+    assert_eq!(
+        origin.read_with(&h.cx, |input, _| input.selected_range()),
+        selected
     );
 
     // Moving without Left button pressed (e.g. MouseUp missed outside window) stops drag & auto-scroll.

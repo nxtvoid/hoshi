@@ -46,10 +46,12 @@ struct PendingTransaction {
     auto_closed_pairs_after: Option<AutoClosedPairs>,
 }
 
-/// Opaque snapshot of an input's local redo stack so a multi-block editor can
-/// preserve it across a structural undo/redo boundary.
-#[derive(Clone, Debug)]
-pub struct RedoHistory(Vec<UndoTransaction>);
+/// Local transactions belonging to one specific input snapshot.
+#[derive(Debug)]
+pub struct LocalHistory {
+    undo: Vec<UndoTransaction>,
+    redo: Vec<UndoTransaction>,
+}
 
 /// One transaction handed back to be replayed, with the cursors to restore
 /// once the changes have been applied.
@@ -71,6 +73,7 @@ pub(crate) struct Replay {
 pub(crate) struct UndoManager {
     undo_transactions: Vec<UndoTransaction>,
     redo_transactions: Vec<UndoTransaction>,
+    generation: u64,
     ignoring: bool,
     transaction_depth: usize,
     pending: Option<PendingTransaction>,
@@ -83,6 +86,7 @@ impl UndoManager {
         Self {
             undo_transactions: Vec::new(),
             redo_transactions: Vec::new(),
+            generation: 0,
             ignoring: false,
             transaction_depth: 0,
             pending: None,
@@ -227,6 +231,7 @@ impl UndoManager {
         if self.undo_transactions.len() >= MAX_UNDO_TRANSACTIONS {
             self.undo_transactions.remove(0);
         }
+        self.generation = self.generation.wrapping_add(1);
         self.undo_transactions.push(UndoTransaction {
             intent,
             last_batch_len: changes.len(),
@@ -383,15 +388,38 @@ impl UndoManager {
         !self.redo_transactions.is_empty() && !self.has_replayable_pending()
     }
 
-    pub(super) fn take_redo_history(&mut self) -> Option<RedoHistory> {
-        if self.redo_transactions.is_empty() || self.has_replayable_pending() {
-            return None;
-        }
-        Some(RedoHistory(std::mem::take(&mut self.redo_transactions)))
+    pub(super) fn checkpoint(&mut self) -> u64 {
+        self.break_transaction_coalescing();
+        self.generation
     }
 
-    pub(super) fn restore_redo_history(&mut self, history: RedoHistory) {
-        self.redo_transactions = history.0;
+    pub(super) fn take_history(
+        &mut self,
+        checkpoint: Option<u64>,
+        keep_redo: bool,
+    ) -> Option<LocalHistory> {
+        self.commit_all_transactions();
+        if let Some(generation) = checkpoint {
+            let added = self.generation.wrapping_sub(generation) as usize;
+            self.undo_transactions
+                .truncate(self.undo_transactions.len().saturating_sub(added));
+        }
+        if !keep_redo {
+            self.redo_transactions.clear();
+        }
+        if self.undo_transactions.is_empty() && self.redo_transactions.is_empty() {
+            return None;
+        }
+        Some(LocalHistory {
+            undo: std::mem::take(&mut self.undo_transactions),
+            redo: std::mem::take(&mut self.redo_transactions),
+        })
+    }
+
+    pub(super) fn restore_history(&mut self, history: LocalHistory) {
+        self.undo_transactions = history.undo;
+        self.redo_transactions = history.redo;
+        self.break_transaction_coalescing();
     }
 
     #[cfg(test)]

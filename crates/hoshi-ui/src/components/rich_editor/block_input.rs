@@ -115,21 +115,37 @@ impl BlockInput {
         each!(self, |state| state.read(cx).can_redo())
     }
 
-    pub(super) fn take_redo_history(
-        &self,
-        cx: &mut App,
-    ) -> Option<gpui_kit::base::input::RedoHistory> {
-        each!(self, |state| state
-            .update(cx, |state, _| state.take_redo_history()))
+    pub(super) fn last_edit_was_replay(&self, cx: &App) -> bool {
+        each!(self, |state| state.read(cx).last_edit_was_replay())
     }
 
-    pub(super) fn restore_redo_history(
+    pub(super) fn undo_local(&self, window: &mut Window, cx: &mut App) {
+        each!(self, |state| state
+            .update(cx, |state, cx| state.undo_local(window, cx)))
+    }
+
+    pub(super) fn history_checkpoint(&self, cx: &mut App) -> u64 {
+        each!(self, |state| state
+            .update(cx, |state, _| state.history_checkpoint()))
+    }
+
+    pub(super) fn take_history(
         &self,
-        history: gpui_kit::base::input::RedoHistory,
+        checkpoint: Option<u64>,
+        keep_redo: bool,
+        cx: &mut App,
+    ) -> Option<gpui_kit::base::input::LocalHistory> {
+        each!(self, |state| state.update(cx, |state, _| state
+            .take_history(checkpoint, keep_redo)))
+    }
+
+    pub(super) fn restore_history(
+        &self,
+        history: gpui_kit::base::input::LocalHistory,
         cx: &mut App,
     ) {
         each!(self, |state| state
-            .update(cx, |state, _| state.restore_redo_history(history)))
+            .update(cx, |state, _| state.restore_history(history)))
     }
 
     pub(super) fn index_for_mouse_position(
@@ -253,7 +269,7 @@ impl BlockInput {
             Self::Text(state) => state.update(cx, |input, cx| {
                 let mut content = InputContent::new(text.to_owned());
                 for (range, token) in tokens {
-                    if let Ok(next) = content.clone().with_token(range, token) {
+                    if let Ok(next) = content.clone().with_atomic_token(range, token) {
                         content = next;
                     }
                 }

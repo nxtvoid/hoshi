@@ -23,15 +23,18 @@ composer can show bold, italic, inline code and strikethrough without their mark
   bumps the document revision so the token layout is measured again. Undo of an edit inside a
   token set later drops that token instead of panicking, `restore_selections` in `state.rs`
   keeps restored carets out of tokens, `unmark_text` and canceled IME compositions clear
-  `ime_original_text` / `ime_original_range` (emitting `Change` when text actually changed) and
-  notify observers so deferred token updates can retry, `on_blur` and `on_drag_move` stop
+  `ime_original_text` / `ime_original_range` and notify observers so deferred token updates can
+  retry. Accepted IME replacements report the edit span even when an input's text stays the
+  same, without sending a redundant text snapshot. `on_blur` and `on_drag_move` stop
   `AutoScroll` when unfocused or not overflowing vertically, `ctrl-shift-z` binds `Redo` on
   non-macOS alongside `ctrl-y`, and `state.rs` / `undo_manager.rs` / `mod.rs` expose
-  `RedoHistory`, `index_for_mouse_position`, `set_selected_range_with_affinity`,
+  `LocalHistory`, `index_for_mouse_position`, `set_selected_range_with_affinity`,
   `cursor_line_end_affinity`, `text_revision`, `last_edit_span`, `can_undo`, `can_redo`,
-  `take_redo_history`, and `restore_redo_history` so a multi-block editor can map pointer drags
+  `history_checkpoint`, `take_history`, `restore_history`, `undo_local`, and `last_edit_was_replay`
+  so a multi-block editor can map pointer drags
   with wrap affinity, distinguish replacement edits and IME compositions from insertions, and
-  layer document-level undo over per-block history.
+  layer document-level undo over per-block history. `inline_tokens.rs` adds
+  `InputContent::with_atomic_token` to rebuild existing chips next to combining characters.
 
 Upstream PRs: longbridge/gpui-kit#3970 (decorations) and #3971 (`set_tokens`).
 
