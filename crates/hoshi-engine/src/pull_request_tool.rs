@@ -114,7 +114,7 @@ pub(crate) fn create_pull_request(
         let mut state = lock(&shared);
         let job = PullRequestJob {
             thread_id: caller.to_owned(),
-            branch: branch.clone(),
+            source: crate::PullRequestSource::Branch(branch.clone()),
             repository,
             forge: Arc::clone(&forge),
         };

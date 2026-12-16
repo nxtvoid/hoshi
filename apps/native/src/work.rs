@@ -65,6 +65,8 @@ fn action_icon(action: ToolAction, colors: &Colors) -> AnyElement {
         ToolAction::Hoshi(HoshiTool::Browser) => IconName::AppWindow,
         ToolAction::Hoshi(
             HoshiTool::OpenPullRequest
+            | HoshiTool::LinkPullRequest
+            | HoshiTool::UnlinkPullRequest
             | HoshiTool::WatchPullRequest
             | HoshiTool::UnwatchPullRequest,
         ) => IconName::GitPullRequest,

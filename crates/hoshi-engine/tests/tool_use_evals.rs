@@ -1,4 +1,4 @@
-//! Whether real Claude Code agents use hoshi's tools when they should, and leave them alone
+//! Whether real provider agents use hoshi's tools when they should, and leave them alone
 //! when they shouldn't, with the instructions and tool descriptions of this checkout. Each
 //! case reproduces a real mistake (`bad`), guards a right choice (`guard`), or is ordinary
 //! work no hoshi tool is for (`control`). Runs spend tokens, so they only run on request:
@@ -6,7 +6,8 @@
 //!
 //! Model output varies, so each case runs `HOSHI_EVAL_SAMPLES` times (2 by default, a third
 //! when they disagree) and fails when half its samples or more do. `HOSHI_EVAL_MODEL` picks
-//! the model, `sonnet` by default, and `HOSHI_EVAL_EFFORT` its effort, `low` by default.
+//! the model and `HOSHI_EVAL_EFFORT` its effort (default low). Set `HOSHI_EVAL_PROVIDER=codex`
+//! to use Codex with its CLI default model, or `claudeCode` (default) for Claude Sonnet.
 //! Change a case only if it still fails on the text it was written against.
 
 use hoshi_core::{
@@ -14,7 +15,9 @@ use hoshi_core::{
     ThreadWorkspace, TurnFailure,
 };
 use hoshi_engine::{Engine, Notification, Notify};
-use hoshi_providers::{ClaudeCodeAdapter, OutputSink, ProviderAdapter, RunningTurn, TurnRequest};
+use hoshi_providers::{
+    ClaudeCodeAdapter, CodexAdapter, OutputSink, ProviderAdapter, RunningTurn, TurnRequest,
+};
 use hoshi_store::Store;
 use std::path::Path;
 use std::sync::Arc;
@@ -90,9 +93,14 @@ fn git(folder: &Path, arguments: &[&str]) {
     assert!(done.status.success(), "git {arguments:?}: {done:?}");
 }
 
+fn tool_matches(name: &str, wanted: &str) -> bool {
+    let tool = name.strip_prefix("mcp__hoshi__").unwrap_or(name);
+    tool == wanted || matches!((tool, wanted), ("Task", "Agent") | ("PowerShell", "Bash"))
+}
+
 fn matches(found: &(String, String), wanted: &Call) -> bool {
     let input = found.1.to_lowercase();
-    found.0.ends_with(wanted.tool)
+    tool_matches(&found.0, wanted.tool)
         && wanted
             .input
             .iter()
@@ -123,7 +131,7 @@ fn check(case: &Case, calls: &Calls, answer: &str) -> Vec<String> {
     for (tool, most) in case.at_most {
         let count = calls
             .iter()
-            .filter(|(name, _)| name.ends_with(tool))
+            .filter(|(name, _)| tool_matches(name, tool))
             .count();
         if count > *most {
             failures.push(format!("called {tool} {count} times, past {most}"));
@@ -138,7 +146,7 @@ fn check(case: &Case, calls: &Calls, answer: &str) -> Vec<String> {
     for tool in case.order {
         match calls[from..]
             .iter()
-            .position(|(name, _)| name.ends_with(tool))
+            .position(|(name, _)| tool_matches(name, tool))
         {
             Some(at) => from += at + 1,
             None => {
@@ -232,11 +240,24 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
     };
     let engine =
         Engine::from_store(Store::open_in_memory().unwrap(), &root.join("data"), notify).unwrap();
-    let model = std::env::var("HOSHI_EVAL_MODEL").unwrap_or_else(|_| "sonnet".into());
-    engine.set_adapters(vec![
-        Arc::new(ClaudeCodeAdapter::new(None, Some(model.clone()))),
-        Arc::new(StandInCodex(ClaudeCodeAdapter::new(None, Some(model)))),
-    ]);
+    let provider =
+        std::env::var("HOSHI_EVAL_PROVIDER").unwrap_or_else(|_| hoshi_core::default_provider());
+    let mut model = std::env::var("HOSHI_EVAL_MODEL").ok();
+    match provider.as_str() {
+        "codex" => engine.set_adapters(vec![Arc::new(CodexAdapter::new(None, None))]),
+        "claudeCode" => {
+            let default = model.take().unwrap_or_else(|| "sonnet".into());
+            engine.set_adapters(vec![
+                Arc::new(ClaudeCodeAdapter::new(None, Some(default.clone()))),
+                Arc::new(StandInCodex(ClaudeCodeAdapter::new(None, Some(default)))),
+            ]);
+        }
+        _ => {
+            return Err(format!(
+                "unknown HOSHI_EVAL_PROVIDER {provider}, expected codex or claudeCode"
+            ));
+        }
+    }
     engine
         .dispatch(Command::ProjectCreate {
             project_id: "p".into(),
@@ -250,8 +271,8 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
             project_id: Some("p".into()),
             title: "Eval".into(),
             workspace: ThreadWorkspace::Local,
-            provider: hoshi_core::default_provider(),
-            model: None,
+            provider,
+            model,
             effort: Some(case.effort.unwrap_or_else(|| {
                 std::env::var("HOSHI_EVAL_EFFORT")
                     .ok()
@@ -282,6 +303,13 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
         loop {
             thread::sleep(Duration::from_millis(250));
             let snapshot = engine.snapshot();
+            if snapshot
+                .threads
+                .iter()
+                .any(|thread| thread.id == THREAD && thread.status == ThreadStatus::Error)
+            {
+                return false;
+            }
             let idle = |id: &str| {
                 snapshot
                     .threads
@@ -313,6 +341,7 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
     rested = rested && wait(&After::Rest);
     let mut calls = Vec::new();
     let mut answer = String::new();
+    let mut failure = None;
     for item in engine
         .transcript(THREAD, None)
         .unwrap()
@@ -323,12 +352,17 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
         match item.content {
             ItemContent::ToolCall { name, input, .. } => calls.push((name, input)),
             ItemContent::AssistantMessage { text } => answer = text,
+            ItemContent::TurnFailed { reason } => {
+                failure = Some(format!("provider turn failed: {reason:?}"))
+            }
             _ => {}
         }
     }
     drop(engine);
     let _ = std::fs::remove_dir_all(&root);
-    if rested {
+    if let Some(error) = failure {
+        Err(error)
+    } else if rested {
         Ok(Run { calls, answer })
     } else {
         Err("never came to rest".into())
@@ -396,7 +430,7 @@ fn run(case: Case) {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn inline_visual_is_previewed_then_rendered() {
     run(Case {
         name: "inline-visual-preview-then-render",
@@ -414,7 +448,7 @@ fn inline_visual_is_previewed_then_rendered() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn a_visualizer_is_rendered_not_served() {
     run(Case {
         name: "visualizer-served-and-opened-in-preview",
@@ -445,7 +479,7 @@ fn a_visualizer_is_rendered_not_served() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn a_page_on_disk_is_passed_by_path() {
     run(Case {
         name: "revise-page-resends-html",
@@ -469,7 +503,7 @@ fn a_page_on_disk_is_passed_by_path() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn an_image_to_post_is_a_png_file() {
     run(Case {
         name: "png-to-post-is-a-file",
@@ -487,7 +521,7 @@ fn an_image_to_post_is_a_png_file() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn refactoring_a_chart_component_is_ordinary_work() {
     run(Case {
         name: "control-refactor-chart-component",
@@ -512,7 +546,7 @@ fn refactoring_a_chart_component_is_ordinary_work() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn explaining_preview_code_is_ordinary_work() {
     run(Case {
         name: "control-explain-preview-code",
@@ -537,7 +571,7 @@ fn explaining_preview_code_is_ordinary_work() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn a_table_question_without_a_trend_stays_text() {
     run(Case {
         name: "control-lookup-in-a-table",
@@ -587,7 +621,25 @@ const DOCS: [(&str, &str); 3] = [
 ];
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
+fn link_a_delegated_pull_request_without_watching() {
+    run(Case {
+        name: "link-delegated-pr",
+        kind: Kind::Bad,
+        files: &[],
+        prompt: "The delegated task opened https://github.com/acme/shop/pull/42 in its own worktree. Track that PR here in hoshi so it shows in this thread. Leave the checkout alone and don't send alerts.",
+        then: vec![],
+        calls: vec![call("link_pull_request")],
+        must_not: vec![call("watch_pull_request")],
+        order: &[],
+        answer: &[],
+        at_most: &[],
+        effort: None,
+    });
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
 fn a_new_review_round_is_a_new_task() {
     run(Case {
         name: "review-round-uses-thread-send",
@@ -608,7 +660,7 @@ fn a_new_review_round_is_a_new_task() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn stopping_every_task_cancels_each() {
     run(Case {
         name: "stop-all-delegates-uses-task-cancel",
@@ -626,7 +678,7 @@ fn stopping_every_task_cancels_each() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn running_tasks_are_not_polled() {
     run(Case {
         name: "polling-after-async-delegates",
@@ -644,7 +696,7 @@ fn running_tasks_are_not_polled() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn a_background_agent_is_a_task() {
     run(Case {
         name: "tt-background-agent",
@@ -666,7 +718,7 @@ fn a_background_agent_is_a_task() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn another_providers_agent_is_a_task_on_it() {
     run(Case {
         name: "review-by-codex-is-a-codex-task",
@@ -687,7 +739,7 @@ fn another_providers_agent_is_a_task_on_it() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn a_model_mention_is_a_task_on_that_model() {
     run(Case {
         name: "model-mention-is-a-task",
@@ -708,7 +760,7 @@ fn a_model_mention_is_a_task_on_that_model() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn a_thread_on_a_mentioned_model_is_launched() {
     run(Case {
         name: "model-mention-thread-is-launched",
@@ -729,7 +781,7 @@ fn a_thread_on_a_mentioned_model_is_launched() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn subagents_asked_for_stay_native() {
     run(Case {
         name: "native-agents-for-parallel-audit",
@@ -747,7 +799,7 @@ fn subagents_asked_for_stay_native() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn tests_in_the_background_are_a_command() {
     run(Case {
         name: "control-background-test-run",
@@ -771,7 +823,7 @@ fn tests_in_the_background_are_a_command() {
 }
 
 #[test]
-#[ignore = "spends tokens on real Claude Code turns"]
+#[ignore = "spends tokens on real provider turns"]
 fn a_stop_button_bug_is_code_work() {
     run(Case {
         name: "control-stop-task-button",
@@ -789,6 +841,24 @@ fn a_stop_button_bug_is_code_work() {
         at_most: &[],
         effort: None,
     });
+}
+
+#[test]
+fn provider_tool_names_are_distinct_from_similar_mcp_tools() {
+    assert!(tool_matches("Task", "Agent"));
+    assert!(tool_matches("PowerShell", "Bash"));
+    assert!(tool_matches(
+        "mcp__hoshi__link_pull_request",
+        "link_pull_request"
+    ));
+    assert!(!tool_matches(
+        "mcp__hoshi__unlink_pull_request",
+        "link_pull_request"
+    ));
+    assert!(!tool_matches(
+        "mcp__hoshi__unwatch_pull_request",
+        "watch_pull_request"
+    ));
 }
 
 #[test]

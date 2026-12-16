@@ -400,6 +400,13 @@ fn agent_dot(state: AgentState, colors: &Colors) -> Hsla {
 
 fn error_message(error: &CommandError) -> String {
     match error {
+        CommandError::InvalidPullRequestLink => m::invalid_pr_link(),
+        CommandError::PullRequestWatched => m::unlink_pr_watched(),
+        CommandError::ForgeRateLimited => m::forge_error_rate_limited(),
+        CommandError::ForgeUnauthorized
+        | CommandError::ForgeUnavailable
+        | CommandError::ForgeRejected { .. }
+        | CommandError::ForgeUnreachable { .. } => git::error_text(error),
         CommandError::GitFailed { detail } => detail.clone(),
         CommandError::ThreadBusy { .. } => m::error_thread_busy(),
         _ => m::error_generic(),

@@ -51,7 +51,11 @@ impl Engine {
             let pull_request = state
                 .pull_requests
                 .get(thread_id)
-                .filter(|pull_request| pull_request.state == hoshi_core::PullRequestState::Merged)
+                .filter(|pull_request| {
+                    pull_request.state == hoshi_core::PullRequestState::Merged
+                        && (!state.pull_request_links.contains_key(thread_id)
+                            || thread.branch.as_deref() == Some(&pull_request.head_branch))
+                })
                 .cloned()
                 .ok_or_else(|| CommandError::PullRequestNotMerged {
                     thread_id: thread_id.to_owned(),

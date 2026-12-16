@@ -471,7 +471,7 @@ impl State {
             {
                 let job = PullRequestJob {
                     thread_id: thread_id.to_owned(),
-                    branch: check.old,
+                    source: crate::PullRequestSource::Branch(check.old),
                     repository: check.repository,
                     forge: check.forge,
                 };

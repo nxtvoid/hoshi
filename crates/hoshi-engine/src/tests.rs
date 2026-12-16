@@ -6343,6 +6343,40 @@ fn creating_a_worktree_leaves_the_engine_free_for_other_threads() {
 }
 
 #[test]
+fn a_parent_adopts_only_its_finished_tasks_branch() {
+    let repo = git::tests::temp_repository("task-adoption");
+    let harness = Harness::new(
+        "task-adoption",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let parent = "p1234567-rest";
+    harness
+        .create_thread(parent, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let adapter = adapter(Some(Arc::new(Mutex::new(Vec::new()))));
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send(parent, "m1", "split the work");
+    let weak = Arc::downgrade(&harness.engine.state);
+    let task = delegation::delegate_task(
+        &weak,
+        parent,
+        &serde_json::json!({"task":"prepare a change","isolation":"worktree"}),
+    )
+    .unwrap();
+    let child = task["taskId"].as_str().unwrap();
+    let branch = harness.thread(child).branch.unwrap();
+    let args = serde_json::json!({"taskId":child,"branch":branch});
+    assert!(task_branch::adopt(&weak, parent, &args).is_err());
+    child_turn_ends(&harness, &adapter, 1);
+    assert!(task_branch::adopt(&weak, "t", &args).is_err());
+    let result = task_branch::adopt(&weak, parent, &args).unwrap();
+    assert_eq!(harness.thread(parent).branch, Some(branch));
+    assert_eq!(harness.thread(child).branch.unwrap(), result["taskBranch"]);
+}
+
+#[test]
 fn a_task_in_its_own_worktree_is_created_off_the_lock() {
     let repo = git::tests::temp_repository("engine-slow-task");
     let hooks = repo.join(".git").join("hooks");

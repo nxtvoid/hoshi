@@ -167,7 +167,8 @@ const TOOLS: &str = "- Subagents: your Agent tool, run_in_background false. An a
 const FILES: &str = "- The user sees your replies, not what your tools read. To show an image, embed it with Markdown and its absolute path: ![name](/abs/path.png). Link other files by their absolute path.";
 
 /// For threads the user started, which own their pull request.
-const PULL_REQUESTS: &str = "- Asked to babysit a pull request, or your work waits on its checks or reviews: watch_pull_request, then end your turn.\n\
+const PULL_REQUESTS: &str = "- After publishing a delegated task's PR, or asked to show a PR here, link_pull_request with its URL. To work here on a completed task's branch, adopt_task_branch.\n\
+- Asked to babysit a pull request, or your work waits on its checks or reviews: watch_pull_request, then end your turn.\n\
 - Asked to move to an existing worktree: EnterWorktree with its path, never cd. To a new one: move_to_worktree.";
 
 const BROWSER: &str = "- Web previews when asked for browser work, or to see or reproduce something in a live app: preview_open, preview_snapshot, preview_act. Never to verify your own edit unasked. No other browser.";
@@ -359,11 +360,13 @@ impl State {
     pub(crate) fn offers_tool(&self, caller: &str, tool: &str) -> bool {
         match tool {
             crate::pull_request_tool::TOOL => self.opens_pull_requests(caller),
-            "watch_pull_request" | "unwatch_pull_request" => {
-                self.model.thread(caller).is_some_and(|thread| {
-                    thread.parent_thread_id.is_none() && thread.project_id.is_some()
-                })
-            }
+            "link_pull_request"
+            | "unlink_pull_request"
+            | "adopt_task_branch"
+            | "watch_pull_request"
+            | "unwatch_pull_request" => self.model.thread(caller).is_some_and(|thread| {
+                thread.parent_thread_id.is_none() && thread.project_id.is_some()
+            }),
             crate::worktree_handoff::TOOL => self
                 .model
                 .thread(caller)

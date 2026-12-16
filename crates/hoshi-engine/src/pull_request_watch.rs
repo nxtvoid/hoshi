@@ -404,6 +404,13 @@ impl State {
         detail: &PullRequestDetail,
         viewer: Option<String>,
     ) {
+        if self
+            .pull_requests
+            .number(thread_id)
+            .is_some_and(|number| number != pull_request.number)
+        {
+            return;
+        }
         if let Some(viewer) = &viewer {
             self.viewers.insert(forge, viewer.clone());
         }

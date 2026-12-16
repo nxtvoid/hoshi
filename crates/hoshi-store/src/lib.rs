@@ -265,6 +265,7 @@ const MIGRATIONS: &[&str] = &[
     WHERE last_turn_ended_at IS NOT NULL
       AND (last_visited_at IS NULL OR julianday(last_visited_at) < julianday(last_turn_ended_at));
     ",
+    "ALTER TABLE pull_requests ADD COLUMN linked_number INTEGER;",
 ];
 
 const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
@@ -788,13 +789,34 @@ impl Store {
         Ok(())
     }
 
+    pub fn pull_request_links(&self) -> Result<Vec<(String, u32)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT thread_id, linked_number FROM pull_requests WHERE linked_number IS NOT NULL",
+        )?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn link_pull_request(
+        &mut self,
+        thread_id: &str,
+        pr: &hoshi_core::PullRequest,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pull_requests (thread_id, pull_request_json, linked_number) VALUES (?1, ?2, ?3)",
+            params![thread_id, serde_json::to_string(pr)?, pr.number],
+        )?;
+        Ok(())
+    }
+
     /// Caches what a forge last said about a thread's pull request. Not an event: it is
     /// read again from the forge, and polling would flood the event log.
     pub fn save_pull_request(&mut self, update: &ThreadPullRequest) -> Result<(), StoreError> {
         match &update.pull_request {
             Some(pull_request) => self.conn.execute(
-                "INSERT OR REPLACE INTO pull_requests (thread_id, pull_request_json)
-                 VALUES (?1, ?2)",
+                "INSERT INTO pull_requests (thread_id, pull_request_json)
+                 VALUES (?1, ?2) ON CONFLICT(thread_id) DO UPDATE SET pull_request_json = excluded.pull_request_json",
                 params![update.thread_id, serde_json::to_string(pull_request)?],
             )?,
             None => self.conn.execute(

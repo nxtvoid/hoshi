@@ -493,6 +493,12 @@ fn a_cached_pull_request_survives_a_restart_and_goes_with_its_thread() {
     };
 
     store.save_pull_request(&update).unwrap();
+    assert!(store.pull_request_links().unwrap().is_empty());
+    store
+        .link_pull_request("t", update.pull_request.as_ref().unwrap())
+        .unwrap();
+    store.save_pull_request(&update).unwrap();
+    assert_eq!(store.pull_request_links().unwrap(), [("t".to_owned(), 42)]);
     assert_eq!(store.snapshot().unwrap().pull_requests, [update]);
 
     let delete = Command::ThreadDelete {
@@ -502,6 +508,7 @@ fn a_cached_pull_request_survives_a_restart_and_goes_with_its_thread() {
         .append(&decide(&model, delete, NOW).unwrap(), NOW)
         .unwrap();
     assert!(store.snapshot().unwrap().pull_requests.is_empty());
+    assert!(store.pull_request_links().unwrap().is_empty());
 }
 
 #[test]
@@ -727,8 +734,14 @@ fn a_turn_left_unseen_stays_unseen_after_a_restart_until_a_visit() {
 #[test]
 fn turns_that_ended_before_visits_were_kept_count_as_seen() {
     let mut conn = Connection::open_in_memory().unwrap();
+    let before = MIGRATIONS
+        .iter()
+        .position(|migration| {
+            migration.contains("UPDATE threads SET last_visited_at = last_turn_ended_at")
+        })
+        .unwrap();
     let tx = conn.transaction().unwrap();
-    for migration in &MIGRATIONS[..MIGRATIONS.len() - 1] {
+    for migration in &MIGRATIONS[..before] {
         tx.execute_batch(migration).unwrap();
     }
     for (id, visited, ended) in [
@@ -753,7 +766,7 @@ fn turns_that_ended_before_visits_were_kept_count_as_seen() {
         )
         .unwrap();
     }
-    tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64 - 1)
+    tx.pragma_update(None, "user_version", before as i64)
         .unwrap();
     tx.commit().unwrap();
 

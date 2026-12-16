@@ -62,16 +62,19 @@ impl State {
             .threads()
             .filter(|thread| !thread.archived || self.pull_requests.has_open(&thread.id))
             .filter_map(|thread| {
-                let branch = thread.branch.clone()?;
-                let repository = self.repositories.get(thread.project_id.as_ref()?)?.clone();
-                let forge = self.forges.get(&repository.forge)?.clone();
+                let repository = self.repositories.get(thread.project_id.as_ref()?)?;
                 if !self.pull_requests.is_due(&thread.id, repository.forge, now) {
                     return None;
                 }
+                let forge = self.forges.get(&repository.forge)?.clone();
+                let source = match self.pull_request_links.get(&thread.id) {
+                    Some(number) => PullRequestSource::Linked(*number),
+                    None => PullRequestSource::Branch(thread.branch.clone()?),
+                };
                 let job = PullRequestJob {
+                    source,
                     thread_id: thread.id.clone(),
-                    branch,
-                    repository,
+                    repository: repository.clone(),
                     forge,
                 };
                 Some((job, self.pull_requests.revision(&thread.id)))
@@ -93,6 +96,20 @@ impl State {
         (current != revision).then_some(current)
     }
 
+    pub(crate) fn current_pull_request_job(&self, job: &PullRequestJob) -> bool {
+        self.model
+            .thread(&job.thread_id)
+            .is_some_and(|thread| match &job.source {
+                PullRequestSource::Linked(number) => {
+                    self.pull_request_links.get(&thread.id) == Some(number)
+                }
+                PullRequestSource::Branch(branch) => {
+                    !self.pull_request_links.contains_key(&thread.id)
+                        && thread.branch.as_ref() == Some(branch)
+                }
+            })
+    }
+
     pub(crate) fn record_pull_request(
         &mut self,
         job: &PullRequestJob,
@@ -102,7 +119,7 @@ impl State {
             return;
         };
         // The branch moved while the forge answered; the next read covers the new one.
-        if thread.branch.as_deref() != Some(job.branch.as_str()) {
+        if !self.current_pull_request_job(job) {
             return;
         }
         let working = thread.status == ThreadStatus::Working || thread.watching_pull_request;

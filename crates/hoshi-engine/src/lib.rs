@@ -26,6 +26,7 @@ pub mod pdf;
 mod project_icon;
 mod provider_cache;
 mod pull_request_cache;
+mod pull_request_link;
 mod pull_request_tool;
 mod pull_request_turns;
 mod pull_request_watch;
@@ -42,6 +43,7 @@ mod source_control;
 mod state;
 mod stream_batch;
 pub mod table;
+mod task_branch;
 mod terminal;
 mod thread_control;
 mod thread_launch;
@@ -286,6 +288,7 @@ struct State {
     /// Previous finished pull request number for threads that re-checked out its branch name.
     reused_branches: HashMap<String, u32>,
     pull_requests: PullRequestSync,
+    pull_request_links: HashMap<String, u32>,
     /// The files of the pull request last read for each thread, with their patches, so the
     /// UI can ask for one patch at a time.
     /// What the side panel last read of each thread's pull request.
@@ -595,11 +598,38 @@ impl RunsOn {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+enum PullRequestSource {
+    Branch(String),
+    Linked(u32),
+}
+
 struct PullRequestJob {
+    source: PullRequestSource,
     thread_id: String,
-    branch: String,
     repository: RepositoryRef,
     forge: Arc<dyn Forge>,
+}
+
+type PullRequestRead = Result<Option<PullRequest>, ForgeError>;
+
+impl PullRequestJob {
+    fn read_once<'a>(
+        &'a self,
+        reads: &mut HashMap<(&'a RepositoryRef, &'a PullRequestSource), PullRequestRead>,
+    ) -> PullRequestRead {
+        reads
+            .entry((&self.repository, &self.source))
+            .or_insert_with(|| match &self.source {
+                PullRequestSource::Linked(number) => {
+                    self.forge.pull_request(&self.repository, *number).map(Some)
+                }
+                PullRequestSource::Branch(branch) => {
+                    self.forge.pull_request_for_branch(&self.repository, branch)
+                }
+            })
+            .clone()
+    }
 }
 
 struct Turn {
@@ -664,6 +694,7 @@ impl Engine {
             Some((update.thread_id.clone(), pull_request))
         });
         let pull_requests = PullRequestSync::new(known);
+        let pull_request_links = store.pull_request_links()?.into_iter().collect();
         let watches = store.pull_request_watches()?.into_iter().collect();
         let context_usages = snapshot
             .context_usages
@@ -705,6 +736,7 @@ impl Engine {
             branch_checks: HashMap::new(),
             reused_branches: HashMap::new(),
             pull_requests,
+            pull_request_links,
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
             context_usages,
@@ -841,6 +873,10 @@ impl Engine {
                 worktree_handoff::TOOL => {
                     return worktree_handoff::move_to_worktree(&weak, caller, arguments);
                 }
+                "link_pull_request" | "unlink_pull_request" | "watch_pull_request" => {
+                    return pull_request_link::call(&weak, caller, tool, arguments);
+                }
+                "adopt_task_branch" => return task_branch::adopt(&weak, caller, arguments),
                 pull_request_tool::TOOL => {
                     return pull_request_tool::create_pull_request(&weak, caller, arguments);
                 }
@@ -1448,14 +1484,13 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
             lock(&shared).start_waiting_switches();
             lock(&shared).resume_limited_threads(unix_millis());
             let jobs = lock(&shared).due_pull_request_jobs();
-            for (job, revision) in jobs {
-                let result = job
-                    .forge
-                    .pull_request_for_branch(&job.repository, &job.branch);
+            let mut reads = HashMap::new();
+            for (job, revision) in &jobs {
+                let result = job.read_once(&mut reads);
                 let confirmed_none = matches!(result, Ok(None));
                 let (revision, watch) = {
                     let mut state = lock(&shared);
-                    let Some(revision) = state.apply_pull_request_sync(&job, revision, result)
+                    let Some(revision) = state.apply_pull_request_sync(job, *revision, result)
                     else {
                         continue;
                     };
@@ -1485,9 +1520,12 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                         }
                     }
                 }
+                let PullRequestSource::Branch(branch) = &job.source else {
+                    continue;
+                };
                 let maybe_reconcile = lock(&shared).deleted_root_branch_after_sync(
                     &job.thread_id,
-                    &job.branch,
+                    branch,
                     confirmed_none,
                 );
                 if let Some((root, head, replace_with)) = maybe_reconcile
