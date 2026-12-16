@@ -139,15 +139,24 @@ impl Engine {
     pub fn run_pull_request_action(
         &self,
         thread_id: &str,
+        url: &str,
         forge_id: &str,
         action: &PullRequestAction,
     ) -> Result<(), CommandError> {
-        let (forge, repository, number) = self
-            .pull_request_target(thread_id)
-            .ok_or(CommandError::ForgeUnavailable)?;
-        let (ticket, viewer, asked, identity) = {
+        let (forge, repository, number, ticket, viewer, asked, identity) = {
             let mut state = lock(&self.state);
-            if state.pull_requests.number(thread_id) != Some(number) {
+            let (forge, repository) = state
+                .pull_request_target_of(thread_id)
+                .ok_or(CommandError::ForgeUnavailable)?;
+            let number = state
+                .pull_requests
+                .get(thread_id)
+                .filter(|pr| pr.url == url)
+                .ok_or(CommandError::ForgeUnavailable)?
+                .number;
+            if parse_pull_request_url(url).is_none_or(|(repo, n)| {
+                n != number || !pull_request_link::same_repository(&repo, &repository)
+            }) {
                 return Err(CommandError::ForgeUnavailable);
             }
             let identity = state.pull_request_cache.identity(thread_id);
@@ -164,6 +173,9 @@ impl Engine {
                 id
             });
             (
+                forge,
+                repository,
+                number,
                 self.pull_request_turns.take(thread_id),
                 viewer,
                 asked,

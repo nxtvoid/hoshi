@@ -1075,7 +1075,12 @@ fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
         pull_request_link::call(&weak, "t", tool, &serde_json::json!({"url":url}))
     };
     assert!(call("link_pull_request", "https://github.com/acme/other/pull/42").is_err());
-    call("link_pull_request", &pr.url).unwrap();
+    lock(&harness.engine.state)
+        .repositories
+        .get_mut("p")
+        .unwrap()
+        .owner = "Acme".into();
+    call("link_pull_request", "https://github.com/acme/Shop/pull/42").unwrap();
     assert_eq!(harness.thread("t").branch.as_deref(), Some("main"));
     assert!(!harness.thread("t").watching_pull_request);
     {
@@ -1116,7 +1121,18 @@ fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
     lock(&harness.engine.state)
         .unwatch_pull_request("t")
         .unwrap();
+    lock(&harness.engine.state).pending_wakes.insert(
+        "t".into(),
+        vec![Wake {
+            update: hoshi_core::PullRequestUpdate {
+                number: 42,
+                ..Default::default()
+            },
+            text: "closed".into(),
+        }],
+    );
     call("unlink_pull_request", "").unwrap();
+    assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
     assert!(
         lock(&harness.engine.state)
             .store

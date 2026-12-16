@@ -68,7 +68,9 @@ impl State {
             self.pull_requests
                 .get(id)
                 .and_then(|pr| parse_pull_request_url(&pr.url))
-                .is_some_and(|(repo, n)| repo == *repository && n == *number)
+                .is_some_and(|(repo, n)| {
+                    pull_request_link::same_repository(&repo, repository) && n == *number
+                })
         })
     }
 
@@ -188,6 +190,7 @@ impl State {
             pull_request,
         };
         if previous != update.pull_request.as_ref().map(|pr| pr.number) {
+            self.pending_wakes.remove(&job.thread_id);
             self.pull_request_cache.forget(&job.thread_id);
         }
         let saved = match (&job.source, &update.pull_request) {

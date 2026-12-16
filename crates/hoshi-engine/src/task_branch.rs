@@ -87,9 +87,26 @@ fn transfer(parent: &str, child: &str, branch: &str) -> Result<String, String> {
         }
         name
     } else if current.starts_with("hoshi/")
-        && git::branch_config(child, &current, "hoshi-transfer").as_deref() == Some(&marker)
         && git::branch_tip(child, &current).as_ref() == Some(&tip)
     {
+        let pending = git::branch_config(child, &current, "hoshi-transfer");
+        if original == branch {
+            let completed = git::branch_config(child, &current, "hoshi-adopted");
+            let matches = pending
+                .as_ref()
+                .or(completed.as_ref())
+                .and_then(|value| serde_json::from_str::<[String; 5]>(value).ok())
+                .is_some_and(|[from, to, _, target, sha]| {
+                    from == parent && to == child && target == branch && sha == tip
+                });
+            if matches {
+                finish(child, &current);
+                return Ok(current);
+            }
+        }
+        if pending.as_deref() != Some(&marker) {
+            return Err("expected a matching interrupted task transfer".into());
+        }
         current
     } else {
         return Err("expected the task's current local branch".into());
@@ -102,6 +119,16 @@ fn transfer(parent: &str, child: &str, branch: &str) -> Result<String, String> {
 }
 
 fn finish(child: &str, replacement: &str) {
+    let Some(marker) = git::branch_config(child, replacement, "hoshi-transfer") else {
+        return;
+    };
+    if git::set_branch_config(child, replacement, "hoshi-adopted", &marker).is_err() {
+        return;
+    }
+    clear_pending(child, replacement);
+}
+
+fn clear_pending(child: &str, replacement: &str) {
     let key = format!("branch.{replacement}.hoshi-transfer");
     let _ = git::stdout(child, &["config", "--unset", &key]);
 }
@@ -135,7 +162,7 @@ fn restore(
         }
     }
     if git::current_branch(child).as_deref() == Some(branch) {
-        finish(child, replacement);
+        clear_pending(child, replacement);
     }
     Err(error)
 }
@@ -166,6 +193,10 @@ mod tests {
         assert!(git::stdout(child, &["switch", "-c", name]).is_err());
         git::set_branch_config(child, name, "hoshi-transfer", &marker).unwrap();
         assert_eq!(transfer(parent, child, "feature").unwrap(), name);
+        assert_eq!(transfer(parent, child, "feature").unwrap(), name);
+        git::set_branch_config(child, name, "hoshi-transfer", &marker).unwrap();
+        assert_eq!(transfer(parent, child, "feature").unwrap(), name);
+        assert!(git::branch_config(child, name, "hoshi-transfer").is_none());
         assert_eq!(git::current_branch(parent).as_deref(), Some("feature"));
         git::remove_worktree(parent, child).unwrap();
         std::fs::remove_dir_all(repo).unwrap();

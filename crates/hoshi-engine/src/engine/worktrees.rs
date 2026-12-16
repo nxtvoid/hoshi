@@ -5,7 +5,7 @@ impl Engine {
     /// message creates the folder again. Refused while it has uncommitted or untracked files,
     /// while the agent works, or while a terminal is open in it. Everything stays local.
     pub fn release_worktree(&self, thread_id: &str) -> Result<(), CommandError> {
-        release_worktree(&self.state, &self.terminals, thread_id)
+        release_worktree(&self.state, &self.terminals, thread_id, None)
     }
 
     /// Removes now the worktree folders [`merged_worktrees`] would, and tells what it did.

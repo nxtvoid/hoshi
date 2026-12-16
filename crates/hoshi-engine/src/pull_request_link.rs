@@ -1,6 +1,15 @@
 use crate::*;
 use serde_json::{Value, json};
 
+pub(crate) fn same_repository(a: &RepositoryRef, b: &RepositoryRef) -> bool {
+    a == b
+        || (a.forge == ForgeKind::Github
+            && b.forge == ForgeKind::Github
+            && a.host == b.host
+            && a.owner.eq_ignore_ascii_case(&b.owner)
+            && a.name.eq_ignore_ascii_case(&b.name))
+}
+
 pub(crate) fn call(
     weak: &Weak<Mutex<State>>,
     caller: &str,
@@ -113,7 +122,7 @@ fn change_link(
         let (forge, repository) = state
             .pull_request_target_of(caller)
             .ok_or(CommandError::ForgeUnavailable)?;
-        if target != repository {
+        if !same_repository(&target, &repository) {
             return Err(CommandError::InvalidPullRequestLink);
         }
         (forge, repository, number, previous)
@@ -125,8 +134,10 @@ fn change_link(
     if state.pull_request_links.get(caller).copied() != previous
         || state
             .pull_request_target_of(caller)
-            .is_none_or(|(_, current)| current != repository)
-        || parse_pull_request_url(&pr.url) != Some((repository, number))
+            .is_none_or(|(_, current)| !same_repository(&current, &repository))
+        || pr.number != number
+        || parse_pull_request_url(&pr.url)
+            .is_none_or(|(repo, n)| n != number || !same_repository(&repo, &repository))
     {
         return Err(CommandError::ThreadBusy {
             thread_id: caller.into(),
@@ -156,6 +167,7 @@ impl State {
         if watching && (number.is_none() || number != self.pull_requests.number(caller)) {
             return Err(CommandError::PullRequestWatched);
         }
+        let changed = number != self.pull_requests.number(caller);
         let update = ThreadPullRequest {
             thread_id: caller.to_owned(),
             pull_request: pr,
@@ -176,6 +188,9 @@ impl State {
             self.pull_request_links.remove(caller);
             self.pull_requests.forget(caller);
             self.wake_sync();
+        }
+        if changed || number.is_none() {
+            self.pending_wakes.remove(caller);
         }
         self.pull_request_cache.forget(caller);
         (self.notify)(Notification::PullRequest(update));

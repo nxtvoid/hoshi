@@ -563,6 +563,9 @@ pub(crate) fn merge(wakes: Vec<Wake>) -> Option<Wake> {
     let mut wakes = wakes.into_iter();
     let first = wakes.next()?;
     Some(wakes.fold(first, |mut merged, wake| {
+        if merged.update.number != wake.update.number {
+            return wake;
+        }
         let update = wake.update;
         merged.update.failed_checks.extend(update.failed_checks);
         merged.update.checks_passed |= update.checks_passed;

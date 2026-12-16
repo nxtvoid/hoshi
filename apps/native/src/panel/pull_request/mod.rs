@@ -573,6 +573,9 @@ impl PullRequestSurface {
         if self.pending && !at_once {
             return;
         }
+        let Some(pr) = self.pull_request(cx) else {
+            return;
+        };
         let ask = if at_once {
             match self.in_flight.ask(&action) {
                 Some(ask) => Some(ask),
@@ -594,7 +597,7 @@ impl PullRequestSurface {
             let result = cx
                 .background_spawn({
                     let action = action.clone();
-                    async move { forge.act(&thread_id, &forge_id, &action) }
+                    async move { forge.act(&thread_id, &pr.url, &forge_id, &action) }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

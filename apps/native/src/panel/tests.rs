@@ -743,9 +743,11 @@ impl super::pull_request::PullRequestForge for FakeForge {
     fn act(
         &self,
         _: &str,
+        url: &str,
         forge_id: &str,
         action: &hoshi_core::PullRequestAction,
     ) -> Result<(), hoshi_core::CommandError> {
+        assert_eq!(url, pull_request().url);
         assert_eq!(forge_id, "PR_1");
         if let Some(detail) = self.refuse.lock().unwrap().take() {
             return Err(hoshi_core::CommandError::ForgeRejected { detail });

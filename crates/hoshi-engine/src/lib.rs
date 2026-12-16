@@ -949,6 +949,7 @@ fn release_worktree(
     shared: &Arc<Mutex<State>>,
     terminals: &Terminals,
     thread_id: &str,
+    expected: Option<&merged_worktrees::Candidate>,
 ) -> Result<(), CommandError> {
     if terminals.any_open_for(thread_id) {
         return Err(CommandError::TerminalsOpen {
@@ -960,6 +961,14 @@ fn release_worktree(
     };
     let (op, root, path, checkpoints, leaving) = {
         let mut state = lock(shared);
+        if let Some(candidate) = expected
+            && merged_worktrees::Candidate::for_thread(&state, thread_id).as_ref()
+                != Some(candidate)
+        {
+            return Err(CommandError::PullRequestNotMerged {
+                thread_id: thread_id.into(),
+            });
+        }
         let (thread, root) = state.removable(thread_id)?;
         let path = thread
             .worktree_path
@@ -977,7 +986,13 @@ fn release_worktree(
     };
     leaving.wait(&[&path]);
     checkpoints.settle(&path);
-    let removed = State::remove_clean_worktree(&root, &path, thread_id);
+    let removed = if expected.is_some_and(|candidate| !candidate.matches_checkout()) {
+        Err(CommandError::PullRequestNotMerged {
+            thread_id: thread_id.into(),
+        })
+    } else {
+        State::remove_clean_worktree(&root, &path, thread_id)
+    };
     let mut state = lock(shared);
     let released = removed.and_then(|()| state.decide_and_commit(release));
     state.end_op(op, None)?;
