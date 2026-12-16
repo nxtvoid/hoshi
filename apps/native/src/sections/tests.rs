@@ -271,6 +271,20 @@ fn the_sidebar_refreshes_when_the_soonest_snooze_ends() {
 }
 
 #[test]
+fn review_comment_count_is_for_the_author() {
+    let mut pr = pull_request(PullRequestState::Open);
+    pr.unresolved_comments = 2;
+    for forge in [ForgeKind::Github, ForgeKind::Bitbucket] {
+        pr.forge = forge;
+        let reviewer = Logins::from([(forge, "reviewer".into())]);
+        let author = Logins::from([(forge, "NxtVoid".into())]);
+        assert_eq!(comments_to_address(&pr, &reviewer), 0);
+        assert_eq!(comments_to_address(&pr, &author), 2);
+        assert_eq!(comments_to_address(&pr, &Logins::new()), 2);
+    }
+}
+
+#[test]
 fn someone_elses_pull_request_is_one_to_review() {
     let logins = Logins::from([(ForgeKind::Github, "someone".to_owned())]);
     let open = pull_request(PullRequestState::Open);

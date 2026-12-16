@@ -1879,6 +1879,28 @@ fn the_branch_notice_waits_for_a_message_and_goes_once_the_root_is_back(cx: &mut
 }
 
 #[gpui_kit::test]
+fn reviewing_someone_elses_pull_request_does_not_show_a_review_notice(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "reviewer-notice");
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let mut pr = pull_request(hoshi_core::PullRequestState::Open, 1);
+        pr.author = Some("owner".into());
+        workspace.logins.insert(pr.forge, "reviewer".into());
+        workspace.pull_requests.insert("t".into(), pr);
+        cx.notify();
+    });
+    redraw(&mut h);
+    assert!(!shows(&mut h, "review-notice"));
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .logins
+            .insert(hoshi_core::ForgeKind::Github, "Owner".into());
+        cx.notify();
+    });
+    redraw(&mut h);
+    assert!(shows(&mut h, "review-notice"));
+}
+
+#[gpui_kit::test]
 fn open_review_comments_offer_their_address_while_the_agent_rests(cx: &mut TestAppContext) {
     let mut h = harness(cx, "review-notice");
     h.workspace.update(&mut h.cx, |workspace, cx| {

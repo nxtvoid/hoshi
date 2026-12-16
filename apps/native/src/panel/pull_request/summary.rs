@@ -128,7 +128,7 @@ impl PullRequestSurface {
                     .into_any_element()
             })
             .collect();
-        let prompt = address_prompt(pull_request.number, &unresolved, &detail.tasks);
+        let prompt = address_prompt(pull_request, &self.workspace.read(cx).logins, detail);
         let viewer = self.viewer(cx);
         let commenting = can_comment(pull_request);
         let people = people(pull_request, detail, viewer.clone());
@@ -144,16 +144,23 @@ impl PullRequestSurface {
                 self.review_thread(thread, &own, viewer.as_deref(), &people, colors, cx)
             })
             .collect();
-        let address_button = prompt.map(|prompt| {
-            Button::new("address-comments")
-                .label(m::address_comments())
-                .size(ButtonSize::Xs)
-                .disabled(working || self.sending)
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.address_comments(prompt.clone(), cx)),
-                )
-        });
-        let (thread_button, task_button) = if unresolved.is_empty() {
+        let tasks_only = prompt.as_ref().is_some_and(|prompt| prompt.tasks_only);
+        let address_button =
+            prompt.map(|prompt| {
+                let (id, label) = if tasks_only {
+                    ("address-tasks", m::address_tasks())
+                } else {
+                    ("address-comments", m::address_comments())
+                };
+                Button::new(id)
+                    .label(label)
+                    .size(ButtonSize::Xs)
+                    .disabled(working || self.sending)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.address_comments(prompt.text.clone(), cx)
+                    }))
+            });
+        let (thread_button, task_button) = if tasks_only {
             (None, address_button)
         } else {
             (address_button, None)
@@ -223,7 +230,7 @@ impl PullRequestSurface {
                         )
                     }),
             )
-            .when_some(thread_button, |this, button| {
+            .when(!unresolved.is_empty(), |this| {
                 this.child(
                     div()
                         .flex()
@@ -239,7 +246,7 @@ impl PullRequestSurface {
                                     colors,
                                 ))
                                 .child(div().flex_1())
-                                .child(button),
+                                .children(thread_button),
                         )
                         .children(threads),
                 )
