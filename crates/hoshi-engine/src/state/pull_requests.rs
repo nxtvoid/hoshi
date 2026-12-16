@@ -40,18 +40,47 @@ impl State {
             return;
         };
         if let Some(repository) = git::origin_url(&root).and_then(|url| parse_remote(&url)) {
-            self.repositories.insert(project.clone(), repository);
+            self.set_repository(&project, repository);
         }
         self.origins_read.insert(project);
     }
 
-    /// The forge and repository of a thread's project.
+    pub(crate) fn set_repository(&mut self, project: &str, repository: RepositoryRef) {
+        let mismatched = self
+            .pull_request_links
+            .keys()
+            .filter(|id| {
+                self.model.thread(id).is_some_and(|thread| {
+                    thread.project_id.as_deref() == Some(project) && thread.watching_pull_request
+                }) && !self.link_matches(id, &repository)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.repositories.insert(project.into(), repository);
+        for id in mismatched {
+            self.stop_watching(&id);
+            self.pending_wakes.remove(&id);
+        }
+    }
+
+    fn link_matches(&self, id: &str, repository: &RepositoryRef) -> bool {
+        self.pull_request_links.get(id).is_none_or(|number| {
+            self.pull_requests
+                .get(id)
+                .and_then(|pr| parse_pull_request_url(&pr.url))
+                .is_some_and(|(repo, n)| repo == *repository && n == *number)
+        })
+    }
+
     pub(crate) fn pull_request_target_of(
         &self,
         thread_id: &str,
     ) -> Option<(Arc<dyn Forge>, RepositoryRef)> {
         let thread = self.model.thread(thread_id)?;
         let repository = self.repositories.get(thread.project_id.as_ref()?)?.clone();
+        if !self.link_matches(thread_id, &repository) {
+            return None;
+        }
         let forge = self.forges.get(&repository.forge)?.clone();
         Some((forge, repository))
     }
@@ -68,7 +97,10 @@ impl State {
                 }
                 let forge = self.forges.get(&repository.forge)?.clone();
                 let source = match self.pull_request_links.get(&thread.id) {
-                    Some(number) => PullRequestSource::Linked(*number),
+                    Some(number) if self.link_matches(&thread.id, repository) => {
+                        PullRequestSource::Linked(*number)
+                    }
+                    Some(_) => return None,
                     None => PullRequestSource::Branch(thread.branch.clone()?),
                 };
                 let job = PullRequestJob {
@@ -102,6 +134,12 @@ impl State {
             .is_some_and(|thread| match &job.source {
                 PullRequestSource::Linked(number) => {
                     self.pull_request_links.get(&thread.id) == Some(number)
+                        && self.link_matches(&thread.id, &job.repository)
+                        && thread
+                            .project_id
+                            .as_ref()
+                            .and_then(|id| self.repositories.get(id))
+                            == Some(&job.repository)
                 }
                 PullRequestSource::Branch(branch) => {
                     !self.pull_request_links.contains_key(&thread.id)
@@ -133,6 +171,7 @@ impl State {
         if result.is_ok() && !is_stale_reused {
             self.reused_branches.remove(&job.thread_id);
         }
+        let previous = self.pull_requests.number(&job.thread_id);
         let changed = self.pull_requests.record(
             &job.thread_id,
             job.repository.forge,
@@ -148,7 +187,16 @@ impl State {
             thread_id: job.thread_id.clone(),
             pull_request,
         };
-        if let Err(error) = self.store.save_pull_request(&update) {
+        if previous != update.pull_request.as_ref().map(|pr| pr.number) {
+            self.pull_request_cache.forget(&job.thread_id);
+        }
+        let saved = match (&job.source, &update.pull_request) {
+            (PullRequestSource::Linked(_), Some(pr)) => {
+                self.store.link_pull_request(&job.thread_id, pr)
+            }
+            _ => self.store.save_pull_request(&update),
+        };
+        if let Err(error) = saved {
             eprintln!("hoshi: failed to cache a pull request: {error}");
         }
         (self.notify)(Notification::PullRequest(update));

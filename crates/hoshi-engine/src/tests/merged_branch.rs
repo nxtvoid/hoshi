@@ -1101,6 +1101,18 @@ fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
     }
     assert_eq!(call("watch_pull_request", "").unwrap()["number"], 42);
     assert!(call("unlink_pull_request", "").is_err());
+    {
+        let mut state = lock(&harness.engine.state);
+        state.commit_branch_cleared("t");
+        assert!(state.model.thread("t").unwrap().watching_pull_request);
+        let mut other = state.repositories["p"].clone();
+        other.name = "other".into();
+        state.set_repository("p", other);
+        state.pull_requests.check_soon("t");
+        assert!(state.due_pull_request_jobs().is_empty());
+        assert!(state.pull_request_target_of("t").is_none());
+        assert!(!state.model.thread("t").unwrap().watching_pull_request);
+    }
     lock(&harness.engine.state)
         .unwatch_pull_request("t")
         .unwrap();

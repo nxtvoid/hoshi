@@ -374,6 +374,7 @@ struct RowContext {
     open: Option<String>,
     show_project: bool,
     project_titles: HashMap<String, String>,
+    linked_threads: HashSet<String>,
     pull_requests: HashMap<String, PullRequest>,
     unseen: std::rc::Rc<HashSet<String>>,
     /// Threads whose turn only waits for commands left running in the background.

@@ -22,6 +22,31 @@ fn project_created(id: &str) -> Event {
 }
 
 #[test]
+fn upgrades_links_from_the_inline_schema() {
+    let store = Store::open_in_memory().unwrap();
+    store.conn.execute_batch("DROP TABLE pull_request_links;
+        ALTER TABLE pull_requests ADD COLUMN linked_number INTEGER;
+        INSERT INTO pull_requests (thread_id, pull_request_json, linked_number) VALUES ('t', '{}', 23);").unwrap();
+    let store = Store::init(store.conn).unwrap();
+    assert_eq!(store.pull_request_links().unwrap(), [("t".into(), 23)]);
+    assert_eq!(
+        Store::init(store.conn)
+            .unwrap()
+            .pull_request_links()
+            .unwrap(),
+        [("t".into(), 23)]
+    );
+}
+
+#[test]
+fn unsupported_schema_is_rejected() {
+    let conn = Connection::open_in_memory().unwrap();
+    let newer = MIGRATIONS.len() as i64 + 1;
+    conn.pragma_update(None, "user_version", newer).unwrap();
+    assert!(matches!(Store::init(conn), Err(StoreError::UnsupportedVersion(v)) if v == newer));
+}
+
+#[test]
 fn a_worktree_setup_saved_before_files_existed_still_loads() {
     let mut store = Store::open_in_memory().unwrap();
     store.append(&[project_created("p")], NOW).unwrap();
@@ -498,6 +523,12 @@ fn a_cached_pull_request_survives_a_restart_and_goes_with_its_thread() {
         .link_pull_request("t", update.pull_request.as_ref().unwrap())
         .unwrap();
     store.save_pull_request(&update).unwrap();
+    store.conn.execute("DELETE FROM pull_requests", []).unwrap();
+    store
+        .conn
+        .pragma_update(None, "user_version", MIGRATIONS.len() as i64 - 1)
+        .unwrap();
+    let mut store = Store::init(store.conn).unwrap();
     assert_eq!(store.pull_request_links().unwrap(), [("t".to_owned(), 42)]);
     assert_eq!(store.snapshot().unwrap().pull_requests, [update]);
 

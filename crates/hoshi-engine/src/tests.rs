@@ -3490,6 +3490,18 @@ fn task_with_a_task_of_its_own(name: &str) -> (Harness, Arc<FakeAdapter>, String
 }
 
 #[test]
+fn adoption_refuses_an_answered_task_with_a_pending_descendant() {
+    let (harness, adapter, child, _) = task_with_a_task_of_its_own("adopt-nested");
+    child_turn_ends(&harness, &adapter, 1);
+    assert!(harness.thread(&child).task_answered);
+    let args = serde_json::json!({"taskId":child,"branch":"feature"});
+    assert_eq!(
+        task_branch::adopt(&Arc::downgrade(&harness.engine.state), "t", &args).unwrap_err(),
+        "expected a finished task in its own worktree"
+    );
+}
+
+#[test]
 fn a_task_waiting_on_a_task_of_its_own_says_so_and_answers_again() {
     let (harness, adapter, child, grandchild) = task_with_a_task_of_its_own("delegate-nested");
     let turn_started = |event: Event| matches!(event, Event::TurnStarted { .. }).then_some(());
@@ -5643,6 +5655,38 @@ fn cleaning_up_waits_for_a_merge_and_keeps_local_only_commits() {
     );
     assert!(Path::new(&worktree).is_dir());
     assert!(git::branch_tip(&harness.root, "hoshi/c1234567").is_some());
+}
+
+#[test]
+fn a_linked_merge_does_not_authorize_manual_or_automatic_cleanup() {
+    let repo = git::tests::temp_repository("linked-merge");
+    let harness = Harness::new(
+        "linked-merge",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let id = "f1234567-rest";
+    harness
+        .create_thread(id, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let path = harness.thread(id).worktree_path.unwrap();
+    let head = commit_in(&path, "feature.txt");
+    set_pull_request(
+        &harness,
+        id,
+        hoshi_core::PullRequestState::Merged,
+        Some(head),
+    );
+    lock(&harness.engine.state)
+        .pull_request_links
+        .insert(id.into(), 7);
+    assert!(matches!(
+        harness.engine.clean_up_thread(id),
+        Err(CommandError::PullRequestNotMerged { .. })
+    ));
+    assert!(harness.engine.delete_merged_worktrees().removed.is_empty());
+    assert!(Path::new(&path).is_dir());
 }
 
 #[test]

@@ -31,6 +31,7 @@ impl Render for Shell {
 }
 
 struct Harness {
+    notify: hoshi_engine::Notify,
     cx: VisualTestContext,
     panel: Entity<RightPanel>,
     workspace: Entity<Workspace>,
@@ -83,7 +84,7 @@ fn harness_with(cx: &mut TestAppContext, name: &str, big: usize, saves: bool) ->
     cx.executor().allow_parking();
     let dir = repository(name, big);
     let (notify, notifications) = state::channel();
-    let engine = Arc::new(hoshi_engine::Engine::open(&dir.join("home"), notify).unwrap());
+    let engine = Arc::new(hoshi_engine::Engine::open(&dir.join("home"), notify.clone()).unwrap());
     engine
         .dispatch(Command::ProjectCreate {
             project_id: "p".into(),
@@ -139,6 +140,7 @@ fn harness_with(cx: &mut TestAppContext, name: &str, big: usize, saves: bool) ->
     let mut cx = VisualTestContext::from_window(window, cx);
     redraw(&mut cx);
     Harness {
+        notify,
         cx,
         panel,
         workspace: kept,
@@ -427,6 +429,31 @@ fn detail() -> hoshi_core::PullRequestDetail {
             url: "https://example.com/commit/abcdef0".into(),
         }],
     }
+}
+
+#[gpui_kit::test]
+fn changing_pull_requests_drops_the_previous_detail(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "replace-pr", 0);
+    let mut pr = pull_request();
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.pull_requests.insert("t".into(), pr.clone());
+        workspace
+            .pull_request_details
+            .insert("t".into(), Some(detail()));
+    });
+    pr.number = 43;
+    pr.url = "https://example.com/pull/43".into();
+    (h.notify)(hoshi_engine::Notification::PullRequest(
+        hoshi_core::ThreadPullRequest {
+            thread_id: "t".into(),
+            pull_request: Some(pr),
+        },
+    ));
+    redraw(&mut h.cx);
+    h.workspace.read_with(&h.cx, |workspace, _| {
+        assert_eq!(workspace.pull_requests["t"].number, 43);
+        assert!(!workspace.pull_request_details.contains_key("t"));
+    });
 }
 
 #[gpui_kit::test]

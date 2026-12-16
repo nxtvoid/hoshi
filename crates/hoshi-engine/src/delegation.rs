@@ -707,7 +707,7 @@ impl State {
 
     /// Whether a task that answered will answer again: a command its answer left running
     /// still goes on, or a task of its own is in flight.
-    fn answers_again(&self, thread_id: &str) -> bool {
+    pub(crate) fn answers_again(&self, thread_id: &str) -> bool {
         let cancelled = self
             .model
             .thread(thread_id)

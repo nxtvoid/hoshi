@@ -70,6 +70,7 @@ impl Sidebar {
             woke,
             show_project: view == View::Inbox,
             project_titles,
+            linked_threads: workspace.engine.linked_thread_ids(),
             pull_requests: workspace.pull_requests.clone(),
             unseen: workspace.unseen(),
             waiting: workspace
@@ -313,6 +314,7 @@ impl Sidebar {
                     .iter()
                     .filter(|thread| {
                         thread.status != ThreadStatus::Working
+                            && !rows.linked_threads.contains(&thread.id)
                             && merged_cleanup(thread, rows.pull_requests.get(&thread.id)).is_some()
                     })
                     .map(|thread| thread.id.clone())

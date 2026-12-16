@@ -349,7 +349,7 @@ impl State {
             self.branch_checks.remove(thread_id);
             return BranchRead::Done;
         }
-        if thread.worktree_path.is_some() {
+        if thread.worktree_path.is_some() || self.pull_request_links.contains_key(thread_id) {
             self.commit_branch_read(thread_id, branch);
             return BranchRead::Done;
         }
@@ -441,6 +441,7 @@ impl State {
             return false;
         }
         if !active
+            || self.pull_request_links.contains_key(thread_id)
             || self.thread_ops.contains_key(thread_id)
             || self.folder_ops.contains(&git::normalize(cwd))
         {
@@ -593,7 +594,9 @@ impl State {
     pub(crate) fn commit_branch_cleared(&mut self, thread_id: &str) {
         self.branch_checks.remove(thread_id);
         self.reused_branches.remove(thread_id);
-        self.stop_watching(thread_id);
+        if !self.pull_request_links.contains_key(thread_id) {
+            self.stop_watching(thread_id);
+        }
         let events = record_branch(&self.model, thread_id, None);
         if let Err(error) = self.commit(&events, &now()) {
             eprintln!("hoshi: failed to record a branch: {error}");

@@ -53,8 +53,7 @@ impl Engine {
                 .get(thread_id)
                 .filter(|pull_request| {
                     pull_request.state == hoshi_core::PullRequestState::Merged
-                        && (!state.pull_request_links.contains_key(thread_id)
-                            || thread.branch.as_deref() == Some(&pull_request.head_branch))
+                        && !state.pull_request_links.contains_key(thread_id)
                 })
                 .cloned()
                 .ok_or_else(|| CommandError::PullRequestNotMerged {

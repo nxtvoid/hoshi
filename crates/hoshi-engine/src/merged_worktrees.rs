@@ -114,7 +114,7 @@ fn candidates(state: &State) -> Vec<(String, String, String, String)> {
     state
         .model
         .threads()
-        .filter(|thread| !thread.archived)
+        .filter(|thread| !thread.archived && !state.pull_request_links.contains_key(&thread.id))
         .filter(|thread| {
             thread.worktree_path.is_some() && !thread.worktree_released && !thread.worktree_adopted
         })

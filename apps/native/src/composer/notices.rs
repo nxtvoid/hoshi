@@ -228,13 +228,20 @@ impl Composer {
         cx.spawn(async move |_, cx| {
             let read = thread_id.clone();
             let detail = cx
-                .background_spawn(async move { engine.pull_request_detail(&read) })
+                .background_spawn(async move { engine.pull_request_detail_with_url(&read) })
                 .await;
-            let Some(detail) = detail else {
+            let Some((url, detail)) = detail else {
                 return;
             };
             workspace
                 .update(cx, |workspace, cx| {
+                    if workspace
+                        .pull_requests
+                        .get(&thread_id)
+                        .is_none_or(|pr| pr.url != url)
+                    {
+                        return;
+                    }
                     let shown = workspace.pull_request_details.entry(thread_id).or_default();
                     if shown.is_none() {
                         *shown = Some(detail);

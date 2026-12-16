@@ -1059,7 +1059,8 @@ fn follow_session_move(
         let Some(shared) = state.upgrade() else {
             return;
         };
-        let keep_finished = if in_root {
+        let keep_finished = if in_root && !lock(&shared).pull_request_links.contains_key(&thread_id)
+        {
             let candidate = {
                 let state = lock(&shared);
                 state.model.thread(&thread_id).and_then(|thread| {
@@ -1091,7 +1092,7 @@ fn follow_session_move(
         if events.is_empty() {
             return;
         }
-        if keep_finished {
+        if keep_finished && !state.pull_request_links.contains_key(&thread_id) {
             state.stop_watching(&thread_id);
         } else {
             state.pull_requests.check_soon(&thread_id);
@@ -1232,7 +1233,7 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
                 continue;
             }
             if let Some(repository) = repository {
-                state.repositories.insert(project_id.clone(), repository);
+                state.set_repository(&project_id, repository);
             }
             state.origins_read.insert(project_id);
         }
@@ -1382,7 +1383,7 @@ const FILES_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(20)
 const FILES_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// Reads a pull request's detail off the lock, caches and saves it, and tells the UI.
-fn read_detail(state: Weak<Mutex<State>>, thread_id: String, version: Version) {
+fn read_detail(state: Weak<Mutex<State>>, thread_id: String, version: Version, identity: Arc<()>) {
     thread::spawn(move || {
         let Some(shared) = state.upgrade() else {
             return;
@@ -1401,6 +1402,9 @@ fn read_detail(state: Weak<Mutex<State>>, thread_id: String, version: Version) {
                     .ok()
             });
             let mut state = lock(&shared);
+            if !state.pull_request_cache.is_current(&thread_id, &identity) {
+                return;
+            }
             let read = result.clone().map(|detail| (version.clone(), detail));
             let (shown, again) =
                 state
@@ -1433,6 +1437,7 @@ fn read_files(
     state: &Weak<Mutex<State>>,
     thread_id: &str,
     version: Version,
+    identity: Arc<()>,
 ) -> Option<Vec<DiffFile>> {
     let shared = state.upgrade()?;
     let target = lock(&shared).pull_request_target_of(thread_id);
@@ -1451,7 +1456,11 @@ fn read_files(
         .as_ref()
         .map(|files| files.iter().map(|file| file.file.clone()).collect());
     let read = files.map(|files| (version, files));
-    lock(&shared)
+    let mut state = lock(&shared);
+    if !state.pull_request_cache.is_current(thread_id, &identity) {
+        return None;
+    }
+    state
         .pull_request_cache
         .finish_files(thread_id, read, Instant::now());
     listed
