@@ -814,6 +814,44 @@ fn actions(forge: &FakeForge) -> Vec<hoshi_core::PullRequestAction> {
 }
 
 #[gpui_kit::test]
+fn drafts_survive_refresh_but_cannot_be_saved_to_another_pr(cx: &mut TestAppContext) {
+    use super::pull_request::Editing;
+    let mut h = harness(cx, "pr-draft-switch", 0);
+    let forge = Arc::new(FakeForge::default());
+    let surface = pull_request_surface(&mut h, forge.clone());
+    let reply = Editing::Reply("r1".into());
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_body(window, cx);
+        surface.type_into(&Editing::Body, "Draft body", window, cx);
+        surface.start_reply("r1".into(), window, cx);
+        surface.type_into(&reply, "Draft reply", window, cx);
+    });
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.pull_requests.get_mut("t").unwrap().updated_at = "2026-12-02T09:00:00Z".into();
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    assert!(surface.read_with(&h.cx, |s, _| s.is_editing(&Editing::Body)
+        && s.is_editing(&reply)));
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        let pr = workspace.pull_requests.get_mut("t").unwrap();
+        pr.number = 43;
+        pr.url = "https://example.com/pull/43".into();
+    });
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.save(Editing::Body, window, cx);
+        assert!(!surface.is_pending());
+    });
+    h.workspace.update(&mut h.cx, |_, cx| cx.notify());
+    redraw(&mut h.cx);
+    assert!(
+        surface.read_with(&h.cx, |s, _| !s.is_editing(&Editing::Body)
+            && !s.is_editing(&reply))
+    );
+    assert!(actions(&forge).is_empty());
+}
+
+#[gpui_kit::test]
 fn a_reply_goes_to_its_review_thread_and_a_refusal_shows_the_forges_words(cx: &mut TestAppContext) {
     use super::pull_request::Editing;
     use hoshi_core::PullRequestAction;

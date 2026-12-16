@@ -51,6 +51,10 @@ it: go to System Settings → Privacy & Security and choose Open Anyway.
 You also need at least one agent signed in: Claude Code, Codex or GitHub Copilot. hoshi can
 install and sign in to Codex for you.
 
+If you downgrade to a version that only tracks pull requests by branch, it can send alerts
+for a different pull request or stop watching altogether. After upgrading again, check both
+the linked pull request and its watch status. Restart the watch if needed.
+
 ## Contributing
 
 Bug reports and fixes are welcome; features start as an idea in

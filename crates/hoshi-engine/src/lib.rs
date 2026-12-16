@@ -550,6 +550,19 @@ impl CleanUpPlan {
         }
         if let Some(path) = &self.worktree {
             checkpoints.settle(path);
+            if Path::new(path).is_dir()
+                && !self.branch.as_ref().is_some_and(|(tip, name)| {
+                    git::current_branch(path).as_ref() == Some(name)
+                        && git::branch_tip(path, name).as_ref() == Some(tip)
+                })
+            {
+                return Err((
+                    false,
+                    CommandError::PullRequestNotMerged {
+                        thread_id: thread_id.into(),
+                    },
+                ));
+            }
             State::remove_clean_worktree(root, path, thread_id).map_err(|error| (false, error))?;
         }
         if let Some((_, name)) = &self.branch

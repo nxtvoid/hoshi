@@ -443,7 +443,7 @@ fn merged_cleanup(thread: &Thread, pull_request: Option<&PullRequest>) -> Option
         return thread
             .branch
             .as_ref()
-            .is_none_or(|branch| branch == &pull_request.head_branch)
+            .is_some_and(|branch| branch == &pull_request.head_branch)
             .then_some(MergedCleanup::Worktree);
     }
     let on_head = thread.branch.as_deref() == Some(pull_request.head_branch.as_str())
@@ -1207,6 +1207,9 @@ mod tests {
         let merged = pull_request(PullRequestState::Merged);
         let mut thread = sample_thread("a");
         thread.worktree_path = Some("/tmp/a".into());
+        thread.branch = None;
+        assert_eq!(merged_cleanup(&thread, Some(&merged)), None);
+        thread.branch = Some(merged.head_branch.clone());
         assert_eq!(
             merged_cleanup(&thread, Some(&merged)),
             Some(MergedCleanup::Worktree)

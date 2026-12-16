@@ -5690,7 +5690,7 @@ fn a_linked_merge_does_not_authorize_manual_or_automatic_cleanup() {
 }
 
 #[test]
-fn a_sweep_cannot_release_a_successor_checkout() {
+fn neither_manual_cleanup_nor_a_sweep_can_release_a_successor_checkout() {
     let repo = git::tests::temp_repository("sweep-changed");
     let harness = Harness::new(
         "sweep-changed",
@@ -5715,7 +5715,17 @@ fn a_sweep_cannot_release_a_successor_checkout() {
     assert!(candidate.matches_checkout());
     git::stdout(&path, &["switch", "-c", "successor"]).unwrap();
     assert!(!candidate.matches_checkout());
+    let refused = || {
+        assert!(matches!(
+            engine.clean_up_thread(id),
+            Err(CommandError::PullRequestNotMerged { .. })
+        ));
+        assert!(!harness.thread(id).archived);
+        assert_eq!(git::current_branch(&path).as_deref(), Some("successor"));
+    };
+    refused();
     lock(&engine.state).commit_branch_read(id, Some("successor".into()));
+    refused();
     assert!(matches!(
         release_worktree(&engine.state, &engine.terminals, id, Some(&candidate)),
         Err(CommandError::PullRequestNotMerged { .. })

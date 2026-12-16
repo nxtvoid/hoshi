@@ -316,6 +316,8 @@ pub struct PullRequestSurface {
     thread_id: String,
     tab: Tab,
     version: Option<String>,
+    editor_url: Option<String>,
+    editor_generation: u64,
     code: Option<Entity<ChangedFiles>>,
     sending: bool,
     forge: Arc<dyn PullRequestForge>,
@@ -343,7 +345,9 @@ impl PullRequestSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let observe = cx.observe(&workspace, |this, _, cx| this.refresh(cx));
+        let observe = cx.observe_in(&workspace, window, |this, _, window, cx| {
+            this.refresh(window, cx)
+        });
         let this = cx.weak_entity();
         let keys = cx.intercept_keystrokes(move |event, window, cx| {
             let keystroke = &event.keystroke;
@@ -388,10 +392,16 @@ impl PullRequestSurface {
         let labels = LabelPicker::new(window, cx);
         let forge: Arc<dyn PullRequestForge> = workspace.read(cx).engine.clone();
         let mut this = Self {
-            workspace,
-            thread_id,
             tab: Tab::Summary,
             version: None,
+            editor_url: workspace
+                .read(cx)
+                .pull_requests
+                .get(&thread_id)
+                .map(|pr| pr.url.clone()),
+            editor_generation: 0,
+            workspace,
+            thread_id,
             code: None,
             sending: false,
             forge,
@@ -409,7 +419,7 @@ impl PullRequestSurface {
             copied: None,
             _subscriptions: vec![observe, keys],
         };
-        this.refresh(cx);
+        this.refresh(window, cx);
         this
     }
 
@@ -493,9 +503,26 @@ impl PullRequestSurface {
 
     /// Shows the cached detail at once; the engine reads a fresh one when it is old, and the
     /// files start loading now so the Code tab opens ready.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let version = self.pull_request(cx).as_ref().map(version);
-        if version == self.version {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pr = self.pull_request(cx);
+        let version = pr.as_ref().map(version);
+        let url = pr.map(|pr| pr.url);
+        if self.editor_url != url {
+            self.editor_url = url;
+            self.editor_generation += 1;
+            self.title = None;
+            self.body = None;
+            self.replies.clear();
+            self.comment = None;
+            self.task = None;
+            self.edits.clear();
+            self.reviewers = ReviewerPicker::new(window, cx);
+            self.labels = LabelPicker::new(window, cx);
+            self.pending = false;
+            self.in_flight = InFlight::default();
+            self.error = None;
+            self.copied = None;
+        } else if version == self.version {
             cx.notify();
             return;
         }
@@ -576,6 +603,10 @@ impl PullRequestSurface {
         let Some(pr) = self.pull_request(cx) else {
             return;
         };
+        if self.editor_url.as_ref() != Some(&pr.url) {
+            return;
+        }
+        let generation = self.editor_generation;
         let ask = if at_once {
             match self.in_flight.ask(&action) {
                 Some(ask) => Some(ask),
@@ -601,6 +632,9 @@ impl PullRequestSurface {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                if this.editor_generation != generation {
+                    return;
+                }
                 match ask {
                     Some(ask) => this.in_flight.done(ask),
                     None => this.pending = false,
@@ -705,7 +739,7 @@ impl PullRequestSurface {
         cx.notify();
     }
 
-    fn start_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::panel) fn start_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let body = self
             .detail(cx)
             .map(|detail| detail.body)
@@ -785,6 +819,9 @@ impl PullRequestSurface {
         let (Some(pull_request), Some(detail)) = (self.pull_request(cx), self.detail(cx)) else {
             return;
         };
+        if self.editor_url.as_ref() != Some(&pull_request.url) {
+            return;
+        }
         if editing == Editing::Title {
             let Some(title) = self.title.as_ref().map(|(title, _)| title.clone()) else {
                 return;
