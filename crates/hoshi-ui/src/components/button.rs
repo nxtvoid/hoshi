@@ -146,6 +146,34 @@ impl gpui_kit::component::Selectable for Button {
     }
 }
 
+fn luminance(color: Hsla) -> f32 {
+    let linear = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let rgb = color.to_rgb();
+    0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+}
+
+fn destructive_hover(mut background: Hsla, foreground: Hsla) -> Hsla {
+    background.a = 1.;
+    let max_luminance = (luminance(foreground) + 0.05) / 3. - 0.05;
+    while background.l > 0. && luminance(background) > max_luminance {
+        background.l = (background.l - 0.025).max(0.);
+    }
+    background
+}
+
+fn destructive_pressed(hover: Hsla) -> Hsla {
+    Hsla {
+        l: hover.l * 0.8,
+        ..hover
+    }
+}
+
 impl RenderOnce for Button {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.hoshi();
@@ -175,9 +203,9 @@ impl RenderOnce for Button {
                 None,
             ),
             ButtonVariant::Destructive => (
-                colors.destructive.opacity(0.1),
+                colors.destructive.opacity(0.16),
                 colors.destructive,
-                colors.destructive.opacity(0.2),
+                destructive_hover(colors.destructive, colors.destructive_foreground),
                 None,
             ),
         };
@@ -193,7 +221,14 @@ impl RenderOnce for Button {
             (ButtonVariant::Ghost, Some(color)) => color.opacity(0.1),
             _ => hover,
         };
+        let destructive = self.variant == ButtonVariant::Destructive;
         let fg = self.color.unwrap_or(fg);
+        let hover_fg = if destructive {
+            colors.destructive_foreground
+        } else {
+            fg
+        };
+        let fg = if self.selected { hover_fg } else { fg };
         let disabled = self.disabled;
         let bg = if self.selected { hover } else { bg };
         let selected = self.selected;
@@ -228,7 +263,11 @@ impl RenderOnce for Button {
             .when(disabled, |this| this.opacity(0.5))
             .when(!disabled, |this| {
                 this.cursor_pointer()
-                    .hover(move |style| style.bg(hover))
+                    .hover(move |style| style.bg(hover).text_color(hover_fg))
+                    .when(destructive, |this| {
+                        let pressed = destructive_pressed(hover);
+                        this.active(move |style| style.bg(pressed).text_color(hover_fg))
+                    })
                     .when_some(self.on_click, |this, handler| {
                         this.on_mouse_down(MouseButton::Left, |_, _, cx| {
                             gpui_kit::base::GlobalState::suppress_text_selection(cx)
@@ -240,10 +279,10 @@ impl RenderOnce for Button {
                     })
             })
             .when(self.loading, |this| {
-                this.child(crate::components::spinner(icon_size, fg))
+                this.child(crate::components::spinner(icon_size, None))
             })
             .when_some(self.icon.filter(|_| !self.loading), |this, icon| {
-                this.child(Icon::new(icon).size(icon_size).text_color(fg))
+                this.child(Icon::new(icon).size(icon_size))
             })
             .when_some(self.label, |this, label| this.child(label))
             .children(self.suffix);
@@ -327,5 +366,29 @@ impl RenderOnce for Panel {
             .bg(colors.card)
             .shadow_xs()
             .children(self.children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{destructive_hover, destructive_pressed, luminance};
+    use crate::theme::{ThemeMode, colors};
+
+    #[test]
+    fn destructive_states_keep_icon_contrast_and_darken_on_press() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = colors(mode);
+            let mut pale = theme.destructive;
+            pale.l = 0.95;
+            for color in [theme.destructive, pale] {
+                let fg = theme.destructive_foreground;
+                let hover = destructive_hover(color, fg);
+                let pressed = destructive_pressed(hover);
+                assert!(luminance(pressed) < luminance(hover));
+                for bg in [hover, pressed] {
+                    assert!((luminance(fg) + 0.05) / (luminance(bg) + 0.05) >= 3.);
+                }
+            }
+        }
     }
 }
