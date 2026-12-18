@@ -14,12 +14,13 @@ pub use launch::find_browser;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use cdp::{CALL_TIMEOUT, Connection};
+use cdp::{CALL_TIMEOUT, CallOutcome, Connection};
 use launch::BrowserProcess;
 use refs::{Place, Refs, Tree, text_of};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -882,10 +883,18 @@ fn listen(
     metrics_lock: Weak<TimedLock>,
     dialog: Weak<Mutex<Option<Dialog>>>,
     last_location: Weak<Mutex<(String, String)>>,
-    held: Arc<Mutex<Option<act::HeldButton>>>,
+    held: Arc<Mutex<act::HeldState>>,
     observer: Observer,
 ) {
-    let events = connection.subscribe();
+    let target = session.to_owned();
+    let events = connection.subscribe_with(move |event, seq| {
+        if event.method == "Page.frameNavigated"
+            && event.session_id.as_deref() == Some(&target)
+            && event.params["frame"]["parentId"].is_null()
+        {
+            lock(&held).navigated(seq);
+        }
+    });
     let connection = Arc::downgrade(connection);
     let session = session.to_owned();
     thread::spawn(move || {
@@ -1022,9 +1031,6 @@ fn listen(
                 }
                 "Page.frameNavigated" => {
                     let top = event.params["frame"]["parentId"].is_null();
-                    if top {
-                        *lock(&held) = None;
-                    }
                     if top
                         && let Some(url) = event.params["frame"]["url"]
                             .as_str()
@@ -1126,40 +1132,51 @@ fn follow_dialogs(
     session: &str,
     dialog: Weak<Mutex<Option<Dialog>>>,
 ) {
-    let events = connection.subscribe();
+    let target = session.to_owned();
+    let live = dialog.clone();
+    let serial = AtomicU64::new(0);
+    let events = connection.subscribe_with(move |event, _| {
+        if event.session_id.as_deref() != Some(target.as_str()) {
+            return;
+        }
+        let Some(dialog) = live.upgrade() else {
+            return;
+        };
+        match event.method.as_str() {
+            "Page.javascriptDialogOpening" if event.params["type"] != "beforeunload" => {
+                let next = serial.fetch_add(1, Ordering::Relaxed) + 1;
+                *lock(&dialog) = Some(Dialog {
+                    serial: next,
+                    offered: text_of(&event.params["defaultPrompt"]),
+                    kind: text_of(&event.params["type"]),
+                    message: text_of(&event.params["message"]),
+                });
+            }
+            "Page.javascriptDialogClosed" => *lock(&dialog) = None,
+            _ => {}
+        }
+    });
     let connection = Arc::downgrade(connection);
     let session = session.to_owned();
     thread::spawn(move || {
-        let mut serial = 0;
         for event in events {
-            let Some(dialog) = dialog.upgrade() else {
+            if dialog.upgrade().is_none() {
                 return;
-            };
+            }
             if event.session_id.as_deref() != Some(session.as_str()) {
                 continue;
             }
-            match event.method.as_str() {
-                "Page.javascriptDialogOpening" if event.params["type"] == "beforeunload" => {
-                    let Some(connection) = connection.upgrade() else {
-                        return;
-                    };
-                    let _ = connection.call(
-                        "Page.handleJavaScriptDialog",
-                        json!({ "accept": true }),
-                        Some(&session),
-                    );
-                }
-                "Page.javascriptDialogOpening" => {
-                    serial += 1;
-                    *lock(&dialog) = Some(Dialog {
-                        serial,
-                        offered: text_of(&event.params["defaultPrompt"]),
-                        kind: text_of(&event.params["type"]),
-                        message: text_of(&event.params["message"]),
-                    });
-                }
-                "Page.javascriptDialogClosed" => *lock(&dialog) = None,
-                _ => {}
+            if event.method == "Page.javascriptDialogOpening"
+                && event.params["type"] == "beforeunload"
+            {
+                let Some(connection) = connection.upgrade() else {
+                    return;
+                };
+                let _ = connection.call(
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": true }),
+                    Some(&session),
+                );
             }
         }
     });
@@ -1178,7 +1195,7 @@ pub struct Page {
     last_location: Arc<Mutex<(String, String)>>,
     /// Where the agent last acted on an element.
     acted_at: Option<(f64, f64)>,
-    held: Arc<Mutex<Option<act::HeldButton>>>,
+    held: Arc<Mutex<act::HeldState>>,
     /// Whether the agent's action reached the page.
     acted: bool,
     console: Arc<Mutex<VecDeque<String>>>,
@@ -1204,16 +1221,44 @@ impl Page {
 
     /// Gives up at once while a dialog holds the page, which answers nothing until it closes.
     fn call_within(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.call_guarded(method, params, timeout, None).result
+    }
+
+    fn call_guarded(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        before_send: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
+    ) -> CallOutcome {
         let held = || lock(&self.dialog).as_ref().map(Dialog::says);
         if let Some(reason) = held() {
-            return Err(reason);
+            return CallOutcome {
+                result: Err(reason),
+                seq: 0,
+                sent: false,
+            };
         }
-        self.connection
-            .call_unless(method, params, Some(&self.session_id), timeout, held)
-            .map_err(|error| match error.as_str() {
-                "Session with given id not found." => "the page was closed".into(),
-                _ => error,
-            })
+        let dialog = self.dialog.clone();
+        let guard: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
+            if let Some(reason) = lock(&dialog).as_ref().map(Dialog::says) {
+                return Some(reason);
+            }
+            before_send.and_then(|check| check())
+        });
+        let mut outcome = self.connection.call_guarded(
+            method,
+            params,
+            Some(&self.session_id),
+            timeout,
+            Some(guard),
+            held,
+        );
+        outcome.result = outcome.result.map_err(|error| match error.as_str() {
+            "Session with given id not found." => "the page was closed".into(),
+            _ => error,
+        });
+        outcome
     }
 
     /// Accepts or dismisses the dialog the page shows; `false` when it shows none.
@@ -1234,14 +1279,17 @@ impl Page {
     }
 
     fn prepare_navigation(&mut self) -> Result<(), String> {
-        let _ = self.cancel_press();
         for _ in 0..MAX_DISMISSED {
-            if !self.answer_dialog(false)? {
-                break;
+            if self.answer_dialog(false)? {
+                thread::sleep(READY_POLL);
+                continue;
             }
-            thread::sleep(READY_POLL);
+            match self.cancel_press() {
+                Err(_) if self.dialog_says().is_some() => continue,
+                result => return result,
+            }
         }
-        Ok(())
+        self.cancel_press()
     }
 
     pub fn size(&self) -> (u32, u32) {

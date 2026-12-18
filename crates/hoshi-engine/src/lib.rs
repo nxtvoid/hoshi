@@ -268,6 +268,7 @@ struct State {
     attachments: Attachments,
     /// Pages agents showed in their threads.
     pages: Pages,
+    browsing: Weak<Browsing>,
     /// Lets background work (branch refreshes) reach the state without keeping it alive.
     this: Weak<Mutex<State>>,
     /// The projects' setup commands running in their new worktrees.
@@ -749,6 +750,7 @@ impl Engine {
             viewers: HashMap::new(),
             thread_titles: ThreadTitleSettings::default(),
             browser: BrowserSettings::default(),
+            browsing: Weak::new(),
             subagent_effort: SubagentEffort::default(),
             titles_to_refine: HashSet::new(),
             recovery: recovery::Recovery::default(),
@@ -794,6 +796,7 @@ impl Engine {
             data_dir.join("browser"),
             lock(&shared).notify.clone(),
         ));
+        lock(&shared).browsing = Arc::downgrade(&browsing);
         let browser_settings = browsing.settings_handle();
         let idle = Arc::downgrade(&browsing);
         thread::spawn(move || {

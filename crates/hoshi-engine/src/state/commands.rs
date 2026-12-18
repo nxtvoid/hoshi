@@ -409,6 +409,9 @@ impl State {
             self.forget_thread(thread_id);
         }
         if let Some(thread_id) = interrupt {
+            if let Some(browsing) = self.browsing.upgrade() {
+                browsing.release_agent_press(&thread_id);
+            }
             match self.turns.get(&thread_id) {
                 Some(turn) => turn.running.interrupt(),
                 None => {

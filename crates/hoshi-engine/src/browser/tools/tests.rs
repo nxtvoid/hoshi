@@ -23,17 +23,102 @@ fn a_press_belongs_to_the_pointer_that_started_it() {
     agent("mouseDown").unwrap();
     user(BrowserInput::Hover { x: 300., y: 50. });
     user(BrowserInput::Leave);
-    user(down.clone());
     user(up.clone());
     user(BrowserInput::CancelPress);
     agent("mouseUp").unwrap();
-    user(down);
+
+    // User click reclaims pointer control from an agent-owned hold.
+    agent("mouseDown").unwrap();
+    user(down.clone());
     assert!(agent("mouseMove").is_err());
     assert!(agent("mouseUp").is_err());
     user(BrowserInput::Hover { x: 170., y: 50. });
     user(BrowserInput::CancelPress);
     user(up);
+    assert!(agent("mouseUp").is_err());
     assert_eq!(browsing.user_evaluate("t", "moves").unwrap(), json!([170]));
+
+    // Disabling agent access releases an agent hold so the user can interact freely.
+    agent("mouseDown").unwrap();
+    browsing.configure(BrowserSettings {
+        agent_access: false,
+        ..BrowserSettings::default()
+    });
+    assert_eq!(agent("mouseUp"), Err(NO_AGENT_ACCESS.to_owned()));
+    user(BrowserInput::Hover { x: 120., y: 50. });
+    assert_eq!(browsing.user_evaluate("t", "moves").unwrap(), json!([170]));
+
+    // Releasing an agent press (e.g. on turn end or interrupt) unblocks the user.
+    browsing.configure(BrowserSettings::default());
+    agent("mouseDown").unwrap();
+    browsing.release_agent_press("t");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while browsing
+        .page("t")
+        .is_ok_and(|page| lock(&page).agent_held())
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(agent("mouseUp").is_err());
+
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn double_click_interrupted_on_first_click_returns_error_not_done() {
+    if find_browser().is_none() {
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-dbl-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let page = "data:text/html,<button onclick=\"alert('First')\">One</button><button ondblclick=\"alert('Second')\">Two</button>";
+    browsing
+        .call("t", "preview_open", &json!({ "url": page }))
+        .unwrap();
+    let snapshot = browsing.call("t", "preview_snapshot", &json!({})).unwrap();
+    let text = snapshot["snapshot"].as_str().unwrap();
+    let ref_of = |label: &str| {
+        text.lines()
+            .find(|line| line.contains(label))
+            .and_then(|line| line.rsplit_once(" ["))
+            .map(|(_, rest)| rest.trim_end_matches(']').to_owned())
+            .unwrap()
+    };
+    let one = ref_of("One");
+    let two = ref_of("Two");
+
+    let first = browsing.call(
+        "t",
+        "preview_act",
+        &json!({ "action": "doubleClick", "ref": one }),
+    );
+    assert!(first.is_err(), "{first:?}");
+    browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "press", "key": "Enter" }),
+        )
+        .unwrap();
+
+    let second = browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "doubleClick", "ref": two }),
+        )
+        .unwrap();
+    assert_eq!(second["done"], json!("doubleClick"));
+    assert!(second["dialog"].as_str().unwrap().contains("Second"));
+    browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "press", "key": "Enter" }),
+        )
+        .unwrap();
     browsing.close();
     let _ = std::fs::remove_dir_all(&profile);
 }
@@ -326,10 +411,12 @@ fn a_busy_page_keeps_no_other_page_waiting() {
             zoom: 1.0,
             scale: 1.0,
         };
+        let held = page.held.clone();
         browsing.state().pages.insert(
             thread_id.into(),
             OpenPage {
                 page: Arc::new(Mutex::new(page)),
+                held,
                 target_id: thread_id.into(),
             },
         );
@@ -513,10 +600,12 @@ fn same_size_fit_and_resize_announce_fitted_while_dialog_holds_page() {
         zoom: 1.0,
         scale: 1.0,
     };
+    let held = page.held.clone();
     browsing.state().pages.insert(
         "t".into(),
         OpenPage {
             page: Arc::new(Mutex::new(page)),
+            held,
             target_id: "t".into(),
         },
     );
