@@ -48,7 +48,7 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         let engine = self.workspace.read(cx).engine.clone();
-        let request_id = request.id.clone();
+
         let command = Command::RequestRespond {
             thread_id: request.thread_id.clone(),
             request_id: request.id.clone(),
@@ -59,21 +59,16 @@ impl Composer {
                 attachments
             },
         };
+        self.sending = true;
         self.error = None;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { engine.dispatch(command) })
                 .await;
             this.update(cx, |this, cx| {
+                this.sending = false;
                 if let Err(error) = result {
-                    if this
-                        .pending_request(cx)
-                        .is_some_and(|request| request.id == request_id)
-                    {
-                        this.error = Some(super::command_error_message(&error).into());
-                    }
-                } else {
-                    this.progress.remove(&request_id);
+                    this.error = Some(super::command_error_message(&error).into());
                 }
                 cx.notify();
             })
@@ -102,18 +97,21 @@ impl Composer {
         self.progress.get(request_id).cloned().unwrap_or_default()
     }
 
-    /// Answers the current question and moves on; `false` when there was nothing to answer.
     pub(super) fn advance_from(
         &mut self,
         request: &ThreadItem,
         from: &QuestionProgress,
-        custom: &str,
+        custom: Option<&str>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let ItemContent::Questions { questions, .. } = &request.content else {
-            return false;
+            return;
         };
-        let ordered = if custom.is_empty() {
+        if self.sending {
+            return;
+        }
+        let ordered = if custom.is_none() {
             Vec::new()
         } else {
             self.ordered_attachments(cx)
@@ -122,7 +120,7 @@ impl Composer {
             .iter()
             .any(|file| file.failed || file.saved.is_none())
         {
-            return false;
+            return;
         }
         let labels = super::chips::attachment_labels(
             &ordered
@@ -130,16 +128,35 @@ impl Composer {
                 .map(|file| (file.key, file.kind))
                 .collect::<Vec<_>>(),
         );
-        let custom = super::chips::number_attachment_chips(custom, &labels);
+        let typed = custom.is_some();
+        let mut custom = super::chips::number_attachment_chips(custom.unwrap_or_default(), &labels);
+        if custom.trim().is_empty() && !ordered.is_empty() {
+            custom = ordered
+                .iter()
+                .map(|file| format!("[{}]", labels[&file.key]))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
         let answer = answer_text(&from.selected, &custom);
         let (mut next, answers) = answer_question(from, questions.len(), &answer);
         if answers.is_none() && next == *from {
-            return false;
+            return;
         }
-        self.attachments
-            .retain(|file| !labels.contains_key(&file.key));
-        next.attachments
-            .push(ordered.into_iter().filter_map(|file| file.saved).collect());
+        if typed {
+            let mut removed = std::mem::take(&mut self.attachments);
+            (self.attachments, removed) = removed
+                .into_iter()
+                .partition(|file| labels.contains_key(&file.key));
+            self.discard_all(&removed, cx);
+        }
+        self.keep_draft(cx);
+        next.attachments.push(
+            ordered
+                .into_iter()
+                .filter_map(|file| file.saved)
+                .chain(typed.then(|| self.mentioned(cx)).into_iter().flatten())
+                .collect(),
+        );
         if let Some(answers) = answers {
             self.respond(
                 request,
@@ -147,12 +164,12 @@ impl Composer {
                 next.attachments,
                 cx,
             );
-            return true;
+            return;
         }
 
         self.progress.insert(request.id.clone(), next);
+        self.follow_draft(window, cx);
         cx.notify();
-        true
     }
 
     pub(super) fn pick_option(
@@ -160,6 +177,7 @@ impl Composer {
         request: &ThreadItem,
         label: &str,
         multi_select: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let next = toggle_option(&self.progress(&request.id), label, multi_select);
@@ -167,16 +185,25 @@ impl Composer {
             self.progress.insert(request.id.clone(), next);
             cx.notify();
         } else {
-            self.advance_from(request, &next, "", cx);
+            self.advance_from(request, &next, None, window, cx);
         }
     }
 
-    fn back(&mut self, request: &ThreadItem, cx: &mut Context<Self>) {
+    pub(super) fn back(
+        &mut self,
+        request: &ThreadItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ItemContent::Questions { questions, .. } = &request.content else {
             return;
         };
+        if self.sending {
+            return;
+        }
         let back = previous_question(&self.progress(&request.id), questions);
         self.progress.insert(request.id.clone(), back);
+        self.follow_draft(window, cx);
         cx.notify();
     }
 
@@ -468,11 +495,9 @@ impl Composer {
                 .cursor_pointer()
                 .when(selected, |row| row.bg(colors.accent))
                 .hover(|style| style.bg(colors.muted))
-                .on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.pick_option(&request, &label, multi, cx)
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_option(&request, &label, multi, window, cx)
+                }))
                 .when(index < 9, |row| {
                     row.child(div().mt_0p5().child(Kbd::new((index + 1).to_string())))
                 })
@@ -531,9 +556,9 @@ impl Composer {
                                     .label(m::request_question_back())
                                     .size(ButtonSize::Sm)
                                     .variant(ButtonVariant::Ghost)
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.back(&back, cx)),
-                                    ),
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.back(&back, window, cx)
+                                    })),
                             )
                         })
                         .when(multi, |row| {
@@ -547,8 +572,8 @@ impl Composer {
                                     })
                                     .size(ButtonSize::Sm)
                                     .disabled(progress.selected.is_empty())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.advance_from(&next, &from, "", cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.advance_from(&next, &from, None, window, cx);
                                     })),
                             )
                         }),

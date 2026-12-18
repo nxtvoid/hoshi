@@ -1714,13 +1714,20 @@ fn questions_take_one_answer_each() {
         answer_attachments.push(Vec::new());
     }
     assert!(run(&mut model, mismatched).is_err());
-    let events = run(&mut model, respond("r1", both)).unwrap();
+    let mut command = respond("r1", both);
+    if let Command::RequestRespond {
+        answer_attachments, ..
+    } = &mut command
+    {
+        *answer_attachments = vec![vec![], vec![]];
+    }
+    let events = run(&mut model, command).unwrap();
     assert!(matches!(
         &events[0],
         Event::ItemAdded { item } if matches!(
             &item.content,
-            ItemContent::Questions { answers: Some(answers), status: RequestStatus::Resolved, .. }
-                if answers.len() == 2
+            ItemContent::Questions { answers: Some(answers), status: RequestStatus::Resolved, answer_attachments,.. }
+                if answers.len() == 2 && answer_attachments.is_empty()
         )
     ));
 }

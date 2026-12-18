@@ -188,7 +188,7 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
             questions,
             status,
             answers,
-            ..
+            answer_attachments,
         } => {
             let icon = if *status == RequestStatus::Resolved {
                 Icon::new(IconName::MessageCircleQuestionMark)
@@ -215,7 +215,38 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
                             .child(question.question.clone()),
                     )
                     .when_some(answer, |pair, answer| {
-                        pair.child(div().text_color(colors.foreground).child(answer.clone()))
+                        let Some(files) = answer_attachments
+                            .get(index)
+                            .filter(|files| !files.is_empty())
+                        else {
+                            return pair
+                                .child(div().text_color(colors.foreground).child(answer.clone()));
+                        };
+                        let mut text = answer.clone();
+                        let (mut images, mut others) = (0, 0);
+                        for file in files {
+                            let label = match file {
+                                hoshi_core::MessageAttachment::Image { .. } => {
+                                    images += 1;
+                                    format!("[Image #{images}]")
+                                }
+                                hoshi_core::MessageAttachment::File { .. } => {
+                                    others += 1;
+                                    format!("[File #{others}]")
+                                }
+                                _ => continue,
+                            };
+                            if !text.contains(&label) {
+                                text.push(' ');
+                                text.push_str(&label);
+                            }
+                        }
+                        pair.child(crate::markdown::message_markdown(
+                            format!("answer-{}-{index}", item.id),
+                            &text,
+                            files,
+                            colors,
+                        ))
                     })
             });
             div()

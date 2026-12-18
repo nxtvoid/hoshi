@@ -193,6 +193,11 @@ pub(super) fn form(params: &Value) -> Option<(Vec<Question>, Form)> {
 }
 
 impl Form {
+    pub(super) fn is_text(&self, index: usize) -> bool {
+        self.fields
+            .get(index)
+            .is_some_and(|field| matches!(field.kind, Kind::Text))
+    }
     /// What the form sends for the user's answers, one per question; `None` when a required
     /// one is left without an answer that fits it.
     pub(super) fn content(&self, answers: &[String]) -> Option<Value> {

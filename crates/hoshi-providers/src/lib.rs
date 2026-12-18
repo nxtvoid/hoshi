@@ -400,6 +400,23 @@ pub trait RunningTurn: Send {
     /// once the agent no longer waits for it.
     fn respond(&self, request_id: &str, response: &RequestResponse);
 
+    fn deliver_answer_attachments(
+        &self,
+        _request_id: &str,
+        message_id: &str,
+        prompt: &str,
+        answers: &mut [String],
+        groups: Vec<Vec<TurnAttachment>>,
+    ) -> bool {
+        let files: Vec<_> = groups.iter().flatten().cloned().collect();
+        if !self.steer(message_id, prompt, &files, false) {
+            for (answer, group) in answers.iter_mut().zip(groups) {
+                *answer = with_context(std::mem::take(answer), &group);
+            }
+        }
+        true
+    }
+
     /// Stops the subagent that call `tool_use_id` started; the turn goes on. Ignored when it
     /// already ended or the provider can't stop one alone.
     fn stop_subagent(&self, _tool_use_id: &str) {}

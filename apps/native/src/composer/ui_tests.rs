@@ -1418,6 +1418,52 @@ fn typed_text_declines_a_pending_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn image_only_answers_survive_back_and_rejected_submission(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "question-back");
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![question(&["red", "blue"]), question(&["big", "small"])],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: Vec::new(),
+        },
+    );
+    paste_screenshot(&mut h);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.composer.read_with(&h.cx, |composer, _| {
+        assert_eq!(composer.progress["q1"].answers, ["[Image #1]"]);
+        assert!(composer.attachments.is_empty());
+    });
+    h.cx.simulate_input("second");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        let request = composer.pending_request(cx).unwrap();
+        composer.back(&request, window, cx);
+    });
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert_eq!(composer.attachments.len(), 1);
+        let request = composer.pending_request(cx).unwrap();
+        composer.pick_option(&request, "red", false, window, cx);
+    });
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "second");
+    paste_screenshot(&mut h);
+    let text = value(&mut h);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), text);
+    h.composer.read_with(&h.cx, |composer, _| {
+        assert!(composer.error.is_some());
+        assert_eq!(composer.attachments.len(), 1);
+        assert!(composer.progress["q1"].attachments[0].is_empty());
+    });
+}
+
+#[gpui_kit::test]
 fn custom_answers_take_only_their_own_images(cx: &mut TestAppContext) {
     let mut h = harness(cx, "answer-image");
     h.cx.simulate_input("later");

@@ -2439,71 +2439,104 @@ fn a_request_left_open_by_a_crash_is_cancelled_on_startup() {
 
 #[test]
 fn a_custom_answer_references_its_image_once_on_the_waiting_turn() {
-    let harness = Harness::in_memory(
-        "question-image",
-        vec![ProviderOutput::RequestOpened {
-            request_id: "q1".into(),
-            content: ItemContent::Questions {
-                questions: ["Color?", "Shape?"]
-                    .into_iter()
-                    .map(|question| hoshi_core::Question {
-                        header: String::new(),
-                        question: question.into(),
-                        options: Vec::new(),
-                        multi_select: false,
-                    })
-                    .collect(),
-                status: RequestStatus::Pending,
-                answers: None,
-                answer_attachments: Vec::new(),
+    for native in [false, true] {
+        let harness = Harness::in_memory(
+            if native {
+                "question-native-image"
+            } else {
+                "question-image"
             },
-        }],
-    );
-    harness.send("t", "m1", "paint it");
-    harness.wait_for(|event| match event {
-        Event::ThreadStatusSet { .. } => Some(()),
-        _ => None,
-    });
-    let image = harness
-        .engine
-        .save_image("sample.png", "image/png", "cG5n")
-        .unwrap();
-    let path = harness.engine.attachment_path(&image).unwrap();
-    let answers = vec!["Green".to_owned(), "Match this".to_owned()];
-    harness
-        .engine
-        .dispatch(Command::RequestRespond {
-            thread_id: "t".into(),
-            request_id: "q1".into(),
-            response: RequestResponse::Answers { answers },
-            answer_attachments: vec![vec![], vec![image.clone()]],
-        })
-        .unwrap();
-    assert_eq!(
-        *harness.adapter.responses.lock().unwrap(),
-        vec![(
-            "q1".into(),
-            RequestResponse::Answers {
-                answers: vec![
-                    "Green".into(),
-                    format!("Match this\n\n[Image #1 \"sample.png\" is saved at: {path}]")
-                ]
-            }
-        )]
-    );
-    assert_eq!(std::fs::read(path).unwrap(), b"png");
-    assert_eq!(harness.adapter.requests.lock().unwrap().len(), 1);
-    let item = harness.engine.thread_item("t", "q1").unwrap().unwrap();
-    let ItemContent::Questions {
-        answers,
-        answer_attachments,
-        ..
-    } = item.content
-    else {
-        panic!("expected questions");
-    };
-    assert_eq!(answers.unwrap(), ["Green", "Match this"]);
-    assert_eq!(answer_attachments, vec![vec![], vec![image]]);
+            vec![ProviderOutput::RequestOpened {
+                request_id: "q1".into(),
+                content: ItemContent::Questions {
+                    questions: ["Color?", "Shape?"]
+                        .into_iter()
+                        .map(|question| hoshi_core::Question {
+                            header: String::new(),
+                            question: question.into(),
+                            options: Vec::new(),
+                            multi_select: false,
+                        })
+                        .collect(),
+                    status: RequestStatus::Pending,
+                    answers: None,
+                    answer_attachments: Vec::new(),
+                },
+            }],
+        );
+        let steers = Arc::new(Mutex::new(Vec::new()));
+        let active = if native {
+            let active = Arc::new(FakeAdapter {
+                requests: Mutex::default(),
+                script: harness.adapter.script.clone(),
+                title: None,
+                responses: Arc::default(),
+                steers: Some(steers.clone()),
+                finishers: Mutex::default(),
+            });
+            harness.engine.set_adapter(Some(active.clone()));
+            active
+        } else {
+            harness.adapter.clone()
+        };
+        harness.send("t", "m1", "paint it");
+        harness.wait_for(|event| match event {
+            Event::ThreadStatusSet { .. } => Some(()),
+            _ => None,
+        });
+        let image = harness
+            .engine
+            .save_image("sample.png", "image/png", "cG5n")
+            .unwrap();
+        let path = harness.engine.attachment_path(&image).unwrap();
+        let answers = vec!["Green".to_owned(), "Match this".to_owned()];
+        harness
+            .engine
+            .dispatch(Command::RequestRespond {
+                thread_id: "t".into(),
+                request_id: "q1".into(),
+                response: RequestResponse::Answers { answers },
+                answer_attachments: vec![vec![], vec![image.clone()]],
+            })
+            .unwrap();
+        assert_eq!(
+            *active.responses.lock().unwrap(),
+            vec![(
+                "q1".into(),
+                RequestResponse::Answers {
+                    answers: vec![
+                        "Green".into(),
+                        if native {
+                            "Match this".into()
+                        } else {
+                            format!("Match this\n\n[Image #1 \"sample.png\" is saved at: {path}]")
+                        }
+                    ]
+                }
+            )]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"png");
+        assert_eq!(active.requests.lock().unwrap().len(), 1);
+        assert_eq!(steers.lock().unwrap().len(), usize::from(native));
+        let item = harness.engine.thread_item("t", "q1").unwrap().unwrap();
+        let ItemContent::Questions {
+            answers,
+            answer_attachments,
+            ..
+        } = item.content
+        else {
+            panic!("expected questions");
+        };
+        assert_eq!(answers.unwrap(), ["Green", "Match this"]);
+        assert_eq!(answer_attachments, vec![vec![], vec![image]]);
+        harness
+            .engine
+            .dispatch(Command::ThreadDelete {
+                thread_id: "t".into(),
+            })
+            .unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+    }
 }
 
 #[test]
@@ -2513,12 +2546,20 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
     let asked = vec![ProviderOutput::RequestOpened {
         request_id: "q1".into(),
         content: ItemContent::Questions {
-            questions: vec![hoshi_core::Question {
-                header: "Color".into(),
-                question: "Which color?".into(),
-                options: Vec::new(),
-                multi_select: false,
-            }],
+            questions: vec![
+                hoshi_core::Question {
+                    header: String::new(),
+                    question: "First?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                },
+                hoshi_core::Question {
+                    header: "Color".into(),
+                    question: "Which color?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                },
+            ],
             status: RequestStatus::Pending,
             answers: None,
             answer_attachments: Vec::new(),
@@ -2550,6 +2591,7 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
     assert_eq!(engine.snapshot().pending_requests.len(), 1);
     assert_eq!(engine.snapshot().threads[0].status, ThreadStatus::Idle);
 
+    let first = engine.save_image("first.png", "image/png", "YWJj").unwrap();
     let image = engine
         .save_image("sample.png", "image/png", "cG5n")
         .unwrap();
@@ -2558,9 +2600,9 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
             thread_id: "t".into(),
             request_id: "q1".into(),
             response: RequestResponse::Answers {
-                answers: vec!["Blue".into()],
+                answers: vec!["[Image #1]".into(), "Blue [Image #1]".into()],
             },
-            answer_attachments: vec![vec![image.clone()]],
+            answer_attachments: vec![vec![first.clone()], vec![image.clone()]],
         })
         .unwrap();
     events
@@ -2571,12 +2613,12 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
     assert!(engine.snapshot().pending_requests.is_empty());
     let sent = again.requests.lock().unwrap();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].attachments.len(), 1);
-    assert_eq!(sent[0].attachments[0].attachment, image);
+    assert_eq!(sent[0].attachments.len(), 2);
+    assert_eq!(sent[0].attachments[0].attachment, first);
+    assert_eq!(sent[0].attachments[1].attachment, image);
     assert_eq!(
         sent[0].prompt,
-        "Which color?
-Blue"
+        "First?\n[Image #1]\n\nWhich color?\nBlue [Image #2]"
     );
 }
 

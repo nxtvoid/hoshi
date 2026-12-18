@@ -569,6 +569,16 @@ pub(super) fn resolved(
     response: &RequestResponse,
     answer_attachments: Vec<Vec<MessageAttachment>>,
 ) -> Option<ItemContent> {
+    if !answer_attachments.is_empty()
+        && !matches!(response, RequestResponse::Answers { answers } if answers.len()==answer_attachments.len())
+    {
+        return None;
+    }
+    let answer_attachments = if answer_attachments.iter().all(Vec::is_empty) {
+        Vec::new()
+    } else {
+        answer_attachments
+    };
     let feedback = |decision: ApprovalDecision, feedback: &Option<String>| {
         let feedback = feedback.as_deref().map(str::trim).unwrap_or_default();
         (decision == ApprovalDecision::Decline && !feedback.is_empty()).then(|| feedback.to_owned())
@@ -630,8 +640,7 @@ pub(super) fn resolved(
             saved: Some(*saved),
         }),
         (ItemContent::Questions { questions, .. }, RequestResponse::Answers { answers })
-            if answers.len() == questions.len()
-                && (answer_attachments.is_empty() || answer_attachments.len() == answers.len()) =>
+            if answers.len() == questions.len() =>
         {
             Some(ItemContent::Questions {
                 questions,

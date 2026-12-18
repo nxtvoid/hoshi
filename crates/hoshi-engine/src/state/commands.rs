@@ -1,4 +1,49 @@
 use crate::*;
+use hoshi_core::RequestResponse;
+
+fn combined_answers(
+    content: &ItemContent,
+    response: &RequestResponse,
+    groups: &[Vec<MessageAttachment>],
+) -> Option<String> {
+    let RequestResponse::Answers { mut answers } = response.clone() else {
+        return None;
+    };
+    let (mut images, mut files) = (0, 0);
+    for (answer, group) in answers.iter_mut().zip(groups) {
+        let (mut local_images, mut local_files) = (0, 0);
+        for file in group {
+            match file {
+                MessageAttachment::Image { .. } => local_images += 1,
+                MessageAttachment::File { .. } => local_files += 1,
+                _ => {}
+            }
+        }
+        for (kind, count, offset) in [
+            ("Image", local_images, images),
+            ("File", local_files, files),
+        ] {
+            for n in 1..=count {
+                let label = format!("[{kind} #{n}]");
+                if !answer.contains(&label) {
+                    answer.push(' ');
+                    answer.push_str(&label);
+                }
+            }
+            if offset > 0 {
+                for n in (1..=count).rev() {
+                    *answer = answer.replace(
+                        &format!("[{kind} #{n}]"),
+                        &format!("[{kind} #{}]", offset + n),
+                    );
+                }
+            }
+        }
+        images += local_images;
+        files += local_files;
+    }
+    answers_message(content, &RequestResponse::Answers { answers })
+}
 
 impl State {
     /// Does the I/O a command needs before the core can decide it: resolves a
@@ -363,7 +408,7 @@ impl State {
             }
             _ => None,
         };
-        let answer = match &command {
+        let mut answer = match &command {
             Command::RequestRespond {
                 thread_id,
                 request_id,
@@ -377,19 +422,6 @@ impl State {
             )),
             _ => None,
         };
-        // A question whose turn is gone, as after a restart, is answered in a message.
-        let by_message = answer
-            .as_ref()
-            .and_then(|(thread_id, request_id, response, _)| {
-                if self.turns.contains_key(thread_id) {
-                    return None;
-                }
-                let asked = self.model.pending_request(request_id)?;
-                Some((
-                    thread_id.clone(),
-                    answers_message(&asked.content, response)?,
-                ))
-            });
         let freed_worktrees = self.worktrees_freed_by(&command);
         let freed_images = self.images_freed_by(&command);
         let deleted_threads: Vec<String> = self
@@ -411,7 +443,56 @@ impl State {
             _ => Vec::new(),
         };
         let now = now();
-        let events = decide(&self.model, command, &now)?;
+        let mut events = decide(&self.model, command, &now)?;
+
+        let mut by_message = false;
+
+        if let Some((thread_id, request_id, response, groups)) = &mut answer
+            && let Some(asked) = self.model.pending_request(request_id)
+            && let Some(text) = combined_answers(&asked.content, response, groups)
+        {
+            let message_id = delegation::new_id();
+            if let Some(turn) = self.turns.get(thread_id) {
+                if groups.iter().any(|group| !group.is_empty())
+                    && let RequestResponse::Answers { answers } = response
+                {
+                    let files = std::mem::take(groups)
+                        .into_iter()
+                        .map(|group| self.turn_attachments(group))
+                        .collect();
+                    if !turn.running.deliver_answer_attachments(
+                        request_id,
+                        &message_id,
+                        &text,
+                        answers,
+                        files,
+                    ) {
+                        return Err(CommandError::RequestResponseInvalid {
+                            request_id: request_id.clone(),
+                        });
+                    }
+                }
+            } else {
+                let attachments = std::mem::take(groups).into_iter().flatten().collect();
+                by_message = true;
+                let missing = self.worktree_missing(thread_id);
+                let message = self.prepare(Command::MessageSend {
+                    thread_id: thread_id.clone(),
+                    message_id,
+                    text,
+                    attachments,
+                    author: hoshi_core::MessageAuthor::Hoshi,
+                })?;
+                if missing {
+                    self.start_worktree_setup(thread_id);
+                }
+                if let Some(held) = self.thread_ops.get_mut(thread_id) {
+                    held.push(message);
+                } else if let Some(message) = self.setups.hold(message) {
+                    events.extend(decide(&self.model, message, &now)?);
+                }
+            }
+        }
         self.commit(&events, &now)?;
         self.react(&events);
         for thread_id in &removed_with_project {
@@ -425,26 +506,11 @@ impl State {
                 }
             }
         }
-        if let Some((thread_id, request_id, mut response, attachments)) = answer {
-            if let Some(turn) = self.turns.get(&thread_id) {
-                if let hoshi_core::RequestResponse::Answers { answers } = &mut response {
-                    for (answer, files) in answers.iter_mut().zip(attachments) {
-                        *answer = hoshi_providers::with_context(
-                            std::mem::take(answer),
-                            &self.turn_attachments(files),
-                        );
-                    }
-                }
-                turn.running.respond(&request_id, &response);
-            } else if let Some((thread_id, text)) = by_message {
-                self.run_command(Command::MessageSend {
-                    thread_id,
-                    message_id: delegation::new_id(),
-                    text,
-                    attachments: attachments.into_iter().flatten().collect(),
-                    author: hoshi_core::MessageAuthor::Hoshi,
-                })?;
-            }
+        if let Some((thread_id, request_id, response, _)) = answer
+            && let Some(turn) = self.turns.get(&thread_id)
+            && !by_message
+        {
+            turn.running.respond(&request_id, &response);
         }
         if let Some((thread_id, tool_use_id)) = stop
             && let Some(turn) = self.turns.get(&thread_id)

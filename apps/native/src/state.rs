@@ -405,6 +405,47 @@ impl Workspace {
                     .and_then(|id| self.model.thread(&id))
                     .map(|thread| thread.project_id.clone());
                 self.model.apply(&envelope.event);
+                if let Event::ItemAdded { item } = &envelope.event
+                    && let hoshi_core::ItemContent::Questions {
+                        status,
+                        answer_attachments,
+                        ..
+                    } = &item.content
+                    && *status != hoshi_core::RequestStatus::Pending
+                {
+                    let keys: Vec<_> = self
+                        .drafts
+                        .keys()
+                        .filter(|key| crate::drafts::question_id(key) == Some(item.id.as_str()))
+                        .cloned()
+                        .collect();
+                    for key in &keys {
+                        if let Some(draft) = self.drafts.get_mut(key) {
+                            draft.attachments.retain(|file| {
+                                !answer_attachments
+                                    .iter()
+                                    .flatten()
+                                    .any(|sent| sent == &file.attachment)
+                            });
+                        }
+                    }
+                    self.forget_drafts(&keys, cx);
+                }
+                if matches!(
+                    envelope.event,
+                    Event::ThreadDeleted { .. } | Event::ProjectRemoved { .. }
+                ) {
+                    let keys: Vec<_> = self
+                        .drafts
+                        .keys()
+                        .filter(|key| {
+                            crate::drafts::question_id(key)
+                                .is_some_and(|id| self.model.pending_request(id).is_none())
+                        })
+                        .cloned()
+                        .collect();
+                    self.forget_drafts(&keys, cx);
+                }
                 self.unseen.take();
                 let model = &self.model;
                 self.visiting.retain(|thread_id, ended| {
