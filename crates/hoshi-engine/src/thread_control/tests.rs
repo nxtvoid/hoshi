@@ -393,6 +393,7 @@ fn pending_questions_are_listed_read_and_answered_but_never_approvals() {
             questions: vec![question("Which color?"), question("Which shade?")],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
     add(

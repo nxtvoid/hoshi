@@ -188,6 +188,7 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
             questions,
             status,
             answers,
+            ..
         } => {
             let icon = if *status == RequestStatus::Resolved {
                 Icon::new(IconName::MessageCircleQuestionMark)

@@ -164,6 +164,9 @@ impl State {
             .flat_map(|thread| self.store.thread_items(&thread.id).unwrap_or_default())
             .flat_map(|item| match item.content {
                 ItemContent::UserMessage { attachments, .. } => attachments,
+                ItemContent::Questions {
+                    answer_attachments, ..
+                } => answer_attachments.into_iter().flatten().collect(),
                 _ => Vec::new(),
             })
             .filter(|attachment| {
@@ -365,13 +368,19 @@ impl State {
                 thread_id,
                 request_id,
                 response,
-            } => Some((thread_id.clone(), request_id.clone(), response.clone())),
+                answer_attachments,
+            } => Some((
+                thread_id.clone(),
+                request_id.clone(),
+                response.clone(),
+                answer_attachments.clone(),
+            )),
             _ => None,
         };
         // A question whose turn is gone, as after a restart, is answered in a message.
         let by_message = answer
             .as_ref()
-            .and_then(|(thread_id, request_id, response)| {
+            .and_then(|(thread_id, request_id, response, _)| {
                 if self.turns.contains_key(thread_id) {
                     return None;
                 }
@@ -416,19 +425,26 @@ impl State {
                 }
             }
         }
-        if let Some((thread_id, request_id, response)) = answer
-            && let Some(turn) = self.turns.get(&thread_id)
-        {
-            turn.running.respond(&request_id, &response);
-        }
-        if let Some((thread_id, text)) = by_message {
-            self.run_command(Command::MessageSend {
-                thread_id,
-                message_id: delegation::new_id(),
-                text,
-                attachments: Vec::new(),
-                author: hoshi_core::MessageAuthor::Hoshi,
-            })?;
+        if let Some((thread_id, request_id, mut response, attachments)) = answer {
+            if let Some(turn) = self.turns.get(&thread_id) {
+                if let hoshi_core::RequestResponse::Answers { answers } = &mut response {
+                    for (answer, files) in answers.iter_mut().zip(attachments) {
+                        *answer = hoshi_providers::with_context(
+                            std::mem::take(answer),
+                            &self.turn_attachments(files),
+                        );
+                    }
+                }
+                turn.running.respond(&request_id, &response);
+            } else if let Some((thread_id, text)) = by_message {
+                self.run_command(Command::MessageSend {
+                    thread_id,
+                    message_id: delegation::new_id(),
+                    text,
+                    attachments: attachments.into_iter().flatten().collect(),
+                    author: hoshi_core::MessageAuthor::Hoshi,
+                })?;
+            }
         }
         if let Some((thread_id, tool_use_id)) = stop
             && let Some(turn) = self.turns.get(&thread_id)

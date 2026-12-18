@@ -40,25 +40,44 @@ impl Composer {
             .map(|item| (*item).clone())
     }
 
-    fn respond(&mut self, request: &ThreadItem, response: RequestResponse, cx: &mut Context<Self>) {
+    fn respond(
+        &mut self,
+        request: &ThreadItem,
+        response: RequestResponse,
+        attachments: Vec<Vec<hoshi_core::MessageAttachment>>,
+        cx: &mut Context<Self>,
+    ) {
         let engine = self.workspace.read(cx).engine.clone();
+        let request_id = request.id.clone();
         let command = Command::RequestRespond {
             thread_id: request.thread_id.clone(),
             request_id: request.id.clone(),
             response,
+            answer_attachments: if attachments.iter().all(Vec::is_empty) {
+                Vec::new()
+            } else {
+                attachments
+            },
         };
         self.error = None;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { engine.dispatch(command) })
                 .await;
-            if let Err(error) = result {
-                this.update(cx, |this, cx| {
-                    this.error = Some(super::command_error_message(&error).into());
-                    cx.notify();
-                })
-                .ok();
-            }
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    if this
+                        .pending_request(cx)
+                        .is_some_and(|request| request.id == request_id)
+                    {
+                        this.error = Some(super::command_error_message(&error).into());
+                    }
+                } else {
+                    this.progress.remove(&request_id);
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -74,6 +93,7 @@ impl Composer {
         self.respond(
             request,
             RequestResponse::Decision { decision, feedback },
+            Vec::new(),
             cx,
         );
     }
@@ -93,16 +113,46 @@ impl Composer {
         let ItemContent::Questions { questions, .. } = &request.content else {
             return false;
         };
-        let answer = answer_text(&from.selected, custom);
-        let (next, answers) = answer_question(from, questions.len(), &answer);
+        let ordered = if custom.is_empty() {
+            Vec::new()
+        } else {
+            self.ordered_attachments(cx)
+        };
+        if ordered
+            .iter()
+            .any(|file| file.failed || file.saved.is_none())
+        {
+            return false;
+        }
+        let labels = super::chips::attachment_labels(
+            &ordered
+                .iter()
+                .map(|file| (file.key, file.kind))
+                .collect::<Vec<_>>(),
+        );
+        let custom = super::chips::number_attachment_chips(custom, &labels);
+        let answer = answer_text(&from.selected, &custom);
+        let (mut next, answers) = answer_question(from, questions.len(), &answer);
+        if answers.is_none() && next == *from {
+            return false;
+        }
+        self.attachments
+            .retain(|file| !labels.contains_key(&file.key));
+        next.attachments
+            .push(ordered.into_iter().filter_map(|file| file.saved).collect());
         if let Some(answers) = answers {
-            self.respond(request, RequestResponse::Answers { answers }, cx);
+            self.respond(
+                request,
+                RequestResponse::Answers { answers },
+                next.attachments,
+                cx,
+            );
             return true;
         }
-        let moved = next != *from;
+
         self.progress.insert(request.id.clone(), next);
         cx.notify();
-        moved
+        true
     }
 
     pub(super) fn pick_option(

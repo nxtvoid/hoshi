@@ -679,6 +679,7 @@ impl Turn {
                 questions: asked,
                 status: RequestStatus::Pending,
                 answers: None,
+                answer_attachments: Vec::new(),
             },
         });
         self.emit(outputs);

@@ -99,6 +99,7 @@ fn question(thread_id: &str, created_at: &str) -> ThreadItem {
             }],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     }
 }
@@ -455,6 +456,7 @@ fn the_user_s_message_answer_secret_pin_archive_or_wake_end_the_snooze() {
     assert_eq!(sent.thread("t").unwrap().snoozed_until, None);
 
     let answer = Command::RequestRespond {
+        answer_attachments: Vec::new(),
         thread_id: "t".into(),
         request_id: "question-2026-11-15T11:00:00.000Z".into(),
         response: RequestResponse::Answers {
@@ -484,6 +486,7 @@ fn the_user_s_message_answer_secret_pin_archive_or_wake_end_the_snooze() {
         let events = run(
             &mut model,
             Command::RequestRespond {
+                answer_attachments: Vec::new(),
                 thread_id: "t".into(),
                 request_id: "secret".into(),
                 response: RequestResponse::Secret { saved },

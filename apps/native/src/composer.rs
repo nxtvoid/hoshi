@@ -266,7 +266,12 @@ impl Composer {
     /// Keeps what is written as the draft of where it goes, then shows the draft of where the
     /// composer writes now: its text with its chips, and its saved images and files.
     fn follow_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = self.workspace.read(cx).draft_key(cx);
+        let key = match self.pending_request(cx) {
+            Some(request) if matches!(request.content, ItemContent::Questions { .. }) => {
+                Some(format!("question:{}:{}", request.thread_id, request.id))
+            }
+            _ => self.workspace.read(cx).draft_key(cx),
+        };
         if key == self.draft_key {
             return;
         }

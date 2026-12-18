@@ -355,9 +355,7 @@ fn a_file_still_saving_when_the_thread_changes_joins_its_draft(cx: &mut TestAppC
     assert_eq!(back, 1);
 }
 
-#[gpui_kit::test]
-fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestAppContext) {
-    let mut h = harness(cx, "paste");
+fn paste_screenshot(h: &mut Harness) {
     let mut bmp = Vec::new();
     image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
         .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
@@ -366,7 +364,12 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
     h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&screenshot));
     h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
+}
 
+#[gpui_kit::test]
+fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "paste");
+    paste_screenshot(&mut h);
     let saved = h.composer.read_with(&h.cx, |composer, _| {
         composer
             .attachments
@@ -1415,6 +1418,66 @@ fn typed_text_declines_a_pending_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn custom_answers_take_only_their_own_images(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "answer-image");
+    h.cx.simulate_input("later");
+    paste_screenshot(&mut h);
+    let original = value(&mut h);
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![
+                question(&["red", "blue"]),
+                question(&["big", "small"]),
+                question(&["yes", "no"]),
+            ],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: Vec::new(),
+        },
+    );
+    assert_eq!(value(&mut h), "");
+    h.cx.simulate_keystrokes("1");
+    h.cx.run_until_parked();
+    paste_screenshot(&mut h);
+    h.cx.simulate_input("match this");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "");
+    h.composer.read_with(&h.cx, |composer, cx| {
+        let progress = &composer.progress["q1"];
+        assert_eq!(progress.answers, ["red", "match this"]);
+        assert!(progress.attachments[0].is_empty());
+        assert_eq!(progress.attachments[1].len(), 1);
+        assert!(composer.attachments.is_empty());
+        let draft = &composer.workspace.read(cx).drafts[&h.thread_id];
+        assert_eq!(draft.attachments.len(), 1);
+        assert_ne!(draft.attachments[0].attachment, progress.attachments[1][0]);
+    });
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![
+                question(&["red", "blue"]),
+                question(&["big", "small"]),
+                question(&["yes", "no"]),
+            ],
+            status: RequestStatus::Resolved,
+            answers: Some(vec!["red".into(), "match this".into(), "yes".into()]),
+            answer_attachments: Vec::new(),
+        },
+    );
+    assert_eq!(value(&mut h), original);
+    assert_eq!(
+        h.composer
+            .read_with(&h.cx, |composer, _| composer.attachments.len()),
+        1
+    );
+}
+
+#[gpui_kit::test]
 fn digits_answer_questions_one_by_one(cx: &mut TestAppContext) {
     let mut h = harness(cx, "questions");
     ask(
@@ -1424,6 +1487,7 @@ fn digits_answer_questions_one_by_one(cx: &mut TestAppContext) {
             questions: vec![question(&["red", "blue"]), question(&["small", "big"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
     assert_eq!(state(&mut h).0, crate::m::request_question_placeholder());
@@ -1455,6 +1519,7 @@ fn digits_typed_elsewhere_leave_the_question_unanswered(cx: &mut TestAppContext)
             questions: vec![question(&["red", "blue"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
 
@@ -1482,6 +1547,7 @@ fn a_long_question_wraps_inside_the_window(cx: &mut TestAppContext) {
             questions: vec![long, question(&["red", "blue"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
     h.cx.update(|window, cx| window.draw(cx).clear(cx));

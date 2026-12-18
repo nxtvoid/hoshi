@@ -169,6 +169,7 @@ impl Live {
         for request in self.engine.snapshot().pending_requests {
             if let ItemContent::Approval { .. } = request.content {
                 let _ = self.engine.dispatch(Command::RequestRespond {
+                    answer_attachments: Vec::new(),
                     thread_id: request.thread_id.clone(),
                     request_id: request.id.clone(),
                     response: RequestResponse::Decision {

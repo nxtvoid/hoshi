@@ -5,6 +5,7 @@ mod acp;
 pub mod agent_processes;
 mod antigravity;
 mod attachments;
+pub use attachments::with_context;
 mod claude;
 mod codex;
 mod copilot;
