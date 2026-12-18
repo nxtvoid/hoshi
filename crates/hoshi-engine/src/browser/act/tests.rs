@@ -369,6 +369,106 @@ fn a_covered_element_isn_t_clicked() {
 }
 
 #[test]
+fn a_held_button_stays_active_and_focused_through_a_snapshot() {
+    let Some(mut rig) = Rig::open(
+        r#"<style>span{display:none}button:hover+span{display:block}</style>
+        <section><button ondblclick="log.push(event.detail)" oncontextmenu="event.preventDefault();log.push(event.isTrusted)">Open</button><span role=tooltip>Hint</span></section>"#,
+    ) else {
+        return;
+    };
+    let target = rig.reference("button");
+    let act = |rig: &mut Rig, action| rig.page.pointer(action, Some(&target), None).unwrap();
+    act(&mut rig, "hover");
+    assert_eq!(
+        rig.js("document.querySelector('span').checkVisibility()"),
+        json!(true)
+    );
+    act(&mut rig, "mouseDown");
+    rig.read();
+    assert_eq!(
+        rig.js("!!document.querySelector('section:focus-within button:active')"),
+        json!(true)
+    );
+    rig.page.pointer("mouseUp", None, None).unwrap();
+    assert_eq!(
+        rig.js("!!document.querySelector('button:active')"),
+        json!(false)
+    );
+    act(&mut rig, "doubleClick");
+    act(&mut rig, "rightClick");
+    assert_eq!(rig.js("log"), json!([2, true]));
+}
+
+#[test]
+fn page_initiated_navigation_releases_the_press_and_invalid_actions_do_not_aim() {
+    let Some(mut rig) = Rig::open("<button>Start</button>") else {
+        return;
+    };
+    assert!(
+        rig.page
+            .pointer("mouseUp", Some("e999"), None)
+            .unwrap_err()
+            .contains("no mouse button")
+    );
+    assert_eq!(rig.page.take_acted_at(), None);
+    rig.page
+        .pointer("mouseDown", None, Some((15., 15.)))
+        .unwrap();
+    rig.page.take_acted_at();
+    assert!(rig.page.click("e999").unwrap_err().contains("mouseUp"));
+    assert_eq!(rig.page.take_acted_at(), None);
+    rig.js("setTimeout(() => location.href='about:blank', 20); 1");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lock(&rig.page.held).is_some() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    rig.page.pointer("click", None, Some((20., 20.))).unwrap();
+}
+
+#[test]
+fn navigating_while_pressed_does_not_leave_the_mouse_down() {
+    let Some(mut rig) = Rig::open("<button>Start</button>") else {
+        return;
+    };
+    let target = rig.reference("button");
+    rig.page.pointer("mouseDown", Some(&target), None).unwrap();
+    rig.page
+        .navigate(
+            "data:text/html,<button onclick='document.title=1'>Next</button>",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    rig.read();
+    rig.click("button").unwrap();
+    assert_eq!(rig.js("document.title"), json!("1"));
+}
+
+#[test]
+fn dragging_selects_text_and_drops_html_data() {
+    let Some(mut rig) = Rig::open(
+        r#"<style>body{margin:0}div{width:240px;height:60px;font:20px monospace}</style>
+        <div>Sample text</div>
+        <div draggable=true ondragstart="event.dataTransfer.setData('text/plain','item')">Item</div>
+        <div ondragover="event.preventDefault()" ondrop="event.preventDefault();log.push(event.isTrusted,event.dataTransfer.getData('text/plain'))">Target</div>"#,
+    ) else {
+        return;
+    };
+    let drag = |rig: &mut Rig, start, end| {
+        rig.page.pointer("mouseDown", None, Some(start)).unwrap();
+        rig.page.pointer("mouseMove", None, Some(end)).unwrap();
+        rig.page.pointer("mouseUp", None, None).unwrap();
+    };
+    drag(&mut rig, (1., 10.), (180., 10.));
+    assert_eq!(
+        rig.js("getSelection().toString().trim()"),
+        json!("Sample text")
+    );
+    drag(&mut rig, (40., 80.), (40., 150.));
+    assert_eq!(rig.js("log"), json!([true, "item"]));
+}
+
+#[test]
 fn a_disabled_element_is_waited_for_then_refused() {
     let Some(mut rig) = Rig::open(
         "<button disabled onclick=log.push('native')>Native</button><button aria-disabled=true>Aria</button>",

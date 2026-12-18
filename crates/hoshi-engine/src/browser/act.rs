@@ -262,6 +262,28 @@ const SELECT: &str = r#"function (values) {
   return {};
 }"#;
 
+#[derive(Clone, Copy)]
+pub(super) struct HeldButton {
+    pub(super) by_agent: bool,
+    point: (f64, f64),
+    right: bool,
+    count: usize,
+}
+
+impl HeldButton {
+    fn buttons(self) -> u8 {
+        if self.right { 2 } else { 1 }
+    }
+
+    fn params(self, down: bool) -> Value {
+        json!({
+            "button": if self.right {"right"} else {"left"},
+            "buttons": if down { self.buttons() } else { 0 },
+            "clickCount": self.count,
+        })
+    }
+}
+
 impl Page {
     /// The agent is about to act.
     pub fn begin_act(&mut self) {
@@ -417,7 +439,7 @@ impl Page {
                 && let (Some(x), Some(y)) = (problem["x"].as_f64(), problem["y"].as_f64())
             {
                 pointed = true;
-                self.mouse("mouseMoved", (x, y), json!({}))?;
+                self.move_to((x, y))?;
             }
             thread::sleep(ACTIONABLE_POLL);
         }
@@ -466,31 +488,133 @@ impl Page {
         self.call("Input.dispatchMouseEvent", params).map(|_| ())
     }
 
+    #[cfg(test)]
     pub fn click(&mut self, reference: &str) -> Result<(), String> {
-        let point = self.aim(reference, true)?;
-        self.click_point(point)
+        self.pointer("click", Some(reference), None)
     }
 
-    /// Clicks `point` for the agent.
-    pub fn click_point(&mut self, point: (f64, f64)) -> Result<(), String> {
-        self.acted_at = Some(point);
-        self.mouse("mouseMoved", point, json!({}))?;
-        self.reaches_page();
-        self.click_at(point)
-    }
-
-    pub fn click_at(&self, point: (f64, f64)) -> Result<(), String> {
-        let press = json!({ "button": "left", "clickCount": 1 });
-        self.mouse("mouseMoved", point, json!({}))?;
-        self.mouse("mousePressed", point, press.clone())?;
-        self.mouse("mouseReleased", point, press)
-    }
-
+    #[cfg(test)]
     pub fn hover(&mut self, reference: &str) -> Result<(), String> {
-        let point = self.aim(reference, false)?;
-        self.acted_at = Some(point);
+        self.pointer("hover", Some(reference), None)
+    }
+
+    pub fn pointer(
+        &mut self,
+        action: &str,
+        reference: Option<&str>,
+        point: Option<(f64, f64)>,
+    ) -> Result<(), String> {
+        let held = *lock(&self.held);
+        if held.is_some_and(|h| !h.by_agent) {
+            return Err("the user is holding the mouse button".into());
+        }
+        match action {
+            "mouseUp" if held.is_none() => return Err("no mouse button held".into()),
+            "hover" | "mouseMove" | "mouseUp" => (),
+            "click" | "doubleClick" | "rightClick" | "mouseDown" => {
+                if held.is_some() {
+                    return Err("release the held button with mouseUp first".into());
+                }
+            }
+            _ => return Err(format!("unknown action {action}")),
+        }
+        let point = match (point, reference) {
+            (Some(point), _) => point,
+            (_, Some(reference)) => self.aim(
+                reference,
+                !matches!(action, "hover" | "mouseMove" | "mouseUp"),
+            )?,
+            _ if action == "mouseUp" => held.ok_or("no mouse button held")?.point,
+            _ => return Err(format!("pass a ref or x and y to {action}")),
+        };
         self.reaches_page();
-        self.mouse("mouseMoved", point, json!({}))
+        match action {
+            "hover" | "mouseMove" => self.move_to(point),
+            "mouseDown" => self.mouse_down(point, false, 1, true),
+            "mouseUp" => self.mouse_up(point),
+            "doubleClick" => {
+                self.click_at(point, false, 1)?;
+                self.click_at(point, false, 2)
+            }
+            "rightClick" => self.click_at(point, true, 1),
+            "click" => self.click_at(point, false, 1),
+            _ => Err(format!("unknown action {action}")),
+        }?;
+        self.acted_at = Some(point);
+        Ok(())
+    }
+
+    fn click_at(&mut self, point: (f64, f64), right: bool, count: usize) -> Result<(), String> {
+        self.mouse_down(point, right, count, true)?;
+        self.mouse_up(point)
+    }
+
+    pub fn mouse_down(
+        &mut self,
+        point: (f64, f64),
+        right: bool,
+        count: usize,
+        by_agent: bool,
+    ) -> Result<(), String> {
+        self.move_to(point)?;
+        let held = HeldButton {
+            by_agent,
+            point,
+            right,
+            count,
+        };
+        *lock(&self.held) = Some(held);
+        self.mouse("mousePressed", point, held.params(true))
+            .inspect_err(|_| {
+                *lock(&self.held) = None;
+            })
+    }
+
+    pub fn move_to(&mut self, point: (f64, f64)) -> Result<(), String> {
+        let Some(held) = *lock(&self.held) else {
+            return self.mouse("mouseMoved", point, json!({}));
+        };
+        let params = json!({
+            "button": if held.right { "right" } else { "left" },
+            "buttons": held.buttons(),
+        });
+        let (dx, dy) = (point.0 - held.point.0, point.1 - held.point.1);
+        let steps = if held.by_agent {
+            (dx.hypot(dy) / 12.).ceil().clamp(1., 12.) as usize
+        } else {
+            1
+        };
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            let at = (held.point.0 + dx * t, held.point.1 + dy * t);
+            self.mouse("mouseMoved", at, params.clone())?;
+        }
+        if let Some(current) = lock(&self.held).as_mut() {
+            current.point = point;
+        }
+        Ok(())
+    }
+
+    pub fn mouse_up(&mut self, point: (f64, f64)) -> Result<(), String> {
+        let Some(held) = *lock(&self.held) else {
+            return Ok(());
+        };
+        let moved = if held.point == point {
+            Ok(())
+        } else {
+            self.move_to(point)
+        };
+        *lock(&self.held) = None;
+        let released = self.mouse("mouseReleased", point, held.params(false));
+        moved.and(released)
+    }
+
+    pub fn cancel_press(&self) -> Result<(), String> {
+        let held = lock(&self.held).take();
+        if let Some(held) = held {
+            self.mouse("mouseReleased", (-1., -1.), held.params(false))?;
+        }
+        Ok(())
     }
 
     /// Scrolls by `delta` pixels, at the element when given, else at the page's center.

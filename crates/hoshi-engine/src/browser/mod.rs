@@ -681,6 +681,7 @@ impl Browser {
         let viewport = Arc::new(Mutex::new(Viewport::new(size)));
         let metrics_lock = Arc::new(TimedLock::new());
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
+        let held = Arc::default();
         listen(
             &self.connection,
             &session_id,
@@ -690,6 +691,7 @@ impl Browser {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::clone(&held),
             observer,
         );
         follow_dialogs(&self.connection, &session_id, Arc::downgrade(&dialog));
@@ -704,6 +706,7 @@ impl Browser {
             metrics_lock,
             last_location,
             acted_at: None,
+            held,
             acted: false,
             console,
             size,
@@ -879,6 +882,7 @@ fn listen(
     metrics_lock: Weak<TimedLock>,
     dialog: Weak<Mutex<Option<Dialog>>>,
     last_location: Weak<Mutex<(String, String)>>,
+    held: Arc<Mutex<Option<act::HeldButton>>>,
     observer: Observer,
 ) {
     let events = connection.subscribe();
@@ -1018,6 +1022,9 @@ fn listen(
                 }
                 "Page.frameNavigated" => {
                     let top = event.params["frame"]["parentId"].is_null();
+                    if top {
+                        *lock(&held) = None;
+                    }
                     if top
                         && let Some(url) = event.params["frame"]["url"]
                             .as_str()
@@ -1171,6 +1178,7 @@ pub struct Page {
     last_location: Arc<Mutex<(String, String)>>,
     /// Where the agent last acted on an element.
     acted_at: Option<(f64, f64)>,
+    held: Arc<Mutex<Option<act::HeldButton>>>,
     /// Whether the agent's action reached the page.
     acted: bool,
     console: Arc<Mutex<VecDeque<String>>>,
@@ -1225,8 +1233,8 @@ impl Page {
         Ok(true)
     }
 
-    /// Dismisses the dialogs that would hold the page back from going elsewhere.
-    fn dismiss_dialogs(&self) -> Result<(), String> {
+    fn prepare_navigation(&mut self) -> Result<(), String> {
+        let _ = self.cancel_press();
         for _ in 0..MAX_DISMISSED {
             if !self.answer_dialog(false)? {
                 break;
@@ -1242,7 +1250,7 @@ impl Page {
 
     /// Goes to `url` and waits until it loaded, or `timeout` passed.
     pub fn navigate(&mut self, url: &str, timeout: Duration) -> Result<(), String> {
-        self.dismiss_dialogs()?;
+        self.prepare_navigation()?;
         let result = self.call("Page.navigate", json!({ "url": url }))?;
         if let Some(error) = result["errorText"]
             .as_str()
@@ -1524,7 +1532,7 @@ impl Page {
 
     /// Back (`-1`) or forward (`1`) in the page's history.
     pub fn go(&mut self, delta: i32, timeout: Duration) -> Result<(), String> {
-        self.dismiss_dialogs()?;
+        self.prepare_navigation()?;
         self.evaluate(&format!("history.go({delta})"))?;
         self.refs.clear();
         thread::sleep(READY_POLL);
@@ -1534,7 +1542,7 @@ impl Page {
     }
 
     pub fn reload(&mut self, timeout: Duration) -> Result<(), String> {
-        self.dismiss_dialogs()?;
+        self.prepare_navigation()?;
         self.call("Page.reload", json!({}))?;
         self.refs.clear();
         thread::sleep(READY_POLL);
@@ -1605,6 +1613,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(|_| {}),
         );
         let elsewhere = cdp::CdpEvent {
@@ -1888,6 +1897,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(move |event| {
                 if let PageEvent::Frame { width, height, .. } = event {
                     let _ = lock(&sender).send((width, height));
@@ -1934,6 +1944,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(move |event| {
                 if let PageEvent::Frame {
                     jpeg,
@@ -1992,6 +2003,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(move |event| {
                 if let PageEvent::Frame { width, height, .. } = event {
                     let _ = lock(&sender).send((width, height));
@@ -2111,6 +2123,7 @@ mod tests {
             metrics_lock: metrics_lock.clone(),
             last_location: Arc::default(),
             acted_at: None,
+            held: Arc::default(),
             acted: false,
             console: Arc::default(),
             size: DEFAULT_SIZE,

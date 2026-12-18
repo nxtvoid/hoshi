@@ -597,17 +597,36 @@ impl Browsing {
     pub(crate) fn user_input(&self, thread_id: &str, input: &BrowserInput) -> Result<(), String> {
         self.guarded(|| {
             let page = self.page(thread_id)?;
-            let page = lock(&page);
-            match input {
-                BrowserInput::Click { x, y } => page.click_at((*x, *y)),
+            let mut page = lock(&page);
+            let held = *lock(&page.held);
+            match *input {
+                BrowserInput::Key { ref key } => page.press(key),
+                BrowserInput::Text { ref text } => page.insert_text(text),
+                _ if held.is_some_and(|h| h.by_agent) => Ok(()),
+                BrowserInput::CancelPress => page.cancel_press(),
+                BrowserInput::Hover { x, y } => page.move_to((x, y)),
+                BrowserInput::Leave if held.is_some() => Ok(()),
+                BrowserInput::Leave => page.move_to((-1., -1.)),
+                BrowserInput::MouseDown { .. } | BrowserInput::Click { .. } if held.is_some() => {
+                    Ok(())
+                }
+                BrowserInput::MouseDown {
+                    x,
+                    y,
+                    right,
+                    click_count,
+                } => page.mouse_down((x, y), right, click_count, false),
+                BrowserInput::MouseUp { x, y } => page.mouse_up((x, y)),
+                BrowserInput::Click { x, y } => {
+                    page.mouse_down((x, y), false, 1, false)?;
+                    page.mouse_up((x, y))
+                }
                 BrowserInput::Scroll {
                     x,
                     y,
                     delta_x,
                     delta_y,
-                } => page.scroll_at((*x, *y), (*delta_x, *delta_y)),
-                BrowserInput::Key { key } => page.press(key),
-                BrowserInput::Text { text } => page.insert_text(text),
+                } => page.scroll_at((x, y), (delta_x, delta_y)),
             }
         })
     }
@@ -871,11 +890,15 @@ fn act(page: &mut Page, action: &str, arguments: &Value) -> Result<(), String> {
     let reference = text(arguments, "ref");
     let needs_ref = || reference.ok_or(format!("`ref` is required to {action}"));
     match action {
-        "click" => match (arguments["x"].as_f64(), arguments["y"].as_f64()) {
-            (Some(x), Some(y)) => page.click_point((x, y)),
-            _ => page.click(needs_ref()?),
-        },
-        "hover" => page.hover(needs_ref()?),
+        "click" | "doubleClick" | "rightClick" | "hover" | "mouseDown" | "mouseMove"
+        | "mouseUp" => {
+            let point = match (arguments["x"].as_f64(), arguments["y"].as_f64()) {
+                (Some(x), Some(y)) => Some((x, y)),
+                (None, None) => None,
+                _ => return Err("pass both x and y".into()),
+            };
+            page.pointer(action, reference, point)
+        }
         "type" => page.type_text(
             needs_ref()?,
             arguments["text"].as_str().unwrap_or_default(),

@@ -1,6 +1,90 @@
 use super::*;
 
 #[test]
+fn a_press_belongs_to_the_pointer_that_started_it() {
+    if find_browser().is_none() {
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-press-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let page = "data:text/html,<script>window.moves=[];document.onmousemove=e=>{if(e.buttons)moves.push(e.clientX)}</script>";
+    browsing
+        .call("t", "preview_open", &json!({"url":page}))
+        .unwrap();
+    let agent = |action| browsing.call("t", "preview_act", &json!({"action":action,"x":40,"y":50}));
+    let user = |input| browsing.user_input("t", &input).unwrap();
+    let down = BrowserInput::MouseDown {
+        x: 60.,
+        y: 50.,
+        right: false,
+        click_count: 1,
+    };
+    let up = BrowserInput::MouseUp { x: 60., y: 50. };
+    agent("mouseDown").unwrap();
+    user(BrowserInput::Hover { x: 300., y: 50. });
+    user(BrowserInput::Leave);
+    user(down.clone());
+    user(up.clone());
+    user(BrowserInput::CancelPress);
+    agent("mouseUp").unwrap();
+    user(down);
+    assert!(agent("mouseMove").is_err());
+    assert!(agent("mouseUp").is_err());
+    user(BrowserInput::Hover { x: 170., y: 50. });
+    user(BrowserInput::CancelPress);
+    user(up);
+    assert_eq!(browsing.user_evaluate("t", "moves").unwrap(), json!([170]));
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn hovering_a_row_without_a_ref_keeps_keyboard_focus() {
+    if find_browser().is_none() {
+        eprintln!("no Chromium-based browser here; skipping");
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-hover-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let call = |name, args| browsing.call("t", name, &args).unwrap();
+    let page = concat!(
+        "data:text/html,<!doctype html>",
+        "<style>td{width:200px;height:60px}tr:hover{background:gold}</style>",
+        "<table><tr><td>Apples</td></tr></table><input>",
+        "<script>window.clicks=0;document.onclick=()=>clicks++</script>",
+    );
+    call("preview_open", json!({ "url": page }));
+    call("preview_act", json!({ "action": "press", "key": "Tab" }));
+    call(
+        "preview_act",
+        json!({ "action": "hover", "x": 40, "y": 30 }),
+    );
+    let snapshot = call("preview_snapshot", json!({ "includeImage": true }));
+    assert!(snapshot["snapshot"].as_str().unwrap().contains("[focused]"));
+    let state = call(
+        "preview_evaluate",
+        json!({ "expression": concat!(
+            "[getComputedStyle(document.querySelector('tr:hover')).backgroundColor,",
+            " !!document.querySelector('input:focus'), clicks]",
+        ) }),
+    );
+    assert_eq!(state["value"], json!(["rgb(255, 215, 0)", true, 0]));
+    let check = |input, hovered| {
+        browsing.user_input("t", &input).unwrap();
+        let state = call(
+            "preview_evaluate",
+            json!({ "expression": "[!!document.querySelector('tr:hover'), !!document.querySelector('input:focus'), clicks]" }),
+        );
+        assert_eq!(state["value"], json!([hovered, true, 0]));
+    };
+    check(BrowserInput::Leave, false);
+    check(BrowserInput::Hover { x: 40., y: 30. }, true);
+    check(BrowserInput::Leave, false);
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
 fn an_agent_opens_reads_uses_and_closes_its_page() {
     if find_browser().is_none() {
         eprintln!("no Chromium-based browser here; skipping");
@@ -235,6 +319,7 @@ fn a_busy_page_keeps_no_other_page_waiting() {
             metrics_lock: Arc::default(),
             last_location: Arc::default(),
             acted_at: None,
+            held: Arc::default(),
             acted: false,
             console: Arc::default(),
             size: DEFAULT_SIZE,
@@ -421,6 +506,7 @@ fn same_size_fit_and_resize_announce_fitted_while_dialog_holds_page() {
             "Example".into(),
         ))),
         acted_at: None,
+        held: Arc::default(),
         acted: false,
         console: Arc::default(),
         size: DEFAULT_SIZE,
