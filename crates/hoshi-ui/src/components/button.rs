@@ -158,6 +158,21 @@ fn luminance(color: Hsla) -> f32 {
     0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
 }
 
+fn destructive_rest(color: Hsla, surface: Hsla) -> (Hsla, Hsla) {
+    let background = color.opacity(0.16);
+    let base = luminance(surface.blend(background)) + 0.05;
+    let mut icon = Hsla { a: 1., ..color };
+    let step = if base >= 0.05 * 3. { -0.025 } else { 0.025 };
+    for _ in 0..=40 {
+        let ink = luminance(icon) + 0.05;
+        if ink.max(base) / ink.min(base) >= 3. {
+            break;
+        }
+        icon.l = (icon.l + step).clamp(0., 1.);
+    }
+    (background, icon)
+}
+
 fn destructive_hover(mut background: Hsla, foreground: Hsla) -> Hsla {
     background.a = 1.;
     let max_luminance = (luminance(foreground) + 0.05) / 3. - 0.05;
@@ -202,12 +217,15 @@ impl RenderOnce for Button {
                 colors.muted,
                 None,
             ),
-            ButtonVariant::Destructive => (
-                colors.destructive.opacity(0.16),
-                colors.destructive,
-                destructive_hover(colors.destructive, colors.destructive_foreground),
-                None,
-            ),
+            ButtonVariant::Destructive => {
+                let (bg, fg) = destructive_rest(colors.destructive, colors.card);
+                (
+                    bg,
+                    fg,
+                    destructive_hover(colors.destructive, colors.destructive_foreground),
+                    None,
+                )
+            }
         };
         let (height, pad, text, icon_size, radius) = match self.size {
             ButtonSize::Xs => (px(24.), px(8.), rems(0.75), px(12.), px(8.)),
@@ -371,8 +389,23 @@ impl RenderOnce for Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{destructive_hover, destructive_pressed, luminance};
+    use super::{destructive_hover, destructive_pressed, destructive_rest, luminance};
     use crate::theme::{ThemeMode, colors};
+
+    #[test]
+    fn resting_icon_contrasts_with_the_tinted_card() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = colors(mode);
+            for lightness in [0.05, theme.destructive.l, 0.98] {
+                let mut color = theme.destructive;
+                color.l = lightness;
+                let (bg, icon) = destructive_rest(color, theme.card);
+                let surface = luminance(theme.card.blend(bg));
+                let ink = luminance(icon);
+                assert!((ink.max(surface) + 0.05) / (ink.min(surface) + 0.05) >= 3.);
+            }
+        }
+    }
 
     #[test]
     fn destructive_states_keep_icon_contrast_and_darken_on_press() {
