@@ -96,6 +96,27 @@ fn value(harness: &mut Harness) -> String {
 }
 
 #[gpui_kit::test]
+fn clicking_editor_padding_accepts_typing(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "editor-padding");
+    let bounds = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.bounds());
+    for y in [bounds.top() + px(2.), bounds.bottom() - px(2.)] {
+        h.cx.update(|window, cx| window.blur(cx));
+        h.cx.run_until_parked();
+        h.cx.simulate_click(
+            gpui_kit::point(bounds.center().x, y),
+            gpui_kit::Modifiers::none(),
+        );
+        h.cx.run_until_parked();
+        h.cx.simulate_input("a");
+        assert_eq!(value(&mut h), "a");
+        h.cx.simulate_keystrokes("backspace");
+        assert_eq!(value(&mut h), "");
+    }
+}
+
+#[gpui_kit::test]
 fn shift_enter_breaks_the_line_and_enter_sends(cx: &mut TestAppContext) {
     let mut h = harness(cx, "send");
     h.cx.simulate_input("first");

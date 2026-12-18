@@ -2321,6 +2321,7 @@ impl RichEditor {
         }
 
         // Clicked in padding, a margin gap, a list marker, a rule, or below the last block.
+        window.prevent_default();
         gpui_kit::base::GlobalState::suppress_text_selection(cx);
         self.selection = None;
         self.collapse_other_selections(None, cx);
