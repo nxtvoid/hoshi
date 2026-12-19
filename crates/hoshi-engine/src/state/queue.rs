@@ -148,7 +148,8 @@ impl State {
             .model
             .thread(thread_id)
             .is_some_and(|thread| thread.active_turn_id.is_none())
-            && !self.setups.holds(thread_id);
+            && !self.thread_ops.contains_key(thread_id)
+            && !self.setups.waiting(thread_id);
         let Some(queued) = self.queued.get_mut(thread_id).filter(|_| idle) else {
             return;
         };

@@ -360,6 +360,7 @@ impl State {
                 workspace,
                 checkpointed,
                 arrivals: 0,
+                questions: Default::default(),
                 cursor: None,
                 background,
                 compacting: false,

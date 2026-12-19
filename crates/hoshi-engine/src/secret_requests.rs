@@ -179,6 +179,7 @@ impl Engine {
             let _ = waiter.send(path);
         }
         state.run_command(Command::RequestRespond {
+            answer_attachments: Vec::new(),
             thread_id: thread_id.to_owned(),
             request_id: request_id.to_owned(),
             response: RequestResponse::Secret { saved },

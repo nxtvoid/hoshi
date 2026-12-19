@@ -2328,12 +2328,10 @@ mod tests {
                 }),
             )
             .unwrap();
-        let shows_pdf_fixture = |jpeg: &[u8]| {
-            let Ok(decoded) = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
-            else {
-                return false;
-            };
-            let rgb = decoded.to_rgb8();
+        let pdf_colors = |jpeg: &[u8]| {
+            let rgb = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+                .ok()?
+                .to_rgb8();
             let (mut yellow, mut dark) = (0usize, 0usize);
             for pixel in rgb.pixels() {
                 if pixel[0] > 200 && pixel[1] > 170 && pixel[2] < 60 {
@@ -2342,8 +2340,13 @@ mod tests {
                     dark += 1;
                 }
             }
-            yellow > 10_000 && dark > 5_000
+            Some((yellow, dark))
         };
+        let shows_pdf_fixture = |(yellow, dark)| yellow > 10_000 && dark > 5_000;
+        let product = browser
+            .connection
+            .call("Browser.getVersion", json!({}), None)
+            .map(|version| version["product"].clone());
 
         page.navigate(&format!("{base}/start"), Duration::from_secs(10))
             .unwrap();
@@ -2360,31 +2363,44 @@ mod tests {
             (initial_size, initial_w, initial_h),
             (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
-        assert!(!shows_pdf_fixture(&start_jpeg));
+        assert!(!pdf_colors(&start_jpeg).is_some_and(shows_pdf_fixture));
 
         assert!(!page.screenshot().unwrap().is_empty());
         while frames.try_recv().is_ok() {}
-        page.navigate(&format!("{base}/doc.pdf"), Duration::from_secs(10))
-            .unwrap();
+        page.navigate(
+            &format!("{base}/doc.pdf#view=Fit&toolbar=0"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
         let pdf_deadline = Instant::now() + Duration::from_secs(15);
-        let mut pdf_frame = None;
-        while pdf_frame.is_none() {
-            let remaining = pdf_deadline.saturating_duration_since(Instant::now());
-            let (jpeg, size, width, height) = frames
-                .recv_timeout(remaining)
-                .expect("timed out waiting for full-size PDF frame");
+        let mut received = 0;
+        let mut undecodable = 0;
+        let mut last_colors = None;
+        loop {
+            let (jpeg, size, width, height) = pdf_deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(std::sync::mpsc::RecvTimeoutError::Timeout)
+                .and_then(|remaining| frames.recv_timeout(remaining))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "waiting for full-size PDF frame failed ({error:?}): {received} frames, {undecodable} undecodable, \
+                         last (yellow, dark)={last_colors:?}, dpr={dpr}, browser={product:?}"
+                    )
+                });
+            received += 1;
             assert_eq!(
                 (size, width, height),
                 (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
             );
-            if shows_pdf_fixture(&jpeg) {
-                pdf_frame = Some((size, width, height));
+            let Some(colors) = pdf_colors(&jpeg) else {
+                undecodable += 1;
+                continue;
+            };
+            if shows_pdf_fixture(colors) {
+                break;
             }
+            last_colors = Some(colors);
         }
-        assert_eq!(
-            pdf_frame,
-            Some((Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1))
-        );
         assert!(!page.screenshot().unwrap().is_empty());
         page.go(-1, Duration::from_secs(10)).unwrap();
         assert!(page.location().unwrap().0.ends_with("/start"));

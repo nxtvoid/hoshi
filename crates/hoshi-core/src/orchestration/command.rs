@@ -135,6 +135,8 @@ pub enum Command {
         thread_id: String,
         request_id: String,
         response: RequestResponse,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answer_attachments: Vec<Vec<MessageAttachment>>,
     },
     /// Takes the conversation back to before `message_id`, which goes with all that came
     /// after it. The engine reads where to go back to from the message, and puts the files

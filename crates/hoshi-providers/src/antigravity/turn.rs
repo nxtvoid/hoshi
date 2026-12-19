@@ -679,6 +679,7 @@ impl Turn {
                 questions: asked,
                 status: RequestStatus::Pending,
                 answers: None,
+                answer_attachments: Vec::new(),
             },
         });
         self.emit(outputs);
@@ -705,6 +706,49 @@ impl Turn {
             },
         };
         connection.reply(&permission.id, json!({ "outcome": outcome }));
+    }
+
+    pub(super) fn prepare_answers(
+        &self,
+        request_id: &str,
+        answers: &mut [String],
+        groups: &[Vec<TurnAttachment>],
+    ) -> bool {
+        let requests = lock(&self.requests);
+        let pending = requests.get(request_id);
+        for (index, (answer, group)) in answers.iter_mut().zip(groups).enumerate() {
+            let preserve = match pending {
+                Some(Pending::Form { form, .. }) => form.preserve_answer(index, answer),
+                Some(Pending::Choice(_, picks)) => questions::picked(picks, answer).is_some(),
+                _ => false,
+            };
+            if preserve {
+                continue;
+            }
+            let (mut images, mut files) = (0, 0);
+            for file in group {
+                let label = match file.attachment {
+                    hoshi_core::MessageAttachment::Image { .. } => {
+                        images += 1;
+                        format!("[Image #{images}]")
+                    }
+                    hoshi_core::MessageAttachment::File { .. } => {
+                        files += 1;
+                        format!("[File #{files}]")
+                    }
+                    _ => continue,
+                };
+                *answer = answer.replace(&label, "").trim().to_owned();
+            }
+        }
+        match pending {
+            Some(Pending::Choice(_, picks)) => answers
+                .first()
+                .and_then(|answer| questions::picked(picks, answer))
+                .is_some(),
+            Some(Pending::Form { form, .. }) => form.content(answers).is_some(),
+            _ => false,
+        }
     }
 
     pub(super) fn respond(&self, request_id: &str, response: &RequestResponse) {
@@ -1710,6 +1754,38 @@ mod tests {
             Some("Reaches the network.")
         );
         assert_eq!(security_warning(&json!({ "options": [] })), None);
+    }
+
+    #[test]
+    fn answer_images_do_not_change_numeric_form_values() {
+        let (turn, _) = recorded_turn();
+        let (_,form)=questions::form(&json!({"requestedSchema":{"properties":{"count":{"type":"integer","title":"Count"}},"required":["count"]}})).unwrap();
+        lock(&turn.requests).insert("q".into(), Pending::Form { id: json!(1), form });
+        let groups = [vec![TurnAttachment {
+            attachment: hoshi_core::MessageAttachment::Image {
+                id: "img".into(),
+                name: "sample.png".into(),
+                mime_type: "image/png".into(),
+                size: 3,
+            },
+            path: Some("sample.png".into()),
+            extracted_text: None,
+        }]];
+        let mut answers = ["3 [Image #1]".to_owned()];
+        assert!(turn.prepare_answers("q", &mut answers, &groups));
+        assert_eq!(answers, ["3"]);
+        let (_,choice)=questions::form(&json!({"requestedSchema":{"properties":{"pick":{"type":"string","enum":["Reference [Image #1]","Reference"]}}}})).unwrap();
+        lock(&turn.requests).insert(
+            "pick".into(),
+            Pending::Form {
+                id: json!(2),
+                form: choice,
+            },
+        );
+        let mut selected = ["Reference [Image #1]".to_owned()];
+        assert!(turn.prepare_answers("pick", &mut selected, &groups));
+        assert_eq!(selected, ["Reference [Image #1]"]);
+        assert!(!turn.prepare_answers("q", &mut ["[Image #1]".into()], &groups));
     }
 
     fn recorded_turn() -> (Turn, std::sync::Arc<Mutex<Vec<ProviderOutput>>>) {
