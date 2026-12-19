@@ -308,7 +308,7 @@ impl HeldButton {
 pub(super) struct HeldState {
     next_id: u64,
     navigated_seq: u64,
-    cancel_epoch: u64,
+    pub(super) cancel_epoch: u64,
     button: Option<HeldButton>,
     pending_release: Option<PendingRelease>,
 }
@@ -630,6 +630,19 @@ impl Page {
         outcome
     }
 
+    pub(super) fn nav_seq(&self) -> u64 {
+        lock(&self.held).navigated_seq
+    }
+
+    pub(super) fn resume_after_dialog(&self, cancel_agent: bool) {
+        if self.dialog_says().is_none() {
+            let _ = self.flush_pending_release();
+            if cancel_agent && self.agent_held() {
+                let _ = self.cancel_agent_press();
+            }
+        }
+    }
+
     pub(super) fn flush_pending_release(&self) -> Result<(), String> {
         if self.dialog_says().is_some() {
             return Ok(());
@@ -648,9 +661,7 @@ impl Page {
             Ok(_) => Ok(()),
             Err(error) if error == STALE_PRESS => Ok(()),
             Err(error) => {
-                if self.dialog_says().is_some() {
-                    lock(&self.held).defer_release(pending.id, pending.point, pending.by_agent);
-                }
+                lock(&self.held).defer_release(pending.id, pending.point, pending.by_agent);
                 Err(error)
             }
         }
@@ -723,11 +734,12 @@ impl Page {
         };
         match action {
             "hover" | "mouseMove" => self.move_to_steps(point, true),
-            "mouseDown" => self.mouse_down_at(point, false, 1, true, true, epoch),
+            "mouseDown" => self.mouse_down_at(point, false, 1, true, true, epoch, None),
             "mouseUp" => self.mouse_up_at(point, true, true),
             "doubleClick" => {
                 let had_dialog = self.dialog_says().is_some();
-                self.click_at(point, false, 1, false, epoch)
+                let nav_seq = self.nav_seq();
+                self.click_at(point, false, 1, false, epoch, None)
                     .map_err(|error| {
                         if !had_dialog && self.dialog_says().is_some() {
                             format!("doubleClick stopped after the first click: {error}")
@@ -735,10 +747,17 @@ impl Page {
                             error
                         }
                     })?;
-                self.click_at(point, false, 2, true, epoch)
+                if self.nav_seq() != nav_seq {
+                    self.acted = false;
+                    return Err(
+                        "doubleClick stopped after the first click: navigation changed the page"
+                            .into(),
+                    );
+                }
+                self.click_at(point, false, 2, true, epoch, Some(nav_seq))
             }
-            "rightClick" => self.click_at(point, true, 1, true, epoch),
-            "click" => self.click_at(point, false, 1, true, epoch),
+            "rightClick" => self.click_at(point, true, 1, true, epoch, None),
+            "click" => self.click_at(point, false, 1, true, epoch, None),
             _ => Err(format!("unknown action {action}")),
         }?;
         self.acted_at = Some(point);
@@ -752,8 +771,9 @@ impl Page {
         count: usize,
         mark_acted: bool,
         epoch: u64,
+        expected_nav: Option<u64>,
     ) -> Result<(), String> {
-        self.mouse_down_at(point, right, count, true, false, epoch)?;
+        self.mouse_down_at(point, right, count, true, false, epoch, expected_nav)?;
         self.mouse_up_at(point, mark_acted, true)
     }
 
@@ -765,9 +785,10 @@ impl Page {
         by_agent: bool,
     ) -> Result<(), String> {
         let epoch = lock(&self.held).cancel_epoch;
-        self.mouse_down_at(point, right, count, by_agent, false, epoch)
+        self.mouse_down_at(point, right, count, by_agent, false, epoch, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mouse_down_at(
         &mut self,
         point: (f64, f64),
@@ -776,13 +797,24 @@ impl Page {
         by_agent: bool,
         mark_acted: bool,
         epoch: u64,
+        expected_nav: Option<u64>,
     ) -> Result<(), String> {
         self.move_to_steps(point, false)?;
         let params = HeldButton::params_for(right, count, true);
         let shared = self.held.clone();
-        let before_send = by_agent.then(|| {
+        let before_send = (by_agent || expected_nav.is_some()).then(|| {
             Box::new(move || {
-                (lock(&shared).cancel_epoch != epoch).then(|| AGENT_PRESS_CANCELLED.to_owned())
+                let state = lock(&shared);
+                if by_agent && state.cancel_epoch != epoch {
+                    return Some(AGENT_PRESS_CANCELLED.to_owned());
+                }
+                if expected_nav.is_some_and(|nav| state.navigated_seq != nav) {
+                    return Some(
+                        "doubleClick stopped after the first click: navigation changed the page"
+                            .to_owned(),
+                    );
+                }
+                None
             }) as Box<dyn FnOnce() -> Option<String> + Send>
         });
         if mark_acted {

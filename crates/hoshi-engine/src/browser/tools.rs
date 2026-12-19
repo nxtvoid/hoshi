@@ -55,6 +55,8 @@ struct State {
     last_fit: Option<(u32, u32)>,
 }
 
+type PageHandle = (Arc<Mutex<Page>>, Arc<Mutex<super::act::HeldState>>);
+
 struct OpenPage {
     page: Arc<Mutex<Page>>,
     held: Arc<Mutex<super::act::HeldState>>,
@@ -606,12 +608,7 @@ impl Browsing {
                 && page.dialog_says().is_some()
             {
                 let answered = page.press(key);
-                if page.dialog_says().is_none() {
-                    let _ = page.flush_pending_release();
-                    if !self.settings().agent_access && page.agent_held() {
-                        let _ = page.cancel_agent_press();
-                    }
-                }
+                page.resume_after_dialog(!self.settings().agent_access);
                 return answered;
             }
             let pointer = !matches!(input, BrowserInput::Key { .. } | BrowserInput::Text { .. });
@@ -736,9 +733,13 @@ impl Browsing {
     }
 
     fn page(&self, thread_id: &str) -> Result<Arc<Mutex<Page>>, String> {
+        self.page_and_held(thread_id).map(|(page, _)| page)
+    }
+
+    fn page_and_held(&self, thread_id: &str) -> Result<PageHandle, String> {
         let state = self.state();
         match state.pages.get(thread_id) {
-            Some(open) => Ok(open.page.clone()),
+            Some(open) => Ok((open.page.clone(), open.held.clone())),
             None if state.closed_by_user.contains(thread_id) => Err(CLOSED_BY_USER.into()),
             None => Err(NO_PAGE.into()),
         }
@@ -866,7 +867,18 @@ impl Browsing {
     }
 
     fn act_on(&self, caller: &str, tool: &str, arguments: &Value) -> Result<Value, String> {
-        let page = self.page(caller)?;
+        let (page, held) = self.page_and_held(caller)?;
+        let admitted_epoch = if tool == "preview_act" {
+            // Capture before waiting on the page mutex and before reading agent_access so a
+            // concurrent turn end, interrupt, or access disable invalidates a queued request.
+            let epoch = lock(&held).cancel_epoch;
+            if !self.settings().agent_access {
+                return Err(NO_AGENT_ACCESS.into());
+            }
+            Some(epoch)
+        } else {
+            None
+        };
         let mut page = lock(&page);
         let page = &mut *page;
         match tool {
@@ -888,15 +900,23 @@ impl Browsing {
                 Ok(result)
             }
             "preview_act" => {
-                // Capture before reading agent_access so a concurrent disable (write false, then
-                // bump cancel_epoch) cannot slip between the check and gesture admission.
-                let epoch = page.cancel_epoch();
-                if !self.settings().agent_access {
-                    return Err(NO_AGENT_ACCESS.into());
-                }
                 let action = text(arguments, "action").ok_or("`action` is required")?;
+                let epoch = admitted_epoch.unwrap_or_else(|| page.cancel_epoch());
+                if matches!(action, "mouseDown" | "click" | "doubleClick" | "rightClick")
+                    && page.cancel_epoch() != epoch
+                {
+                    return Err("agent press cancelled".into());
+                }
+                let had_dialog = page.dialog_says().is_some();
                 page.begin_act_at(epoch);
                 let acted = act(page, action, arguments);
+                if acted.is_ok()
+                    && had_dialog
+                    && action == "press"
+                    && matches!(text(arguments, "key"), Some("Enter" | "Escape"))
+                {
+                    page.resume_after_dialog(false);
+                }
                 let opened = |page: &Page| {
                     let says = page.dialog_says().filter(|_| page.has_acted())?;
                     Some(json!({ "done": action, "dialog": says }))

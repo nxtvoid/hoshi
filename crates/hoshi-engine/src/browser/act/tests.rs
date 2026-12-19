@@ -1691,3 +1691,130 @@ fn a_page_behind_another_isn_t_slowed_down_as_hidden() {
         json!(["visible", true])
     );
 }
+
+#[test]
+fn flush_pending_release_restores_record_on_non_dialog_error() {
+    use super::super::cdp::Connection;
+    use super::super::{DEFAULT_SIZE, Page, Screen, TimedLock, Viewport};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    let held = Arc::new(Mutex::new(super::HeldState::default()));
+    let id = lock(&held).press(1, false, (10., 10.), false, 1).unwrap();
+    lock(&held).defer_release(id, (20., 20.), false);
+
+    let page = Page {
+        connection: Arc::new(Connection::offline()),
+        screen: Arc::new(Screen::default()),
+        target_id: "t".into(),
+        session_id: "s".into(),
+        refs: Default::default(),
+        dialog: Arc::new(Mutex::new(None)),
+        viewport: Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE))),
+        metrics_lock: Arc::new(TimedLock::new()),
+        last_location: Arc::new(Mutex::new((String::new(), String::new()))),
+        acted_at: None,
+        held: held.clone(),
+        acted: false,
+        act_epoch: None,
+        console: Arc::new(Mutex::new(VecDeque::new())),
+        size: DEFAULT_SIZE,
+        zoom: 1.0,
+        scale: 1.0,
+    };
+
+    assert!(page.flush_pending_release().is_err());
+    assert_eq!(lock(&held).take_pending_release().unwrap().id, id);
+}
+
+#[test]
+fn double_click_stops_when_navigation_changes_document_between_clicks() {
+    use super::super::cdp::Connection;
+    use super::super::{DEFAULT_SIZE, Page, Screen, TimedLock, Viewport, listen};
+    use std::collections::VecDeque;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let presses = Arc::new(Mutex::new(0usize));
+    let press_count = presses.clone();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        while let Ok(Message::Text(text)) = socket.read() {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let id = value["id"].as_u64().unwrap();
+            let kind = value["params"]["type"].as_str().unwrap_or_default();
+            if kind == "mousePressed" {
+                *press_count.lock().unwrap() += 1;
+            }
+            if kind == "mouseReleased" {
+                socket
+                    .send(Message::text(
+                        json!({
+                            "method": "Page.frameNavigated",
+                            "sessionId": "s",
+                            "params": { "frame": { "url": "https://example.com/next" } }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+            }
+            socket
+                .send(Message::text(json!({ "id": id, "result": {} }).to_string()))
+                .unwrap();
+        }
+    });
+
+    let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
+    let console = Arc::new(Mutex::new(VecDeque::new()));
+    let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+    let screen = Arc::new(Screen::default());
+    let metrics_lock = Arc::new(TimedLock::new());
+    let dialog = Arc::new(Mutex::new(None));
+    let last_location = Arc::new(Mutex::new((String::new(), String::new())));
+    let held = Arc::new(Mutex::new(super::HeldState::default()));
+    listen(
+        &connection,
+        "s",
+        Arc::downgrade(&console),
+        Arc::downgrade(&viewport),
+        Arc::downgrade(&screen),
+        Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&dialog),
+        Arc::downgrade(&last_location),
+        Arc::clone(&held),
+        Arc::new(|_| {}),
+    );
+    let mut page = Page {
+        connection,
+        screen,
+        target_id: "t".into(),
+        session_id: "s".into(),
+        refs: Default::default(),
+        dialog,
+        viewport,
+        metrics_lock,
+        last_location,
+        acted_at: None,
+        held,
+        acted: false,
+        act_epoch: None,
+        console,
+        size: DEFAULT_SIZE,
+        zoom: 1.0,
+        scale: 1.0,
+    };
+
+    page.begin_act();
+    let error = page
+        .pointer("doubleClick", None, Some((10., 10.)))
+        .unwrap_err();
+    assert!(error.contains("navigation changed the page"), "{error}");
+    assert!(!page.has_acted());
+    assert_eq!(*presses.lock().unwrap(), 1);
+    drop(page);
+    let _ = server.join();
+}

@@ -123,6 +123,38 @@ fn answering_a_dialog_resumes_blocked_native_and_agent_releases() {
     );
     assert_eq!(browsing.user_evaluate("t", "window.ups").unwrap(), json!(1));
 
+    // Answering a dialog through the agent tool also flushes a blocked native release.
+    browsing
+        .user_input(
+            "t",
+            &BrowserInput::MouseDown {
+                x: 20.,
+                y: 20.,
+                right: false,
+                click_count: 1,
+            },
+        )
+        .unwrap();
+    wait_dialog();
+    assert!(
+        browsing
+            .user_input("t", &BrowserInput::MouseUp { x: 20., y: 20. })
+            .is_err()
+    );
+    browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "press", "key": "Enter" }),
+        )
+        .unwrap();
+    assert!(
+        browsing
+            .page("t")
+            .is_ok_and(|p| lock(&p).held_button().is_none())
+    );
+    assert_eq!(browsing.user_evaluate("t", "window.ups").unwrap(), json!(2));
+
     // Disabling agent access while a dialog is open still lets Enter answer it and releases the agent hold.
     browsing
         .call(
@@ -720,4 +752,55 @@ fn same_size_fit_and_resize_announce_fitted_while_dialog_holds_page() {
     let different = browsing.user_resize("t", (800, 600));
     assert!(different.is_err());
     assert!(different.unwrap_err().contains("dialog"));
+}
+
+#[test]
+fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
+    let browsing = Arc::new(Browsing::new(std::env::temp_dir(), Arc::new(|_| {})));
+    let connection = Arc::new(super::super::cdp::Connection::offline());
+    let held = Arc::new(Mutex::new(super::super::act::HeldState::default()));
+    let page = Arc::new(Mutex::new(Page {
+        connection,
+        screen: Arc::default(),
+        target_id: "t".into(),
+        session_id: "s".into(),
+        refs: Default::default(),
+        dialog: Arc::default(),
+        viewport: Arc::new(Mutex::new(super::super::Viewport::new(DEFAULT_SIZE))),
+        metrics_lock: Arc::default(),
+        last_location: Arc::default(),
+        acted_at: None,
+        held: held.clone(),
+        acted: false,
+        act_epoch: None,
+        console: Arc::default(),
+        size: DEFAULT_SIZE,
+        zoom: 1.0,
+        scale: 1.0,
+    }));
+    browsing.state().pages.insert(
+        "t".into(),
+        OpenPage {
+            page: page.clone(),
+            held: held.clone(),
+            target_id: "t".into(),
+        },
+    );
+
+    let guard = lock(&page);
+    let queued = browsing.clone();
+    let call = std::thread::spawn(move || {
+        queued.call(
+            "t",
+            "preview_act",
+            &json!({ "action": "mouseDown", "x": 10, "y": 10 }),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    browsing.release_agent_press("t");
+    drop(guard);
+
+    let error = call.join().unwrap().unwrap_err();
+    assert!(error.contains("agent press cancelled"), "{error}");
+    assert!(lock(&held).button().is_none());
 }
