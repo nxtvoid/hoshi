@@ -179,7 +179,7 @@ impl WorktreeSetups {
             }
         };
         self.send(thread_id, true);
-        if !held.is_empty() {
+        if copied && !command {
             finished(held);
         }
         if !(copied && command) {
@@ -238,7 +238,7 @@ impl WorktreeSetups {
                     let held = run.end(exit.code == Some(0));
                     notify(Notification::WorktreeSetup(run.view()));
                     drop(all);
-                    if !held.is_empty() {
+                    if exit.code == Some(0) {
                         finished(held);
                     }
                 }
@@ -285,6 +285,12 @@ impl WorktreeSetups {
     }
 
     /// Whether the thread's setup holds messages for its agent.
+    pub fn waiting(&self, thread_id: &str) -> bool {
+        guard(&self.runs)
+            .get(thread_id)
+            .is_some_and(|run| run.launch.wait && run.status != WorktreeSetupStatus::Succeeded)
+    }
+
     pub fn holds(&self, thread_id: &str) -> bool {
         guard(&self.runs)
             .get(thread_id)

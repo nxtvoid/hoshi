@@ -40,25 +40,44 @@ impl Composer {
             .map(|item| (*item).clone())
     }
 
-    fn respond(&mut self, request: &ThreadItem, response: RequestResponse, cx: &mut Context<Self>) {
+    fn respond(
+        &mut self,
+        request: &ThreadItem,
+        response: RequestResponse,
+        attachments: Vec<Vec<hoshi_core::MessageAttachment>>,
+        cx: &mut Context<Self>,
+    ) {
         let engine = self.workspace.read(cx).engine.clone();
+
         let command = Command::RequestRespond {
             thread_id: request.thread_id.clone(),
             request_id: request.id.clone(),
             response,
+            answer_attachments: if attachments.iter().all(Vec::is_empty) {
+                Vec::new()
+            } else {
+                attachments
+            },
         };
+        let submitted = request.id.clone();
+        if !self.sending.insert(submitted.clone()) {
+            return;
+        }
         self.error = None;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { engine.dispatch(command) })
                 .await;
-            if let Err(error) = result {
-                this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
+                this.sending.remove(&submitted);
+                if let Err(error) = result
+                    && this.pending_request(cx).is_some_and(|r| r.id == submitted)
+                {
                     this.error = Some(super::command_error_message(&error).into());
-                    cx.notify();
-                })
-                .ok();
-            }
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -74,6 +93,7 @@ impl Composer {
         self.respond(
             request,
             RequestResponse::Decision { decision, feedback },
+            Vec::new(),
             cx,
         );
     }
@@ -82,27 +102,88 @@ impl Composer {
         self.progress.get(request_id).cloned().unwrap_or_default()
     }
 
-    /// Answers the current question and moves on; `false` when there was nothing to answer.
     pub(super) fn advance_from(
         &mut self,
         request: &ThreadItem,
         from: &QuestionProgress,
-        custom: &str,
+        custom: Option<&str>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         let ItemContent::Questions { questions, .. } = &request.content else {
-            return false;
+            return;
         };
-        let answer = answer_text(&from.selected, custom);
-        let (next, answers) = answer_question(from, questions.len(), &answer);
-        if let Some(answers) = answers {
-            self.respond(request, RequestResponse::Answers { answers }, cx);
-            return true;
+        if self.sending.contains(&request.id) {
+            return;
         }
-        let moved = next != *from;
+        let ordered = if custom.is_none() {
+            Vec::new()
+        } else {
+            self.ordered_attachments(cx)
+        };
+        if ordered
+            .iter()
+            .any(|file| file.failed || file.saved.is_none())
+        {
+            return;
+        }
+        let labels = super::chips::attachment_labels(
+            &ordered
+                .iter()
+                .map(|file| (file.key, file.kind))
+                .collect::<Vec<_>>(),
+        );
+        let typed = custom.is_some();
+        let custom_source = custom.unwrap_or_default();
+        let mut custom = super::chips::number_attachment_chips(custom_source, &labels);
+        if !from.selected.is_empty()
+            && !ordered.is_empty()
+            && super::chips::number_attachment_chips(custom_source, &Default::default())
+                .trim()
+                .is_empty()
+        {
+            custom.clear();
+        }
+        if custom.trim().is_empty() && from.selected.is_empty() && !ordered.is_empty() {
+            custom = ordered
+                .iter()
+                .map(|file| format!("[{}]", labels[&file.key]))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        let answer = answer_text(&from.selected, &custom);
+        let (mut next, answers) = answer_question(from, questions.len(), &answer);
+        if answers.is_none() && next == *from {
+            return;
+        }
+        if typed {
+            let mut removed = std::mem::take(&mut self.attachments);
+            (self.attachments, removed) = removed
+                .into_iter()
+                .partition(|file| labels.contains_key(&file.key));
+            self.discard_all(&removed, cx);
+        }
+        self.keep_draft(cx);
+        next.attachments.push(
+            ordered
+                .into_iter()
+                .filter_map(|file| file.saved)
+                .chain(typed.then(|| self.mentioned(cx)).into_iter().flatten())
+                .collect(),
+        );
+        if let Some(answers) = answers {
+            self.respond(
+                request,
+                RequestResponse::Answers { answers },
+                next.attachments,
+                cx,
+            );
+            return;
+        }
+
         self.progress.insert(request.id.clone(), next);
+        self.follow_draft(window, cx);
         cx.notify();
-        moved
     }
 
     pub(super) fn pick_option(
@@ -110,23 +191,36 @@ impl Composer {
         request: &ThreadItem,
         label: &str,
         multi_select: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.sending.contains(&request.id) {
+            return;
+        }
         let next = toggle_option(&self.progress(&request.id), label, multi_select);
         if multi_select {
             self.progress.insert(request.id.clone(), next);
             cx.notify();
         } else {
-            self.advance_from(request, &next, "", cx);
+            self.advance_from(request, &next, None, window, cx);
         }
     }
 
-    fn back(&mut self, request: &ThreadItem, cx: &mut Context<Self>) {
+    pub(super) fn back(
+        &mut self,
+        request: &ThreadItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ItemContent::Questions { questions, .. } = &request.content else {
             return;
         };
+        if self.sending.contains(&request.id) {
+            return;
+        }
         let back = previous_question(&self.progress(&request.id), questions);
         self.progress.insert(request.id.clone(), back);
+        self.follow_draft(window, cx);
         cx.notify();
     }
 
@@ -153,7 +247,10 @@ impl Composer {
     ) {
         let engine = self.workspace.read(cx).engine.clone();
         let (thread_id, request_id) = (request.thread_id.clone(), request.id.clone());
-        self.sending = true;
+        let submitted = request.id.clone();
+        if !self.sending.insert(submitted.clone()) {
+            return;
+        }
         self.error = None;
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -162,8 +259,10 @@ impl Composer {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.sending = false;
-                if let Err(error) = result {
+                this.sending.remove(&submitted);
+                if let Err(error) = result
+                    && this.pending_request(cx).is_some_and(|r| r.id == submitted)
+                {
                     this.error = Some(super::command_error_message(&error).into());
                 }
                 cx.notify();
@@ -197,7 +296,7 @@ impl Composer {
         let subscription = cx.subscribe_in(&input, window, move |this, input, event, _, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 let value = input.read(cx).value().to_string();
-                if !value.trim().is_empty() && !this.sending {
+                if !value.trim().is_empty() && !this.sending.contains(&answered.id) {
                     this.answer_secret(&answered, Some(value), cx);
                 }
             }
@@ -371,6 +470,7 @@ impl Composer {
         let Some(question) = questions.get(progress.index) else {
             return div().into_any_element();
         };
+        let sending = self.sending.contains(&request.id);
         let total = questions.len();
         let last = progress.index + 1 == total;
         let multi = question.multi_select;
@@ -415,14 +515,12 @@ impl Composer {
                 .px_2()
                 .py_1p5()
                 .text_sm()
-                .cursor_pointer()
+                .when(!sending, |row| row.cursor_pointer())
                 .when(selected, |row| row.bg(colors.accent))
                 .hover(|style| style.bg(colors.muted))
-                .on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.pick_option(&request, &label, multi, cx)
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_option(&request, &label, multi, window, cx)
+                }))
                 .when(index < 9, |row| {
                     row.child(div().mt_0p5().child(Kbd::new((index + 1).to_string())))
                 })
@@ -478,12 +576,13 @@ impl Composer {
                         .when(progress.index > 0, |row| {
                             row.child(
                                 Button::new("question-back")
+                                    .disabled(sending)
                                     .label(m::request_question_back())
                                     .size(ButtonSize::Sm)
                                     .variant(ButtonVariant::Ghost)
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.back(&back, cx)),
-                                    ),
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.back(&back, window, cx)
+                                    })),
                             )
                         })
                         .when(multi, |row| {
@@ -496,9 +595,9 @@ impl Composer {
                                         m::request_question_next()
                                     })
                                     .size(ButtonSize::Sm)
-                                    .disabled(progress.selected.is_empty())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.advance_from(&next, &from, "", cx);
+                                    .disabled(sending || progress.selected.is_empty())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.advance_from(&next, &from, None, window, cx);
                                     })),
                             )
                         }),
@@ -540,7 +639,7 @@ impl Composer {
                             .label(m::request_decline())
                             .size(ButtonSize::Sm)
                             .variant(ButtonVariant::Ghost)
-                            .disabled(self.sending)
+                            .disabled(self.sending.contains(&request.id))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.answer_secret(&decline, None, cx)
                             })),
@@ -549,7 +648,7 @@ impl Composer {
                         Button::new("secret-save")
                             .label(m::secret_request_save())
                             .size(ButtonSize::Sm)
-                            .disabled(self.sending || empty)
+                            .disabled(self.sending.contains(&request.id) || empty)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let secret = value.read(cx).value().to_string();
                                 this.answer_secret(&save, Some(secret), cx)

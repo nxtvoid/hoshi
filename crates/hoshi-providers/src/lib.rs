@@ -5,6 +5,7 @@ mod acp;
 pub mod agent_processes;
 mod antigravity;
 mod attachments;
+pub use attachments::with_context;
 mod claude;
 mod codex;
 mod copilot;
@@ -398,6 +399,33 @@ pub trait RunningTurn: Send {
     /// Answers a request the turn reported with `ProviderOutput::RequestOpened`. Ignored
     /// once the agent no longer waits for it.
     fn respond(&self, request_id: &str, response: &RequestResponse);
+
+    fn prepare_answer_attachments(
+        &self,
+        _request_id: &str,
+        _answers: &mut [String],
+        _groups: &[Vec<TurnAttachment>],
+    ) -> bool {
+        true
+    }
+
+    fn respond_with_attachments(
+        &self,
+        request_id: &str,
+        message_id: &str,
+        prompt: &str,
+        mut answers: Vec<String>,
+        groups: Vec<Vec<TurnAttachment>>,
+    ) -> bool {
+        let files: Vec<_> = groups.iter().flatten().cloned().collect();
+        if !self.steer(message_id, prompt, &files, false) {
+            for (answer, group) in answers.iter_mut().zip(groups) {
+                *answer = with_context(std::mem::take(answer), &group);
+            }
+        }
+        self.respond(request_id, &RequestResponse::Answers { answers });
+        true
+    }
 
     /// Stops the subagent that call `tool_use_id` started; the turn goes on. Ignored when it
     /// already ended or the provider can't stop one alone.

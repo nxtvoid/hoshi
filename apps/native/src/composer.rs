@@ -123,7 +123,7 @@ pub struct Composer {
     /// How far the user got through each request's questions, by request id.
     progress: HashMap<String, QuestionProgress>,
     secret: Option<SecretField>,
-    sending: bool,
+    sending: HashSet<String>,
     menu: Option<FooterMenu>,
     show_legacy: bool,
     model_search: Entity<InputState>,
@@ -248,7 +248,7 @@ impl Composer {
             placeholder,
             progress: HashMap::new(),
             secret: None,
-            sending: false,
+            sending: HashSet::new(),
             menu: FooterMenu::from_env(),
             show_legacy: false,
             model_search,
@@ -267,11 +267,28 @@ impl Composer {
     /// Keeps what is written as the draft of where it goes, then shows the draft of where the
     /// composer writes now: its text with its chips, and its saved images and files.
     fn follow_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = self.workspace.read(cx).draft_key(cx);
+        let key = match self.pending_request(cx) {
+            Some(request) if matches!(request.content, ItemContent::Questions { .. }) => {
+                Some(format!(
+                    "question:{}:{}:{}",
+                    request.thread_id,
+                    self.progress.get(&request.id).map_or(0, |p| p.index),
+                    request.id
+                ))
+            }
+            _ => self.workspace.read(cx).draft_key(cx),
+        };
+        let model = &self.workspace.read(cx).model;
+        self.progress
+            .retain(|id, _| model.pending_request(id).is_some());
+        self.parked.retain(|key, _| {
+            crate::drafts::question_id(key).is_none_or(|id| model.pending_request(id).is_some())
+        });
         if key == self.draft_key {
             return;
         }
         self.keep_draft(cx);
+        let model = &self.workspace.read(cx).model;
         let saving: Vec<DraftAttachment> = self
             .attachments
             .iter()
@@ -280,6 +297,8 @@ impl Composer {
             .collect();
         if let Some(left) = self.draft_key.clone()
             && !saving.is_empty()
+            && crate::drafts::question_id(&left)
+                .is_none_or(|id| model.pending_request(id).is_some())
         {
             self.parked.entry(left).or_default().extend(saving);
         }
@@ -320,6 +339,11 @@ impl Composer {
         let Some(key) = self.draft_key.clone() else {
             return;
         };
+        if let Some(id) = crate::drafts::question_id(&key)
+            && self.workspace.read(cx).model.pending_request(id).is_none()
+        {
+            return;
+        }
         let editor = self.editor.read(cx);
         let chips: HashSet<String> = editor
             .tokens(cx)
@@ -585,7 +609,9 @@ impl Composer {
             return self.paste_as_text(window, cx);
         }
         let plain = !(modifiers.control || modifiers.alt || modifiers.platform);
-        if plain && (self.suggestion_key(keystroke, window, cx) || self.request_key(keystroke, cx))
+        if plain
+            && (self.suggestion_key(keystroke, window, cx)
+                || self.request_key(keystroke, window, cx))
         {
             return true;
         }
@@ -597,8 +623,16 @@ impl Composer {
     }
 
     /// A digit picks an option of the question on screen while nothing is typed.
-    fn request_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
-        if keystroke.modifiers.shift || !self.editor.read(cx).is_empty(cx) {
+    fn request_key(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if keystroke.modifiers.shift
+            || !self.attached(cx).is_empty()
+            || !self.editor.read(cx).is_empty(cx)
+        {
             return false;
         }
         let Some(request) = self.pending_request(cx) else {
@@ -607,7 +641,7 @@ impl Composer {
         let Some((label, multi_select)) = self.option_for_digit(&request, &keystroke.key) else {
             return false;
         };
-        self.pick_option(&request, &label, multi_select, cx);
+        self.pick_option(&request, &label, multi_select, window, cx);
         true
     }
 
@@ -711,22 +745,23 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if text.is_empty() {
+        if self.sending.contains(&request.id)
+            || (text.is_empty()
+                && (!matches!(request.content, ItemContent::Questions { .. })
+                    || self.attached(cx).is_empty()))
+        {
             return;
         }
-        let answered = match &request.content {
+        match &request.content {
             ItemContent::Questions { .. } => {
                 let from = self.progress.get(&request.id).cloned().unwrap_or_default();
-                self.advance_from(request, &from, &text, cx)
+                self.advance_from(request, &from, Some(&text), window, cx);
             }
             ItemContent::Approval { .. } | ItemContent::ProposedPlan { .. } => {
                 self.decide(request, ApprovalDecision::Decline, Some(text), cx);
-                true
+                self.set_text("", window, cx);
             }
-            _ => false,
-        };
-        if answered {
-            self.set_text("", window, cx);
+            _ => {}
         }
     }
 
@@ -861,10 +896,19 @@ impl Render for Composer {
             request.as_ref().map(|request| &request.content),
             Some(ItemContent::SecretRequest { .. })
         );
-        let attached = !self.attachments.is_empty();
+        let attached = !self.attached(cx).is_empty();
         let blocked = self.attachments_saving(cx)
             || self.attached(cx).iter().any(|attachment| attachment.failed);
-        let can_send = (written || (attached && request.is_none())) && !secret_pending && !blocked;
+        let can_send = (written
+            || (attached
+                && request
+                    .as_ref()
+                    .is_none_or(|r| matches!(r.content, ItemContent::Questions { .. }))))
+            && request
+                .as_ref()
+                .is_none_or(|r| !self.sending.contains(&r.id))
+            && !secret_pending
+            && !blocked;
         let resumable =
             !working && request.is_none() && self.queue(cx).is_some_and(|queue| queue.can_resume);
         let (kind, action) = if working && !written && !attached {

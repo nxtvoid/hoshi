@@ -7,6 +7,7 @@ use hoshi_core::{ApprovalDecision, Question};
 pub struct QuestionProgress {
     pub index: usize,
     pub answers: Vec<String>,
+    pub attachments: Vec<Vec<hoshi_core::MessageAttachment>>,
     /// The options picked on the current question.
     pub selected: Vec<String>,
 }
@@ -61,6 +62,7 @@ pub fn answer_question(
     let next = QuestionProgress {
         index: progress.index + 1,
         answers,
+        attachments: progress.attachments.clone(),
         selected: Vec::new(),
     };
     (next, None)
@@ -85,6 +87,7 @@ pub fn previous_question(progress: &QuestionProgress, questions: &[Question]) ->
         .unwrap_or_default();
     QuestionProgress {
         index,
+        attachments: progress.attachments.iter().take(index).cloned().collect(),
         answers: progress.answers.iter().take(index).cloned().collect(),
         selected,
     }
@@ -177,6 +180,7 @@ mod tests {
         let at_second = QuestionProgress {
             index: 1,
             answers: vec!["a, c".into()],
+            attachments: Vec::new(),
             selected: Vec::new(),
         };
         let back = previous_question(&at_second, &questions);
