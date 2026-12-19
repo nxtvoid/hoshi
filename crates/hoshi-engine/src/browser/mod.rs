@@ -2306,43 +2306,25 @@ mod tests {
 
         assert!(!page.screenshot().unwrap().is_empty());
         while frames.try_recv().is_ok() {}
-        page.navigate(&format!("{base}/doc.pdf"), Duration::from_secs(10))
-            .unwrap();
+        page.navigate(
+            &format!("{base}/doc.pdf#view=Fit&toolbar=0"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
         let pdf_deadline = Instant::now() + Duration::from_secs(15);
         let mut received = 0;
         let mut last_colors = None;
-        let mut scrolls = 0;
         loop {
-            let remaining = pdf_deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "timed out waiting for full-size PDF frame: {received} frames, \
-                 last (yellow, dark)={last_colors:?}, {scrolls} scrolls, dpr={dpr}, browser={product:?}"
-            );
-            let (jpeg, size, width, height) =
-                match frames.recv_timeout(remaining.min(Duration::from_millis(500))) {
-                    Ok(frame) => frame,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        let remaining = pdf_deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            continue;
-                        }
-                        let delta = if scrolls % 2 == 0 { 32 } else { -32 };
-                        page.call_within(
-                            "Input.dispatchMouseEvent",
-                            json!({
-                                "type": "mouseWheel",
-                                "x": DEFAULT_SIZE.0 / 2, "y": DEFAULT_SIZE.1 / 2,
-                                "deltaX": 0, "deltaY": delta
-                            }),
-                            remaining,
-                        )
-                        .unwrap();
-                        scrolls += 1;
-                        continue;
-                    }
-                    Err(error) => panic!("{error}"),
-                };
+            let (jpeg, size, width, height) = pdf_deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(std::sync::mpsc::RecvTimeoutError::Timeout)
+                .and_then(|remaining| frames.recv_timeout(remaining))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "waiting for full-size PDF frame failed ({error:?}): {received} frames, \
+                         last (yellow, dark)={last_colors:?}, dpr={dpr}, browser={product:?}"
+                    )
+                });
             received += 1;
             assert_eq!(
                 (size, width, height),
