@@ -524,11 +524,11 @@ fn tools() -> Value {
         },
         {
             "name": "preview_act",
-            "description": "Use the page as a person would, with real input: click (a ref, or x and y), hover, type (text into a ref; clear empties it first), press (a key such as Enter, ArrowDown or Control+a; Enter or Escape answers a dialog), select (values of a <select> ref) or scroll (deltaX, deltaY, at a ref or the page). Snapshot again to see the result.",
+            "description": "Use the page as a person would, with real input: click, doubleClick, rightClick, hover, mouseDown, mouseMove or mouseUp (a ref or x and y, even on plain rows). To drag or select text, mouseDown at the start, mouseMove to the end and mouseUp (defaults to the last point). You can also type (text into a ref; clear empties it first), press (a key such as Tab to move focus, Enter, ArrowDown or Control+a; Enter or Escape answers a dialog), select (values of a <select> ref) or scroll (deltaX, deltaY, at a ref or the page). Snapshot again to see the result.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["click", "hover", "type", "press", "select", "scroll"] },
+                    "action": { "type": "string", "enum": ["click", "doubleClick", "rightClick", "hover", "mouseDown", "mouseMove", "mouseUp", "type", "press", "select", "scroll"] },
                     "ref": { "type": "string" },
                     "text": { "type": "string" },
                     "clear": { "type": "boolean" },

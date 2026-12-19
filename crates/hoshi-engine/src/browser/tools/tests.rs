@@ -1,6 +1,175 @@
 use super::*;
 
 #[test]
+fn a_press_belongs_to_the_pointer_that_started_it() {
+    if find_browser().is_none() {
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-press-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let page = "data:text/html,<script>window.moves=[];document.onmousemove=e=>{if(e.buttons)moves.push(e.clientX)}</script>";
+    browsing
+        .call("t", "preview_open", &json!({"url":page}))
+        .unwrap();
+    let agent = |action| browsing.call("t", "preview_act", &json!({"action":action,"x":40,"y":50}));
+    let user = |input| browsing.user_input("t", &input).unwrap();
+    let down = BrowserInput::MouseDown {
+        x: 60.,
+        y: 50.,
+        right: false,
+        click_count: 1,
+    };
+    let up = BrowserInput::MouseUp { x: 60., y: 50. };
+    agent("mouseDown").unwrap();
+    user(BrowserInput::Hover { x: 300., y: 50. });
+    user(BrowserInput::Leave);
+    user(up.clone());
+    user(BrowserInput::CancelPress);
+    agent("mouseUp").unwrap();
+
+    // User click reclaims pointer control from an agent-owned hold.
+    agent("mouseDown").unwrap();
+    user(down.clone());
+    assert!(agent("mouseMove").is_err());
+    assert!(agent("mouseUp").is_err());
+    user(BrowserInput::Hover { x: 170., y: 50. });
+    user(BrowserInput::CancelPress);
+    user(up);
+    assert!(agent("mouseUp").is_err());
+    assert_eq!(browsing.user_evaluate("t", "moves").unwrap(), json!([170]));
+
+    // Disabling agent access releases an agent hold so the user can interact freely.
+    agent("mouseDown").unwrap();
+    browsing.configure(BrowserSettings {
+        agent_access: false,
+        ..BrowserSettings::default()
+    });
+    assert_eq!(agent("mouseUp"), Err(NO_AGENT_ACCESS.to_owned()));
+    user(BrowserInput::Hover { x: 120., y: 50. });
+    assert_eq!(browsing.user_evaluate("t", "moves").unwrap(), json!([170]));
+
+    // Releasing an agent press (e.g. on turn end or interrupt) unblocks the user.
+    browsing.configure(BrowserSettings::default());
+    agent("mouseDown").unwrap();
+    browsing.release_agent_press("t");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while browsing
+        .page("t")
+        .is_ok_and(|page| lock(&page).agent_held())
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(agent("mouseUp").is_err());
+
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn double_click_interrupted_on_first_click_returns_error_not_done() {
+    if find_browser().is_none() {
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-dbl-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let page = "data:text/html,<button onclick=\"alert('First')\">One</button><button ondblclick=\"alert('Second')\">Two</button>";
+    browsing
+        .call("t", "preview_open", &json!({ "url": page }))
+        .unwrap();
+    let snapshot = browsing.call("t", "preview_snapshot", &json!({})).unwrap();
+    let text = snapshot["snapshot"].as_str().unwrap();
+    let ref_of = |label: &str| {
+        text.lines()
+            .find(|line| line.contains(label))
+            .and_then(|line| line.rsplit_once(" ["))
+            .map(|(_, rest)| rest.trim_end_matches(']').to_owned())
+            .unwrap()
+    };
+    let one = ref_of("One");
+    let two = ref_of("Two");
+
+    let first = browsing.call(
+        "t",
+        "preview_act",
+        &json!({ "action": "doubleClick", "ref": one }),
+    );
+    assert!(first.is_err(), "{first:?}");
+    browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "press", "key": "Enter" }),
+        )
+        .unwrap();
+
+    let second = browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "doubleClick", "ref": two }),
+        )
+        .unwrap();
+    assert_eq!(second["done"], json!("doubleClick"));
+    assert!(second["dialog"].as_str().unwrap().contains("Second"));
+    browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "press", "key": "Enter" }),
+        )
+        .unwrap();
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
+fn hovering_a_row_without_a_ref_keeps_keyboard_focus() {
+    if find_browser().is_none() {
+        eprintln!("no Chromium-based browser here; skipping");
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-hover-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let call = |name, args| browsing.call("t", name, &args).unwrap();
+    let page = concat!(
+        "data:text/html,<!doctype html>",
+        "<style>td{width:200px;height:60px}tr:hover{background:gold}</style>",
+        "<table><tr><td>Apples</td></tr></table><input>",
+        "<script>window.clicks=0;document.onclick=()=>clicks++</script>",
+    );
+    call("preview_open", json!({ "url": page }));
+    call("preview_act", json!({ "action": "press", "key": "Tab" }));
+    call(
+        "preview_act",
+        json!({ "action": "hover", "x": 40, "y": 30 }),
+    );
+    let snapshot = call("preview_snapshot", json!({ "includeImage": true }));
+    assert!(snapshot["snapshot"].as_str().unwrap().contains("[focused]"));
+    let state = call(
+        "preview_evaluate",
+        json!({ "expression": concat!(
+            "[getComputedStyle(document.querySelector('tr:hover')).backgroundColor,",
+            " !!document.querySelector('input:focus'), clicks]",
+        ) }),
+    );
+    assert_eq!(state["value"], json!(["rgb(255, 215, 0)", true, 0]));
+    let check = |input, hovered| {
+        browsing.user_input("t", &input).unwrap();
+        let state = call(
+            "preview_evaluate",
+            json!({ "expression": "[!!document.querySelector('tr:hover'), !!document.querySelector('input:focus'), clicks]" }),
+        );
+        assert_eq!(state["value"], json!([hovered, true, 0]));
+    };
+    check(BrowserInput::Leave, false);
+    check(BrowserInput::Hover { x: 40., y: 30. }, true);
+    check(BrowserInput::Leave, false);
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
 fn an_agent_opens_reads_uses_and_closes_its_page() {
     if find_browser().is_none() {
         eprintln!("no Chromium-based browser here; skipping");
@@ -235,16 +404,19 @@ fn a_busy_page_keeps_no_other_page_waiting() {
             metrics_lock: Arc::default(),
             last_location: Arc::default(),
             acted_at: None,
+            held: Arc::default(),
             acted: false,
             console: Arc::default(),
             size: DEFAULT_SIZE,
             zoom: 1.0,
             scale: 1.0,
         };
+        let held = page.held.clone();
         browsing.state().pages.insert(
             thread_id.into(),
             OpenPage {
                 page: Arc::new(Mutex::new(page)),
+                held,
                 target_id: thread_id.into(),
             },
         );
@@ -421,16 +593,19 @@ fn same_size_fit_and_resize_announce_fitted_while_dialog_holds_page() {
             "Example".into(),
         ))),
         acted_at: None,
+        held: Arc::default(),
         acted: false,
         console: Arc::default(),
         size: DEFAULT_SIZE,
         zoom: 1.0,
         scale: 1.0,
     };
+    let held = page.held.clone();
     browsing.state().pages.insert(
         "t".into(),
         OpenPage {
             page: Arc::new(Mutex::new(page)),
+            held,
             target_id: "t".into(),
         },
     );

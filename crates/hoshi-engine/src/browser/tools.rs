@@ -57,6 +57,7 @@ struct State {
 
 struct OpenPage {
     page: Arc<Mutex<Page>>,
+    held: Arc<Mutex<super::act::HeldState>>,
     /// To close it while it is busy.
     target_id: String,
 }
@@ -463,6 +464,7 @@ impl Browsing {
             return Err(error);
         }
         let size = page.size();
+        let held = page.held.clone();
         let target_id = page.target_id.clone();
         let page = Arc::new(Mutex::new(page));
         let viewing = {
@@ -476,6 +478,7 @@ impl Browsing {
                 thread_id.to_owned(),
                 OpenPage {
                     page: page.clone(),
+                    held,
                     target_id,
                 },
             );
@@ -597,19 +600,81 @@ impl Browsing {
     pub(crate) fn user_input(&self, thread_id: &str, input: &BrowserInput) -> Result<(), String> {
         self.guarded(|| {
             let page = self.page(thread_id)?;
-            let page = lock(&page);
-            match input {
-                BrowserInput::Click { x, y } => page.click_at((*x, *y)),
+            let mut page = lock(&page);
+            if !self.settings().agent_access && page.agent_held() {
+                page.cancel_agent_press()?;
+            }
+            let held = page.held_button();
+            match *input {
+                BrowserInput::Key { ref key } => page.press(key),
+                BrowserInput::Text { ref text } => page.insert_text(text),
+                BrowserInput::MouseDown {
+                    x,
+                    y,
+                    right,
+                    click_count,
+                } => {
+                    if held.is_some_and(|h| h.by_agent) {
+                        page.cancel_agent_press()?;
+                    } else if held.is_some() {
+                        return Ok(());
+                    }
+                    page.mouse_down((x, y), right, click_count, false)
+                }
+                BrowserInput::Click { x, y } => {
+                    if held.is_some_and(|h| h.by_agent) {
+                        page.cancel_agent_press()?;
+                    } else if held.is_some() {
+                        return Ok(());
+                    }
+                    page.mouse_down((x, y), false, 1, false)?;
+                    page.mouse_up((x, y))
+                }
+                _ if held.is_some_and(|h| h.by_agent) => Ok(()),
+                BrowserInput::CancelPress => page.cancel_press(),
+                BrowserInput::Hover { x, y } => page.move_to((x, y)),
+                BrowserInput::Leave if held.is_some() => Ok(()),
+                BrowserInput::Leave => page.move_to((-1., -1.)),
+                BrowserInput::MouseUp { x, y } => page.mouse_up((x, y)),
                 BrowserInput::Scroll {
                     x,
                     y,
                     delta_x,
                     delta_y,
-                } => page.scroll_at((*x, *y), (*delta_x, *delta_y)),
-                BrowserInput::Key { key } => page.press(key),
-                BrowserInput::Text { text } => page.insert_text(text),
+                } => page.scroll_at((x, y), (delta_x, delta_y)),
             }
         })
+    }
+
+    pub(crate) fn release_agent_press(&self, thread_id: &str) {
+        let page = self
+            .state()
+            .pages
+            .get(thread_id)
+            .filter(|open| lock(&open.held).is_agent_held())
+            .map(|open| open.page.clone());
+        if let Some(page) = page {
+            std::thread::spawn(move || {
+                let _ = lock(&page).cancel_agent_press();
+            });
+        }
+    }
+
+    pub(crate) fn release_agent_presses(&self) {
+        let pages: Vec<Arc<Mutex<Page>>> = self
+            .state()
+            .pages
+            .values()
+            .filter(|open| lock(&open.held).is_agent_held())
+            .map(|open| open.page.clone())
+            .collect();
+        if !pages.is_empty() {
+            std::thread::spawn(move || {
+                for page in pages {
+                    let _ = lock(&page).cancel_agent_press();
+                }
+            });
+        }
     }
 
     /// Runs `expression` in the thread's open page and gives its value.
@@ -871,11 +936,15 @@ fn act(page: &mut Page, action: &str, arguments: &Value) -> Result<(), String> {
     let reference = text(arguments, "ref");
     let needs_ref = || reference.ok_or(format!("`ref` is required to {action}"));
     match action {
-        "click" => match (arguments["x"].as_f64(), arguments["y"].as_f64()) {
-            (Some(x), Some(y)) => page.click_point((x, y)),
-            _ => page.click(needs_ref()?),
-        },
-        "hover" => page.hover(needs_ref()?),
+        "click" | "doubleClick" | "rightClick" | "hover" | "mouseDown" | "mouseMove"
+        | "mouseUp" => {
+            let point = match (arguments["x"].as_f64(), arguments["y"].as_f64()) {
+                (Some(x), Some(y)) => Some((x, y)),
+                (None, None) => None,
+                _ => return Err("pass both x and y".into()),
+            };
+            page.pointer(action, reference, point)
+        }
         "type" => page.type_text(
             needs_ref()?,
             arguments["text"].as_str().unwrap_or_default(),

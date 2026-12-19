@@ -369,6 +369,106 @@ fn a_covered_element_isn_t_clicked() {
 }
 
 #[test]
+fn a_held_button_stays_active_and_focused_through_a_snapshot() {
+    let Some(mut rig) = Rig::open(
+        r#"<style>span{display:none}button:hover+span{display:block}</style>
+        <section><button ondblclick="log.push(event.detail)" oncontextmenu="event.preventDefault();log.push(event.isTrusted)">Open</button><span role=tooltip>Hint</span></section>"#,
+    ) else {
+        return;
+    };
+    let target = rig.reference("button");
+    let act = |rig: &mut Rig, action| rig.page.pointer(action, Some(&target), None).unwrap();
+    act(&mut rig, "hover");
+    assert_eq!(
+        rig.js("document.querySelector('span').checkVisibility()"),
+        json!(true)
+    );
+    act(&mut rig, "mouseDown");
+    rig.read();
+    assert_eq!(
+        rig.js("!!document.querySelector('section:focus-within button:active')"),
+        json!(true)
+    );
+    rig.page.pointer("mouseUp", None, None).unwrap();
+    assert_eq!(
+        rig.js("!!document.querySelector('button:active')"),
+        json!(false)
+    );
+    act(&mut rig, "doubleClick");
+    act(&mut rig, "rightClick");
+    assert_eq!(rig.js("log"), json!([2, true]));
+}
+
+#[test]
+fn page_initiated_navigation_releases_the_press_and_invalid_actions_do_not_aim() {
+    let Some(mut rig) = Rig::open("<button>Start</button>") else {
+        return;
+    };
+    assert!(
+        rig.page
+            .pointer("mouseUp", Some("e999"), None)
+            .unwrap_err()
+            .contains("no mouse button")
+    );
+    assert_eq!(rig.page.take_acted_at(), None);
+    rig.page
+        .pointer("mouseDown", None, Some((15., 15.)))
+        .unwrap();
+    rig.page.take_acted_at();
+    assert!(rig.page.click("e999").unwrap_err().contains("mouseUp"));
+    assert_eq!(rig.page.take_acted_at(), None);
+    rig.js("setTimeout(() => location.href='about:blank', 20); 1");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.page.held_button().is_some() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    rig.page.pointer("click", None, Some((20., 20.))).unwrap();
+}
+
+#[test]
+fn navigating_while_pressed_does_not_leave_the_mouse_down() {
+    let Some(mut rig) = Rig::open("<button>Start</button>") else {
+        return;
+    };
+    let target = rig.reference("button");
+    rig.page.pointer("mouseDown", Some(&target), None).unwrap();
+    rig.page
+        .navigate(
+            "data:text/html,<button onclick='document.title=1'>Next</button>",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    rig.read();
+    rig.click("button").unwrap();
+    assert_eq!(rig.js("document.title"), json!("1"));
+}
+
+#[test]
+fn dragging_selects_text_and_drops_html_data() {
+    let Some(mut rig) = Rig::open(
+        r#"<style>body{margin:0}div{width:240px;height:60px;font:20px monospace}</style>
+        <div>Sample text</div>
+        <div draggable=true ondragstart="event.dataTransfer.setData('text/plain','item')">Item</div>
+        <div ondragover="event.preventDefault()" ondrop="event.preventDefault();log.push(event.isTrusted,event.dataTransfer.getData('text/plain'))">Target</div>"#,
+    ) else {
+        return;
+    };
+    let drag = |rig: &mut Rig, start, end| {
+        rig.page.pointer("mouseDown", None, Some(start)).unwrap();
+        rig.page.pointer("mouseMove", None, Some(end)).unwrap();
+        rig.page.pointer("mouseUp", None, None).unwrap();
+    };
+    drag(&mut rig, (1., 10.), (180., 10.));
+    assert_eq!(
+        rig.js("getSelection().toString().trim()"),
+        json!("Sample text")
+    );
+    drag(&mut rig, (40., 80.), (40., 150.));
+    assert_eq!(rig.js("log"), json!([true, "item"]));
+}
+
+#[test]
 fn a_disabled_element_is_waited_for_then_refused() {
     let Some(mut rig) = Rig::open(
         "<button disabled onclick=log.push('native')>Native</button><button aria-disabled=true>Aria</button>",
@@ -917,6 +1017,242 @@ fn a_dialog_that_cuts_an_action_short_doesn_t_pass_for_done() {
     rig.page.begin_act();
     assert!(rig.click("Off").unwrap_err().contains("Timer"));
     assert!(!rig.page.has_acted());
+}
+
+#[test]
+fn a_dialog_blocking_release_keeps_the_press_retryable_and_navigable() {
+    let Some(mut rig) = Rig::open(
+        "<button onmousedown=\"setTimeout(() => alert('Hold'), 30)\" onmouseup=\"log.push('up')\">Hold</button>",
+    ) else {
+        return;
+    };
+    let target = rig.reference("button");
+    rig.page.pointer("mouseDown", Some(&target), None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.page.dialog_says().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(rig.page.pointer("mouseUp", None, None).is_err());
+    assert!(rig.page.held_button().is_some());
+    assert!(rig.page.cancel_press().is_err());
+    assert!(rig.page.held_button().is_some());
+
+    rig.page.press("Enter").unwrap();
+    rig.page.settle();
+    rig.page.pointer("mouseUp", None, None).unwrap();
+    assert!(rig.page.held_button().is_none());
+    assert_eq!(rig.js("log"), json!(["up"]));
+
+    rig.page.pointer("mouseDown", Some(&target), None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.page.dialog_says().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    rig.page
+        .navigate("data:text/html,<p>Done</p>", Duration::from_secs(5))
+        .unwrap();
+    assert!(rig.page.held_button().is_none());
+    assert_eq!(rig.js("document.body.innerText"), json!("Done"));
+}
+
+#[test]
+fn double_click_stopped_by_a_dialog_on_the_first_click_is_not_done() {
+    let Some(mut rig) = Rig::open(
+        "<button onclick=\"alert('First')\">One</button><button ondblclick=\"alert('Second')\">Two</button>",
+    ) else {
+        return;
+    };
+    let one = rig.reference("One");
+    let two = rig.reference("Two");
+
+    rig.page.begin_act();
+    let cut = rig
+        .page
+        .pointer("doubleClick", Some(&one), None)
+        .unwrap_err();
+    assert!(cut.contains("First"), "{cut}");
+    assert!(!rig.page.has_acted());
+    assert!(rig.page.held_button().is_none());
+    rig.page.press("Enter").unwrap();
+    rig.page.settle();
+
+    rig.page.begin_act();
+    let second = rig
+        .page
+        .pointer("doubleClick", Some(&two), None)
+        .unwrap_err();
+    assert!(second.contains("Second"), "{second}");
+    assert!(rig.page.has_acted());
+    assert!(rig.page.held_button().is_none());
+    rig.page.press("Enter").unwrap();
+}
+
+#[test]
+fn held_state_ignores_earlier_navigations_and_clears_on_later_ones() {
+    let mut state = super::HeldState::default();
+    state.navigated(5);
+    state.press(6, true, (10., 20.), false, 1);
+    assert!(state.button().is_some());
+
+    state.navigated(4);
+    assert!(state.button().is_some());
+
+    state.navigated(7);
+    assert!(state.button().is_none());
+
+    state.press(6, true, (10., 20.), false, 1);
+    assert!(state.button().is_none());
+}
+
+#[test]
+fn agent_drag_stops_sending_pressed_moves_after_navigation() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let Some(mut rig) = Rig::open("<p>Start</p>") else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut request = [0u8; 1024];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let head = String::from_utf8_lossy(&request[..read]);
+            let body = if head.starts_with("GET /b ") {
+                "<script>window.pressedMoves=0;document.onmousemove=e=>{if(e.buttons)window.pressedMoves++}</script><p>New</p>"
+            } else {
+                "<script>let left=false;document.onmousemove=e=>{if(e.buttons&&!left){left=true;location.href='/b'}}</script><p>Old</p>"
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    rig.page
+        .navigate(
+            &format!("http://127.0.0.1:{port}/a"),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    rig.page
+        .pointer("mouseDown", None, Some((10., 10.)))
+        .unwrap();
+    rig.page
+        .pointer("mouseMove", None, Some((400., 10.)))
+        .unwrap();
+    rig.page.settle();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rig.page.held_button().is_some() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rig.js("document.body.innerText"), json!("New"));
+    assert!(rig.js("window.pressedMoves").as_u64().unwrap() <= 1);
+    drop(server);
+}
+
+#[test]
+fn move_to_stops_immediately_when_navigation_cancels_the_press() {
+    use super::super::cdp::Connection;
+    use super::super::{DEFAULT_SIZE, Page, Screen, TimedLock, Viewport, listen};
+    use std::collections::VecDeque;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let sent_moves = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let recorded = sent_moves.clone();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let mut dragged = 0;
+        while let Ok(Message::Text(text)) = socket.read() {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let id = value["id"].as_u64().unwrap();
+            let method = value["method"].as_str().unwrap_or_default();
+            if method == "Input.dispatchMouseEvent"
+                && value["params"]["type"] == "mouseMoved"
+                && value["params"]["buttons"].as_u64().unwrap_or(0) > 0
+            {
+                dragged += 1;
+                recorded.lock().unwrap().push(value["params"].clone());
+                if dragged == 1 {
+                    socket
+                        .send(Message::text(
+                            json!({
+                                "method": "Page.frameNavigated",
+                                "sessionId": "s",
+                                "params": { "frame": { "url": "https://example.com/next" } }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+            }
+            socket
+                .send(Message::text(json!({ "id": id, "result": {} }).to_string()))
+                .unwrap();
+        }
+    });
+
+    let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
+    let console = Arc::new(Mutex::new(VecDeque::new()));
+    let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+    let screen = Arc::new(Screen::default());
+    let metrics_lock = Arc::new(TimedLock::new());
+    let dialog = Arc::new(Mutex::new(None));
+    let last_location = Arc::new(Mutex::new((String::new(), String::new())));
+    let held = Arc::new(Mutex::new(super::HeldState::default()));
+    listen(
+        &connection,
+        "s",
+        Arc::downgrade(&console),
+        Arc::downgrade(&viewport),
+        Arc::downgrade(&screen),
+        Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&dialog),
+        Arc::downgrade(&last_location),
+        Arc::clone(&held),
+        Arc::new(|_| {}),
+    );
+    let mut page = Page {
+        connection,
+        screen,
+        target_id: "t".into(),
+        session_id: "s".into(),
+        refs: Default::default(),
+        dialog,
+        viewport,
+        metrics_lock,
+        last_location,
+        acted_at: None,
+        held,
+        acted: false,
+        console,
+        size: DEFAULT_SIZE,
+        zoom: 1.0,
+        scale: 1.0,
+    };
+
+    page.mouse_down((10., 10.), false, 1, true).unwrap();
+    assert!(page.held_button().is_some());
+    page.move_to((400., 10.)).unwrap();
+    assert!(page.held_button().is_none());
+    assert_eq!(sent_moves.lock().unwrap().len(), 1);
+    drop(page);
+    let _ = server.join();
 }
 
 #[test]

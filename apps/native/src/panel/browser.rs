@@ -459,8 +459,8 @@ mod tests {
     use crate::state::{self, Workspace};
     use gpui_kit::component::theme::ThemeMode;
     use gpui_kit::{
-        AppContext as _, Bounds, Entity, Modifiers, Point, TestAppContext, VisualTestContext,
-        WindowBounds, WindowOptions, px, size,
+        AppContext as _, Bounds, Entity, Modifiers, MouseButton, Point, TestAppContext,
+        VisualTestContext, WindowBounds, WindowOptions, px, size,
     };
     use hoshi_core::{AccessMode, BrowserPage, Command, ThreadWorkspace};
     use std::sync::Arc;
@@ -687,6 +687,88 @@ mod tests {
         cx.simulate_keystrokes("a");
         redraw(&mut cx);
         assert!(sent.take().iter().any(|request| request.contains("Input")));
+    }
+
+    #[gpui_kit::test]
+    fn moving_across_the_page_sends_the_last_point_then_leaves(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = harness(false, cx);
+        let (browsers, sent) = crate::browser::Browsers::detached();
+        let browsers = cx.update(|_, cx| cx.new(|_| browsers));
+        workspace.update(&mut cx, |workspace, _| {
+            workspace.browsers = browsers.clone()
+        });
+        browsers.update(&mut cx, |b, cx| b.receive_page(agent_page(false), cx));
+        panel.update(&mut cx, |panel, cx| {
+            panel.open_surface("t", SurfaceKind::Browser, cx)
+        });
+        redraw(&mut cx);
+        let mut jpeg = Vec::new();
+        image::DynamicImage::new_rgb8(8, 8)
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        browsers.update(&mut cx, |b, cx| {
+            b.receive_frame(
+                hoshi_core::BrowserFrame {
+                    thread_id: "t".into(),
+                    jpeg,
+                    width: 800,
+                    height: 800,
+                },
+                cx,
+            )
+        });
+        redraw(&mut cx);
+        let page = cx.debug_bounds("browser-page").unwrap();
+        sent.take();
+        let at = page.origin + gpui_kit::point(px(30.), px(30.));
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.simulate_mouse_move(Point::default(), None, Modifiers::none());
+        redraw(&mut cx);
+        assert!(sent.take().iter().all(|s| !s.contains("Input")));
+        for n in [0.1, 0.25] {
+            let offset = page.size.width * n;
+            let at = page.origin + gpui_kit::point(offset, offset);
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+        }
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(20));
+        redraw(&mut cx);
+        cx.simulate_keystrokes("tab");
+        redraw(&mut cx);
+        let hovered = sent.take();
+        assert!(
+            hovered
+                .iter()
+                .any(|s| s.contains("Hover { x: 200.0, y: 200.0 }"))
+        );
+        assert!(!hovered.iter().any(|s| s.contains("Leave")));
+        cx.simulate_mouse_move(Point::default(), None, Modifiers::none());
+        redraw(&mut cx);
+        let inputs: Vec<_> = sent
+            .take()
+            .into_iter()
+            .filter(|r| r.contains("Input"))
+            .collect();
+        assert_eq!(inputs, ["t: Input(Leave)"]);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(Point::default(), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        let events: Vec<_> = sent
+            .take()
+            .into_iter()
+            .filter(|s| s.contains("Input"))
+            .collect();
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert!(events[0].contains("right: false"));
+        assert!(events[1].contains("Hover { x: 0.0, y: 0.0 }"));
+        assert!(events[2].contains("CancelPress"));
+        assert!(events[3].contains("right: true"));
+        assert!(events[4].contains("MouseUp"));
     }
 
     #[gpui_kit::test]

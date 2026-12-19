@@ -22,7 +22,22 @@ const STOP_POLL: Duration = Duration::from_millis(25);
 /// allowed by default.
 const MAX_MESSAGE: usize = 96 << 20;
 
-type Reply = mpsc::Sender<Result<Value, String>>;
+type Reply = mpsc::Sender<CallOutcome>;
+type Listener = Box<dyn Fn(&CdpEvent, u64) -> bool + Send>;
+type BeforeSend = Box<dyn FnOnce() -> Option<String> + Send>;
+
+pub(super) struct CallOutcome {
+    pub(super) result: Result<Value, String>,
+    pub(super) seq: u64,
+    pub(super) sent: bool,
+}
+
+struct Outgoing {
+    id: u64,
+    text: String,
+    cancel: Option<BeforeSend>,
+    sent: Arc<AtomicBool>,
+}
 
 /// Something the browser reported on its own.
 #[derive(Debug, Clone)]
@@ -34,10 +49,12 @@ pub struct CdpEvent {
 }
 
 pub struct Connection {
-    outgoing: mpsc::Sender<String>,
+    outgoing: mpsc::Sender<Outgoing>,
     pending: Arc<Mutex<HashMap<u64, Reply>>>,
-    listeners: Arc<Mutex<Vec<mpsc::Sender<CdpEvent>>>>,
+    listeners: Arc<Mutex<Vec<Listener>>>,
     next_id: AtomicU64,
+    #[cfg(test)]
+    wire_seq: Arc<AtomicU64>,
     /// Until the socket closes, as when the browser quits or crashes.
     open: Arc<AtomicBool>,
 }
@@ -59,17 +76,27 @@ impl Connection {
             .get_ref()
             .set_read_timeout(Some(POLL))
             .map_err(|error| error.to_string())?;
-        let (outgoing, queued) = mpsc::channel::<String>();
+        let (outgoing, queued) = mpsc::channel::<Outgoing>();
         let pending = Arc::<Mutex<HashMap<u64, Reply>>>::default();
-        let listeners = Arc::<Mutex<Vec<mpsc::Sender<CdpEvent>>>>::default();
+        let listeners = Arc::<Mutex<Vec<Listener>>>::default();
+        let wire_seq = Arc::new(AtomicU64::new(0));
         let open = Arc::new(AtomicBool::new(true));
-        let (waiting, listening, running) = (pending.clone(), listeners.clone(), open.clone());
+        let (waiting, listening, seq, running) = (
+            pending.clone(),
+            listeners.clone(),
+            wire_seq.clone(),
+            open.clone(),
+        );
         thread::spawn(move || {
-            run(socket, &queued, &waiting, &listening);
+            run(socket, &queued, &waiting, &listening, &seq);
             drop(queued);
             running.store(false, Ordering::Release);
             for (_, reply) in lock(&waiting).drain() {
-                let _ = reply.send(Err("the browser closed".into()));
+                let _ = reply.send(CallOutcome {
+                    result: Err("the browser closed".into()),
+                    seq: 0,
+                    sent: false,
+                });
             }
         });
         Ok(Self {
@@ -77,6 +104,8 @@ impl Connection {
             pending,
             listeners,
             next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            wire_seq,
             open,
         })
     }
@@ -114,37 +143,77 @@ impl Connection {
         timeout: Duration,
         stopped: impl Fn() -> Option<String>,
     ) -> Result<Value, String> {
+        self.call_guarded(method, params, session, timeout, None, stopped)
+            .result
+    }
+
+    /// Calls `method`, cancelling before the socket write if `before_send` returns a reason,
+    /// or giving up while waiting if `stopped` returns one.
+    pub(super) fn call_guarded(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        timeout: Duration,
+        before_send: Option<BeforeSend>,
+        stopped: impl Fn() -> Option<String>,
+    ) -> CallOutcome {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
+        let sent = Arc::new(AtomicBool::new(false));
         let (reply, answer) = mpsc::channel();
         lock(&self.pending).insert(id, reply);
-        if self.outgoing.send(message.to_string()).is_err() {
+        let outgoing = Outgoing {
+            id,
+            text: message.to_string(),
+            cancel: before_send,
+            sent: sent.clone(),
+        };
+        if self.outgoing.send(outgoing).is_err() {
             lock(&self.pending).remove(&id);
-            return Err("the browser closed".into());
+            return CallOutcome {
+                result: Err("the browser closed".into()),
+                seq: 0,
+                sent: false,
+            };
         }
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let failed = match answer.recv_timeout(left.min(STOP_POLL)) {
-                Ok(result) => return result,
+                Ok(outcome) => return outcome,
                 Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => match stopped() {
                     Some(reason) => reason,
                     None => continue,
                 },
                 Err(_) => format!("the browser didn't answer {method} in time"),
             };
-            lock(&self.pending).remove(&id);
-            return Err(failed);
+            if lock(&self.pending).remove(&id).is_none()
+                && let Ok(outcome) = answer.try_recv()
+            {
+                return outcome;
+            }
+            return CallOutcome {
+                result: Err(failed),
+                seq: 0,
+                sent: sent.load(Ordering::Acquire),
+            };
         }
     }
 
-    /// Every event the browser reports from now on.
-    pub fn subscribe(&self) -> mpsc::Receiver<CdpEvent> {
+    /// Runs `observe` in wire order, before later replies. It must not wait for CDP.
+    pub fn subscribe_with(
+        &self,
+        observe: impl Fn(&CdpEvent, u64) + Send + 'static,
+    ) -> mpsc::Receiver<CdpEvent> {
         let (sender, receiver) = mpsc::channel();
-        lock(&self.listeners).push(sender);
+        lock(&self.listeners).push(Box::new(move |event, seq| {
+            observe(event, seq);
+            sender.send(event.clone()).is_ok()
+        }));
         receiver
     }
 }
@@ -159,18 +228,20 @@ impl Connection {
             pending: Arc::default(),
             listeners: Arc::default(),
             next_id: AtomicU64::new(1),
+            wire_seq: Arc::default(),
             open: Arc::default(),
         }
     }
 
     /// A connection to a browser that takes every call and never answers.
-    pub fn unanswered() -> (Self, mpsc::Receiver<String>) {
+    fn unanswered() -> (Self, mpsc::Receiver<Outgoing>) {
         let (outgoing, sent) = mpsc::channel();
         let connection = Self {
             outgoing,
             pending: Arc::default(),
             listeners: Arc::default(),
             next_id: AtomicU64::new(1),
+            wire_seq: Arc::default(),
             open: Arc::new(AtomicBool::new(true)),
         };
         (connection, sent)
@@ -178,8 +249,9 @@ impl Connection {
 
     /// Hands `event` to every listener still there; returns how many took it.
     pub fn report(&self, event: &CdpEvent) -> usize {
+        let seq = self.wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut listeners = lock(&self.listeners);
-        listeners.retain(|listener| listener.send(event.clone()).is_ok());
+        listeners.retain(|listener| listener(event, seq));
         listeners.len()
     }
 }
@@ -191,15 +263,29 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Owns the socket: sends what is queued, reads what the browser says, until either closes.
 fn run(
     mut socket: WebSocket<TcpStream>,
-    queued: &mpsc::Receiver<String>,
+    queued: &mpsc::Receiver<Outgoing>,
     pending: &Mutex<HashMap<u64, Reply>>,
-    listeners: &Mutex<Vec<mpsc::Sender<CdpEvent>>>,
+    listeners: &Mutex<Vec<Listener>>,
+    wire_seq: &AtomicU64,
 ) {
     'serve: loop {
         loop {
             match queued.try_recv() {
-                Ok(text) => {
-                    if let Err(error) = socket.send(Message::text(text))
+                Ok(outgoing) => {
+                    if let Some(cancel) = outgoing.cancel
+                        && let Some(reason) = cancel()
+                    {
+                        if let Some(reply) = lock(pending).remove(&outgoing.id) {
+                            let _ = reply.send(CallOutcome {
+                                result: Err(reason),
+                                seq: 0,
+                                sent: false,
+                            });
+                        }
+                        continue;
+                    }
+                    outgoing.sent.store(true, Ordering::Release);
+                    if let Err(error) = socket.send(Message::text(outgoing.text))
                         && !transient(&error)
                     {
                         break 'serve;
@@ -210,7 +296,7 @@ fn run(
             }
         }
         match socket.read() {
-            Ok(Message::Text(text)) => dispatch(text.as_str(), pending, listeners),
+            Ok(Message::Text(text)) => dispatch(text.as_str(), pending, listeners, wire_seq),
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
             Err(error) if transient(&error) => {}
@@ -235,12 +321,14 @@ fn transient(error: &tungstenite::Error) -> bool {
 fn dispatch(
     text: &str,
     pending: &Mutex<HashMap<u64, Reply>>,
-    listeners: &Mutex<Vec<mpsc::Sender<CdpEvent>>>,
+    listeners: &Mutex<Vec<Listener>>,
+    wire_seq: &AtomicU64,
 ) {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return;
     };
     if let Some(id) = value["id"].as_u64() {
+        let seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(reply) = lock(pending).remove(&id) {
             let result = match value.get("error") {
                 Some(error) => Err(error["message"]
@@ -249,19 +337,24 @@ fn dispatch(
                     .to_owned()),
                 None => Ok(value["result"].clone()),
             };
-            let _ = reply.send(result);
+            let _ = reply.send(CallOutcome {
+                result,
+                seq,
+                sent: true,
+            });
         }
         return;
     }
     let Some(method) = value["method"].as_str() else {
         return;
     };
+    let seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let event = CdpEvent {
         method: method.to_owned(),
         params: value["params"].clone(),
         session_id: value["sessionId"].as_str().map(str::to_owned),
     };
-    lock(listeners).retain(|listener| listener.send(event.clone()).is_ok());
+    lock(listeners).retain(|listener| listener(&event, seq));
 }
 
 #[cfg(test)]
@@ -298,7 +391,7 @@ mod tests {
             Err("the browser didn't answer Page.navigate in time".into())
         );
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(sent.try_recv().unwrap().contains("Page.navigate"));
+        assert!(sent.try_recv().unwrap().text.contains("Page.navigate"));
         assert!(connection.pending.lock().unwrap().is_empty());
     }
 
@@ -309,5 +402,94 @@ mod tests {
         let result = connection.call("Page.navigate", json!({}), None);
         assert_eq!(result, Err("the browser closed".into()));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wire_order_and_before_send_cancel_match_socket_order() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_seen = seen.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            while let Ok(Message::Text(text)) = socket.read() {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let id = value["id"].as_u64().unwrap();
+                let method = value["method"].as_str().unwrap().to_owned();
+                server_seen.lock().unwrap().push(method.clone());
+                if method == "first" {
+                    socket
+                        .send(Message::text(
+                            json!({
+                                "method": "Page.frameNavigated",
+                                "sessionId": "s",
+                                "params": { "frame": {} }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+                socket
+                    .send(Message::text(json!({ "id": id, "result": {} }).to_string()))
+                    .unwrap();
+                if method == "done" {
+                    break;
+                }
+            }
+        });
+
+        let connection = Connection::connect(&format!("ws://{address}")).unwrap();
+        let event_seq = Arc::new(Mutex::new(None::<u64>));
+        let observed = event_seq.clone();
+        let _events = connection.subscribe_with(move |event, seq| {
+            if event.method == "Page.frameNavigated" {
+                *observed.lock().unwrap() = Some(seq);
+            }
+        });
+
+        let first = connection.call_guarded(
+            "first",
+            json!({}),
+            Some("s"),
+            Duration::from_secs(5),
+            None,
+            || None,
+        );
+        assert!(first.result.is_ok());
+        assert!(first.sent);
+        let nav_seq = event_seq.lock().unwrap().unwrap();
+        assert!(
+            nav_seq < first.seq,
+            "event arrived before reply on the wire"
+        );
+
+        let cancelled = connection.call_guarded(
+            "cancelled",
+            json!({}),
+            Some("s"),
+            Duration::from_secs(5),
+            Some(Box::new(|| Some("stale".into()))),
+            || None,
+        );
+        assert_eq!(cancelled.result, Err("stale".into()));
+        assert!(!cancelled.sent);
+
+        let done = connection.call_guarded(
+            "done",
+            json!({}),
+            Some("s"),
+            Duration::from_secs(5),
+            None,
+            || None,
+        );
+        assert!(done.result.is_ok());
+        server.join().unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), vec!["first", "done"]);
     }
 }

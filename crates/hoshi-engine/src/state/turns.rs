@@ -258,6 +258,9 @@ impl State {
         }
         let current = !events.is_empty();
         if completed {
+            if let Some(browsing) = self.browsing.upgrade() {
+                browsing.release_agent_press(thread_id);
+            }
             let ended_turn = match self.turns.get(thread_id) {
                 Some(turn) if turn.id == turn_id => self.turns.remove(thread_id),
                 _ => None,
