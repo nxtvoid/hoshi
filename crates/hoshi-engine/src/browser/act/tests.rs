@@ -1241,6 +1241,7 @@ fn move_to_stops_immediately_when_navigation_cancels_the_press() {
         acted_at: None,
         held,
         acted: false,
+        act_epoch: None,
         console,
         size: DEFAULT_SIZE,
         zoom: 1.0,
@@ -1360,6 +1361,7 @@ fn navigation_during_explicit_actions_reports_error_and_skips_stale_release() {
         acted_at: None,
         held,
         acted: false,
+        act_epoch: None,
         console,
         size: DEFAULT_SIZE,
         zoom: 1.0,
@@ -1418,18 +1420,6 @@ fn double_click_reports_error_when_navigation_cancels_first_release() {
             socket
                 .send(Message::text(json!({ "id": id, "result": {} }).to_string()))
                 .unwrap();
-            if kind == "mousePressed" {
-                socket
-                    .send(Message::text(
-                        json!({
-                            "method": "Page.frameNavigated",
-                            "sessionId": "s",
-                            "params": { "frame": { "url": "https://example.com/next" } }
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap();
-            }
         }
     });
 
@@ -1466,6 +1456,7 @@ fn double_click_reports_error_when_navigation_cancels_first_release() {
         acted_at: None,
         held,
         acted: false,
+        act_epoch: None,
         console,
         size: DEFAULT_SIZE,
         zoom: 1.0,
@@ -1473,9 +1464,9 @@ fn double_click_reports_error_when_navigation_cancels_first_release() {
     };
 
     page.begin_act();
-    let error = page
-        .pointer("doubleClick", None, Some((10., 10.)))
-        .unwrap_err();
+    page.pointer("mouseDown", None, Some((10., 10.))).unwrap();
+    lock(&page.held).navigated(u64::MAX - 1);
+    let error = page.mouse_up_at((10., 10.), false, true).unwrap_err();
     assert!(error.contains("navigation cancelled"), "{error}");
     assert!(!page.has_acted());
     assert!(page.held_button().is_none());
@@ -1542,6 +1533,7 @@ fn mouse_down_cancels_when_agent_cancel_fires_during_preparatory_move() {
         acted_at: None,
         held,
         acted: false,
+        act_epoch: None,
         console: Arc::new(Mutex::new(VecDeque::new())),
         size: DEFAULT_SIZE,
         zoom: 1.0,
@@ -1549,6 +1541,70 @@ fn mouse_down_cancels_when_agent_cancel_fires_during_preparatory_move() {
     };
 
     page.begin_act();
+    let error = page
+        .pointer("mouseDown", None, Some((10., 10.)))
+        .unwrap_err();
+    assert!(error.contains("agent press cancelled"), "{error}");
+    assert!(!page.has_acted());
+    assert!(page.held_button().is_none());
+    assert_eq!(*pressed.lock().unwrap(), 0);
+    drop(page);
+    let _ = server.join();
+}
+
+#[test]
+fn mouse_down_cancels_when_agent_cancel_fires_between_admission_and_pointer() {
+    use super::super::cdp::Connection;
+    use super::super::{DEFAULT_SIZE, Page, Screen, TimedLock, Viewport};
+    use std::collections::VecDeque;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let pressed = Arc::new(Mutex::new(0usize));
+    let pressed_count = pressed.clone();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        while let Ok(Message::Text(text)) = socket.read() {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let id = value["id"].as_u64().unwrap();
+            if value["params"]["type"].as_str() == Some("mousePressed") {
+                *pressed_count.lock().unwrap() += 1;
+            }
+            socket
+                .send(Message::text(json!({ "id": id, "result": {} }).to_string()))
+                .unwrap();
+        }
+    });
+
+    let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
+    let held = Arc::new(Mutex::new(super::HeldState::default()));
+    let mut page = Page {
+        connection,
+        screen: Arc::new(Screen::default()),
+        target_id: "t".into(),
+        session_id: "s".into(),
+        refs: Default::default(),
+        dialog: Arc::new(Mutex::new(None)),
+        viewport: Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE))),
+        metrics_lock: Arc::new(TimedLock::new()),
+        last_location: Arc::new(Mutex::new((String::new(), String::new()))),
+        acted_at: None,
+        held: held.clone(),
+        acted: false,
+        act_epoch: None,
+        console: Arc::new(Mutex::new(VecDeque::new())),
+        size: DEFAULT_SIZE,
+        zoom: 1.0,
+        scale: 1.0,
+    };
+
+    let epoch = page.cancel_epoch();
+    page.begin_act_at(epoch);
+    lock(&held).request_agent_cancel();
     let error = page
         .pointer("mouseDown", None, Some((10., 10.)))
         .unwrap_err();

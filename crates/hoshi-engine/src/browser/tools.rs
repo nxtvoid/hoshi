@@ -888,11 +888,14 @@ impl Browsing {
                 Ok(result)
             }
             "preview_act" => {
+                // Capture before reading agent_access so a concurrent disable (write false, then
+                // bump cancel_epoch) cannot slip between the check and gesture admission.
+                let epoch = page.cancel_epoch();
                 if !self.settings().agent_access {
                     return Err(NO_AGENT_ACCESS.into());
                 }
                 let action = text(arguments, "action").ok_or("`action` is required")?;
-                page.begin_act();
+                page.begin_act_at(epoch);
                 let acted = act(page, action, arguments);
                 let opened = |page: &Page| {
                     let says = page.dialog_says().filter(|_| page.has_acted())?;

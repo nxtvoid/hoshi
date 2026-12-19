@@ -397,8 +397,18 @@ impl HeldState {
 
 impl Page {
     /// The agent is about to act.
+    #[cfg(test)]
     pub fn begin_act(&mut self) {
+        self.begin_act_at(self.cancel_epoch());
+    }
+
+    pub(super) fn cancel_epoch(&self) -> u64 {
+        lock(&self.held).cancel_epoch
+    }
+
+    pub(super) fn begin_act_at(&mut self, epoch: u64) {
         self.acted = false;
+        self.act_epoch = Some(epoch);
     }
 
     /// What follows reaches the page, unless a dialog holds it.
@@ -687,7 +697,7 @@ impl Page {
         reference: Option<&str>,
         point: Option<(f64, f64)>,
     ) -> Result<(), String> {
-        let epoch = lock(&self.held).cancel_epoch;
+        let epoch = self.act_epoch.take().unwrap_or_else(|| self.cancel_epoch());
         let held = self.held_button();
         if held.is_some_and(|h| !h.by_agent) {
             return Err("the user is holding the mouse button".into());

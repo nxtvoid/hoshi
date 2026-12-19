@@ -709,6 +709,7 @@ impl Browser {
             acted_at: None,
             held,
             acted: false,
+            act_epoch: None,
             console,
             size,
             zoom: 1.0,
@@ -1198,6 +1199,8 @@ pub struct Page {
     held: Arc<Mutex<act::HeldState>>,
     /// Whether the agent's action reached the page.
     acted: bool,
+    /// Cancel epoch captured when the agent's action was admitted.
+    act_epoch: Option<u64>,
     console: Arc<Mutex<VecDeque<String>>>,
     size: (u32, u32),
     /// Page zoom: the page lays out at `size / zoom` CSS pixels and paints at `size`.
@@ -2173,6 +2176,7 @@ mod tests {
             acted_at: None,
             held: Arc::default(),
             acted: false,
+            act_epoch: None,
             console: Arc::default(),
             size: DEFAULT_SIZE,
             zoom: 1.0,
