@@ -52,6 +52,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       reviewThreads(first: 100) { nodes {
         id isResolved path line
         comments(first: 50) { nodes { id author { login } body createdAt url } }
+        latest: comments(last: 1) { nodes { id author { login } body createdAt url } }
       } }
     }
   }
@@ -234,6 +235,7 @@ struct ThreadNode {
     path: String,
     line: Option<u32>,
     comments: Nodes<CommentNode>,
+    latest: Option<Nodes<CommentNode>>,
 }
 
 #[derive(Deserialize)]
@@ -404,7 +406,16 @@ fn check_from(context: CheckContext) -> Option<PullRequestCheck> {
     Some(PullRequestCheck { name, state, url })
 }
 
-fn thread_from(thread: ThreadNode) -> ReviewThread {
+fn thread_from(mut thread: ThreadNode) -> ReviewThread {
+    if let Some(last) = thread.latest.and_then(|mut page| page.nodes.pop())
+        && thread
+            .comments
+            .nodes
+            .last()
+            .is_none_or(|comment| comment.id != last.id)
+    {
+        thread.comments.nodes.push(last);
+    }
     ReviewThread {
         id: thread.id,
         path: Some(thread.path),
@@ -466,6 +477,26 @@ fn timeline_item_from(node: TimelineNode) -> Option<TimelineItem> {
 mod tests {
     use super::*;
     use crate::github::parse_graphql;
+
+    #[test]
+    fn review_thread_includes_the_latest_comment_once_across_the_page_boundary() {
+        let comment = |id: usize| {
+            serde_json::json!({
+                "id": id.to_string(), "author": {"login": if id > 50 { "reviewer" } else { "owner" }},
+                "body": "Feedback", "createdAt": "2026-11-07T10:00:00Z", "url": "https://example.com"
+            })
+        };
+        for last in [50, 51] {
+            let node = serde_json::json!({
+                "id":"t", "isResolved":false, "path":"file.rs", "line":1,
+                "comments":{"nodes":(1..=50).map(comment).collect::<Vec<_>>()},
+                "latest":{"nodes":[comment(last)]}
+            });
+            let thread = thread_from(serde_json::from_value(node).unwrap());
+            assert_eq!(thread.comments.len(), last);
+            assert_eq!(thread.comments.last().unwrap().id, last.to_string());
+        }
+    }
 
     const RESPONSE: &str = r###"{"data":{"repository":{"nameWithOwner":"nxtvoid/avzx",
         "mergeCommitAllowed":false,"squashMergeAllowed":true,"rebaseMergeAllowed":true,

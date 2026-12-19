@@ -342,7 +342,8 @@ impl Sidebar {
     ) -> impl IntoElement + use<> {
         let (icon, color) = pull_request_mark(pull_request, colors);
         let failing = pull_request.checks == Some(ChecksState::Failing);
-        let comments = pull_request.unresolved_comments;
+        let comments =
+            crate::sections::comments_to_address(pull_request, &self.workspace.read(cx).logins);
         let (id, hovered) = (thread_id.to_owned(), thread_id.to_owned());
         let selector = format!("pull-request-{thread_id}");
         div()

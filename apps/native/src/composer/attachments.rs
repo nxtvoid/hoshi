@@ -723,7 +723,7 @@ impl Composer {
             .size(ButtonSize::IconSm)
             .variant(ButtonVariant::Ghost)
             .rounded_full()
-            .tooltip(Tooltip::new(m::composer_attach_files()))
+            .tooltip(Tooltip::new(m::composer_attach_files()).side_offset(super::TOOLTIP_OFFSET))
             .on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx)))
             .into_any_element()
     }

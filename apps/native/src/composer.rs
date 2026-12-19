@@ -46,6 +46,7 @@ use trigger::Trigger;
 
 /// One line of the docked editor, so the buttons beside it center on it.
 const DOCKED_LINE: Pixels = px(32.);
+const TOOLTIP_OFFSET: Pixels = px(12.);
 
 const DROP_GROUP: &str = "composer-drop";
 
@@ -913,7 +914,7 @@ impl Render for Composer {
             let stop = Button::new("stop")
                 .icon(IconName::Square)
                 .size(ButtonSize::IconSm)
-                .variant(ButtonVariant::Secondary)
+                .variant(ButtonVariant::Destructive)
                 .rounded_full()
                 .disabled(stopping)
                 .tooltip(
@@ -922,7 +923,8 @@ impl Render for Composer {
                     } else {
                         m::composer_stop()
                     })
-                    .side(Side::Top),
+                    .side(Side::Top)
+                    .side_offset(TOOLTIP_OFFSET),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.interrupt(cx)));
             ("stop", stop)
@@ -932,7 +934,11 @@ impl Render for Composer {
                 .label(m::queue_resume())
                 .size(ButtonSize::Sm)
                 .rounded_full()
-                .tooltip(Tooltip::new(m::queue_resume_hint()).side(Side::Top))
+                .tooltip(
+                    Tooltip::new(m::queue_resume_hint())
+                        .side(Side::Top)
+                        .side_offset(TOOLTIP_OFFSET),
+                )
                 .on_click(cx.listener(|this, _, _, cx| this.resume(cx)));
             ("resume", resume)
         } else {

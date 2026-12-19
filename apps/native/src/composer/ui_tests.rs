@@ -96,6 +96,27 @@ fn value(harness: &mut Harness) -> String {
 }
 
 #[gpui_kit::test]
+fn clicking_editor_padding_accepts_typing(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "editor-padding");
+    let bounds = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.bounds());
+    for y in [bounds.top() + px(2.), bounds.bottom() - px(2.)] {
+        h.cx.update(|window, cx| window.blur(cx));
+        h.cx.run_until_parked();
+        h.cx.simulate_click(
+            gpui_kit::point(bounds.center().x, y),
+            gpui_kit::Modifiers::none(),
+        );
+        h.cx.run_until_parked();
+        h.cx.simulate_input("a");
+        assert_eq!(value(&mut h), "a");
+        h.cx.simulate_keystrokes("backspace");
+        assert_eq!(value(&mut h), "");
+    }
+}
+
+#[gpui_kit::test]
 fn shift_enter_breaks_the_line_and_enter_sends(cx: &mut TestAppContext) {
     let mut h = harness(cx, "send");
     h.cx.simulate_input("first");
@@ -2021,6 +2042,28 @@ fn the_branch_notice_waits_for_a_message_and_goes_once_the_root_is_back(cx: &mut
 
     on_branch(&mut h, "feat/login", "feat/login");
     assert!(!shows(&mut h, "branch-notice"));
+}
+
+#[gpui_kit::test]
+fn reviewing_someone_elses_pull_request_does_not_show_a_review_notice(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "reviewer-notice");
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let mut pr = pull_request(hoshi_core::PullRequestState::Open, 1);
+        pr.author = Some("owner".into());
+        workspace.logins.insert(pr.forge, "reviewer".into());
+        workspace.pull_requests.insert("t".into(), pr);
+        cx.notify();
+    });
+    redraw(&mut h);
+    assert!(!shows(&mut h, "review-notice"));
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .logins
+            .insert(hoshi_core::ForgeKind::Github, "Owner".into());
+        cx.notify();
+    });
+    redraw(&mut h);
+    assert!(shows(&mut h, "review-notice"));
 }
 
 #[gpui_kit::test]
