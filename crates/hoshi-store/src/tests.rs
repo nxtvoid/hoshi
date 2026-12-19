@@ -1360,6 +1360,7 @@ fn compaction(thread_id: &str, id: &str, status: CompactionStatus) -> Event {
             before_tokens: None,
             after_tokens: None,
             error: None,
+            unsupported: false,
         },
     )
 }

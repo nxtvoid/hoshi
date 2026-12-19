@@ -123,6 +123,7 @@ pub fn retry_settled(
             | ProviderOutput::SessionStarted { .. }
             | ProviderOutput::Startup { .. }
             | ProviderOutput::WorkingDirectory { .. }
+            | ProviderOutput::ContextUsageCleared
             | ProviderOutput::UsageLimits(_)
             | ProviderOutput::BackgroundTasks { .. }
             | ProviderOutput::ConversationCursor { .. }
@@ -225,6 +226,7 @@ fn record_turn_output(
         | ProviderOutput::ToolOutput { .. }
         | ProviderOutput::ToolCallWriting { .. }
         | ProviderOutput::ContextUsage(_)
+        | ProviderOutput::ContextUsageCleared
         | ProviderOutput::UsageLimits(_)
         | ProviderOutput::WorkingDirectory { .. }
         | ProviderOutput::BackgroundTasks { .. }
@@ -304,18 +306,33 @@ fn record_turn_output(
             format!("{turn_id}:compaction"),
             ItemContent::Compaction {
                 status: CompactionStatus::Done,
-                before_tokens: Some(before_tokens),
-                after_tokens: Some(after_tokens),
+                before_tokens,
+                after_tokens,
                 error: None,
+                unsupported: false,
             },
         )],
-        ProviderOutput::CompactionFailed { error } => vec![item(
+        ProviderOutput::CompactionFailed { error } => {
+            let error = error.trim();
+            vec![item(
+                format!("{turn_id}:compaction"),
+                ItemContent::Compaction {
+                    status: CompactionStatus::Failed,
+                    before_tokens: None,
+                    after_tokens: None,
+                    error: (!error.is_empty()).then(|| error.to_owned()),
+                    unsupported: false,
+                },
+            )]
+        }
+        ProviderOutput::CompactionUnsupported => vec![item(
             format!("{turn_id}:compaction"),
             ItemContent::Compaction {
                 status: CompactionStatus::Failed,
                 before_tokens: None,
                 after_tokens: None,
-                error: Some(error),
+                error: None,
+                unsupported: true,
             },
         )],
         ProviderOutput::RunEnded { run } => {
@@ -503,7 +520,9 @@ pub fn start_queued_turn(
 ) -> Vec<Event> {
     let compacts = matches!(
         message.map(|message| &message.content),
-        Some(ItemContent::UserMessage { text, .. }) if crate::is_compact_command(text)
+        Some(ItemContent::UserMessage {
+            text, attachments, ..
+        }) if crate::is_compact_command(text) && attachments.is_empty()
     );
     let shown = match message.map(|message| &message.content) {
         Some(ItemContent::UserMessage {

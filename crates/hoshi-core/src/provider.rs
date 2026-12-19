@@ -93,6 +93,9 @@ pub enum ProviderOutput {
     },
     /// After each model call of the thread's own agent, not its subagents.
     ContextUsage(ContextUsage),
+    /// The thread's cached context usage is no longer known, as after a compaction whose
+    /// provider reports no post-compaction token count.
+    ContextUsageCleared,
     /// Plan limits the provider reported mid-turn; may cover only some windows.
     UsageLimits(UsageLimits),
     /// A task that ran in the background ended, and the agent's next run answers it.
@@ -116,16 +119,18 @@ pub enum ProviderOutput {
     },
     /// The agent began compacting its conversation into a summary, as `/compact` asks.
     CompactionStarted,
-    /// The conversation was compacted: its context went from `before_tokens` to
-    /// `after_tokens`.
+    /// The conversation was compacted; `before_tokens` and `after_tokens` are set when the
+    /// provider reports them.
     CompactionFinished {
-        before_tokens: u64,
-        after_tokens: u64,
+        before_tokens: Option<u64>,
+        after_tokens: Option<u64>,
     },
     /// Compacting failed; `error` is the provider's own message.
     CompactionFailed {
         error: String,
     },
+    /// The provider's session does not offer context compaction.
+    CompactionUnsupported,
     /// The provider took the turn's context handoff: `injected` into its conversation as
     /// items of their own, otherwise written ahead of the message.
     ContextHandoffDelivered {

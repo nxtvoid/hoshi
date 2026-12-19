@@ -128,6 +128,8 @@ pub enum Notification {
     PullRequestDetail(ThreadPullRequestDetail),
     /// Cached, not part of the event log: it changes on every model call.
     ContextUsage(ThreadContextUsage),
+    /// The thread's cached context usage is no longer known, as after compaction without counts.
+    ContextUsageCleared(String),
     /// The commands a thread's agent runs in the background, during its turn or after it;
     /// empty once none is left.
     BackgroundTasks(ThreadBackgroundTasks),
@@ -1663,7 +1665,8 @@ fn start_turn(
         plan: request.plan_mode,
     };
     let delivers_inline = request.handoff.is_some() && !adapter.injects_context();
-    let compacting = request.prompt.trim() == COMPACT_COMMAND && request.attachments.is_empty();
+    let compacting =
+        hoshi_core::is_compact_command(&request.prompt) && request.attachments.is_empty();
     let resumed = request
         .resume_session_id
         .as_deref()

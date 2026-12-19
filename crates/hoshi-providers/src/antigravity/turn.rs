@@ -19,11 +19,11 @@ use hoshi_core::{
     RequestStatus, StartupPhase, TurnFailure, TurnOutcome,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 const APPROVAL_INPUT_MAX_CHARS: usize = 2_000;
@@ -44,6 +44,8 @@ const SECURITY_WARNING_MAX_CHARS: usize = 512;
 /// How long a turn whose agent stopped answering waits for the process's end to tell why.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 const EXIT_POLL: Duration = Duration::from_millis(20);
+/// How long `/compact` waits for a session's `available_commands_update`.
+const LOADED_COMMANDS_WAIT: Duration = Duration::from_secs(2);
 
 /// A request the agent waits on the user for.
 enum Pending {
@@ -150,6 +152,16 @@ pub(super) struct Turn {
     shutdown: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The session's options, as it opened.
     session: Mutex<Value>,
+    /// Slash command names each session advertised via `available_commands_update`.
+    advertised_commands: Mutex<HashMap<String, HashSet<String>>>,
+    commands_updated: Condvar,
+    /// Whether the active turn is running `/compact`.
+    compacting: AtomicBool,
+    /// Whether the active turn received a protocol `compaction_update`.
+    protocol_compacted: AtomicBool,
+    /// Whether the next non-compacting prompt must carry inline instructions because
+    /// `agy` does not append them to the system prompt (fresh session or post-compaction).
+    needs_instructions: AtomicBool,
     launch: Launch,
 }
 
@@ -187,6 +199,11 @@ impl Turn {
             exited: AtomicBool::new(false),
             shutdown: Mutex::default(),
             session: Mutex::default(),
+            advertised_commands: Mutex::default(),
+            commands_updated: Condvar::new(),
+            compacting: AtomicBool::new(false),
+            protocol_compacted: AtomicBool::new(false),
+            needs_instructions: AtomicBool::new(false),
             launch: Launch {
                 cwd: request.cwd.clone(),
                 environment: request.environment.clone(),
@@ -298,6 +315,8 @@ impl Turn {
             SystemTime::now(),
         ));
         self.lingering.store(false, Ordering::SeqCst);
+        self.compacting.store(false, Ordering::SeqCst);
+        self.protocol_compacted.store(false, Ordering::SeqCst);
         self.finished.store(false, Ordering::SeqCst);
         Some(connection)
     }
@@ -315,7 +334,7 @@ impl Turn {
         self.emit(vec![ProviderOutput::SessionStarted {
             session_id: session_id.clone(),
         }]);
-        self.converse(connection, request, &session_id, &session, false)
+        self.converse(connection, request, &session_id, &session)
     }
 
     /// `agy` answers by itself after its turn completed: a turn of its own, reported as woken.
@@ -335,6 +354,8 @@ impl Turn {
             ));
         }
         self.cancelled.store(false, Ordering::SeqCst);
+        self.compacting.store(false, Ordering::SeqCst);
+        self.protocol_compacted.store(false, Ordering::SeqCst);
         self.woke.store(true, Ordering::SeqCst);
         self.finished.store(false, Ordering::SeqCst);
         drop(lifecycle);
@@ -439,6 +460,20 @@ impl Turn {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
         }
+        let compacting = self.compacting.swap(false, Ordering::SeqCst);
+        if outcome == TurnOutcome::Completed
+            && compacting
+            && !self.protocol_compacted.load(Ordering::SeqCst)
+        {
+            if !lock(&self.steering).capabilities.system_prompt {
+                self.needs_instructions.store(true, Ordering::SeqCst);
+            }
+            outputs.push(ProviderOutput::ContextUsageCleared);
+            outputs.push(ProviderOutput::CompactionFinished {
+                before_tokens: None,
+                after_tokens: None,
+            });
+        }
         for output in outputs {
             sink(output);
         }
@@ -448,6 +483,7 @@ impl Turn {
     pub(super) fn process_ended(&self, stderr: String) {
         if self.is_finished() {
             self.exited.store(true, Ordering::SeqCst);
+            self.notify_commands();
             if self.lingering.swap(false, Ordering::SeqCst) {
                 self.emit_between(vec![ProviderOutput::ProcessEnded]);
             }
@@ -462,6 +498,7 @@ impl Turn {
         };
         self.finish(outcome);
         self.exited.store(true, Ordering::SeqCst);
+        self.notify_commands();
     }
 
     fn connection(&self) -> Option<Connection> {
@@ -472,10 +509,13 @@ impl Turn {
         *lock(&self.heard) = Instant::now();
         match incoming {
             Incoming::Notification { method, params } if method == "session/update" => {
+                let update = &params["update"];
+                if update["sessionUpdate"] == "available_commands_update" {
+                    self.record_commands(params["sessionId"].as_str(), update);
+                }
                 if self.resuming.load(Ordering::SeqCst) {
                     return;
                 }
-                let update = &params["update"];
                 self.publish_daemons(|daemons| daemons.update(update));
                 if self.is_finished() {
                     if !self.lingers() || !answers_unasked(update) {
@@ -528,6 +568,23 @@ impl Turn {
         let mut outputs = lock(&self.translator).update(&normalized);
         edits.after(update, &self.launch.cwd, &mut outputs);
         drop(edits);
+        if outputs.iter().any(|output| {
+            matches!(
+                output,
+                ProviderOutput::CompactionStarted
+                    | ProviderOutput::CompactionFinished { .. }
+                    | ProviderOutput::CompactionFailed { .. }
+            )
+        }) {
+            self.protocol_compacted.store(true, Ordering::SeqCst);
+        }
+        if outputs
+            .iter()
+            .any(|output| matches!(output, ProviderOutput::CompactionFinished { .. }))
+            && !lock(&self.steering).capabilities.system_prompt
+        {
+            self.needs_instructions.store(true, Ordering::SeqCst);
+        }
         self.emit(outputs);
     }
 
@@ -782,6 +839,7 @@ impl Turn {
 
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.notify_commands();
         lock(&self.plan_answer).take();
         let Some(connection) = self.connection() else {
             return;
@@ -829,6 +887,9 @@ impl Turn {
             Ok(opened) => opened,
             Err(error) => return self.failed_on(&error),
         };
+        if fresh && !capabilities.system_prompt {
+            self.needs_instructions.store(true, Ordering::SeqCst);
+        }
         *lock(&self.session_id) = Some(session_id.clone());
         *lock(&self.children) = Some(Children::new(
             self.profile.brain_dir(),
@@ -842,7 +903,7 @@ impl Turn {
             },
             ProviderOutput::Startup { phase: None },
         ]);
-        self.converse(connection, request, &session_id, &session, fresh)
+        self.converse(connection, request, &session_id, &session)
     }
 
     /// Sets what the turn asks of the session and sends its prompt, and the plans it leads to.
@@ -852,16 +913,32 @@ impl Turn {
         request: &TurnRequest,
         session_id: &str,
         session: &Value,
-        fresh: bool,
     ) -> TurnOutcome {
         let capabilities = lock(&self.steering).capabilities;
-        let configured = configure(request, session, |option, value| {
-            connection.call(
-                "session/set_config_option",
-                json!({ "sessionId": session_id, "configId": option, "value": value }),
-                SETTING_TIMEOUT,
-            )
-        });
+        let compacting =
+            hoshi_core::is_compact_command(&request.prompt) && request.attachments.is_empty();
+        if compacting && !self.advertises_compact(session_id) {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return TurnOutcome::Interrupted;
+            }
+            if self.has_exited() {
+                return self.failed_on(&RpcError::gone());
+            }
+            self.emit(vec![ProviderOutput::CompactionUnsupported]);
+            return TurnOutcome::Completed;
+        }
+        let configured = configure_mode(
+            request,
+            session,
+            request.plan_mode && !compacting,
+            |option, value| {
+                connection.call(
+                    "session/set_config_option",
+                    json!({ "sessionId": session_id, "configId": option, "value": value }),
+                    SETTING_TIMEOUT,
+                )
+            },
+        );
         if self.cancelled.load(Ordering::SeqCst) {
             return TurnOutcome::Interrupted;
         }
@@ -877,23 +954,38 @@ impl Turn {
             }
         };
         *lock(&self.session) = session.clone();
+        self.compacting.store(compacting, Ordering::SeqCst);
+        let send_instructions = !compacting
+            && !capabilities.system_prompt
+            && self.needs_instructions.swap(false, Ordering::SeqCst);
         let instructions = request
             .instructions
             .as_deref()
-            .filter(|_| fresh && !capabilities.system_prompt)
+            .filter(|_| send_instructions)
             .map(antigravity_instructions);
+        let prompt_text = if compacting {
+            normalize_compact_prompt(&request.prompt)
+        } else {
+            request.prompt.clone()
+        };
         let mut prompt = prompt_blocks(
-            &request.prompt,
+            &prompt_text,
             &request.attachments,
             instructions.as_deref(),
             capabilities,
         );
-        let mut planning = request.plan_mode;
+        let mut planning = request.plan_mode && !compacting;
         let mut proposals = 0;
         loop {
             let sent = SystemTime::now();
             let outcome = self.prompt(connection, session_id, prompt);
-            if outcome != TurnOutcome::Completed || !planning {
+            if outcome != TurnOutcome::Completed {
+                if send_instructions {
+                    self.needs_instructions.store(true, Ordering::SeqCst);
+                }
+                return outcome;
+            }
+            if !planning {
                 return outcome;
             }
             let Some(plan) = self.profile.plan(session_id, sent - PLAN_CLOCK_SLACK) else {
@@ -931,6 +1023,59 @@ impl Turn {
                 _ => return outcome,
             };
             prompt = vec![json!({ "type": "text", "text": next })];
+        }
+    }
+
+    fn notify_commands(&self) {
+        let _commands = lock(&self.advertised_commands);
+        self.commands_updated.notify_all();
+    }
+
+    fn record_commands(&self, session_id: Option<&str>, update: &Value) {
+        let session_id = match session_id.filter(|id| !id.is_empty()) {
+            Some(id) => id.to_owned(),
+            None => match lock(&self.session_id).clone() {
+                Some(id) => id,
+                None => return,
+            },
+        };
+        let names: HashSet<String> = update["availableCommands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|command| command["name"].as_str())
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        lock(&self.advertised_commands).insert(session_id, names);
+        self.commands_updated.notify_all();
+    }
+
+    /// Waits briefly for `session_id` to advertise its slash commands and reports whether
+    /// `"compact"` is among them.
+    fn advertises_compact(&self, session_id: &str) -> bool {
+        let deadline = Instant::now() + LOADED_COMMANDS_WAIT;
+        let mut commands = lock(&self.advertised_commands);
+        loop {
+            if let Some(names) = commands.get(session_id) {
+                return names.contains("compact");
+            }
+            if self.cancelled.load(Ordering::SeqCst) || self.has_exited() {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, timeout) = self
+                .commands_updated
+                .wait_timeout(commands, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            commands = guard;
+            if timeout.timed_out() {
+                return commands
+                    .get(session_id)
+                    .is_some_and(|names| names.contains("compact"));
+            }
         }
     }
 
@@ -995,7 +1140,10 @@ impl Turn {
 
     /// Sends the user's message to the prompt at work; `false` when none runs.
     pub(super) fn steer(&self, prompt: &str, attachments: &[TurnAttachment]) -> bool {
-        if self.is_finished() || self.cancelled.load(Ordering::SeqCst) {
+        if self.is_finished()
+            || self.cancelled.load(Ordering::SeqCst)
+            || self.compacting.load(Ordering::SeqCst)
+        {
             return false;
         }
         let session_id = lock(&self.session_id).clone();
@@ -1259,13 +1407,33 @@ fn working_mode(access: AccessMode) -> &'static str {
     }
 }
 
+fn normalize_compact_prompt(prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    let rest = &trimmed["/compact".len()..];
+    if rest.is_empty() {
+        "/compact".to_owned()
+    } else {
+        format!("/compact{rest}")
+    }
+}
+
 /// Sets the session's model, thinking level and mode as the turn asks, where it offers them,
 /// each checked against the options the one before left, as a model has thinking levels of its
 /// own. The session's options as they end; an error when the turn asks for a plan and the
 /// session is not in plan mode: what `agy` answered, or none when it offers no plan mode.
+#[cfg(test)]
 fn configure(
     request: &TurnRequest,
     session: &Value,
+    set: impl FnMut(&str, &str) -> Result<Value, RpcError>,
+) -> Result<Value, Option<RpcError>> {
+    configure_mode(request, session, request.plan_mode, set)
+}
+
+fn configure_mode(
+    request: &TurnRequest,
+    session: &Value,
+    plan_mode: bool,
     mut set: impl FnMut(&str, &str) -> Result<Value, RpcError>,
 ) -> Result<Value, Option<RpcError>> {
     let mut session = session.clone();
@@ -1291,7 +1459,7 @@ fn configure(
     {
         let _ = apply(&mut session, "thought_level", effort);
     }
-    if request.plan_mode {
+    if plan_mode {
         if !offers(&session, "mode", "plan") {
             return Err(None);
         }

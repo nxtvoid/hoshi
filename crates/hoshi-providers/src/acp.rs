@@ -4,7 +4,7 @@
 use crate::{truncate, truncate_json};
 use hoshi_core::{ContextUsage, ProviderOutput, Task, TaskStatus, ToolDetail};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const TOOL_INPUT_MAX_CHARS: usize = 2_000;
 const TOOL_OUTPUT_MAX_CHARS: usize = 20_000;
@@ -35,6 +35,8 @@ pub(crate) struct Translator {
     unnamed: u64,
     /// Sets the ids it gives those messages apart from another translator's, a later turn's.
     run: Option<String>,
+    /// Compaction ids that already reached a terminal `compaction_update`.
+    settled_compactions: HashSet<String>,
 }
 
 impl Translator {
@@ -129,6 +131,43 @@ impl Translator {
                         cache_ttl_secs: None,
                         cache_expires_at: None,
                     }));
+                }
+            }
+            "compaction_update" => {
+                let id = update["compactionId"].as_str().filter(|id| !id.is_empty());
+                match update["status"].as_str() {
+                    Some("completed") => {
+                        if id.is_some_and(|id| !self.settled_compactions.insert(id.to_owned())) {
+                            return outputs;
+                        }
+                        self.flush(&mut outputs);
+                        outputs.push(ProviderOutput::ContextUsageCleared);
+                        outputs.push(ProviderOutput::CompactionFinished {
+                            before_tokens: None,
+                            after_tokens: None,
+                        });
+                    }
+                    Some("failed" | "cancelled") => {
+                        if id.is_some_and(|id| !self.settled_compactions.insert(id.to_owned())) {
+                            return outputs;
+                        }
+                        self.flush(&mut outputs);
+                        let error = update["error"]
+                            .as_str()
+                            .or_else(|| update["error"]["message"].as_str())
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .to_owned();
+                        outputs.push(ProviderOutput::CompactionFailed { error });
+                    }
+                    Some(_) => {
+                        if id.is_some_and(|id| self.settled_compactions.contains(id)) {
+                            return outputs;
+                        }
+                        self.flush(&mut outputs);
+                        outputs.push(ProviderOutput::CompactionStarted);
+                    }
+                    None => {}
                 }
             }
             _ => {}
@@ -521,6 +560,91 @@ mod tests {
                 deletions: 1,
                 diff: Some("@@ -1,2 +1,2 @@\n-a\n+b\n same\n".into()),
             })
+        );
+    }
+
+    #[test]
+    fn compaction_updates_report_their_lifecycle() {
+        let mut translator = Translator::default();
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "in_progress",
+            })),
+            [ProviderOutput::CompactionStarted]
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "completed",
+            })),
+            [
+                ProviderOutput::ContextUsageCleared,
+                ProviderOutput::CompactionFinished {
+                    before_tokens: None,
+                    after_tokens: None,
+                },
+            ]
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c1",
+                    "status": "completed",
+                }))
+                .is_empty()
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c1",
+                    "status": "in_progress",
+                }))
+                .is_empty()
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c2",
+                "status": "failed",
+                "error": "  too short  ",
+            })),
+            [ProviderOutput::CompactionFailed {
+                error: "too short".into(),
+            }]
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c3",
+                "status": "failed",
+                "error": { "message": "  budget exceeded  " },
+            })),
+            [ProviderOutput::CompactionFailed {
+                error: "budget exceeded".into(),
+            }]
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c4",
+                "status": "cancelled",
+            })),
+            [ProviderOutput::CompactionFailed {
+                error: String::new(),
+            }]
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c5",
+                }))
+                .is_empty()
         );
     }
 }

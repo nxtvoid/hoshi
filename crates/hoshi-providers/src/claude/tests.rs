@@ -158,8 +158,8 @@ fn a_compaction_reports_its_start_its_sizes_and_its_failure() {
         parser.parse_line(&boundary.to_string()),
         [
             ProviderOutput::CompactionFinished {
-                before_tokens: 45_831,
-                after_tokens: 6_534
+                before_tokens: Some(45_831),
+                after_tokens: Some(6_534),
             },
             ProviderOutput::ContextUsage(ContextUsage {
                 used_tokens: 6_534,

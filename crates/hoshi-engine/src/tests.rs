@@ -4543,6 +4543,111 @@ fn a_message_sent_after_compacting_waits_for_the_compaction_turn() {
     assert!(expires > now + 3_500_000 && expires <= now + 3_600_000);
 }
 
+#[test]
+fn clearing_context_usage_drops_it_from_state_store_and_notifications() {
+    let (cleared_tx, cleared_rx) = mpsc::channel();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let notify: Notify = Arc::new(move |notification| match notification {
+        Notification::ContextUsageCleared(thread_id) => {
+            let _ = cleared_tx.send(thread_id);
+        }
+        Notification::Event(envelope) if matches!(envelope.event, Event::TurnCompleted { .. }) => {
+            let _ = ended_tx.send(());
+        }
+        _ => {}
+    });
+    let dir = scratch_dir("clear-context-usage");
+    let root = scratch_dir("clear-context-usage-root");
+    let engine = Engine::from_store(Store::open_in_memory().unwrap(), &dir, notify).unwrap();
+    engine.set_adapter(Some(Arc::new(FakeAdapter {
+        requests: Mutex::new(Vec::new()),
+        script: vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s".into(),
+            },
+            ProviderOutput::ContextUsage(ContextUsage {
+                used_tokens: 90_000,
+                max_tokens: Some(1_000_000),
+                cache_ttl_secs: None,
+                cache_expires_at: None,
+            }),
+            ProviderOutput::ContextUsageCleared,
+            ProviderOutput::CompactionFinished {
+                before_tokens: None,
+                after_tokens: None,
+            },
+            ProviderOutput::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+            },
+        ],
+        title: None,
+        responses: Arc::new(Mutex::new(Vec::new())),
+        steers: None,
+        finishers: Mutex::new(Vec::new()),
+    })));
+    engine
+        .dispatch(Command::ProjectCreate {
+            project_id: "p".into(),
+            title: "Project".into(),
+            workspace_root: root.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    engine
+        .dispatch(Command::ThreadCreate {
+            thread_id: "t".into(),
+            project_id: Some("p".into()),
+            title: String::new(),
+            workspace: ThreadWorkspace::Local,
+            provider: hoshi_core::DEFAULT_PROVIDER.into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: AccessMode::AcceptEdits,
+            plan_mode: false,
+        })
+        .unwrap();
+    engine
+        .dispatch(Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: "c1".into(),
+            text: "/compact".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
+        })
+        .unwrap();
+    ended_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert_eq!(cleared_rx.try_recv().ok().as_deref(), Some("t"));
+    assert!(!lock(&engine.state).context_usages.contains_key("t"));
+    assert!(engine.snapshot().context_usages.is_empty());
+    assert!(
+        lock(&engine.state)
+            .store
+            .snapshot()
+            .unwrap()
+            .context_usages
+            .is_empty()
+    );
+
+    // A stale turn cannot clear context usage once idle.
+    let stale_usage = ContextUsage {
+        used_tokens: 12_000,
+        max_tokens: Some(1_000_000),
+        cache_ttl_secs: None,
+        cache_expires_at: None,
+    };
+    lock(&engine.state)
+        .context_usages
+        .insert("t".into(), stale_usage);
+    lock(&engine.state).clear_context_usage("t", "stale-turn");
+    assert_eq!(
+        lock(&engine.state).context_usages.get("t"),
+        Some(&stale_usage)
+    );
+    assert!(cleared_rx.try_recv().is_err());
+}
+
 fn large_cached_turn() -> Vec<ProviderOutput> {
     let mut script = completed_turn();
     script.insert(

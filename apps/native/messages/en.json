@@ -344,6 +344,7 @@
   "compaction_done": "Context compacted",
   "compaction_done_sizes": "Context compacted · {before} → {after} tokens",
   "compaction_failed": "Context compaction failed",
+  "compaction_unsupported": "Context compaction is not supported by this session",
   "browser_back": "Back",
   "browser_forward": "Forward",
   "browser_reload": "Reload",

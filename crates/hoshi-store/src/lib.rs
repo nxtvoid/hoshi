@@ -650,6 +650,13 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_context_usage(&mut self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached("DELETE FROM context_usages WHERE thread_id = ?1")?
+            .execute([thread_id])?;
+        Ok(())
+    }
+
     /// Each provider plan's limits as last read, by provider id, to show at once on the next
     /// start.
     pub fn provider_usage_limits(&self) -> Result<HashMap<String, UsageLimits>, StoreError> {

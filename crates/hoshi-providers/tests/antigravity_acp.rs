@@ -37,7 +37,7 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 25] = [
+const TESTS: [(&str, fn()); 29] = [
     (
         "a_personal_account_signs_in_with_the_code_its_page_shows",
         a_personal_account_signs_in_with_the_code_its_page_shows,
@@ -137,6 +137,22 @@ const TESTS: [(&str, fn()); 25] = [
     (
         "a_turn_stopped_while_its_plan_waits_ends_interrupted_and_says_nothing_more",
         a_turn_stopped_while_its_plan_waits_ends_interrupted_and_says_nothing_more,
+    ),
+    (
+        "compact_waits_for_advertised_commands_clears_usage_and_finishes_compaction",
+        compact_waits_for_advertised_commands_clears_usage_and_finishes_compaction,
+    ),
+    (
+        "compact_with_protocol_compaction_update_reports_compaction_once",
+        compact_with_protocol_compaction_update_reports_compaction_once,
+    ),
+    (
+        "compact_fails_without_prompting_when_the_session_does_not_advertise_it",
+        compact_fails_without_prompting_when_the_session_does_not_advertise_it,
+    ),
+    (
+        "compact_on_resumed_session_rejects_steer_and_wakes_on_cancel_or_exit",
+        compact_on_resumed_session_rejects_steer_and_wakes_on_cancel_or_exit,
     ),
 ];
 
@@ -323,20 +339,70 @@ fn agent(arguments: &[String]) {
                 "jsonrpc": "2.0", "id": id,
                 "error": { "code": -32603, "message": "no such session" },
             })),
-            Some("session/new" | "session/resume") => reply(
-                &id,
-                json!({
-                    "sessionId": SESSION,
-                    "configOptions": [{
-                        "id": "mode",
-                        "currentValue": "default",
-                        "options": [
-                            { "value": "default" }, { "value": "plan" },
-                            { "value": "auto" }, { "value": "accept-edits" },
-                        ],
-                    }],
-                }),
-            ),
+            Some("session/new" | "session/resume") => {
+                let name = scenario.trim();
+                let commands_during_resume = name == "compact resume";
+                if commands_during_resume {
+                    send(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "sessionId": SESSION, "update": {
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": [{ "name": "compact", "description": "compact" }],
+                        } },
+                    }));
+                }
+                let modes = if name == "compact no plan" {
+                    json!([{ "value": "default" }, { "value": "accept-edits" }])
+                } else {
+                    json!([
+                        { "value": "default" }, { "value": "plan" },
+                        { "value": "auto" }, { "value": "accept-edits" },
+                    ])
+                };
+                reply(
+                    &id,
+                    json!({
+                        "sessionId": SESSION,
+                        "configOptions": [{
+                            "id": "mode",
+                            "currentValue": "default",
+                            "options": modes,
+                        }],
+                    }),
+                );
+                if name == "compact crash wait" {
+                    std::thread::sleep(Duration::from_millis(50));
+                    eprintln!("agy: died while advertising commands");
+                    std::process::exit(3);
+                }
+                let advertised: Option<&[&str]> = match name {
+                    "compact"
+                    | "compact structured"
+                    | "compact structured failed"
+                    | "compact statusless"
+                    | "compact fails"
+                    | "compact no plan"
+                    | "compact slow" => Some(&["compact", "plan"]),
+                    "no compact" => Some(&["plan", "logout"]),
+                    _ => None,
+                };
+                if let Some(commands) = advertised {
+                    if name == "compact" {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    let list: Vec<Value> = commands
+                        .iter()
+                        .map(|name| json!({ "name": name, "description": name }))
+                        .collect();
+                    send(json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "sessionId": SESSION, "update": {
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": list,
+                        } },
+                    }));
+                }
+            }
             Some("session/set_config_option") => reply(&id, json!({})),
             Some("session/cancel") => {
                 if let Some(id) = prompt.take() {
@@ -514,6 +580,66 @@ fn agent(arguments: &[String]) {
                         std::fs::write(&plan, format!("# Plan\n\nDraft {draft}")).unwrap();
                         reply(&id, json!({ "stopReason": "end_turn" }));
                     }
+                    "compact" | "compact no plan" | "compact resume" => {
+                        send(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": SESSION, "update": {
+                                "sessionUpdate": "usage_update", "used": 10_774, "size": 1_048_576,
+                            } },
+                        }));
+                        reply(&id, json!({ "stopReason": "end_turn" }));
+                    }
+                    "compact slow" => {
+                        send(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": SESSION, "update": {
+                                "sessionUpdate": "usage_update", "used": 500, "size": 1_048_576,
+                            } },
+                        }));
+                        std::thread::sleep(Duration::from_millis(250));
+                        reply(&id, json!({ "stopReason": "end_turn" }));
+                    }
+                    "compact structured" => {
+                        for status in ["in_progress", "completed", "completed"] {
+                            send(json!({
+                                "jsonrpc": "2.0", "method": "session/update",
+                                "params": { "sessionId": SESSION, "update": {
+                                    "sessionUpdate": "compaction_update",
+                                    "compactionId": "c1",
+                                    "status": status,
+                                } },
+                            }));
+                        }
+                        reply(&id, json!({ "stopReason": "end_turn" }));
+                    }
+                    "compact structured failed" => {
+                        send(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": SESSION, "update": {
+                                "sessionUpdate": "compaction_update",
+                                "compactionId": "c1",
+                                "status": "failed",
+                                "error": "nothing to compact",
+                            } },
+                        }));
+                        reply(&id, json!({ "stopReason": "end_turn" }));
+                    }
+                    "compact statusless" => {
+                        send(json!({
+                            "jsonrpc": "2.0", "method": "session/update",
+                            "params": { "sessionId": SESSION, "update": {
+                                "sessionUpdate": "compaction_update",
+                                "compactionId": "c1",
+                            } },
+                        }));
+                        reply(&id, json!({ "stopReason": "end_turn" }));
+                    }
+                    "compact fails" => send(json!({
+                        "jsonrpc": "2.0", "id": id, "error": {
+                            "code": -32603,
+                            "message": "Error 500, Message: compaction failed",
+                        },
+                    })),
                     _ => reply(&id, json!({ "stopReason": "end_turn" })),
                 }
             }
@@ -1373,5 +1499,377 @@ fn a_daemons_end_that_asks_first_opens_its_request_in_a_woken_turn() {
         "{seen:?}"
     );
     assert!(turn.lingers());
+    turn.close();
+}
+
+fn compact_waits_for_advertised_commands_clears_usage_and_finishes_compaction() {
+    let run = Run::new("compact", "compact");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "  /COMPACT keep plan  ".into(),
+        instructions: Some("hoshi instructions".into()),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(
+        prompts(&run.received()),
+        [json!([{ "type": "text", "text": "/compact keep plan" }]).to_string()]
+    );
+    assert!(
+        seen.contains(&ProviderOutput::ContextUsageCleared),
+        "{seen:?}"
+    );
+    let finished: Vec<_> = seen
+        .iter()
+        .filter(|output| {
+            matches!(
+                output,
+                ProviderOutput::CompactionFinished {
+                    before_tokens: None,
+                    after_tokens: None,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(finished.len(), 1, "{seen:?}");
+
+    let follow_up = TurnRequest {
+        instructions: Some("hoshi instructions".into()),
+        ..run.next(AccessMode::FullAccess)
+    };
+    assert!(turn.continue_with(&follow_up));
+    assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
+    let sent = prompts(&run.received());
+    assert!(sent[1].contains("hoshi instructions"), "{sent:?}");
+
+    let compact_again = TurnRequest {
+        prompt: "/compact".into(),
+        instructions: Some("hoshi instructions".into()),
+        ..run.next(AccessMode::FullAccess)
+    };
+    assert!(turn.continue_with(&compact_again));
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.contains(&ProviderOutput::ContextUsageCleared),
+        "{seen:?}"
+    );
+    assert!(turn.continue_with(&follow_up));
+    assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
+    let sent = prompts(&run.received());
+    assert!(sent[3].contains("hoshi instructions"), "{sent:?}");
+    turn.close();
+
+    let run = Run::new("compact-fails", "compact fails");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert!(matches!(outcome, TurnOutcome::Failed { .. }), "{outcome:?}");
+    assert!(
+        !seen.iter().any(|output| matches!(
+            output,
+            ProviderOutput::CompactionFinished { .. } | ProviderOutput::ContextUsageCleared
+        )),
+        "{seen:?}"
+    );
+    turn.close();
+}
+
+fn compact_with_protocol_compaction_update_reports_compaction_once() {
+    let run = Run::new("compact-structured", "compact structured");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.contains(&ProviderOutput::CompactionStarted),
+        "{seen:?}"
+    );
+    let cleared = seen
+        .iter()
+        .filter(|output| matches!(output, ProviderOutput::ContextUsageCleared))
+        .count();
+    assert_eq!(cleared, 1, "{seen:?}");
+    let finished = seen
+        .iter()
+        .filter(|output| matches!(output, ProviderOutput::CompactionFinished { .. }))
+        .count();
+    assert_eq!(finished, 1, "{seen:?}");
+    turn.close();
+
+    let run = Run::new("compact-structured-failed", "compact structured failed");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.contains(&ProviderOutput::CompactionFailed {
+            error: "nothing to compact".into(),
+        }),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|output| matches!(output, ProviderOutput::CompactionFinished { .. })),
+        "{seen:?}"
+    );
+    turn.close();
+
+    let run = Run::new("compact-statusless", "compact statusless");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.contains(&ProviderOutput::CompactionFinished {
+            before_tokens: None,
+            after_tokens: None,
+        }),
+        "{seen:?}"
+    );
+    turn.close();
+}
+
+fn compact_fails_without_prompting_when_the_session_does_not_advertise_it() {
+    let run = Run::new("no-compact", "no compact");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        instructions: Some("hoshi instructions".into()),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(prompts(&run.received()).is_empty());
+    assert!(
+        seen.contains(&ProviderOutput::CompactionUnsupported),
+        "{seen:?}"
+    );
+    assert!(turn.lingers());
+    let next = TurnRequest {
+        instructions: Some("hoshi instructions".into()),
+        ..run.next(AccessMode::FullAccess)
+    };
+    assert!(turn.continue_with(&next));
+    assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
+    let sent = prompts(&run.received());
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("hoshi instructions"), "{sent:?}");
+    turn.close();
+
+    let run = Run::new("compact-no-plan", "compact no plan");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, true)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.contains(&ProviderOutput::CompactionFinished {
+            before_tokens: None,
+            after_tokens: None,
+        }),
+        "{seen:?}"
+    );
+    turn.close();
+}
+
+fn compact_on_resumed_session_rejects_steer_and_wakes_on_cancel_or_exit() {
+    let run = Run::new("compact-resume", "compact resume");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        resume_session_id: Some(SESSION.into()),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.contains(&ProviderOutput::CompactionFinished {
+            before_tokens: None,
+            after_tokens: None,
+        }),
+        "{seen:?}"
+    );
+    turn.close();
+
+    let run = Run::new("compact-slow", "compact slow");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    loop {
+        match outputs.recv_timeout(WAIT).expect("usage update") {
+            ProviderOutput::ContextUsage(_) => break,
+            ProviderOutput::TurnCompleted { outcome } => panic!("ended too soon: {outcome:?}"),
+            _ => {}
+        }
+    }
+    assert!(!turn.steer("m1", "after compact", &[], true));
+    let (seen, outcome) = ended(&outputs);
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(
+        seen.contains(&ProviderOutput::CompactionFinished {
+            before_tokens: None,
+            after_tokens: None,
+        }),
+        "{seen:?}"
+    );
+    turn.close();
+
+    let run = Run::new("compact-cancel-wait", "normal");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    loop {
+        match outputs.recv_timeout(WAIT).expect("session started") {
+            ProviderOutput::SessionStarted { .. } => break,
+            ProviderOutput::TurnCompleted { outcome } => panic!("ended too soon: {outcome:?}"),
+            _ => {}
+        }
+    }
+    let started = std::time::Instant::now();
+    turn.interrupt();
+    assert_eq!(ended(&outputs).1, TurnOutcome::Interrupted);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "waited {:?}",
+        started.elapsed()
+    );
+    turn.close();
+
+    let run = Run::new("compact-crash-wait", "compact crash wait");
+    let (sender, outputs) = mpsc::channel();
+    let request = TurnRequest {
+        prompt: "/compact".into(),
+        ..run.request(AccessMode::FullAccess, false)
+    };
+    let turn = run
+        .adapter
+        .start_turn(
+            request,
+            Box::new(move |output| {
+                let _ = sender.send(output);
+            }),
+        )
+        .unwrap();
+    let (_, outcome) = ended(&outputs);
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Failed {
+                reason: TurnFailure::ProcessExited { ref detail }
+            } if detail.contains("died while advertising commands")
+        ),
+        "{outcome:?}"
+    );
     turn.close();
 }

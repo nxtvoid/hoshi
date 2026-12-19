@@ -169,6 +169,10 @@ impl State {
                 self.record_context_usage(thread_id, turn_id, usage);
                 return;
             }
+            ProviderOutput::ContextUsageCleared => {
+                self.clear_context_usage(thread_id, turn_id);
+                return;
+            }
             ProviderOutput::UsageLimits(update) => {
                 let provider = self.model.thread(thread_id).map(|t| t.provider.clone());
                 if let Some(provider) = provider {
@@ -562,6 +566,21 @@ impl State {
             eprintln!("hoshi: failed to cache a context usage: {error}");
         }
         (self.notify)(Notification::ContextUsage(update));
+    }
+
+    pub(crate) fn clear_context_usage(&mut self, thread_id: &str, turn_id: &str) {
+        let active = self
+            .model
+            .thread(thread_id)
+            .is_some_and(|thread| thread.active_turn_id.as_deref() == Some(turn_id));
+        if !active {
+            return;
+        }
+        self.context_usages.remove(thread_id);
+        if let Err(error) = self.store.delete_context_usage(thread_id) {
+            eprintln!("hoshi: failed to clear a context usage: {error}");
+        }
+        (self.notify)(Notification::ContextUsageCleared(thread_id.to_owned()));
     }
 
     /// The agent's session works elsewhere than the thread's folder: in a worktree it

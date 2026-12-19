@@ -81,7 +81,9 @@ pub(super) fn within(call: &str, outputs: Vec<ProviderOutput>) -> Vec<ProviderOu
         .filter(|output| {
             !matches!(
                 output,
-                ProviderOutput::ContextUsage(_) | ProviderOutput::TaskList { .. }
+                ProviderOutput::ContextUsage(_)
+                    | ProviderOutput::ContextUsageCleared
+                    | ProviderOutput::TaskList { .. }
             )
         })
         .map(|output| ProviderOutput::Subagent {
@@ -241,8 +243,8 @@ impl Turn {
             && (data["outcome"].is_null() || data["outcome"] == "applied")
         {
             self.emit(vec![ProviderOutput::CompactionFinished {
-                before_tokens: data["preCompactionTokens"].as_u64().unwrap_or_default(),
-                after_tokens: data["postCompactionTokens"].as_u64().unwrap_or_default(),
+                before_tokens: data["preCompactionTokens"].as_u64(),
+                after_tokens: data["postCompactionTokens"].as_u64(),
             }]);
         }
     }

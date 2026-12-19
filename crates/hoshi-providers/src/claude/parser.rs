@@ -288,8 +288,8 @@ impl ClaudeParser {
                     self.used_tokens = Some(after_tokens);
                     return vec![
                         ProviderOutput::CompactionFinished {
-                            before_tokens,
-                            after_tokens,
+                            before_tokens: Some(before_tokens),
+                            after_tokens: Some(after_tokens),
                         },
                         ProviderOutput::ContextUsage(ContextUsage {
                             used_tokens: after_tokens,

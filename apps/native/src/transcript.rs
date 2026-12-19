@@ -786,9 +786,10 @@ fn sent_for_the_user(item: &ThreadItem) -> bool {
     match &item.content {
         ItemContent::UserMessage {
             text,
+            attachments,
             task_result: None,
             ..
-        } => crate::compaction::is_compact_command(text),
+        } => attachments.is_empty() && crate::compaction::is_compact_command(text),
         _ => false,
     }
 }
@@ -1240,6 +1241,7 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
             before_tokens,
             after_tokens,
             error,
+            unsupported,
         } => crate::compaction::compaction_row(
             &item.id,
             *status,
@@ -1248,6 +1250,7 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
                 *before_tokens,
                 *after_tokens,
                 error.as_deref(),
+                *unsupported,
             ),
             colors,
         ),

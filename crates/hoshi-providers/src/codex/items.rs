@@ -379,8 +379,8 @@ impl Translator {
             "contextCompaction" => {
                 let before = self.compacting.take().unwrap_or_default();
                 vec![ProviderOutput::CompactionFinished {
-                    before_tokens: before,
-                    after_tokens: self.used_tokens.unwrap_or(before),
+                    before_tokens: Some(before),
+                    after_tokens: Some(self.used_tokens.unwrap_or(before)),
                 }]
             }
             _ => Vec::new(),

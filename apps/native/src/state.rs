@@ -535,6 +535,11 @@ impl Workspace {
                 self.context_usages.insert(update.thread_id, update.usage);
                 cx.notify();
             }
+            Notification::ContextUsageCleared(thread_id) => {
+                if self.context_usages.remove(&thread_id).is_some() {
+                    cx.notify();
+                }
+            }
             Notification::HeldMessage(update) => {
                 match update.message {
                     Some(held) => self.held_messages.insert(update.thread_id, held),
