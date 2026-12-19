@@ -601,7 +601,24 @@ impl Browsing {
         self.guarded(|| {
             let page = self.page(thread_id)?;
             let mut page = lock(&page);
-            if !self.settings().agent_access && page.agent_held() {
+            if let BrowserInput::Key { key } = input
+                && matches!(key.as_str(), "Enter" | "Escape")
+                && page.dialog_says().is_some()
+            {
+                let answered = page.press(key);
+                if page.dialog_says().is_none() {
+                    let _ = page.flush_pending_release();
+                    if !self.settings().agent_access && page.agent_held() {
+                        let _ = page.cancel_agent_press();
+                    }
+                }
+                return answered;
+            }
+            let pointer = !matches!(input, BrowserInput::Key { .. } | BrowserInput::Text { .. });
+            if pointer && page.dialog_says().is_none() {
+                page.flush_pending_release()?;
+            }
+            if pointer && !self.settings().agent_access && page.agent_held() {
                 page.cancel_agent_press()?;
             }
             let held = page.held_button();
@@ -631,11 +648,29 @@ impl Browsing {
                     page.mouse_up((x, y))
                 }
                 _ if held.is_some_and(|h| h.by_agent) => Ok(()),
-                BrowserInput::CancelPress => page.cancel_press(),
+                BrowserInput::CancelPress => {
+                    let held_id = held.map(|h| h.id);
+                    page.cancel_press().inspect_err(|_| {
+                        if let Some(id) = held_id
+                            && page.dialog_says().is_some()
+                        {
+                            page.defer_release(id, (-1., -1.), false);
+                        }
+                    })
+                }
                 BrowserInput::Hover { x, y } => page.move_to((x, y)),
                 BrowserInput::Leave if held.is_some() => Ok(()),
                 BrowserInput::Leave => page.move_to((-1., -1.)),
-                BrowserInput::MouseUp { x, y } => page.mouse_up((x, y)),
+                BrowserInput::MouseUp { x, y } => {
+                    let held_id = held.map(|h| h.id);
+                    page.mouse_up((x, y)).inspect_err(|_| {
+                        if let Some(id) = held_id
+                            && page.dialog_says().is_some()
+                        {
+                            page.defer_release(id, (x, y), false);
+                        }
+                    })
+                }
                 BrowserInput::Scroll {
                     x,
                     y,
@@ -647,31 +682,31 @@ impl Browsing {
     }
 
     pub(crate) fn release_agent_press(&self, thread_id: &str) {
-        let page = self
-            .state()
-            .pages
-            .get(thread_id)
-            .filter(|open| lock(&open.held).is_agent_held())
-            .map(|open| open.page.clone());
-        if let Some(page) = page {
+        let release = self.state().pages.get(thread_id).and_then(|open| {
+            let press_id = lock(&open.held).request_agent_cancel()?;
+            Some((open.page.clone(), press_id))
+        });
+        if let Some((page, press_id)) = release {
             std::thread::spawn(move || {
-                let _ = lock(&page).cancel_agent_press();
+                let _ = lock(&page).cancel_agent_press_id(press_id);
             });
         }
     }
 
     pub(crate) fn release_agent_presses(&self) {
-        let pages: Vec<Arc<Mutex<Page>>> = self
+        let releases: Vec<(Arc<Mutex<Page>>, u64)> = self
             .state()
             .pages
             .values()
-            .filter(|open| lock(&open.held).is_agent_held())
-            .map(|open| open.page.clone())
+            .filter_map(|open| {
+                let press_id = lock(&open.held).request_agent_cancel()?;
+                Some((open.page.clone(), press_id))
+            })
             .collect();
-        if !pages.is_empty() {
+        if !releases.is_empty() {
             std::thread::spawn(move || {
-                for page in pages {
-                    let _ = lock(&page).cancel_agent_press();
+                for (page, press_id) in releases {
+                    let _ = lock(&page).cancel_agent_press_id(press_id);
                 }
             });
         }

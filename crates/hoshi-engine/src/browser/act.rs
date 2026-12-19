@@ -263,12 +263,22 @@ const SELECT: &str = r#"function (values) {
   return {};
 }"#;
 
-/// Sentinel returned by a `before_send` guard when navigation cancels an in-progress drag.
+/// Sentinel returned by a `before_send` guard when navigation cancels an in-progress gesture.
 const STALE_PRESS: &str = "\0stale-press";
+const CANCELLED_BEFORE_RELEASE: &str = "navigation cancelled the press before its release";
+const CANCELLED_BEFORE_MOVE: &str = "navigation cancelled the press before the move finished";
+const AGENT_PRESS_CANCELLED: &str = "agent press cancelled";
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingRelease {
+    pub(super) id: u64,
+    point: (f64, f64),
+    by_agent: bool,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct HeldButton {
-    id: u64,
+    pub(super) id: u64,
     seq: u64,
     pub(super) by_agent: bool,
     point: (f64, f64),
@@ -298,7 +308,9 @@ impl HeldButton {
 pub(super) struct HeldState {
     next_id: u64,
     navigated_seq: u64,
+    cancel_epoch: u64,
     button: Option<HeldButton>,
+    pending_release: Option<PendingRelease>,
 }
 
 impl HeldState {
@@ -314,31 +326,72 @@ impl HeldState {
         self.button.is_some_and(|button| button.id == id)
     }
 
+    pub(super) fn request_agent_cancel(&mut self) -> Option<u64> {
+        self.cancel_epoch += 1;
+        self.button
+            .filter(|button| button.by_agent)
+            .map(|button| button.id)
+    }
+
     pub(super) fn navigated(&mut self, seq: u64) {
         self.navigated_seq = self.navigated_seq.max(seq);
         if self.button.is_some_and(|button| button.seq < seq) {
             self.button = None;
+            self.pending_release = None;
         }
     }
 
-    fn press(&mut self, seq: u64, by_agent: bool, point: (f64, f64), right: bool, count: usize) {
+    fn press(
+        &mut self,
+        seq: u64,
+        by_agent: bool,
+        point: (f64, f64),
+        right: bool,
+        count: usize,
+    ) -> Option<u64> {
         if seq > self.navigated_seq {
             self.next_id += 1;
+            let id = self.next_id;
             self.button = Some(HeldButton {
-                id: self.next_id,
+                id,
                 seq,
                 by_agent,
                 point,
                 right,
                 count,
             });
+            self.pending_release = None;
+            Some(id)
+        } else {
+            None
         }
     }
 
     fn clear_if(&mut self, id: u64) {
         if self.has(id) {
             self.button = None;
+            self.pending_release = None;
         }
+    }
+
+    fn defer_release(&mut self, id: u64, point: (f64, f64), by_agent: bool) {
+        if self
+            .button
+            .is_some_and(|button| button.id == id && (!by_agent || button.by_agent))
+        {
+            self.pending_release = Some(PendingRelease {
+                id,
+                point,
+                by_agent,
+            });
+        }
+    }
+
+    fn take_pending_release(&mut self) -> Option<PendingRelease> {
+        let pending = self.pending_release.take()?;
+        self.button
+            .is_some_and(|button| button.id == pending.id && (!pending.by_agent || button.by_agent))
+            .then_some(pending)
     }
 }
 
@@ -546,6 +599,53 @@ impl Page {
         lock(&self.held).is_agent_held()
     }
 
+    pub(super) fn defer_release(&self, id: u64, point: (f64, f64), by_agent: bool) {
+        lock(&self.held).defer_release(id, point, by_agent);
+    }
+
+    fn release_button(&self, held: HeldButton, point: (f64, f64)) -> CallOutcome {
+        let shared = self.held.clone();
+        let press_id = held.id;
+        let outcome = self.mouse_guarded(
+            "mouseReleased",
+            point,
+            held.params(false),
+            Some(Box::new(move || {
+                (!lock(&shared).has(press_id)).then(|| STALE_PRESS.to_owned())
+            })),
+        );
+        if outcome.result.is_ok() || (outcome.sent && self.dialog_says().is_some()) {
+            lock(&self.held).clear_if(held.id);
+        }
+        outcome
+    }
+
+    pub(super) fn flush_pending_release(&self) -> Result<(), String> {
+        if self.dialog_says().is_some() {
+            return Ok(());
+        }
+        let Some(pending) = lock(&self.held).take_pending_release() else {
+            return Ok(());
+        };
+        let Some(held) = self
+            .held_button()
+            .filter(|button| button.id == pending.id && (!pending.by_agent || button.by_agent))
+        else {
+            return Ok(());
+        };
+        let outcome = self.release_button(held, pending.point);
+        match outcome.result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => Ok(()),
+            Err(error) => {
+                if self.dialog_says().is_some() {
+                    lock(&self.held).defer_release(pending.id, pending.point, pending.by_agent);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn mouse_guarded(
         &self,
         kind: &str,
@@ -664,15 +764,30 @@ impl Page {
     ) -> Result<(), String> {
         self.move_to_steps(point, false)?;
         let params = HeldButton::params_for(right, count, true);
+        let epoch = lock(&self.held).cancel_epoch;
+        let shared = self.held.clone();
+        let before_send = by_agent.then(|| {
+            Box::new(move || {
+                (lock(&shared).cancel_epoch != epoch).then(|| AGENT_PRESS_CANCELLED.to_owned())
+            }) as Box<dyn FnOnce() -> Option<String> + Send>
+        });
         if mark_acted {
             self.reaches_page();
         }
-        let outcome = self.mouse_guarded("mousePressed", point, params, None);
+        let outcome = self.mouse_guarded("mousePressed", point, params, before_send);
         if !outcome.sent {
             self.acted = false;
         }
         outcome.result?;
-        lock(&self.held).press(outcome.seq, by_agent, point, right, count);
+        let press_id = lock(&self.held).press(outcome.seq, by_agent, point, right, count);
+        if let Some(press_id) = press_id
+            && by_agent
+            && lock(&self.held).cancel_epoch != epoch
+        {
+            self.acted = false;
+            let _ = self.cancel_agent_press_id(press_id);
+            return Err(AGENT_PRESS_CANCELLED.into());
+        }
         Ok(())
     }
 
@@ -703,6 +818,10 @@ impl Page {
         };
         for i in 1..=steps {
             if !lock(&self.held).has(held.id) {
+                if mark_acted {
+                    self.acted = false;
+                    return Err(CANCELLED_BEFORE_MOVE.into());
+                }
                 return Ok(());
             }
             let t = i as f64 / steps as f64;
@@ -732,7 +851,13 @@ impl Page {
                         current.point = at;
                     }
                 }
-                Err(error) if error == STALE_PRESS => return Ok(()),
+                Err(error) if error == STALE_PRESS => {
+                    if mark_acted {
+                        self.acted = false;
+                        return Err(CANCELLED_BEFORE_MOVE.into());
+                    }
+                    return Ok(());
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -745,47 +870,84 @@ impl Page {
 
     fn mouse_up_at(&mut self, point: (f64, f64), mark_acted: bool) -> Result<(), String> {
         let Some(held) = self.held_button() else {
-            return Ok(());
+            return if mark_acted {
+                self.acted = false;
+                Err(CANCELLED_BEFORE_RELEASE.into())
+            } else {
+                Ok(())
+            };
         };
         if held.point != point {
             self.move_to_steps(point, false)?;
         }
         let Some(held) = self.held_button().filter(|current| current.id == held.id) else {
-            return Ok(());
+            return if mark_acted {
+                self.acted = false;
+                Err(CANCELLED_BEFORE_RELEASE.into())
+            } else {
+                Ok(())
+            };
         };
         if mark_acted {
             self.reaches_page();
         }
-        let outcome = self.mouse_guarded("mouseReleased", point, held.params(false), None);
+        let outcome = self.release_button(held, point);
         if !outcome.sent {
             self.acted = false;
         }
-        if outcome.result.is_ok() || (outcome.sent && self.dialog_says().is_some()) {
-            lock(&self.held).clear_if(held.id);
+        match outcome.result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => {
+                if mark_acted {
+                    self.acted = false;
+                    Err(CANCELLED_BEFORE_RELEASE.into())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
         }
-        outcome.result.map(|_| ())
     }
 
     pub fn cancel_press(&self) -> Result<(), String> {
         let Some(held) = self.held_button() else {
             return Ok(());
         };
-        let outcome = self.mouse_guarded("mouseReleased", (-1., -1.), held.params(false), None);
-        if outcome.result.is_ok() || (outcome.sent && self.dialog_says().is_some()) {
-            lock(&self.held).clear_if(held.id);
+        match self.release_button(held, (-1., -1.)).result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => Ok(()),
+            Err(error) => Err(error),
         }
-        outcome.result.map(|_| ())
     }
 
     pub fn cancel_agent_press(&self) -> Result<(), String> {
-        let Some(held) = self.held_button().filter(|held| held.by_agent) else {
+        let Some(press_id) = self
+            .held_button()
+            .filter(|held| held.by_agent)
+            .map(|held| held.id)
+        else {
             return Ok(());
         };
-        let outcome = self.mouse_guarded("mouseReleased", (-1., -1.), held.params(false), None);
-        if outcome.result.is_ok() || (outcome.sent && self.dialog_says().is_some()) {
-            lock(&self.held).clear_if(held.id);
+        self.cancel_agent_press_id(press_id)
+    }
+
+    pub(super) fn cancel_agent_press_id(&self, press_id: u64) -> Result<(), String> {
+        let Some(held) = self
+            .held_button()
+            .filter(|held| held.by_agent && held.id == press_id)
+        else {
+            return Ok(());
+        };
+        match self.release_button(held, (-1., -1.)).result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => Ok(()),
+            Err(error) => {
+                if self.dialog_says().is_some() {
+                    self.defer_release(press_id, (-1., -1.), true);
+                }
+                Err(error)
+            }
         }
-        outcome.result.map(|_| ())
     }
 
     /// Scrolls by `delta` pixels, at the element when given, else at the page's center.

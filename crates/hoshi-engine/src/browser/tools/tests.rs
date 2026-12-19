@@ -67,6 +67,99 @@ fn a_press_belongs_to_the_pointer_that_started_it() {
 }
 
 #[test]
+fn answering_a_dialog_resumes_blocked_native_and_agent_releases() {
+    if find_browser().is_none() {
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-resume-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let page = "data:text/html,<button onmousedown=\"setTimeout(() => alert('Hold'), 30)\" onmouseup=\"window.ups=(window.ups??0)+1\">Hold</button>";
+    browsing
+        .call("t", "preview_open", &json!({ "url": page }))
+        .unwrap();
+    let wait_dialog = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while browsing
+            .page("t")
+            .ok()
+            .and_then(|page| lock(&page).dialog_says())
+            .is_none()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Native release blocked by a dialog resumes once the dialog is dismissed.
+    browsing
+        .user_input(
+            "t",
+            &BrowserInput::MouseDown {
+                x: 20.,
+                y: 20.,
+                right: false,
+                click_count: 1,
+            },
+        )
+        .unwrap();
+    wait_dialog();
+    assert!(
+        browsing
+            .user_input("t", &BrowserInput::MouseUp { x: 20., y: 20. })
+            .is_err()
+    );
+    browsing
+        .user_input(
+            "t",
+            &BrowserInput::Key {
+                key: "Enter".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        browsing
+            .page("t")
+            .is_ok_and(|p| lock(&p).held_button().is_none())
+    );
+    assert_eq!(browsing.user_evaluate("t", "window.ups").unwrap(), json!(1));
+
+    // Disabling agent access while a dialog is open still lets Enter answer it and releases the agent hold.
+    browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "mouseDown", "x": 20, "y": 20 }),
+        )
+        .unwrap();
+    wait_dialog();
+    browsing.configure(BrowserSettings {
+        agent_access: false,
+        ..BrowserSettings::default()
+    });
+    browsing
+        .user_input(
+            "t",
+            &BrowserInput::Key {
+                key: "Enter".into(),
+            },
+        )
+        .unwrap();
+    assert!(
+        browsing
+            .page("t")
+            .is_ok_and(|p| lock(&p).dialog_says().is_none())
+    );
+    assert!(
+        browsing
+            .page("t")
+            .is_ok_and(|p| lock(&p).held_button().is_none())
+    );
+
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+#[test]
 fn double_click_interrupted_on_first_click_returns_error_not_done() {
     if find_browser().is_none() {
         return;

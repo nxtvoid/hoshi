@@ -276,13 +276,15 @@ impl State {
         }
         let current = !events.is_empty();
         if completed {
-            if let Some(browsing) = self.browsing.upgrade() {
-                browsing.release_agent_press(thread_id);
-            }
             let ended_turn = match self.turns.get(thread_id) {
                 Some(turn) if turn.id == turn_id => self.turns.remove(thread_id),
                 _ => None,
             };
+            if ended_turn.is_some()
+                && let Some(browsing) = self.browsing.upgrade()
+            {
+                browsing.release_agent_press(thread_id);
+            }
             let compacts_when_idle = ended == Some(TurnOutcome::Completed)
                 && ended_turn.as_ref().is_some_and(|turn| !turn.compacting);
             let workspace = ended_turn.and_then(|mut turn| {

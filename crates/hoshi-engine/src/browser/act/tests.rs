@@ -1147,9 +1147,10 @@ fn agent_drag_stops_sending_pressed_moves_after_navigation() {
     rig.page
         .pointer("mouseDown", None, Some((10., 10.)))
         .unwrap();
-    rig.page
-        .pointer("mouseMove", None, Some((400., 10.)))
-        .unwrap();
+    let moved = rig.page.pointer("mouseMove", None, Some((400., 10.)));
+    if let Err(error) = moved {
+        assert!(error.contains("navigation cancelled"), "{error}");
+    }
     rig.page.settle();
     let deadline = Instant::now() + Duration::from_secs(5);
     while rig.page.held_button().is_some() {
@@ -1248,9 +1249,147 @@ fn move_to_stops_immediately_when_navigation_cancels_the_press() {
 
     page.mouse_down((10., 10.), false, 1, true).unwrap();
     assert!(page.held_button().is_some());
-    page.move_to((400., 10.)).unwrap();
+    assert!(page.move_to_steps((400., 10.), true).is_err());
+    assert!(!page.has_acted());
     assert!(page.held_button().is_none());
     assert_eq!(sent_moves.lock().unwrap().len(), 1);
+    drop(page);
+    let _ = server.join();
+}
+
+#[test]
+fn held_state_binds_cleanup_and_pending_releases_to_press_id() {
+    let mut state = super::HeldState::default();
+    assert_eq!(state.request_agent_cancel(), None);
+    let first = state.press(1, true, (10., 10.), false, 1).unwrap();
+    assert_eq!(state.request_agent_cancel(), Some(first));
+    state.defer_release(first, (20., 20.), true);
+
+    let second = state.press(2, true, (30., 30.), false, 1).unwrap();
+    assert_ne!(first, second);
+    assert!(state.take_pending_release().is_none());
+
+    state.defer_release(first, (20., 20.), true);
+    assert!(state.take_pending_release().is_none());
+
+    state.defer_release(second, (40., 40.), true);
+    assert_eq!(state.take_pending_release().unwrap().id, second);
+
+    state.defer_release(second, (40., 40.), true);
+    state.navigated(3);
+    assert!(state.take_pending_release().is_none());
+    assert!(state.button().is_none());
+}
+
+#[test]
+fn navigation_during_explicit_actions_reports_error_and_skips_stale_release() {
+    use super::super::cdp::Connection;
+    use super::super::{DEFAULT_SIZE, Page, Screen, TimedLock, Viewport, listen};
+    use std::collections::VecDeque;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use tungstenite::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let released = Arc::new(Mutex::new(0usize));
+    let released_count = released.clone();
+    let (nav_tx, nav_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        while let Ok(Message::Text(text)) = socket.read() {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let id = value["id"].as_u64().unwrap();
+            let kind = value["params"]["type"].as_str().unwrap_or_default();
+            if kind == "mouseReleased" {
+                *released_count.lock().unwrap() += 1;
+            }
+            if kind == "mousePressed" && nav_rx.try_recv().is_ok() {
+                socket
+                    .send(Message::text(json!({ "id": id, "result": {} }).to_string()))
+                    .unwrap();
+                socket
+                    .send(Message::text(
+                        json!({
+                            "method": "Page.frameNavigated",
+                            "sessionId": "s",
+                            "params": { "frame": { "url": "https://example.com/next" } }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                continue;
+            }
+            socket
+                .send(Message::text(json!({ "id": id, "result": {} }).to_string()))
+                .unwrap();
+        }
+    });
+
+    let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
+    let console = Arc::new(Mutex::new(VecDeque::new()));
+    let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+    let screen = Arc::new(Screen::default());
+    let metrics_lock = Arc::new(TimedLock::new());
+    let dialog = Arc::new(Mutex::new(None));
+    let last_location = Arc::new(Mutex::new((String::new(), String::new())));
+    let held = Arc::new(Mutex::new(super::HeldState::default()));
+    listen(
+        &connection,
+        "s",
+        Arc::downgrade(&console),
+        Arc::downgrade(&viewport),
+        Arc::downgrade(&screen),
+        Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&dialog),
+        Arc::downgrade(&last_location),
+        Arc::clone(&held),
+        Arc::new(|_| {}),
+    );
+    let mut page = Page {
+        connection,
+        screen,
+        target_id: "t".into(),
+        session_id: "s".into(),
+        refs: Default::default(),
+        dialog,
+        viewport,
+        metrics_lock,
+        last_location,
+        acted_at: None,
+        held,
+        acted: false,
+        console,
+        size: DEFAULT_SIZE,
+        zoom: 1.0,
+        scale: 1.0,
+    };
+
+    page.begin_act();
+    page.pointer("mouseDown", None, Some((10., 10.))).unwrap();
+    let first = page.held_button().unwrap().id;
+    page.pointer("mouseUp", None, Some((10., 10.))).unwrap();
+    assert_eq!(*released.lock().unwrap(), 1);
+
+    page.begin_act();
+    page.pointer("mouseDown", None, Some((10., 10.))).unwrap();
+    let second = page.held_button().unwrap().id;
+    assert_ne!(first, second);
+    page.cancel_agent_press_id(first).unwrap();
+    assert!(page.held_button().is_some_and(|b| b.id == second));
+    assert_eq!(*released.lock().unwrap(), 1);
+    page.cancel_agent_press_id(second).unwrap();
+    assert_eq!(*released.lock().unwrap(), 2);
+
+    page.begin_act();
+    page.pointer("mouseDown", None, Some((10., 10.))).unwrap();
+    lock(&page.held).navigated(u64::MAX - 1);
+    assert!(page.mouse_up_at((10., 10.), true).is_err());
+    assert!(!page.has_acted());
+    assert_eq!(*released.lock().unwrap(), 2);
+
+    let _ = nav_tx.send(());
     drop(page);
     let _ = server.join();
 }

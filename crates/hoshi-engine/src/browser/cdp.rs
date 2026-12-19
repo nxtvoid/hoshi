@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +22,10 @@ const STOP_POLL: Duration = Duration::from_millis(25);
 /// allowed by default.
 const MAX_MESSAGE: usize = 96 << 20;
 
+const QUEUED: u8 = 0;
+const CLAIMED: u8 = 1;
+const CANCELLED: u8 = 2;
+
 type Reply = mpsc::Sender<CallOutcome>;
 type Listener = Box<dyn Fn(&CdpEvent, u64) -> bool + Send>;
 type BeforeSend = Box<dyn FnOnce() -> Option<String> + Send>;
@@ -32,11 +36,16 @@ pub(super) struct CallOutcome {
     pub(super) sent: bool,
 }
 
+struct Pending {
+    reply: Reply,
+    dispatch: Arc<AtomicU8>,
+}
+
 struct Outgoing {
     id: u64,
     text: String,
     cancel: Option<BeforeSend>,
-    sent: Arc<AtomicBool>,
+    dispatch: Arc<AtomicU8>,
 }
 
 /// Something the browser reported on its own.
@@ -50,7 +59,7 @@ pub struct CdpEvent {
 
 pub struct Connection {
     outgoing: mpsc::Sender<Outgoing>,
-    pending: Arc<Mutex<HashMap<u64, Reply>>>,
+    pending: Arc<Mutex<HashMap<u64, Pending>>>,
     listeners: Arc<Mutex<Vec<Listener>>>,
     next_id: AtomicU64,
     #[cfg(test)]
@@ -77,7 +86,7 @@ impl Connection {
             .set_read_timeout(Some(POLL))
             .map_err(|error| error.to_string())?;
         let (outgoing, queued) = mpsc::channel::<Outgoing>();
-        let pending = Arc::<Mutex<HashMap<u64, Reply>>>::default();
+        let pending = Arc::<Mutex<HashMap<u64, Pending>>>::default();
         let listeners = Arc::<Mutex<Vec<Listener>>>::default();
         let wire_seq = Arc::new(AtomicU64::new(0));
         let open = Arc::new(AtomicBool::new(true));
@@ -91,11 +100,11 @@ impl Connection {
             run(socket, &queued, &waiting, &listening, &seq);
             drop(queued);
             running.store(false, Ordering::Release);
-            for (_, reply) in lock(&waiting).drain() {
-                let _ = reply.send(CallOutcome {
+            for (_, entry) in lock(&waiting).drain() {
+                let _ = entry.reply.send(CallOutcome {
                     result: Err("the browser closed".into()),
                     seq: 0,
-                    sent: false,
+                    sent: entry.dispatch.load(Ordering::Acquire) == CLAIMED,
                 });
             }
         });
@@ -163,14 +172,20 @@ impl Connection {
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
-        let sent = Arc::new(AtomicBool::new(false));
+        let dispatch = Arc::new(AtomicU8::new(QUEUED));
         let (reply, answer) = mpsc::channel();
-        lock(&self.pending).insert(id, reply);
+        lock(&self.pending).insert(
+            id,
+            Pending {
+                reply,
+                dispatch: dispatch.clone(),
+            },
+        );
         let outgoing = Outgoing {
             id,
             text: message.to_string(),
             cancel: before_send,
-            sent: sent.clone(),
+            dispatch: dispatch.clone(),
         };
         if self.outgoing.send(outgoing).is_err() {
             lock(&self.pending).remove(&id);
@@ -191,6 +206,15 @@ impl Connection {
                 },
                 Err(_) => format!("the browser didn't answer {method} in time"),
             };
+            let sent = match dispatch.compare_exchange(
+                QUEUED,
+                CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => false,
+                Err(state) => state == CLAIMED,
+            };
             if lock(&self.pending).remove(&id).is_none()
                 && let Ok(outcome) = answer.try_recv()
             {
@@ -199,7 +223,7 @@ impl Connection {
             return CallOutcome {
                 result: Err(failed),
                 seq: 0,
-                sent: sent.load(Ordering::Acquire),
+                sent,
             };
         }
     }
@@ -264,7 +288,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn run(
     mut socket: WebSocket<TcpStream>,
     queued: &mpsc::Receiver<Outgoing>,
-    pending: &Mutex<HashMap<u64, Reply>>,
+    pending: &Mutex<HashMap<u64, Pending>>,
     listeners: &Mutex<Vec<Listener>>,
     wire_seq: &AtomicU64,
 ) {
@@ -275,8 +299,19 @@ fn run(
                     if let Some(cancel) = outgoing.cancel
                         && let Some(reason) = cancel()
                     {
-                        if let Some(reply) = lock(pending).remove(&outgoing.id) {
-                            let _ = reply.send(CallOutcome {
+                        let won = outgoing
+                            .dispatch
+                            .compare_exchange(
+                                QUEUED,
+                                CANCELLED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok();
+                        if let Some(entry) = lock(pending).remove(&outgoing.id)
+                            && won
+                        {
+                            let _ = entry.reply.send(CallOutcome {
                                 result: Err(reason),
                                 seq: 0,
                                 sent: false,
@@ -284,7 +319,14 @@ fn run(
                         }
                         continue;
                     }
-                    outgoing.sent.store(true, Ordering::Release);
+                    if outgoing
+                        .dispatch
+                        .compare_exchange(QUEUED, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        lock(pending).remove(&outgoing.id);
+                        continue;
+                    }
                     if let Err(error) = socket.send(Message::text(outgoing.text))
                         && !transient(&error)
                     {
@@ -320,7 +362,7 @@ fn transient(error: &tungstenite::Error) -> bool {
 
 fn dispatch(
     text: &str,
-    pending: &Mutex<HashMap<u64, Reply>>,
+    pending: &Mutex<HashMap<u64, Pending>>,
     listeners: &Mutex<Vec<Listener>>,
     wire_seq: &AtomicU64,
 ) {
@@ -329,7 +371,7 @@ fn dispatch(
     };
     if let Some(id) = value["id"].as_u64() {
         let seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(reply) = lock(pending).remove(&id) {
+        if let Some(entry) = lock(pending).remove(&id) {
             let result = match value.get("error") {
                 Some(error) => Err(error["message"]
                     .as_str()
@@ -337,7 +379,7 @@ fn dispatch(
                     .to_owned()),
                 None => Ok(value["result"].clone()),
             };
-            let _ = reply.send(CallOutcome {
+            let _ = entry.reply.send(CallOutcome {
                 result,
                 seq,
                 sent: true,
@@ -491,5 +533,47 @@ mod tests {
         server.join().unwrap();
 
         assert_eq!(*seen.lock().unwrap(), vec!["first", "done"]);
+    }
+
+    #[test]
+    fn timed_out_queued_request_is_cancelled_and_shutdown_preserves_sent() {
+        use std::net::TcpListener;
+
+        let (connection, queued) = Connection::unanswered();
+        let outcome = connection.call_guarded(
+            "Input.dispatchMouseEvent",
+            json!({}),
+            Some("s"),
+            Duration::from_millis(80),
+            None,
+            || None,
+        );
+        assert!(!outcome.sent);
+        let outgoing = queued.try_recv().unwrap();
+        assert_eq!(
+            outgoing.dispatch.load(std::sync::atomic::Ordering::Acquire),
+            super::CANCELLED
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let _ = socket.read();
+            let _ = socket.close(None);
+        });
+        let connection = Connection::connect(&format!("ws://{address}")).unwrap();
+        let closed = connection.call_guarded(
+            "Input.dispatchMouseEvent",
+            json!({}),
+            Some("s"),
+            Duration::from_secs(5),
+            None,
+            || None,
+        );
+        assert_eq!(closed.result, Err("the browser closed".into()));
+        assert!(closed.sent);
+        let _ = server.join();
     }
 }
