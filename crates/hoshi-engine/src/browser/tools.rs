@@ -900,11 +900,12 @@ impl Browsing {
                 Ok(result)
             }
             "preview_act" => {
+                if !self.settings().agent_access {
+                    return Err(NO_AGENT_ACCESS.into());
+                }
                 let action = text(arguments, "action").ok_or("`action` is required")?;
                 let epoch = admitted_epoch.unwrap_or_else(|| page.cancel_epoch());
-                if matches!(action, "mouseDown" | "click" | "doubleClick" | "rightClick")
-                    && page.cancel_epoch() != epoch
-                {
+                if page.cancel_epoch() != epoch {
                     return Err("agent press cancelled".into());
                 }
                 let had_dialog = page.dialog_says().is_some();

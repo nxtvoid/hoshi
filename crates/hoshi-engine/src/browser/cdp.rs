@@ -32,13 +32,16 @@ type BeforeSend = Box<dyn FnOnce() -> Option<String> + Send>;
 
 pub(super) struct CallOutcome {
     pub(super) result: Result<Value, String>,
+    #[cfg(test)]
     pub(super) seq: u64,
+    pub(super) send_seq: u64,
     pub(super) sent: bool,
 }
 
 struct Pending {
     reply: Reply,
     dispatch: Arc<AtomicU8>,
+    send_seq: Arc<AtomicU64>,
 }
 
 struct Outgoing {
@@ -46,6 +49,7 @@ struct Outgoing {
     text: String,
     cancel: Option<BeforeSend>,
     dispatch: Arc<AtomicU8>,
+    send_seq: Arc<AtomicU64>,
 }
 
 /// Something the browser reported on its own.
@@ -103,7 +107,9 @@ impl Connection {
             for (_, entry) in lock(&waiting).drain() {
                 let _ = entry.reply.send(CallOutcome {
                     result: Err("the browser closed".into()),
+                    #[cfg(test)]
                     seq: 0,
+                    send_seq: entry.send_seq.load(Ordering::Acquire),
                     sent: entry.dispatch.load(Ordering::Acquire) == CLAIMED,
                 });
             }
@@ -173,12 +179,14 @@ impl Connection {
             message["sessionId"] = json!(session);
         }
         let dispatch = Arc::new(AtomicU8::new(QUEUED));
+        let send_seq = Arc::new(AtomicU64::new(0));
         let (reply, answer) = mpsc::channel();
         lock(&self.pending).insert(
             id,
             Pending {
                 reply,
                 dispatch: dispatch.clone(),
+                send_seq: send_seq.clone(),
             },
         );
         let outgoing = Outgoing {
@@ -186,12 +194,15 @@ impl Connection {
             text: message.to_string(),
             cancel: before_send,
             dispatch: dispatch.clone(),
+            send_seq: send_seq.clone(),
         };
         if self.outgoing.send(outgoing).is_err() {
             lock(&self.pending).remove(&id);
             return CallOutcome {
                 result: Err("the browser closed".into()),
+                #[cfg(test)]
                 seq: 0,
+                send_seq: 0,
                 sent: false,
             };
         }
@@ -222,7 +233,9 @@ impl Connection {
             }
             return CallOutcome {
                 result: Err(failed),
+                #[cfg(test)]
                 seq: 0,
+                send_seq: send_seq.load(Ordering::Acquire),
                 sent,
             };
         }
@@ -313,12 +326,17 @@ fn run(
                         {
                             let _ = entry.reply.send(CallOutcome {
                                 result: Err(reason),
+                                #[cfg(test)]
                                 seq: 0,
+                                send_seq: 0,
                                 sent: false,
                             });
                         }
                         continue;
                     }
+                    // Store send_seq before CLAIMED so a caller observing CLAIMED always sees it.
+                    let send_seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    outgoing.send_seq.store(send_seq, Ordering::Release);
                     if outgoing
                         .dispatch
                         .compare_exchange(QUEUED, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
@@ -370,6 +388,7 @@ fn dispatch(
         return;
     };
     if let Some(id) = value["id"].as_u64() {
+        #[cfg(test)]
         let seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(entry) = lock(pending).remove(&id) {
             let result = match value.get("error") {
@@ -381,7 +400,9 @@ fn dispatch(
             };
             let _ = entry.reply.send(CallOutcome {
                 result,
+                #[cfg(test)]
                 seq,
+                send_seq: entry.send_seq.load(Ordering::Acquire),
                 sent: true,
             });
         }

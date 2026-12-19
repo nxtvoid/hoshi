@@ -741,7 +741,9 @@ impl Page {
                 let nav_seq = self.nav_seq();
                 self.click_at(point, false, 1, false, epoch, None)
                     .map_err(|error| {
-                        if !had_dialog && self.dialog_says().is_some() {
+                        if (!had_dialog && self.dialog_says().is_some())
+                            || error == CANCELLED_BEFORE_RELEASE
+                        {
                             format!("doubleClick stopped after the first click: {error}")
                         } else {
                             error
@@ -821,19 +823,22 @@ impl Page {
             self.reaches_page();
         }
         let outcome = self.mouse_guarded("mousePressed", point, params, before_send);
+        let opened_dialog = outcome.sent && self.dialog_says().is_some();
         if !outcome.sent {
             self.acted = false;
         }
-        outcome.result?;
-        let press_id = lock(&self.held).press(outcome.seq, by_agent, point, right, count);
-        if let Some(press_id) = press_id
-            && by_agent
-            && lock(&self.held).cancel_epoch != epoch
-        {
-            self.acted = false;
-            let _ = self.cancel_agent_press_id(press_id);
-            return Err(AGENT_PRESS_CANCELLED.into());
+        if outcome.result.is_ok() || opened_dialog {
+            let press_id = lock(&self.held).press(outcome.send_seq, by_agent, point, right, count);
+            if let Some(press_id) = press_id
+                && by_agent
+                && lock(&self.held).cancel_epoch != epoch
+            {
+                self.acted = false;
+                let _ = self.cancel_agent_press_id(press_id);
+                return Err(AGENT_PRESS_CANCELLED.into());
+            }
         }
+        outcome.result?;
         Ok(())
     }
 

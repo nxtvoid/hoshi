@@ -803,4 +803,89 @@ fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
     let error = call.join().unwrap().unwrap_err();
     assert!(error.contains("agent press cancelled"), "{error}");
     assert!(lock(&held).button().is_none());
+
+    // A queued non-press preview_act action is also rejected after turn end or access disable.
+    let guard = lock(&page);
+    let queued = browsing.clone();
+    let move_call = std::thread::spawn(move || {
+        queued.call(
+            "t",
+            "preview_act",
+            &json!({ "action": "mouseMove", "x": 20, "y": 20 }),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    browsing.release_agent_press("t");
+    drop(guard);
+    let move_error = move_call.join().unwrap().unwrap_err();
+    assert!(move_error.contains("agent press cancelled"), "{move_error}");
+
+    let guard = lock(&page);
+    let queued = browsing.clone();
+    let scroll_call = std::thread::spawn(move || {
+        queued.call(
+            "t",
+            "preview_act",
+            &json!({ "action": "scroll", "deltaY": 40 }),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    browsing.configure(BrowserSettings {
+        agent_access: false,
+        ..BrowserSettings::default()
+    });
+    drop(guard);
+    let scroll_error = scroll_call.join().unwrap().unwrap_err();
+    assert_eq!(scroll_error, NO_AGENT_ACCESS);
+}
+
+#[test]
+fn synchronous_dialog_on_mouse_down_records_press_for_later_release() {
+    if find_browser().is_none() {
+        return;
+    }
+    let profile = std::env::temp_dir().join(format!("hoshi-sync-down-{}", std::process::id()));
+    let browsing = Browsing::new(profile.clone(), Arc::new(|_| {}));
+    let page = "data:text/html,<button onmousedown=\"alert('Hold')\" onmouseup=\"window.released=true\">Hold</button>";
+    browsing
+        .call("t", "preview_open", &json!({ "url": page }))
+        .unwrap();
+
+    let down = browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "mouseDown", "x": 20, "y": 20 }),
+        )
+        .unwrap();
+    assert_eq!(down["done"], json!("mouseDown"));
+    assert!(down["dialog"].as_str().unwrap().contains("Hold"));
+    assert!(
+        browsing
+            .page("t")
+            .is_ok_and(|p| lock(&p).held_button().is_some())
+    );
+
+    browsing
+        .call(
+            "t",
+            "preview_act",
+            &json!({ "action": "press", "key": "Enter" }),
+        )
+        .unwrap();
+    browsing
+        .call("t", "preview_act", &json!({ "action": "mouseUp" }))
+        .unwrap();
+    assert!(
+        browsing
+            .page("t")
+            .is_ok_and(|p| lock(&p).held_button().is_none())
+    );
+    assert_eq!(
+        browsing.user_evaluate("t", "window.released").unwrap(),
+        json!(true)
+    );
+
+    browsing.close();
+    let _ = std::fs::remove_dir_all(&profile);
 }

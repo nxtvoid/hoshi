@@ -241,6 +241,7 @@ impl PageView {
         if self.pressed == Some(event.button) {
             let at = self.page_point(event.position, cx);
             if at.is_none()
+                && self.browsers.read(cx).page(&self.thread_id).is_some()
                 && let Some((x, y)) = self.drag_point(event.position, cx)
             {
                 self.send(BrowserInput::Hover { x, y }, cx);

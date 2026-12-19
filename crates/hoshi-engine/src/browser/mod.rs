@@ -1238,7 +1238,9 @@ impl Page {
         if let Some(reason) = held() {
             return CallOutcome {
                 result: Err(reason),
+                #[cfg(test)]
                 seq: 0,
+                send_seq: 0,
                 sent: false,
             };
         }
