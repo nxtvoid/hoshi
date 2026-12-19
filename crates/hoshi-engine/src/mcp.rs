@@ -24,6 +24,9 @@ fn conditional(tool: &str) -> bool {
     matches!(
         tool,
         "create_pull_request"
+            | "link_pull_request"
+            | "unlink_pull_request"
+            | "adopt_task_branch"
             | "watch_pull_request"
             | "unwatch_pull_request"
             | crate::worktree_handoff::TOOL
@@ -453,6 +456,21 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "link_pull_request",
+            "description": "Show this project's PR in this thread by URL, replacing its displayed PR until unlinked. Leaves the checkout and alerts alone.",
+            "inputSchema": {"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},
+        },
+        {
+            "name": "unlink_pull_request",
+            "description": "Remove the explicit PR link and resume showing the checked out branch's PR.",
+            "inputSchema": {"type":"object","properties":{}},
+        },
+        {
+            "name": "adopt_task_branch",
+            "description": "When asked to work here on a finished delegated task's branch, switch this worktree to it and leave the task on a new branch at the same commit. Both worktrees must be clean. Pass the task's current branch.",
+            "inputSchema": {"type":"object","properties":{"taskId":{"type":"string"},"branch":{"type":"string"}},"required":["taskId","branch"]},
+        },
+        {
             "name": "watch_pull_request",
             "description": "Watch this thread's open pull request, when asked to monitor or babysit it or when your work waits on its checks or reviews: hoshi wakes you with a message when checks fail, all checks pass, someone comments or reviews, or the branch conflicts. Handle what is already there first; only later news wakes you. After this call, end your turn. The watch stays on after each wake, so don't call this again on a wake. A wake is not a merge decision: check readiness yourself.",
             "inputSchema": { "type": "object", "properties": {} },
@@ -729,7 +747,7 @@ mod tests {
         assert!(!on_github.iter().any(|name| name == "create_pull_request"));
         assert_eq!(on_github.len() + 1, names(&everything).len());
         let nothing_conditional = names(&|_, _| false);
-        assert_eq!(nothing_conditional.len() + 14, names(&everything).len());
+        assert_eq!(nothing_conditional.len() + 17, names(&everything).len());
         assert!(
             !nothing_conditional
                 .iter()
@@ -756,6 +774,9 @@ mod tests {
                 "thread_update",
                 "thread_launch",
                 "create_pull_request",
+                "link_pull_request",
+                "unlink_pull_request",
+                "adopt_task_branch",
                 "watch_pull_request",
                 "unwatch_pull_request",
                 "move_to_worktree",

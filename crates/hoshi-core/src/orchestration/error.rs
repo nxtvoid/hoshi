@@ -77,6 +77,10 @@ pub enum CommandError {
     WorktreeFailed { detail: String },
     #[error("folder {path} does not exist")]
     WorkspaceRootNotFound { path: String },
+    #[error("expected a pull request URL for this project's repository")]
+    InvalidPullRequestLink,
+    #[error("stop watching the current pull request before changing its link")]
+    PullRequestWatched,
     /// The thread has no pull request, or its project no forge account.
     #[error("no pull request or forge for this thread")]
     ForgeUnavailable,

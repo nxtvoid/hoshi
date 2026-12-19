@@ -40,18 +40,49 @@ impl State {
             return;
         };
         if let Some(repository) = git::origin_url(&root).and_then(|url| parse_remote(&url)) {
-            self.repositories.insert(project.clone(), repository);
+            self.set_repository(&project, repository);
         }
         self.origins_read.insert(project);
     }
 
-    /// The forge and repository of a thread's project.
+    pub(crate) fn set_repository(&mut self, project: &str, repository: RepositoryRef) {
+        let mismatched = self
+            .pull_request_links
+            .keys()
+            .filter(|id| {
+                self.model.thread(id).is_some_and(|thread| {
+                    thread.project_id.as_deref() == Some(project) && thread.watching_pull_request
+                }) && !self.link_matches(id, &repository)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        self.repositories.insert(project.into(), repository);
+        for id in mismatched {
+            self.stop_watching(&id);
+            self.pending_wakes.remove(&id);
+        }
+    }
+
+    fn link_matches(&self, id: &str, repository: &RepositoryRef) -> bool {
+        self.pull_request_links.get(id).is_none_or(|number| {
+            self.pull_requests
+                .get(id)
+                .and_then(|pr| parse_pull_request_url(&pr.url))
+                .is_some_and(|(repo, n)| {
+                    pull_request_link::same_repository(&repo, repository) && n == *number
+                })
+        })
+    }
+
     pub(crate) fn pull_request_target_of(
         &self,
         thread_id: &str,
     ) -> Option<(Arc<dyn Forge>, RepositoryRef)> {
         let thread = self.model.thread(thread_id)?;
         let repository = self.repositories.get(thread.project_id.as_ref()?)?.clone();
+        if !self.link_matches(thread_id, &repository) {
+            return None;
+        }
         let forge = self.forges.get(&repository.forge)?.clone();
         Some((forge, repository))
     }
@@ -62,16 +93,22 @@ impl State {
             .threads()
             .filter(|thread| !thread.archived || self.pull_requests.has_open(&thread.id))
             .filter_map(|thread| {
-                let branch = thread.branch.clone()?;
-                let repository = self.repositories.get(thread.project_id.as_ref()?)?.clone();
-                let forge = self.forges.get(&repository.forge)?.clone();
+                let repository = self.repositories.get(thread.project_id.as_ref()?)?;
                 if !self.pull_requests.is_due(&thread.id, repository.forge, now) {
                     return None;
                 }
+                let forge = self.forges.get(&repository.forge)?.clone();
+                let source = match self.pull_request_links.get(&thread.id) {
+                    Some(number) if self.link_matches(&thread.id, repository) => {
+                        PullRequestSource::Linked(*number)
+                    }
+                    Some(_) => return None,
+                    None => PullRequestSource::Branch(thread.branch.clone()?),
+                };
                 let job = PullRequestJob {
+                    source,
                     thread_id: thread.id.clone(),
-                    branch,
-                    repository,
+                    repository: repository.clone(),
                     forge,
                 };
                 Some((job, self.pull_requests.revision(&thread.id)))
@@ -93,6 +130,26 @@ impl State {
         (current != revision).then_some(current)
     }
 
+    pub(crate) fn current_pull_request_job(&self, job: &PullRequestJob) -> bool {
+        self.model
+            .thread(&job.thread_id)
+            .is_some_and(|thread| match &job.source {
+                PullRequestSource::Linked(number) => {
+                    self.pull_request_links.get(&thread.id) == Some(number)
+                        && self.link_matches(&thread.id, &job.repository)
+                        && thread
+                            .project_id
+                            .as_ref()
+                            .and_then(|id| self.repositories.get(id))
+                            == Some(&job.repository)
+                }
+                PullRequestSource::Branch(branch) => {
+                    !self.pull_request_links.contains_key(&thread.id)
+                        && thread.branch.as_ref() == Some(branch)
+                }
+            })
+    }
+
     pub(crate) fn record_pull_request(
         &mut self,
         job: &PullRequestJob,
@@ -102,7 +159,7 @@ impl State {
             return;
         };
         // The branch moved while the forge answered; the next read covers the new one.
-        if thread.branch.as_deref() != Some(job.branch.as_str()) {
+        if !self.current_pull_request_job(job) {
             return;
         }
         let working = thread.status == ThreadStatus::Working || thread.watching_pull_request;
@@ -116,6 +173,7 @@ impl State {
         if result.is_ok() && !is_stale_reused {
             self.reused_branches.remove(&job.thread_id);
         }
+        let previous = self.pull_requests.number(&job.thread_id);
         let changed = self.pull_requests.record(
             &job.thread_id,
             job.repository.forge,
@@ -131,7 +189,17 @@ impl State {
             thread_id: job.thread_id.clone(),
             pull_request,
         };
-        if let Err(error) = self.store.save_pull_request(&update) {
+        if previous != update.pull_request.as_ref().map(|pr| pr.number) {
+            self.pending_wakes.remove(&job.thread_id);
+            self.pull_request_cache.forget(&job.thread_id);
+        }
+        let saved = match (&job.source, &update.pull_request) {
+            (PullRequestSource::Linked(_), Some(pr)) => {
+                self.store.link_pull_request(&job.thread_id, pr)
+            }
+            _ => self.store.save_pull_request(&update),
+        };
+        if let Err(error) = saved {
             eprintln!("hoshi: failed to cache a pull request: {error}");
         }
         (self.notify)(Notification::PullRequest(update));

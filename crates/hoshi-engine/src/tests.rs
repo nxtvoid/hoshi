@@ -3490,6 +3490,18 @@ fn task_with_a_task_of_its_own(name: &str) -> (Harness, Arc<FakeAdapter>, String
 }
 
 #[test]
+fn adoption_refuses_an_answered_task_with_a_pending_descendant() {
+    let (harness, adapter, child, _) = task_with_a_task_of_its_own("adopt-nested");
+    child_turn_ends(&harness, &adapter, 1);
+    assert!(harness.thread(&child).task_answered);
+    let args = serde_json::json!({"taskId":child,"branch":"feature"});
+    assert_eq!(
+        task_branch::adopt(&Arc::downgrade(&harness.engine.state), "t", &args).unwrap_err(),
+        "expected a finished task in its own worktree"
+    );
+}
+
+#[test]
 fn a_task_waiting_on_a_task_of_its_own_says_so_and_answers_again() {
     let (harness, adapter, child, grandchild) = task_with_a_task_of_its_own("delegate-nested");
     let turn_started = |event: Event| matches!(event, Event::TurnStarted { .. }).then_some(());
@@ -5646,6 +5658,82 @@ fn cleaning_up_waits_for_a_merge_and_keeps_local_only_commits() {
 }
 
 #[test]
+fn a_linked_merge_does_not_authorize_manual_or_automatic_cleanup() {
+    let repo = git::tests::temp_repository("linked-merge");
+    let harness = Harness::new(
+        "linked-merge",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let id = "f1234567-rest";
+    harness
+        .create_thread(id, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let path = harness.thread(id).worktree_path.unwrap();
+    let head = commit_in(&path, "feature.txt");
+    set_pull_request(
+        &harness,
+        id,
+        hoshi_core::PullRequestState::Merged,
+        Some(head),
+    );
+    lock(&harness.engine.state)
+        .pull_request_links
+        .insert(id.into(), 7);
+    assert!(matches!(
+        harness.engine.clean_up_thread(id),
+        Err(CommandError::PullRequestNotMerged { .. })
+    ));
+    assert!(harness.engine.delete_merged_worktrees().removed.is_empty());
+    assert!(Path::new(&path).is_dir());
+}
+
+#[test]
+fn neither_manual_cleanup_nor_a_sweep_can_release_a_successor_checkout() {
+    let repo = git::tests::temp_repository("sweep-changed");
+    let harness = Harness::new(
+        "sweep-changed",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let id = "g1234567-rest";
+    harness
+        .create_thread(id, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let path = harness.thread(id).worktree_path.unwrap();
+    let head = commit_in(&path, "feature.txt");
+    set_pull_request(
+        &harness,
+        id,
+        hoshi_core::PullRequestState::Merged,
+        Some(head),
+    );
+    let engine = &harness.engine;
+    let candidate = merged_worktrees::Candidate::for_thread(&lock(&engine.state), id).unwrap();
+    assert!(candidate.matches_checkout());
+    git::stdout(&path, &["switch", "-c", "successor"]).unwrap();
+    assert!(!candidate.matches_checkout());
+    let refused = || {
+        assert!(matches!(
+            engine.clean_up_thread(id),
+            Err(CommandError::PullRequestNotMerged { .. })
+        ));
+        assert!(!harness.thread(id).archived);
+        assert_eq!(git::current_branch(&path).as_deref(), Some("successor"));
+    };
+    refused();
+    lock(&engine.state).commit_branch_read(id, Some("successor".into()));
+    refused();
+    assert!(matches!(
+        release_worktree(&engine.state, &engine.terminals, id, Some(&candidate)),
+        Err(CommandError::PullRequestNotMerged { .. })
+    ));
+    assert!(Path::new(&path).is_dir());
+}
+
+#[test]
 fn the_sweep_removes_merged_worktrees_and_keeps_their_branches() {
     let repo = git::tests::temp_repository("engine-merged-sweep");
     let harness = Harness::new(
@@ -6340,6 +6428,40 @@ fn creating_a_worktree_leaves_the_engine_free_for_other_threads() {
     assert!(created_in >= Duration::from_millis(1500), "{created_in:?}");
     assert!(snapshot_in < Duration::from_millis(500), "{snapshot_in:?}");
     assert!(harness.thread("s1234567-rest").worktree_path.is_some());
+}
+
+#[test]
+fn a_parent_adopts_only_its_finished_tasks_branch() {
+    let repo = git::tests::temp_repository("task-adoption");
+    let harness = Harness::new(
+        "task-adoption",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let parent = "p1234567-rest";
+    harness
+        .create_thread(parent, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let adapter = adapter(Some(Arc::new(Mutex::new(Vec::new()))));
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send(parent, "m1", "split the work");
+    let weak = Arc::downgrade(&harness.engine.state);
+    let task = delegation::delegate_task(
+        &weak,
+        parent,
+        &serde_json::json!({"task":"prepare a change","isolation":"worktree"}),
+    )
+    .unwrap();
+    let child = task["taskId"].as_str().unwrap();
+    let branch = harness.thread(child).branch.unwrap();
+    let args = serde_json::json!({"taskId":child,"branch":branch});
+    assert!(task_branch::adopt(&weak, parent, &args).is_err());
+    child_turn_ends(&harness, &adapter, 1);
+    assert!(task_branch::adopt(&weak, "t", &args).is_err());
+    let result = task_branch::adopt(&weak, parent, &args).unwrap();
+    assert_eq!(harness.thread(parent).branch, Some(branch));
+    assert_eq!(harness.thread(child).branch.unwrap(), result["taskBranch"]);
 }
 
 #[test]
@@ -8082,10 +8204,22 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
     let wait = Duration::from_secs(10);
 
     std::thread::scope(|scope| {
-        let first = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(true)));
+        let url = "https://bitbucket.org/acme/shop/pull-requests/12";
+        assert!(
+            engine
+                .run_pull_request_action(
+                    "t",
+                    "https://bitbucket.org/acme/shop/pull-requests/11",
+                    "11",
+                    &resolve(true)
+                )
+                .is_err()
+        );
+        let first = scope.spawn(|| engine.run_pull_request_action("t", url, "12", &resolve(true)));
         assert_eq!(asked.recv_timeout(wait).unwrap(), resolve(true));
         shown("a switch shows before the forge answers", &resolved);
-        let second = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(false)));
+        let second =
+            scope.spawn(|| engine.run_pull_request_action("t", url, "12", &resolve(false)));
         shown("the later ask shows over the earlier", &|detail| {
             !resolved(detail)
         });
@@ -8100,7 +8234,7 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
         assert!(second.join().unwrap().is_err());
         shown("a refused change stops showing", &resolved);
 
-        let third = scope.spawn(|| engine.run_pull_request_action("t", "12", &reply));
+        let third = scope.spawn(|| engine.run_pull_request_action("t", url, "12", &reply));
         assert_eq!(asked.recv_timeout(wait).unwrap(), reply);
         let replies = |detail: &PullRequestDetail| detail.review_threads[0].comments.len();
         assert_eq!(

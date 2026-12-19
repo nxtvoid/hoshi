@@ -43,6 +43,7 @@ pub enum KeptReason {
 impl KeptReason {
     fn of(error: &CommandError) -> Self {
         match error {
+            CommandError::PullRequestNotMerged { .. } => Self::NewCommits,
             CommandError::WorktreeDirty { .. } => Self::Changes,
             CommandError::ThreadBusy { .. } => Self::Working,
             CommandError::TerminalsOpen { .. } => Self::Terminal,
@@ -108,46 +109,62 @@ pub(crate) fn watch(state: Weak<Mutex<State>>, terminals: Weak<Terminals>) {
     });
 }
 
-/// The threads with a worktree folder of hoshi's own and a merged pull request, with their
-/// project root, branch and the commit the pull request merged.
-fn candidates(state: &State) -> Vec<(String, String, String, String)> {
-    state
-        .model
-        .threads()
-        .filter(|thread| !thread.archived)
-        .filter(|thread| {
-            thread.worktree_path.is_some() && !thread.worktree_released && !thread.worktree_adopted
+#[derive(PartialEq, Eq)]
+pub(crate) struct Candidate {
+    pub(crate) thread_id: String,
+    root: String,
+    path: String,
+    branch: String,
+    head: String,
+}
+
+impl Candidate {
+    pub(crate) fn for_thread(state: &State, id: &str) -> Option<Self> {
+        let thread = state.model.thread(id)?;
+        if thread.archived
+            || thread.worktree_released
+            || thread.worktree_adopted
+            || state.pull_request_links.contains_key(id)
+        {
+            return None;
+        }
+        let pr = state.pull_requests.get(id)?;
+        if pr.state != PullRequestState::Merged || thread.branch.as_ref() != Some(&pr.head_branch) {
+            return None;
+        }
+        Some(Self {
+            thread_id: id.into(),
+            root: state.project_root(thread).ok()?,
+            path: thread.worktree_path.clone()?,
+            branch: pr.head_branch.clone(),
+            head: pr.head_sha.clone()?,
         })
-        .filter_map(|thread| {
-            let pull_request = state.pull_requests.get(&thread.id)?;
-            let merged = pull_request.state == PullRequestState::Merged
-                && thread.branch.as_deref() == Some(pull_request.head_branch.as_str());
-            let head = pull_request.head_sha.clone().filter(|_| merged)?;
-            let root = state.project_root(thread).ok()?;
-            Some((
-                thread.id.clone(),
-                root,
-                pull_request.head_branch.clone(),
-                head,
-            ))
-        })
-        .collect()
+    }
+
+    pub(crate) fn matches_checkout(&self) -> bool {
+        git::current_branch(&self.path).as_ref() == Some(&self.branch)
+            && git::branch_tip(&self.path, &self.branch).as_ref() == Some(&self.head)
+    }
 }
 
 /// Removes every merged worktree folder that can go now, and keeps what it did.
 pub(crate) fn sweep(shared: &Arc<Mutex<State>>, terminals: &Terminals) -> MergedCleanup {
-    let candidates = candidates(&lock(shared));
+    let candidates = {
+        let state = lock(shared);
+        state
+            .model
+            .threads()
+            .filter_map(|thread| Candidate::for_thread(&state, &thread.id))
+            .collect::<Vec<_>>()
+    };
     let mut cleanup = MergedCleanup {
         at: SystemTime::now(),
         removed: Vec::new(),
         kept: Vec::new(),
     };
-    for (thread_id, root, branch, head) in candidates {
-        if git::branch_tip(&root, &branch).as_deref() != Some(head.as_str()) {
-            cleanup.kept.push((thread_id, KeptReason::NewCommits));
-            continue;
-        }
-        match release_worktree(shared, terminals, &thread_id) {
+    for candidate in candidates {
+        let thread_id = candidate.thread_id.clone();
+        match release_worktree(shared, terminals, &thread_id, Some(&candidate)) {
             Ok(()) => cleanup.removed.push(thread_id),
             Err(error) => {
                 let reason = KeptReason::of(&error);

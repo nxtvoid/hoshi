@@ -211,7 +211,7 @@ impl Engine {
                 });
                 let job = PullRequestJob {
                     thread_id: owned(),
-                    branch,
+                    source: crate::PullRequestSource::Branch(branch),
                     repository,
                     forge: Arc::clone(&forge),
                 };

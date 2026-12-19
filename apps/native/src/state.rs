@@ -480,6 +480,11 @@ impl Workspace {
                 {
                     self.held = Some(update.thread_id.clone());
                 }
+                if self.pull_requests.get(&update.thread_id).map(|pr| &pr.url)
+                    != update.pull_request.as_ref().map(|pr| &pr.url)
+                {
+                    self.pull_request_details.remove(&update.thread_id);
+                }
                 match update.pull_request {
                     Some(pull_request) => {
                         self.pull_requests.insert(update.thread_id, pull_request);

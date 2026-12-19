@@ -191,11 +191,12 @@ fn late_empty_sync_preserves_new_pull_request_and_pending_check() {
     let mut state = lock(&harness.engine.state);
     state.pull_requests.check_soon("t");
     let (job, revision) = state.due_pull_request_jobs().pop().unwrap();
-    let empty = job
-        .forge
-        .pull_request_for_branch(&job.repository, &job.branch);
+    let PullRequestSource::Branch(branch) = &job.source else {
+        panic!()
+    };
+    let empty = job.forge.pull_request_for_branch(&job.repository, branch);
     assert!(matches!(empty, Ok(None)));
-    let open = pull_request(42, &job.branch, "base", PullRequestState::Open);
+    let open = pull_request(42, branch, "base", PullRequestState::Open);
     state.record_pull_request(&job, Ok(Some(open.clone())));
     state.pull_requests.check_soon("t");
     assert!(
@@ -989,7 +990,7 @@ fn reused_branch_keeps_reused_marker_when_sync_returns_previous_finished_pr() {
         let (target_forge, repository) = state.pull_request_target_of("t").unwrap();
         let job = PullRequestJob {
             thread_id: "t".into(),
-            branch: "fix/reused".into(),
+            source: crate::PullRequestSource::Branch("fix/reused".into()),
             repository,
             forge: target_forge,
         };
@@ -1053,4 +1054,147 @@ fn reused_branch_returning_without_new_pr_switches_to_base_instead_of_reusing_st
 
     assert_eq!(harness.thread("t").branch.as_deref(), Some("release"));
     assert!(lock(&harness.engine.state).reused_branches.is_empty());
+}
+
+#[test]
+fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
+    let repo = git::tests::temp_repository("link-pr");
+    let harness = Harness::new(
+        "link-pr",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let weak = Arc::downgrade(&harness.engine.state);
+    read_branches(&weak, &["t".into()]);
+    let forge = Arc::new(StubForge::new());
+    let pr = pull_request(42, "feature", "main", PullRequestState::Open);
+    forge.set_pull_request(pr.clone());
+    attach_forge(&harness, forge);
+    let call = |tool, url: &str| {
+        pull_request_link::call(&weak, "t", tool, &serde_json::json!({"url":url}))
+    };
+    assert!(call("link_pull_request", "https://github.com/acme/other/pull/42").is_err());
+    lock(&harness.engine.state)
+        .repositories
+        .get_mut("p")
+        .unwrap()
+        .owner = "Acme".into();
+    call("link_pull_request", "https://github.com/acme/Shop/pull/42").unwrap();
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("main"));
+    assert!(!harness.thread("t").watching_pull_request);
+    {
+        let mut state = lock(&harness.engine.state);
+        let (forge, repository) = state.pull_request_target_of("t").unwrap();
+        let mut job = PullRequestJob {
+            thread_id: "t".into(),
+            source: PullRequestSource::Branch("main".into()),
+            repository,
+            forge,
+        };
+        state.record_pull_request(&job, Ok(None));
+        assert_eq!(state.pull_requests.number("t"), Some(42));
+        job.source = PullRequestSource::Linked(42);
+        let mut updated = pr.clone();
+        updated.title = "Updated".into();
+        state.record_pull_request(&job, Ok(Some(updated.clone())));
+        assert_eq!(state.pull_requests.get("t"), Some(&updated));
+        assert_eq!(
+            state.store.pull_request_links().unwrap(),
+            vec![("t".into(), 42)]
+        );
+    }
+    assert_eq!(call("watch_pull_request", "").unwrap()["number"], 42);
+    assert!(call("unlink_pull_request", "").is_err());
+    {
+        let mut state = lock(&harness.engine.state);
+        state.commit_branch_cleared("t");
+        assert!(state.model.thread("t").unwrap().watching_pull_request);
+        let mut other = state.repositories["p"].clone();
+        other.name = "other".into();
+        state.set_repository("p", other);
+        state.pull_requests.check_soon("t");
+        assert!(state.due_pull_request_jobs().is_empty());
+        assert!(state.pull_request_target_of("t").is_none());
+        assert!(!state.model.thread("t").unwrap().watching_pull_request);
+    }
+    lock(&harness.engine.state)
+        .unwatch_pull_request("t")
+        .unwrap();
+    lock(&harness.engine.state).pending_wakes.insert(
+        "t".into(),
+        vec![Wake {
+            update: hoshi_core::PullRequestUpdate {
+                number: 42,
+                ..Default::default()
+            },
+            text: "closed".into(),
+        }],
+    );
+    call("unlink_pull_request", "").unwrap();
+    assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
+    assert!(
+        lock(&harness.engine.state)
+            .store
+            .pull_request_links()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn watch_looks_up_a_new_pr_before_background_sync() {
+    let repo = git::tests::temp_repository("watch-before-sync");
+    let harness = Harness::new(
+        "watch-before-sync",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let weak = Arc::downgrade(&harness.engine.state);
+    read_branches(&weak, &["t".into()]);
+    let forge = Arc::new(StubForge::new());
+    forge.set_pull_request(pull_request(7, "main", "release", PullRequestState::Open));
+    attach_forge(&harness, forge);
+    let result =
+        pull_request_link::call(&weak, "t", "watch_pull_request", &serde_json::json!({})).unwrap();
+    assert_eq!(result["number"], 7);
+    assert!(harness.thread("t").watching_pull_request);
+}
+
+#[test]
+fn one_sync_shares_lookups_only_for_the_same_source_and_repository() {
+    let forge = Arc::new(StubForge::new());
+    let job = |id: &str, name: &str, source| PullRequestJob {
+        thread_id: id.into(),
+        source,
+        forge: forge.clone(),
+        repository: RepositoryRef {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: name.into(),
+        },
+    };
+    let branch = || PullRequestSource::Branch("feature".into());
+    let jobs = [
+        job("a", "shop", branch()),
+        job("b", "shop", branch()),
+        job("c", "tools", branch()),
+        job("d", "shop", PullRequestSource::Linked(7)),
+        job("e", "shop", PullRequestSource::Linked(7)),
+    ];
+    let mut reads = HashMap::new();
+    assert_eq!(jobs[0].read_once(&mut reads), Ok(None));
+    let pr = pull_request(7, "feature", "main", PullRequestState::Open);
+    forge.set_pull_request(pr.clone());
+    assert_eq!(jobs[1].read_once(&mut reads), Ok(None));
+    assert_eq!(jobs[2].read_once(&mut reads), Ok(Some(pr.clone())));
+    assert_eq!(jobs[3].read_once(&mut reads), Ok(Some(pr.clone())));
+    forge.fail_number(7, ForgeError::NotFound);
+    assert_eq!(jobs[4].read_once(&mut reads), Ok(Some(pr)));
+    assert_eq!(
+        jobs[4].read_once(&mut HashMap::new()),
+        Err(ForgeError::NotFound)
+    );
 }
