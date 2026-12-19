@@ -59,15 +59,20 @@ impl Composer {
                 attachments
             },
         };
-        self.sending = true;
+        let submitted = request.id.clone();
+        if !self.sending.insert(submitted.clone()) {
+            return;
+        }
         self.error = None;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { engine.dispatch(command) })
                 .await;
             this.update(cx, |this, cx| {
-                this.sending = false;
-                if let Err(error) = result {
+                this.sending.remove(&submitted);
+                if let Err(error) = result
+                    && this.pending_request(cx).is_some_and(|r| r.id == submitted)
+                {
                     this.error = Some(super::command_error_message(&error).into());
                 }
                 cx.notify();
@@ -108,7 +113,7 @@ impl Composer {
         let ItemContent::Questions { questions, .. } = &request.content else {
             return;
         };
-        if self.sending {
+        if self.sending.contains(&request.id) {
             return;
         }
         let ordered = if custom.is_none() {
@@ -189,6 +194,9 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.sending.contains(&request.id) {
+            return;
+        }
         let next = toggle_option(&self.progress(&request.id), label, multi_select);
         if multi_select {
             self.progress.insert(request.id.clone(), next);
@@ -207,7 +215,7 @@ impl Composer {
         let ItemContent::Questions { questions, .. } = &request.content else {
             return;
         };
-        if self.sending {
+        if self.sending.contains(&request.id) {
             return;
         }
         let back = previous_question(&self.progress(&request.id), questions);
@@ -239,7 +247,10 @@ impl Composer {
     ) {
         let engine = self.workspace.read(cx).engine.clone();
         let (thread_id, request_id) = (request.thread_id.clone(), request.id.clone());
-        self.sending = true;
+        let submitted = request.id.clone();
+        if !self.sending.insert(submitted.clone()) {
+            return;
+        }
         self.error = None;
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -248,8 +259,10 @@ impl Composer {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.sending = false;
-                if let Err(error) = result {
+                this.sending.remove(&submitted);
+                if let Err(error) = result
+                    && this.pending_request(cx).is_some_and(|r| r.id == submitted)
+                {
                     this.error = Some(super::command_error_message(&error).into());
                 }
                 cx.notify();
@@ -283,7 +296,7 @@ impl Composer {
         let subscription = cx.subscribe_in(&input, window, move |this, input, event, _, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 let value = input.read(cx).value().to_string();
-                if !value.trim().is_empty() && !this.sending {
+                if !value.trim().is_empty() && !this.sending.contains(&answered.id) {
                     this.answer_secret(&answered, Some(value), cx);
                 }
             }
@@ -457,6 +470,7 @@ impl Composer {
         let Some(question) = questions.get(progress.index) else {
             return div().into_any_element();
         };
+        let sending = self.sending.contains(&request.id);
         let total = questions.len();
         let last = progress.index + 1 == total;
         let multi = question.multi_select;
@@ -501,7 +515,7 @@ impl Composer {
                 .px_2()
                 .py_1p5()
                 .text_sm()
-                .cursor_pointer()
+                .when(!sending, |row| row.cursor_pointer())
                 .when(selected, |row| row.bg(colors.accent))
                 .hover(|style| style.bg(colors.muted))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -562,6 +576,7 @@ impl Composer {
                         .when(progress.index > 0, |row| {
                             row.child(
                                 Button::new("question-back")
+                                    .disabled(sending)
                                     .label(m::request_question_back())
                                     .size(ButtonSize::Sm)
                                     .variant(ButtonVariant::Ghost)
@@ -580,7 +595,7 @@ impl Composer {
                                         m::request_question_next()
                                     })
                                     .size(ButtonSize::Sm)
-                                    .disabled(progress.selected.is_empty())
+                                    .disabled(sending || progress.selected.is_empty())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.advance_from(&next, &from, None, window, cx);
                                     })),
@@ -624,7 +639,7 @@ impl Composer {
                             .label(m::request_decline())
                             .size(ButtonSize::Sm)
                             .variant(ButtonVariant::Ghost)
-                            .disabled(self.sending)
+                            .disabled(self.sending.contains(&request.id))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.answer_secret(&decline, None, cx)
                             })),
@@ -633,7 +648,7 @@ impl Composer {
                         Button::new("secret-save")
                             .label(m::secret_request_save())
                             .size(ButtonSize::Sm)
-                            .disabled(self.sending || empty)
+                            .disabled(self.sending.contains(&request.id) || empty)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let secret = value.read(cx).value().to_string();
                                 this.answer_secret(&save, Some(secret), cx)

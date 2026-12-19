@@ -409,11 +409,12 @@ pub trait RunningTurn: Send {
         true
     }
 
-    fn deliver_answer_attachments(
+    fn respond_with_attachments(
         &self,
+        request_id: &str,
         message_id: &str,
         prompt: &str,
-        answers: &mut [String],
+        mut answers: Vec<String>,
         groups: Vec<Vec<TurnAttachment>>,
     ) -> bool {
         let files: Vec<_> = groups.iter().flatten().cloned().collect();
@@ -422,6 +423,7 @@ pub trait RunningTurn: Send {
                 *answer = with_context(std::mem::take(answer), &group);
             }
         }
+        self.respond(request_id, &RequestResponse::Answers { answers });
         true
     }
 

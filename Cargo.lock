@@ -3620,6 +3620,7 @@ dependencies = [
  "ignore",
  "image",
  "keyring",
+ "markdown",
  "netstat2",
  "notify",
  "pdfium-render",

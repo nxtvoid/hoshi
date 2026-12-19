@@ -1457,10 +1457,14 @@ fn an_image_keeps_the_selected_answer(cx: &mut TestAppContext) {
     h.cx.run_until_parked();
     paste_screenshot(&mut h);
     h.composer.update_in(&mut h.cx, |composer, window, cx| {
-        composer.sending = true;
+        composer.sending.insert("q1".into());
+        let request = composer.pending_request(cx).unwrap();
+        composer.pick_option(&request, "blue", true, window, cx);
+        assert_eq!(composer.progress["q1"].selected, ["red"]);
         composer.remove_attachment(composer.attachments[0].key, window, cx);
         assert_eq!(composer.attachments.len(), 1);
-        composer.sending = false;
+        composer.sending.remove("q1");
+        composer.sending.insert("other-request".into());
     });
     h.cx.simulate_keystrokes("enter");
     h.cx.run_until_parked();
@@ -1771,12 +1775,32 @@ fn the_footer_sets_the_threads_access_and_effort(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn stale_question_drafts_are_pruned_on_startup(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "stale-drafts");
+    let home = std::env::temp_dir().join(format!("drafts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut drafts = std::collections::HashMap::new();
+    drafts.insert(
+        "question:t:0:closed".to_owned(),
+        crate::drafts::Draft::from_text("old"),
+    );
+    drafts.insert("t".to_owned(), crate::drafts::Draft::from_text("keep"));
+    crate::drafts::save(&home, &drafts).unwrap();
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.load_drafts(&home, cx);
+        assert_eq!(workspace.drafts.len(), 1);
+        assert!(workspace.drafts.contains_key("t"));
+    });
+    h.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
 fn new_thread_choices_outlive_a_restart(cx: &mut TestAppContext) {
     let mut h = harness(cx, "choices");
     let home = std::env::temp_dir().join(format!("hoshi-native-choices-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
     h.workspace
-        .update(&mut h.cx, |workspace, _| workspace.load_drafts(&home));
+        .update(&mut h.cx, |workspace, cx| workspace.load_drafts(&home, cx));
     h.workspace.update(&mut h.cx, |workspace, cx| {
         workspace.start_draft(Some("p".into()), cx)
     });

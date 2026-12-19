@@ -179,7 +179,7 @@ impl WorktreeSetups {
             }
         };
         self.send(thread_id, true);
-        if !held.is_empty() {
+        if copied && !command {
             finished(held);
         }
         if !(copied && command) {
@@ -238,7 +238,7 @@ impl WorktreeSetups {
                     let held = run.end(exit.code == Some(0));
                     notify(Notification::WorktreeSetup(run.view()));
                     drop(all);
-                    if !held.is_empty() {
+                    if exit.code == Some(0) {
                         finished(held);
                     }
                 }

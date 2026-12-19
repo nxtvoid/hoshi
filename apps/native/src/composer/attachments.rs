@@ -687,7 +687,10 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sending {
+        if self
+            .pending_request(cx)
+            .is_some_and(|r| self.sending.contains(&r.id))
+        {
             return;
         }
         let chip = attachment_chip_id(key);

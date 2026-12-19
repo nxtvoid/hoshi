@@ -2587,7 +2587,15 @@ fn a_custom_answer_references_its_image_once_on_the_waiting_turn() {
 
 #[test]
 fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
-    let dir = scratch_dir("crash-question");
+    check_crash_answer(false);
+    check_crash_answer(true);
+}
+fn check_crash_answer(deferred: bool) {
+    let dir = scratch_dir(if deferred {
+        "crash-deferred"
+    } else {
+        "crash-question"
+    });
     let database = dir.join("state.sqlite");
     let asked = vec![ProviderOutput::RequestOpened {
         request_id: "q1".into(),
@@ -2630,13 +2638,18 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
             let _ = sender.send(envelope.event);
         }
     });
-    let data_dir = scratch_dir("crash-question-reopened");
+    let data_dir = scratch_dir(if deferred {
+        "crash-deferred-reopened"
+    } else {
+        "crash-question-reopened"
+    });
     let engine = Engine::from_store(Store::open(&database).unwrap(), &data_dir, notify).unwrap();
     let again = adapter(None);
     engine.set_adapter(Some(again.clone()));
     assert_eq!(engine.snapshot().pending_requests.len(), 1);
     assert_eq!(engine.snapshot().threads[0].status, ThreadStatus::Idle);
 
+    let op = deferred.then(|| lock(&engine.state).begin_op("t", &[]).unwrap());
     let first = engine.save_image("first.png", "image/png", "YWJj").unwrap();
     let image = engine
         .save_image("sample.png", "image/png", "cG5n")
@@ -2646,11 +2659,23 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
             thread_id: "t".into(),
             request_id: "q1".into(),
             response: RequestResponse::Answers {
-                answers: vec!["[Image #1]".into(), "Blue [Image #1]".into()],
+                answers: vec![
+                    "[Image #1]".into(),
+                    "Blue [Image #1] and [Image #2]\n```\n[Image #1]\n```".into(),
+                ],
             },
             answer_attachments: vec![vec![first.clone()], vec![image.clone()]],
         })
         .unwrap();
+    if let Some(op) = op {
+        let mut state = lock(&engine.state);
+        assert_eq!(
+            state.queued["t"][0].attachments,
+            [first.clone(), image.clone()]
+        );
+        assert!(again.requests.lock().unwrap().is_empty());
+        state.end_op(op, None).unwrap();
+    }
     events
         .iter()
         .find(|event| matches!(event, Event::TurnStarted { .. }))
@@ -2664,7 +2689,7 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
     assert_eq!(sent[0].attachments[1].attachment, image);
     assert_eq!(
         sent[0].prompt,
-        "First?\n[Image #1]\n\nWhich color?\nBlue [Image #2]"
+        "First?\n[Image #1]\n\nWhich color?\nBlue [Image #2] and `[Image #2]`\n```\n[Image #1]\n```"
     );
 }
 

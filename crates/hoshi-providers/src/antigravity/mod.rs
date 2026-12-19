@@ -680,15 +680,25 @@ impl RunningTurn for AntigravityTurn {
         self.turn.prepare_answers(request_id, answers, groups)
     }
 
-    fn deliver_answer_attachments(
+    fn respond_with_attachments(
         &self,
+        request_id: &str,
         _message_id: &str,
         prompt: &str,
-        _answers: &mut [String],
+        answers: Vec<String>,
         groups: Vec<Vec<crate::TurnAttachment>>,
     ) -> bool {
-        self.turn
+        if !self
+            .turn
             .steer(prompt, &groups.into_iter().flatten().collect::<Vec<_>>())
+        {
+            return false;
+        }
+        self.turn.respond(
+            request_id,
+            &hoshi_core::RequestResponse::Answers { answers },
+        );
+        true
     }
 
     fn respond(&self, request_id: &str, response: &hoshi_core::RequestResponse) {

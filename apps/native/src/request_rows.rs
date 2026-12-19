@@ -222,6 +222,10 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
                             return pair
                                 .child(div().text_color(colors.foreground).child(answer.clone()));
                         };
+                        let (_, mentions) = crate::markdown::mentions::tag(
+                            answer,
+                            &crate::markdown::mentions::Known::of(files),
+                        );
                         let mut missing = Vec::new();
                         let (mut images, mut others) = (0, 0);
                         for file in files {
@@ -236,7 +240,10 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
                                 }
                                 _ => continue,
                             };
-                            if !answer.contains(&label) {
+                            if !mentions.iter().any(|mention| {
+                                mention.attachment.as_ref() == Some(file)
+                                    && mention.text.as_ref() == label
+                            }) {
                                 missing.push(label);
                             }
                         }

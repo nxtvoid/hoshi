@@ -123,7 +123,7 @@ pub struct Composer {
     /// How far the user got through each request's questions, by request id.
     progress: HashMap<String, QuestionProgress>,
     secret: Option<SecretField>,
-    sending: bool,
+    sending: HashSet<String>,
     menu: Option<FooterMenu>,
     show_legacy: bool,
     model_search: Entity<InputState>,
@@ -248,7 +248,7 @@ impl Composer {
             placeholder,
             progress: HashMap::new(),
             secret: None,
-            sending: false,
+            sending: HashSet::new(),
             menu: FooterMenu::from_env(),
             show_legacy: false,
             model_search,
@@ -745,7 +745,7 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sending
+        if self.sending.contains(&request.id)
             || (text.is_empty()
                 && (!matches!(request.content, ItemContent::Questions { .. })
                     || self.attached(cx).is_empty()))
@@ -904,7 +904,9 @@ impl Render for Composer {
                 && request
                     .as_ref()
                     .is_none_or(|r| matches!(r.content, ItemContent::Questions { .. }))))
-            && !self.sending
+            && request
+                .as_ref()
+                .is_none_or(|r| !self.sending.contains(&r.id))
             && !secret_pending
             && !blocked;
         let resumable =

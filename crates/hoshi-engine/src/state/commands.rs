@@ -1,6 +1,78 @@
 use crate::*;
 use hoshi_core::RequestResponse;
 
+fn number_answer(source: &str, counts: [usize; 2], offsets: [usize; 2]) -> String {
+    use markdown::mdast::Node;
+    fn text_ranges(node: &Node, ranges: &mut Vec<std::ops::Range<usize>>) {
+        match node {
+            Node::Text(text) => {
+                if let Some(pos) = &text.position {
+                    ranges.push(pos.start.offset..pos.end.offset);
+                }
+            }
+            Node::Link(_) | Node::LinkReference(_) => {}
+            _ => {
+                for child in node.children().into_iter().flatten() {
+                    text_ranges(child, ranges);
+                }
+            }
+        }
+    }
+    let mut ranges = Vec::new();
+    if source.contains('[')
+        && let Ok(tree) = markdown::to_mdast(source, &markdown::ParseOptions::gfm())
+    {
+        text_ranges(&tree, &mut ranges);
+    }
+    let mut seen = HashSet::new();
+    let mut out = String::new();
+    let mut at = 0;
+    let kinds = ["Image", "File"];
+    for range in ranges {
+        for (start, _) in source[range.clone()].match_indices('[') {
+            let start = range.start + start;
+            let tail = &source[start..range.end];
+            for (i, kind) in kinds.iter().enumerate() {
+                let Some(rest) = tail.strip_prefix(&format!("[{kind} #")) else {
+                    continue;
+                };
+                let Some((digits, _)) = rest.split_once(']') else {
+                    continue;
+                };
+                let Ok(n) = digits.parse::<usize>() else {
+                    continue;
+                };
+                if n == 0 || digits != n.to_string() {
+                    continue;
+                }
+                out.push_str(&source[at..start]);
+                let label = format!("[{kind} #{n}]");
+                if n <= counts[i] {
+                    seen.insert((i, n));
+                    out.push_str(&format!("[{kind} #{}]", offsets[i] + n));
+                } else {
+                    out.push_str(&format!("`{label}`"));
+                }
+                at = start + label.len();
+            }
+        }
+    }
+    out.push_str(&source[at..]);
+    let mut missing = Vec::new();
+    for (i, kind) in kinds.iter().enumerate() {
+        for n in 1..=counts[i] {
+            if !seen.contains(&(i, n)) {
+                missing.push(format!("[{kind} #{}]", offsets[i] + n));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&missing.join(" "));
+    }
+    out
+}
+
 fn combined_answers(
     content: &ItemContent,
     response: &RequestResponse,
@@ -19,25 +91,8 @@ fn combined_answers(
                 _ => {}
             }
         }
-        for (kind, count, offset) in [
-            ("Image", local_images, images),
-            ("File", local_files, files),
-        ] {
-            for n in 1..=count {
-                let label = format!("[{kind} #{n}]");
-                if !answer.contains(&label) {
-                    answer.push(' ');
-                    answer.push_str(&label);
-                }
-            }
-            if offset > 0 {
-                for n in (1..=count).rev() {
-                    *answer = answer.replace(
-                        &format!("[{kind} #{n}]"),
-                        &format!("[{kind} #{}]", offset + n),
-                    );
-                }
-            }
+        if local_images + local_files > 0 {
+            *answer = number_answer(answer, [local_images, local_files], [images, files]);
         }
         images += local_images;
         files += local_files;
@@ -46,6 +101,27 @@ fn combined_answers(
 }
 
 impl State {
+    fn answer_message(
+        &self,
+        thread_id: &str,
+        id: String,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+    ) -> QueuedMessage {
+        QueuedMessage {
+            id,
+            text,
+            attachments,
+            from_user: false,
+            author: hoshi_core::MessageAuthor::Hoshi,
+            held: false,
+            to: self
+                .model
+                .thread(thread_id)
+                .map(|thread| Box::new(ModelChoice::of(thread))),
+            sent_on: None,
+        }
+    }
     /// Does the I/O a command needs before the core can decide it: resolves a
     /// project's folder, and creates a new thread's worktree.
     pub(crate) fn prepare(&self, command: Command) -> Result<Command, CommandError> {
@@ -481,30 +557,35 @@ impl State {
             } else {
                 let attachments = std::mem::take(groups).into_iter().flatten().collect();
                 by_message = true;
-                let missing = self.worktree_missing(thread_id);
-                let message = Command::MessageSend {
-                    thread_id: thread_id.clone(),
-                    message_id,
-                    text,
-                    attachments,
-                    author: hoshi_core::MessageAuthor::Hoshi,
-                };
-                if self.thread_ops.contains_key(thread_id)
-                    || missing
-                    || self.setups.waiting(thread_id)
-                {
-                    deferred = Some(message);
+                let busy = self.thread_ops.contains_key(thread_id);
+                let restoring = !busy && self.worktree_missing(thread_id);
+                if busy || restoring || self.setups.waiting(thread_id) {
+                    if restoring {
+                        self.restore_worktree(thread_id)?;
+                    }
+                    let message = self.answer_message(thread_id, message_id, text, attachments);
+                    deferred = Some((thread_id.clone(), message, restoring));
                 } else {
-                    let message = self.prepare(message)?;
+                    let message = self.prepare(Command::MessageSend {
+                        thread_id: thread_id.clone(),
+                        message_id,
+                        text,
+                        attachments,
+                        author: hoshi_core::MessageAuthor::Hoshi,
+                    })?;
                     events.extend(decide(&self.model, message, &now)?);
                 }
             }
         }
         self.commit(&events, &now)?;
-        if let Some(message) = deferred {
-            self.run_command(message)?;
-        }
         self.react(&events);
+        if let Some((thread_id, message, restoring)) = deferred {
+            self.queue_message(&thread_id, message);
+            if restoring {
+                self.start_worktree_setup(&thread_id);
+            }
+            self.start_next_queued(&thread_id);
+        }
         for thread_id in &removed_with_project {
             self.forget_thread(thread_id);
         }
@@ -516,28 +597,33 @@ impl State {
                 }
             }
         }
-        if let Some((thread_id, request_id, mut response, groups)) = answer
-            && let Some(turn) = self.turns.get(&thread_id)
+        if let Some((thread_id, request_id, response, groups)) = answer
             && !by_message
+            && let Some(turn) = self.turns.get(&thread_id)
         {
-            let mut retry = None;
-            if let Some((message_id, text, files)) = delivery
-                && let RequestResponse::Answers { answers } = &mut response
-                && !turn
-                    .running
-                    .deliver_answer_attachments(&message_id, &text, answers, files)
+            if let (Some((message_id, text, files)), RequestResponse::Answers { answers }) =
+                (delivery, &response)
             {
-                retry = Some(Command::MessageSend {
-                    thread_id: thread_id.clone(),
-                    message_id,
-                    text,
-                    attachments: groups.into_iter().flatten().collect(),
-                    author: hoshi_core::MessageAuthor::Hoshi,
-                });
-            }
-            turn.running.respond(&request_id, &response);
-            if let Some(message) = retry {
-                self.run_command(message)?;
+                if !turn.running.respond_with_attachments(
+                    &request_id,
+                    &message_id,
+                    &text,
+                    answers.clone(),
+                    files,
+                ) {
+                    let queued = self.answer_message(
+                        &thread_id,
+                        message_id,
+                        text,
+                        groups.into_iter().flatten().collect(),
+                    );
+                    self.queue_message(&thread_id, queued);
+                    if let Some(turn) = self.turns.get(&thread_id) {
+                        turn.running.respond(&request_id, &response);
+                    }
+                }
+            } else {
+                turn.running.respond(&request_id, &response);
             }
         }
         if let Some((thread_id, tool_use_id)) = stop
@@ -750,9 +836,23 @@ impl State {
                 eprintln!("hoshi: failed to send a message held for git work: {error}");
             }
         }
+        self.start_next_queued(&op.thread_id);
         for folder in &op.folders {
             self.start_parked(folder);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn answer_labels_stay_outside_code() {
+        let source = "```text\n[Image #1]\n```";
+        assert_eq!(
+            number_answer(source, [1, 0], [1, 0]),
+            format!("{source}\n\n[Image #2]")
+        );
     }
 }
