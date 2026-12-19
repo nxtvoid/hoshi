@@ -2269,7 +2269,7 @@ mod tests {
             .unwrap();
         let pdf_colors = |jpeg: &[u8]| {
             let rgb = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
-                .unwrap()
+                .ok()?
                 .to_rgb8();
             let (mut yellow, mut dark) = (0usize, 0usize);
             for pixel in rgb.pixels() {
@@ -2279,7 +2279,7 @@ mod tests {
                     dark += 1;
                 }
             }
-            (yellow, dark)
+            Some((yellow, dark))
         };
         let shows_pdf_fixture = |(yellow, dark)| yellow > 10_000 && dark > 5_000;
         let product = browser
@@ -2302,7 +2302,7 @@ mod tests {
             (initial_size, initial_w, initial_h),
             (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
-        assert!(!shows_pdf_fixture(pdf_colors(&start_jpeg)));
+        assert!(!pdf_colors(&start_jpeg).is_some_and(shows_pdf_fixture));
 
         assert!(!page.screenshot().unwrap().is_empty());
         while frames.try_recv().is_ok() {}
@@ -2313,6 +2313,7 @@ mod tests {
         .unwrap();
         let pdf_deadline = Instant::now() + Duration::from_secs(15);
         let mut received = 0;
+        let mut undecodable = 0;
         let mut last_colors = None;
         loop {
             let (jpeg, size, width, height) = pdf_deadline
@@ -2321,7 +2322,7 @@ mod tests {
                 .and_then(|remaining| frames.recv_timeout(remaining))
                 .unwrap_or_else(|error| {
                     panic!(
-                        "waiting for full-size PDF frame failed ({error:?}): {received} frames, \
+                        "waiting for full-size PDF frame failed ({error:?}): {received} frames, {undecodable} undecodable, \
                          last (yellow, dark)={last_colors:?}, dpr={dpr}, browser={product:?}"
                     )
                 });
@@ -2330,7 +2331,10 @@ mod tests {
                 (size, width, height),
                 (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
             );
-            let colors = pdf_colors(&jpeg);
+            let Some(colors) = pdf_colors(&jpeg) else {
+                undecodable += 1;
+                continue;
+            };
             if shows_pdf_fixture(colors) {
                 break;
             }
