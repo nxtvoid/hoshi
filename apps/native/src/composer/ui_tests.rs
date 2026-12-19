@@ -376,9 +376,7 @@ fn a_file_still_saving_when_the_thread_changes_joins_its_draft(cx: &mut TestAppC
     assert_eq!(back, 1);
 }
 
-#[gpui_kit::test]
-fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestAppContext) {
-    let mut h = harness(cx, "paste");
+fn paste_screenshot(h: &mut Harness) {
     let mut bmp = Vec::new();
     image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
         .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
@@ -387,7 +385,12 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
     h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&screenshot));
     h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
+}
 
+#[gpui_kit::test]
+fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "paste");
+    paste_screenshot(&mut h);
     let saved = h.composer.read_with(&h.cx, |composer, _| {
         composer
             .attachments
@@ -1436,6 +1439,149 @@ fn typed_text_declines_a_pending_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_image_keeps_the_selected_answer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "selected-image");
+    let mut first = question(&["red", "blue"]);
+    first.multi_select = true;
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![first, question(&["big", "small"])],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: vec![],
+        },
+    );
+    h.cx.simulate_keystrokes("1");
+    h.cx.run_until_parked();
+    paste_screenshot(&mut h);
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.sending.insert("q1".into());
+        let request = composer.pending_request(cx).unwrap();
+        composer.pick_option(&request, "blue", true, window, cx);
+        assert_eq!(composer.progress["q1"].selected, ["red"]);
+        composer.remove_attachment(composer.attachments[0].key, window, cx);
+        assert_eq!(composer.attachments.len(), 1);
+        composer.sending.remove("q1");
+        composer.sending.insert("other-request".into());
+    });
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.composer.read_with(&h.cx, |composer, _| {
+        let progress = &composer.progress["q1"];
+        assert_eq!(progress.answers, ["red"]);
+        assert_eq!(progress.attachments[0].len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn image_only_answers_survive_back_and_rejected_submission(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "question-back");
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![question(&["red", "blue"]), question(&["big", "small"])],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: Vec::new(),
+        },
+    );
+    paste_screenshot(&mut h);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.composer.read_with(&h.cx, |composer, _| {
+        assert_eq!(composer.progress["q1"].answers, ["[Image #1]"]);
+        assert!(composer.attachments.is_empty());
+    });
+    h.cx.simulate_input("second");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        let request = composer.pending_request(cx).unwrap();
+        composer.back(&request, window, cx);
+    });
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert_eq!(composer.attachments.len(), 1);
+        let request = composer.pending_request(cx).unwrap();
+        composer.pick_option(&request, "red", false, window, cx);
+    });
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "second");
+    paste_screenshot(&mut h);
+    let text = value(&mut h);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), text);
+    h.composer.read_with(&h.cx, |composer, _| {
+        assert!(composer.error.is_some());
+        assert_eq!(composer.attachments.len(), 1);
+        assert!(composer.progress["q1"].attachments[0].is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn custom_answers_take_only_their_own_images(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "answer-image");
+    h.cx.simulate_input("later");
+    paste_screenshot(&mut h);
+    let original = value(&mut h);
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![
+                question(&["red", "blue"]),
+                question(&["big", "small"]),
+                question(&["yes", "no"]),
+            ],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: Vec::new(),
+        },
+    );
+    assert_eq!(value(&mut h), "");
+    h.cx.simulate_keystrokes("1");
+    h.cx.run_until_parked();
+    paste_screenshot(&mut h);
+    h.cx.simulate_input("match this");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "");
+    h.composer.read_with(&h.cx, |composer, cx| {
+        let progress = &composer.progress["q1"];
+        assert_eq!(progress.answers, ["red", "match this"]);
+        assert!(progress.attachments[0].is_empty());
+        assert_eq!(progress.attachments[1].len(), 1);
+        assert!(composer.attachments.is_empty());
+        let draft = &composer.workspace.read(cx).drafts[&h.thread_id];
+        assert_eq!(draft.attachments.len(), 1);
+        assert_ne!(draft.attachments[0].attachment, progress.attachments[1][0]);
+    });
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![
+                question(&["red", "blue"]),
+                question(&["big", "small"]),
+                question(&["yes", "no"]),
+            ],
+            status: RequestStatus::Resolved,
+            answers: Some(vec!["red".into(), "match this".into(), "yes".into()]),
+            answer_attachments: Vec::new(),
+        },
+    );
+    assert_eq!(value(&mut h), original);
+    assert_eq!(
+        h.composer
+            .read_with(&h.cx, |composer, _| composer.attachments.len()),
+        1
+    );
+}
+
+#[gpui_kit::test]
 fn digits_answer_questions_one_by_one(cx: &mut TestAppContext) {
     let mut h = harness(cx, "questions");
     ask(
@@ -1445,6 +1591,7 @@ fn digits_answer_questions_one_by_one(cx: &mut TestAppContext) {
             questions: vec![question(&["red", "blue"]), question(&["small", "big"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
     assert_eq!(state(&mut h).0, crate::m::request_question_placeholder());
@@ -1476,6 +1623,7 @@ fn digits_typed_elsewhere_leave_the_question_unanswered(cx: &mut TestAppContext)
             questions: vec![question(&["red", "blue"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
 
@@ -1503,6 +1651,7 @@ fn a_long_question_wraps_inside_the_window(cx: &mut TestAppContext) {
             questions: vec![long, question(&["red", "blue"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
     h.cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1626,12 +1775,32 @@ fn the_footer_sets_the_threads_access_and_effort(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn stale_question_drafts_are_pruned_on_startup(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "stale-drafts");
+    let home = std::env::temp_dir().join(format!("drafts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut drafts = std::collections::HashMap::new();
+    drafts.insert(
+        "question:t:0:closed".to_owned(),
+        crate::drafts::Draft::from_text("old"),
+    );
+    drafts.insert("t".to_owned(), crate::drafts::Draft::from_text("keep"));
+    crate::drafts::save(&home, &drafts).unwrap();
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.load_drafts(&home, cx);
+        assert_eq!(workspace.drafts.len(), 1);
+        assert!(workspace.drafts.contains_key("t"));
+    });
+    h.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
 fn new_thread_choices_outlive_a_restart(cx: &mut TestAppContext) {
     let mut h = harness(cx, "choices");
     let home = std::env::temp_dir().join(format!("hoshi-native-choices-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
     h.workspace
-        .update(&mut h.cx, |workspace, _| workspace.load_drafts(&home));
+        .update(&mut h.cx, |workspace, cx| workspace.load_drafts(&home, cx));
     h.workspace.update(&mut h.cx, |workspace, cx| {
         workspace.start_draft(Some("p".into()), cx)
     });

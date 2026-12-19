@@ -604,6 +604,7 @@ struct PullRequestJob {
 
 struct Turn {
     id: String,
+    questions: HashSet<String>,
     /// The agent process it runs in, by number.
     process: u64,
     running: Box<dyn RunningTurn>,
@@ -1697,6 +1698,7 @@ fn start_turn(
                 workspace,
                 checkpointed,
                 arrivals: 0,
+                questions: Default::default(),
                 cursor: None,
                 background,
                 compacting,
@@ -1741,6 +1743,7 @@ fn start_turn(
                 workspace,
                 checkpointed,
                 arrivals: 0,
+                questions: Default::default(),
                 cursor: None,
                 background: None,
                 compacting,

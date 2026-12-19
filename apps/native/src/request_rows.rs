@@ -188,6 +188,7 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
             questions,
             status,
             answers,
+            answer_attachments,
         } => {
             let icon = if *status == RequestStatus::Resolved {
                 Icon::new(IconName::MessageCircleQuestionMark)
@@ -214,7 +215,52 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
                             .child(question.question.clone()),
                     )
                     .when_some(answer, |pair, answer| {
-                        pair.child(div().text_color(colors.foreground).child(answer.clone()))
+                        let Some(files) = answer_attachments
+                            .get(index)
+                            .filter(|files| !files.is_empty())
+                        else {
+                            return pair
+                                .child(div().text_color(colors.foreground).child(answer.clone()));
+                        };
+                        let (_, mentions) = crate::markdown::mentions::tag(
+                            answer,
+                            &crate::markdown::mentions::Known::of(files),
+                        );
+                        let mut missing = Vec::new();
+                        let (mut images, mut others) = (0, 0);
+                        for file in files {
+                            let label = match file {
+                                hoshi_core::MessageAttachment::Image { .. } => {
+                                    images += 1;
+                                    format!("[Image #{images}]")
+                                }
+                                hoshi_core::MessageAttachment::File { .. } => {
+                                    others += 1;
+                                    format!("[File #{others}]")
+                                }
+                                _ => continue,
+                            };
+                            if !mentions.iter().any(|mention| {
+                                mention.attachment.as_ref() == Some(file)
+                                    && mention.text.as_ref() == label
+                            }) {
+                                missing.push(label);
+                            }
+                        }
+                        pair.child(crate::markdown::message_markdown(
+                            format!("answer-{}-{index}", item.id),
+                            answer,
+                            files,
+                            colors,
+                        ))
+                        .when(!missing.is_empty(), |pair| {
+                            pair.child(crate::markdown::message_markdown(
+                                format!("answer-files-{}-{index}", item.id),
+                                &missing.join(" "),
+                                files,
+                                colors,
+                            ))
+                        })
                     })
             });
             div()

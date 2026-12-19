@@ -20,6 +20,7 @@ hoshi-providers.workspace = true
 hoshi-store.workspace = true
 ignore.workspace = true
 keyring.workspace = true
+markdown = "1.0.0"
 notify.workspace = true
 pdfium-render.workspace = true
 portable-pty.workspace = true
@@ -39,6 +40,7 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 cap.workspace = true
+rusqlite.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [lints]
