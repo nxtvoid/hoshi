@@ -687,6 +687,7 @@ impl Page {
         reference: Option<&str>,
         point: Option<(f64, f64)>,
     ) -> Result<(), String> {
+        let epoch = lock(&self.held).cancel_epoch;
         let held = self.held_button();
         if held.is_some_and(|h| !h.by_agent) {
             return Err("the user is holding the mouse button".into());
@@ -712,21 +713,22 @@ impl Page {
         };
         match action {
             "hover" | "mouseMove" => self.move_to_steps(point, true),
-            "mouseDown" => self.mouse_down_at(point, false, 1, true, true),
-            "mouseUp" => self.mouse_up_at(point, true),
+            "mouseDown" => self.mouse_down_at(point, false, 1, true, true, epoch),
+            "mouseUp" => self.mouse_up_at(point, true, true),
             "doubleClick" => {
                 let had_dialog = self.dialog_says().is_some();
-                self.click_at(point, false, 1, false).map_err(|error| {
-                    if !had_dialog && self.dialog_says().is_some() {
-                        format!("doubleClick stopped after the first click: {error}")
-                    } else {
-                        error
-                    }
-                })?;
-                self.click_at(point, false, 2, true)
+                self.click_at(point, false, 1, false, epoch)
+                    .map_err(|error| {
+                        if !had_dialog && self.dialog_says().is_some() {
+                            format!("doubleClick stopped after the first click: {error}")
+                        } else {
+                            error
+                        }
+                    })?;
+                self.click_at(point, false, 2, true, epoch)
             }
-            "rightClick" => self.click_at(point, true, 1, true),
-            "click" => self.click_at(point, false, 1, true),
+            "rightClick" => self.click_at(point, true, 1, true, epoch),
+            "click" => self.click_at(point, false, 1, true, epoch),
             _ => Err(format!("unknown action {action}")),
         }?;
         self.acted_at = Some(point);
@@ -739,9 +741,10 @@ impl Page {
         right: bool,
         count: usize,
         mark_acted: bool,
+        epoch: u64,
     ) -> Result<(), String> {
-        self.mouse_down_at(point, right, count, true, false)?;
-        self.mouse_up_at(point, mark_acted)
+        self.mouse_down_at(point, right, count, true, false, epoch)?;
+        self.mouse_up_at(point, mark_acted, true)
     }
 
     pub fn mouse_down(
@@ -751,7 +754,8 @@ impl Page {
         count: usize,
         by_agent: bool,
     ) -> Result<(), String> {
-        self.mouse_down_at(point, right, count, by_agent, false)
+        let epoch = lock(&self.held).cancel_epoch;
+        self.mouse_down_at(point, right, count, by_agent, false, epoch)
     }
 
     fn mouse_down_at(
@@ -761,10 +765,10 @@ impl Page {
         count: usize,
         by_agent: bool,
         mark_acted: bool,
+        epoch: u64,
     ) -> Result<(), String> {
         self.move_to_steps(point, false)?;
         let params = HeldButton::params_for(right, count, true);
-        let epoch = lock(&self.held).cancel_epoch;
         let shared = self.held.clone();
         let before_send = by_agent.then(|| {
             Box::new(move || {
@@ -865,12 +869,17 @@ impl Page {
     }
 
     pub fn mouse_up(&mut self, point: (f64, f64)) -> Result<(), String> {
-        self.mouse_up_at(point, false)
+        self.mouse_up_at(point, false, false)
     }
 
-    fn mouse_up_at(&mut self, point: (f64, f64), mark_acted: bool) -> Result<(), String> {
+    fn mouse_up_at(
+        &mut self,
+        point: (f64, f64),
+        mark_acted: bool,
+        require_release: bool,
+    ) -> Result<(), String> {
         let Some(held) = self.held_button() else {
-            return if mark_acted {
+            return if require_release {
                 self.acted = false;
                 Err(CANCELLED_BEFORE_RELEASE.into())
             } else {
@@ -881,7 +890,7 @@ impl Page {
             self.move_to_steps(point, false)?;
         }
         let Some(held) = self.held_button().filter(|current| current.id == held.id) else {
-            return if mark_acted {
+            return if require_release {
                 self.acted = false;
                 Err(CANCELLED_BEFORE_RELEASE.into())
             } else {
@@ -898,7 +907,7 @@ impl Page {
         match outcome.result {
             Ok(_) => Ok(()),
             Err(error) if error == STALE_PRESS => {
-                if mark_acted {
+                if require_release {
                     self.acted = false;
                     Err(CANCELLED_BEFORE_RELEASE.into())
                 } else {

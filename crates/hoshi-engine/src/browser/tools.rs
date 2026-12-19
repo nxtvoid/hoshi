@@ -888,6 +888,9 @@ impl Browsing {
                 Ok(result)
             }
             "preview_act" => {
+                if !self.settings().agent_access {
+                    return Err(NO_AGENT_ACCESS.into());
+                }
                 let action = text(arguments, "action").ok_or("`action` is required")?;
                 page.begin_act();
                 let acted = act(page, action, arguments);
