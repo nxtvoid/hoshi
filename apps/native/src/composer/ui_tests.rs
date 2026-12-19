@@ -1418,6 +1418,39 @@ fn typed_text_declines_a_pending_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_image_keeps_the_selected_answer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "selected-image");
+    let mut first = question(&["red", "blue"]);
+    first.multi_select = true;
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![first, question(&["big", "small"])],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: vec![],
+        },
+    );
+    h.cx.simulate_keystrokes("1");
+    h.cx.run_until_parked();
+    paste_screenshot(&mut h);
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.sending = true;
+        composer.remove_attachment(composer.attachments[0].key, window, cx);
+        assert_eq!(composer.attachments.len(), 1);
+        composer.sending = false;
+    });
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.composer.read_with(&h.cx, |composer, _| {
+        let progress = &composer.progress["q1"];
+        assert_eq!(progress.answers, ["red"]);
+        assert_eq!(progress.attachments[0].len(), 1);
+    });
+}
+
+#[gpui_kit::test]
 fn image_only_answers_survive_back_and_rejected_submission(cx: &mut TestAppContext) {
     let mut h = harness(cx, "question-back");
     ask(

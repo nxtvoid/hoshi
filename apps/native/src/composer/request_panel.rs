@@ -129,8 +129,17 @@ impl Composer {
                 .collect::<Vec<_>>(),
         );
         let typed = custom.is_some();
-        let mut custom = super::chips::number_attachment_chips(custom.unwrap_or_default(), &labels);
-        if custom.trim().is_empty() && !ordered.is_empty() {
+        let custom_source = custom.unwrap_or_default();
+        let mut custom = super::chips::number_attachment_chips(custom_source, &labels);
+        if !from.selected.is_empty()
+            && !ordered.is_empty()
+            && super::chips::number_attachment_chips(custom_source, &Default::default())
+                .trim()
+                .is_empty()
+        {
+            custom.clear();
+        }
+        if custom.trim().is_empty() && from.selected.is_empty() && !ordered.is_empty() {
             custom = ordered
                 .iter()
                 .map(|file| format!("[{}]", labels[&file.key]))

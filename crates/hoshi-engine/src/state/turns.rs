@@ -255,6 +255,24 @@ impl State {
         let events = record_output(&self.model, thread_id, turn_id, output, &now);
         if let Err(error) = self.commit(&events, &now) {
             eprintln!("hoshi: failed to record provider output: {error}");
+        } else if let Some(turn) = self
+            .turns
+            .get_mut(thread_id)
+            .filter(|turn| turn.id == turn_id)
+        {
+            for event in &events {
+                if let Event::ItemAdded { item } = event
+                    && matches!(
+                        item.content,
+                        ItemContent::Questions {
+                            status: hoshi_core::RequestStatus::Pending,
+                            ..
+                        }
+                    )
+                {
+                    turn.questions.insert(item.id.clone());
+                }
+            }
         }
         let current = !events.is_empty();
         if completed {

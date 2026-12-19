@@ -193,10 +193,15 @@ pub(super) fn form(params: &Value) -> Option<(Vec<Question>, Form)> {
 }
 
 impl Form {
-    pub(super) fn is_text(&self, index: usize) -> bool {
+    pub(super) fn preserve_answer(&self, index: usize, answer: &str) -> bool {
         self.fields
             .get(index)
-            .is_some_and(|field| matches!(field.kind, Kind::Text))
+            .is_some_and(|field| match &field.kind {
+                Kind::Text => true,
+                Kind::Choice(choices) => value_of(choices, answer.trim()).is_some(),
+                Kind::Choices(choices) => values_of(choices, answer.trim()).1.is_empty(),
+                _ => false,
+            })
     }
     /// What the form sends for the user's answers, one per question; `None` when a required
     /// one is left without an answer that fits it.

@@ -2490,6 +2490,52 @@ fn a_custom_answer_references_its_image_once_on_the_waiting_turn() {
             .unwrap();
         let path = harness.engine.attachment_path(&image).unwrap();
         let answers = vec!["Green".to_owned(), "Match this".to_owned()];
+        {
+            let mut state = lock(&harness.engine.state);
+            assert!(state.turns.get_mut("t").unwrap().questions.remove("q1"));
+            let command = || Command::RequestRespond {
+                thread_id: "t".into(),
+                request_id: "q1".into(),
+                response: RequestResponse::Answers {
+                    answers: answers.clone(),
+                },
+                answer_attachments: vec![vec![], vec![image.clone()]],
+            };
+            let err = state.run_command(command());
+            assert!(matches!(err, Err(CommandError::ThreadBusy { .. })));
+            assert!(state.model.pending_request("q1").is_some());
+            assert!(steers.lock().unwrap().is_empty());
+            assert!(active.responses.lock().unwrap().is_empty());
+            state
+                .turns
+                .get_mut("t")
+                .unwrap()
+                .questions
+                .insert("q1".into());
+
+            let path = harness.data_dir.join("rejected.sqlite");
+            let failing = Store::open(&path).unwrap();
+            rusqlite::Connection::open(&path).unwrap().execute_batch(
+                "CREATE TRIGGER reject_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'rejected'); END;"
+            ).unwrap();
+            let original = std::mem::replace(&mut state.store, failing);
+            assert!(matches!(
+                state.run_command(command()),
+                Err(CommandError::Internal { .. })
+            ));
+            assert!(state.model.pending_request("q1").is_some());
+            assert!(steers.lock().unwrap().is_empty());
+            assert!(active.responses.lock().unwrap().is_empty());
+            let turn = state.turns.remove("t").unwrap();
+            state.thread_ops.insert("t".into(), Vec::new());
+            assert!(matches!(
+                state.run_command(command()),
+                Err(CommandError::Internal { .. })
+            ));
+            assert!(state.thread_ops.remove("t").unwrap().is_empty());
+            state.turns.insert("t".into(), turn);
+            state.store = original;
+        }
         harness
             .engine
             .dispatch(Command::RequestRespond {

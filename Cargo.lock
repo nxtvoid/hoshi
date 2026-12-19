@@ -3625,6 +3625,7 @@ dependencies = [
  "pdfium-render",
  "portable-pty",
  "roxmltree 0.20.0",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

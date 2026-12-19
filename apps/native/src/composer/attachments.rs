@@ -466,6 +466,18 @@ impl Composer {
                     })
                     .await;
                 this.update(cx, |this, cx| {
+                    if draft_key
+                        .as_deref()
+                        .and_then(crate::drafts::question_id)
+                        .is_some_and(|id| {
+                            this.workspace.read(cx).model.pending_request(id).is_none()
+                        })
+                    {
+                        if let Ok(file) = saved {
+                            this.discard(file, cx);
+                        }
+                        return;
+                    }
                     let same_draft = this.draft_key == draft_key;
                     let Some(attachment) = same_draft
                         .then(|| {
@@ -675,6 +687,9 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.sending {
+            return;
+        }
         let chip = attachment_chip_id(key);
         self.editor
             .update(cx, |editor, cx| editor.remove_tokens(&chip, window, cx));

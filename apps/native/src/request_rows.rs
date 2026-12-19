@@ -222,7 +222,7 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
                             return pair
                                 .child(div().text_color(colors.foreground).child(answer.clone()));
                         };
-                        let mut text = answer.clone();
+                        let mut missing = Vec::new();
                         let (mut images, mut others) = (0, 0);
                         for file in files {
                             let label = match file {
@@ -236,17 +236,24 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
                                 }
                                 _ => continue,
                             };
-                            if !text.contains(&label) {
-                                text.push(' ');
-                                text.push_str(&label);
+                            if !answer.contains(&label) {
+                                missing.push(label);
                             }
                         }
                         pair.child(crate::markdown::message_markdown(
                             format!("answer-{}-{index}", item.id),
-                            &text,
+                            answer,
                             files,
                             colors,
                         ))
+                        .when(!missing.is_empty(), |pair| {
+                            pair.child(crate::markdown::message_markdown(
+                                format!("answer-files-{}-{index}", item.id),
+                                &missing.join(" "),
+                                files,
+                                colors,
+                            ))
+                        })
                     })
             });
             div()

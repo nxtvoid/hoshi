@@ -400,9 +400,17 @@ pub trait RunningTurn: Send {
     /// once the agent no longer waits for it.
     fn respond(&self, request_id: &str, response: &RequestResponse);
 
-    fn deliver_answer_attachments(
+    fn prepare_answer_attachments(
         &self,
         _request_id: &str,
+        _answers: &mut [String],
+        _groups: &[Vec<TurnAttachment>],
+    ) -> bool {
+        true
+    }
+
+    fn deliver_answer_attachments(
+        &self,
         message_id: &str,
         prompt: &str,
         answers: &mut [String],

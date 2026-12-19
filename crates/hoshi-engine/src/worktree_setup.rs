@@ -285,6 +285,12 @@ impl WorktreeSetups {
     }
 
     /// Whether the thread's setup holds messages for its agent.
+    pub fn waiting(&self, thread_id: &str) -> bool {
+        guard(&self.runs)
+            .get(thread_id)
+            .is_some_and(|run| run.launch.wait && run.status != WorktreeSetupStatus::Succeeded)
+    }
+
     pub fn holds(&self, thread_id: &str) -> bool {
         guard(&self.runs)
             .get(thread_id)

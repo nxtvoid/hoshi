@@ -717,7 +717,12 @@ impl Turn {
         let requests = lock(&self.requests);
         let pending = requests.get(request_id);
         for (index, (answer, group)) in answers.iter_mut().zip(groups).enumerate() {
-            if matches!(pending,Some(Pending::Form{form,..}) if form.is_text(index)) {
+            let preserve = match pending {
+                Some(Pending::Form { form, .. }) => form.preserve_answer(index, answer),
+                Some(Pending::Choice(_, picks)) => questions::picked(picks, answer).is_some(),
+                _ => false,
+            };
+            if preserve {
                 continue;
             }
             let (mut images, mut files) = (0, 0);
@@ -1769,6 +1774,17 @@ mod tests {
         let mut answers = ["3 [Image #1]".to_owned()];
         assert!(turn.prepare_answers("q", &mut answers, &groups));
         assert_eq!(answers, ["3"]);
+        let (_,choice)=questions::form(&json!({"requestedSchema":{"properties":{"pick":{"type":"string","enum":["Reference [Image #1]","Reference"]}}}})).unwrap();
+        lock(&turn.requests).insert(
+            "pick".into(),
+            Pending::Form {
+                id: json!(2),
+                form: choice,
+            },
+        );
+        let mut selected = ["Reference [Image #1]".to_owned()];
+        assert!(turn.prepare_answers("pick", &mut selected, &groups));
+        assert_eq!(selected, ["Reference [Image #1]"]);
         assert!(!turn.prepare_answers("q", &mut ["[Image #1]".into()], &groups));
     }
 

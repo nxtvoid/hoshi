@@ -277,16 +277,17 @@ impl Composer {
             }
             _ => self.workspace.read(cx).draft_key(cx),
         };
-        if key == self.draft_key {
-            return;
-        }
-        self.keep_draft(cx);
         let model = &self.workspace.read(cx).model;
         self.progress
             .retain(|id, _| model.pending_request(id).is_some());
         self.parked.retain(|key, _| {
             crate::drafts::question_id(key).is_none_or(|id| model.pending_request(id).is_some())
         });
+        if key == self.draft_key {
+            return;
+        }
+        self.keep_draft(cx);
+        let model = &self.workspace.read(cx).model;
         let saving: Vec<DraftAttachment> = self
             .attachments
             .iter()

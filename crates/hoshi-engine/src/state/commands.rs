@@ -446,6 +446,8 @@ impl State {
         let mut events = decide(&self.model, command, &now)?;
 
         let mut by_message = false;
+        let mut delivery = None;
+        let mut deferred = None;
 
         if let Some((thread_id, request_id, response, groups)) = &mut answer
             && let Some(asked) = self.model.pending_request(request_id)
@@ -453,47 +455,55 @@ impl State {
         {
             let message_id = delegation::new_id();
             if let Some(turn) = self.turns.get(thread_id) {
+                if !turn.questions.contains(request_id) {
+                    return Err(CommandError::ThreadBusy {
+                        thread_id: thread_id.clone(),
+                    });
+                }
                 if groups.iter().any(|group| !group.is_empty())
                     && let RequestResponse::Answers { answers } = response
                 {
-                    let files = std::mem::take(groups)
-                        .into_iter()
+                    let files: Vec<_> = groups
+                        .iter()
+                        .cloned()
                         .map(|group| self.turn_attachments(group))
                         .collect();
-                    if !turn.running.deliver_answer_attachments(
-                        request_id,
-                        &message_id,
-                        &text,
-                        answers,
-                        files,
-                    ) {
+                    if !turn
+                        .running
+                        .prepare_answer_attachments(request_id, answers, &files)
+                    {
                         return Err(CommandError::RequestResponseInvalid {
                             request_id: request_id.clone(),
                         });
                     }
+                    delivery = Some((message_id, text, files));
                 }
             } else {
                 let attachments = std::mem::take(groups).into_iter().flatten().collect();
                 by_message = true;
                 let missing = self.worktree_missing(thread_id);
-                let message = self.prepare(Command::MessageSend {
+                let message = Command::MessageSend {
                     thread_id: thread_id.clone(),
                     message_id,
                     text,
                     attachments,
                     author: hoshi_core::MessageAuthor::Hoshi,
-                })?;
-                if missing {
-                    self.start_worktree_setup(thread_id);
-                }
-                if let Some(held) = self.thread_ops.get_mut(thread_id) {
-                    held.push(message);
-                } else if let Some(message) = self.setups.hold(message) {
+                };
+                if self.thread_ops.contains_key(thread_id)
+                    || missing
+                    || self.setups.waiting(thread_id)
+                {
+                    deferred = Some(message);
+                } else {
+                    let message = self.prepare(message)?;
                     events.extend(decide(&self.model, message, &now)?);
                 }
             }
         }
         self.commit(&events, &now)?;
+        if let Some(message) = deferred {
+            self.run_command(message)?;
+        }
         self.react(&events);
         for thread_id in &removed_with_project {
             self.forget_thread(thread_id);
@@ -506,11 +516,29 @@ impl State {
                 }
             }
         }
-        if let Some((thread_id, request_id, response, _)) = answer
+        if let Some((thread_id, request_id, mut response, groups)) = answer
             && let Some(turn) = self.turns.get(&thread_id)
             && !by_message
         {
+            let mut retry = None;
+            if let Some((message_id, text, files)) = delivery
+                && let RequestResponse::Answers { answers } = &mut response
+                && !turn
+                    .running
+                    .deliver_answer_attachments(&message_id, &text, answers, files)
+            {
+                retry = Some(Command::MessageSend {
+                    thread_id: thread_id.clone(),
+                    message_id,
+                    text,
+                    attachments: groups.into_iter().flatten().collect(),
+                    author: hoshi_core::MessageAuthor::Hoshi,
+                });
+            }
             turn.running.respond(&request_id, &response);
+            if let Some(message) = retry {
+                self.run_command(message)?;
+            }
         }
         if let Some((thread_id, tool_use_id)) = stop
             && let Some(turn) = self.turns.get(&thread_id)
