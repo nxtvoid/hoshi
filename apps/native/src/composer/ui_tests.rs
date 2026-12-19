@@ -96,6 +96,27 @@ fn value(harness: &mut Harness) -> String {
 }
 
 #[gpui_kit::test]
+fn clicking_editor_padding_accepts_typing(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "editor-padding");
+    let bounds = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.bounds());
+    for y in [bounds.top() + px(2.), bounds.bottom() - px(2.)] {
+        h.cx.update(|window, cx| window.blur(cx));
+        h.cx.run_until_parked();
+        h.cx.simulate_click(
+            gpui_kit::point(bounds.center().x, y),
+            gpui_kit::Modifiers::none(),
+        );
+        h.cx.run_until_parked();
+        h.cx.simulate_input("a");
+        assert_eq!(value(&mut h), "a");
+        h.cx.simulate_keystrokes("backspace");
+        assert_eq!(value(&mut h), "");
+    }
+}
+
+#[gpui_kit::test]
 fn shift_enter_breaks_the_line_and_enter_sends(cx: &mut TestAppContext) {
     let mut h = harness(cx, "send");
     h.cx.simulate_input("first");
@@ -355,9 +376,7 @@ fn a_file_still_saving_when_the_thread_changes_joins_its_draft(cx: &mut TestAppC
     assert_eq!(back, 1);
 }
 
-#[gpui_kit::test]
-fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestAppContext) {
-    let mut h = harness(cx, "paste");
+fn paste_screenshot(h: &mut Harness) {
     let mut bmp = Vec::new();
     image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
         .write_to(&mut std::io::Cursor::new(&mut bmp), image::ImageFormat::Bmp)
@@ -366,7 +385,12 @@ fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestA
     h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&screenshot));
     h.cx.simulate_keystrokes("secondary-v");
     h.cx.run_until_parked();
+}
 
+#[gpui_kit::test]
+fn a_pasted_screenshot_is_attached_as_a_png_and_text_still_pastes(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "paste");
+    paste_screenshot(&mut h);
     let saved = h.composer.read_with(&h.cx, |composer, _| {
         composer
             .attachments
@@ -427,6 +451,28 @@ fn a_pasted_image_with_file_and_bitmap_entries_attaches_only_once(cx: &mut TestA
     });
     assert_eq!(names, [expected]);
     let _ = std::fs::remove_file(&shot);
+}
+
+#[gpui_kit::test]
+fn empty_paste_as_text_preserves_the_cross_block_selection(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "empty-paste");
+    h.cx.simulate_input("ab");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("cd");
+    h.cx.simulate_keystrokes("secondary-a");
+    redraw(&mut h);
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+    h.cx.simulate_keystrokes("ctrl-shift-v");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "ab\ncd");
+    let selected = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).selected_markdown(cx)
+    });
+    assert_eq!(selected.as_deref(), Some("ab\ncd"));
+    h.cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("replacement".into()));
+    h.cx.simulate_keystrokes("ctrl-shift-v");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "replacement");
 }
 
 #[gpui_kit::test]
@@ -1393,6 +1439,149 @@ fn typed_text_declines_a_pending_approval(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_image_keeps_the_selected_answer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "selected-image");
+    let mut first = question(&["red", "blue"]);
+    first.multi_select = true;
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![first, question(&["big", "small"])],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: vec![],
+        },
+    );
+    h.cx.simulate_keystrokes("1");
+    h.cx.run_until_parked();
+    paste_screenshot(&mut h);
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.sending.insert("q1".into());
+        let request = composer.pending_request(cx).unwrap();
+        composer.pick_option(&request, "blue", true, window, cx);
+        assert_eq!(composer.progress["q1"].selected, ["red"]);
+        composer.remove_attachment(composer.attachments[0].key, window, cx);
+        assert_eq!(composer.attachments.len(), 1);
+        composer.sending.remove("q1");
+        composer.sending.insert("other-request".into());
+    });
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.composer.read_with(&h.cx, |composer, _| {
+        let progress = &composer.progress["q1"];
+        assert_eq!(progress.answers, ["red"]);
+        assert_eq!(progress.attachments[0].len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn image_only_answers_survive_back_and_rejected_submission(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "question-back");
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![question(&["red", "blue"]), question(&["big", "small"])],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: Vec::new(),
+        },
+    );
+    paste_screenshot(&mut h);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.composer.read_with(&h.cx, |composer, _| {
+        assert_eq!(composer.progress["q1"].answers, ["[Image #1]"]);
+        assert!(composer.attachments.is_empty());
+    });
+    h.cx.simulate_input("second");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        let request = composer.pending_request(cx).unwrap();
+        composer.back(&request, window, cx);
+    });
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        assert_eq!(composer.attachments.len(), 1);
+        let request = composer.pending_request(cx).unwrap();
+        composer.pick_option(&request, "red", false, window, cx);
+    });
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "second");
+    paste_screenshot(&mut h);
+    let text = value(&mut h);
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), text);
+    h.composer.read_with(&h.cx, |composer, _| {
+        assert!(composer.error.is_some());
+        assert_eq!(composer.attachments.len(), 1);
+        assert!(composer.progress["q1"].attachments[0].is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn custom_answers_take_only_their_own_images(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "answer-image");
+    h.cx.simulate_input("later");
+    paste_screenshot(&mut h);
+    let original = value(&mut h);
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![
+                question(&["red", "blue"]),
+                question(&["big", "small"]),
+                question(&["yes", "no"]),
+            ],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: Vec::new(),
+        },
+    );
+    assert_eq!(value(&mut h), "");
+    h.cx.simulate_keystrokes("1");
+    h.cx.run_until_parked();
+    paste_screenshot(&mut h);
+    h.cx.simulate_input("match this");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "");
+    h.composer.read_with(&h.cx, |composer, cx| {
+        let progress = &composer.progress["q1"];
+        assert_eq!(progress.answers, ["red", "match this"]);
+        assert!(progress.attachments[0].is_empty());
+        assert_eq!(progress.attachments[1].len(), 1);
+        assert!(composer.attachments.is_empty());
+        let draft = &composer.workspace.read(cx).drafts[&h.thread_id];
+        assert_eq!(draft.attachments.len(), 1);
+        assert_ne!(draft.attachments[0].attachment, progress.attachments[1][0]);
+    });
+    ask(
+        &mut h,
+        "q1",
+        ItemContent::Questions {
+            questions: vec![
+                question(&["red", "blue"]),
+                question(&["big", "small"]),
+                question(&["yes", "no"]),
+            ],
+            status: RequestStatus::Resolved,
+            answers: Some(vec!["red".into(), "match this".into(), "yes".into()]),
+            answer_attachments: Vec::new(),
+        },
+    );
+    assert_eq!(value(&mut h), original);
+    assert_eq!(
+        h.composer
+            .read_with(&h.cx, |composer, _| composer.attachments.len()),
+        1
+    );
+}
+
+#[gpui_kit::test]
 fn digits_answer_questions_one_by_one(cx: &mut TestAppContext) {
     let mut h = harness(cx, "questions");
     ask(
@@ -1402,6 +1591,7 @@ fn digits_answer_questions_one_by_one(cx: &mut TestAppContext) {
             questions: vec![question(&["red", "blue"]), question(&["small", "big"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
     assert_eq!(state(&mut h).0, crate::m::request_question_placeholder());
@@ -1433,6 +1623,7 @@ fn digits_typed_elsewhere_leave_the_question_unanswered(cx: &mut TestAppContext)
             questions: vec![question(&["red", "blue"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
 
@@ -1460,6 +1651,7 @@ fn a_long_question_wraps_inside_the_window(cx: &mut TestAppContext) {
             questions: vec![long, question(&["red", "blue"])],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
     h.cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1583,12 +1775,32 @@ fn the_footer_sets_the_threads_access_and_effort(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn stale_question_drafts_are_pruned_on_startup(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "stale-drafts");
+    let home = std::env::temp_dir().join(format!("drafts-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut drafts = std::collections::HashMap::new();
+    drafts.insert(
+        "question:t:0:closed".to_owned(),
+        crate::drafts::Draft::from_text("old"),
+    );
+    drafts.insert("t".to_owned(), crate::drafts::Draft::from_text("keep"));
+    crate::drafts::save(&home, &drafts).unwrap();
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.load_drafts(&home, cx);
+        assert_eq!(workspace.drafts.len(), 1);
+        assert!(workspace.drafts.contains_key("t"));
+    });
+    h.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
 fn new_thread_choices_outlive_a_restart(cx: &mut TestAppContext) {
     let mut h = harness(cx, "choices");
     let home = std::env::temp_dir().join(format!("hoshi-native-choices-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
     h.workspace
-        .update(&mut h.cx, |workspace, _| workspace.load_drafts(&home));
+        .update(&mut h.cx, |workspace, cx| workspace.load_drafts(&home, cx));
     h.workspace.update(&mut h.cx, |workspace, cx| {
         workspace.start_draft(Some("p".into()), cx)
     });
@@ -1854,6 +2066,28 @@ fn the_branch_notice_waits_for_a_message_and_goes_once_the_root_is_back(cx: &mut
 
     on_branch(&mut h, "feat/login", "feat/login");
     assert!(!shows(&mut h, "branch-notice"));
+}
+
+#[gpui_kit::test]
+fn reviewing_someone_elses_pull_request_does_not_show_a_review_notice(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "reviewer-notice");
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let mut pr = pull_request(hoshi_core::PullRequestState::Open, 1);
+        pr.author = Some("owner".into());
+        workspace.logins.insert(pr.forge, "reviewer".into());
+        workspace.pull_requests.insert("t".into(), pr);
+        cx.notify();
+    });
+    redraw(&mut h);
+    assert!(!shows(&mut h, "review-notice"));
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .logins
+            .insert(hoshi_core::ForgeKind::Github, "Owner".into());
+        cx.notify();
+    });
+    redraw(&mut h);
+    assert!(shows(&mut h, "review-notice"));
 }
 
 #[gpui_kit::test]
@@ -2161,4 +2395,210 @@ fn a_pending_provider_switch_shows_in_the_composer_until_cancelled(cx: &mut Test
         Some("sonnet"),
         "the current model went back"
     );
+}
+
+#[gpui_kit::test]
+fn pointer_drag_selects_and_deletes_across_blocks_in_the_composer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "drag-select");
+    h.cx.simulate_input("first line");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("second line");
+    h.cx.simulate_keystrokes("shift-enter");
+    h.cx.simulate_input("third line");
+    redraw(&mut h);
+
+    let view = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.bounds());
+    let from = gpui_kit::point(view.left() + px(4.), view.top() + px(12.));
+    let to = gpui_kit::point(view.right() - px(4.), view.bottom() - px(4.));
+    h.cx.simulate_mouse_down(
+        from,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_move(
+        to,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::default(),
+    );
+    h.cx.simulate_mouse_up(
+        to,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::default(),
+    );
+    redraw(&mut h);
+
+    let selected = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).selected_markdown(cx)
+    });
+    assert_eq!(
+        selected.as_deref(),
+        Some("first line\nsecond line\nthird line")
+    );
+
+    h.cx.simulate_keystrokes("backspace");
+    redraw(&mut h);
+    assert_eq!(value(&mut h), "");
+}
+
+#[gpui_kit::test]
+fn wheel_scrolling_with_fractional_offsets_never_snaps_back_to_caret(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "wheel-fractional");
+    for line in 0..30 {
+        if line > 0 {
+            h.cx.simulate_keystrokes("shift-enter");
+        }
+        h.cx.simulate_input("line with enough content to scroll smoothly");
+        h.cx.run_until_parked();
+    }
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let max_y = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.max_offset().y);
+    assert!(
+        max_y > px(100.),
+        "expected scrollable content, got {max_y:?}"
+    );
+
+    for step in [
+        px(-17.3),
+        px(-53.7),
+        px(-121.6),
+        px(-0.5),
+        px(-188.9),
+        px(-42.1),
+    ] {
+        let target = step.clamp(-max_y, px(0.));
+        h.composer.read_with(&h.cx, |composer, _| {
+            composer
+                .editor_scroll
+                .set_offset(gpui_kit::point(px(0.), target))
+        });
+        redraw(&mut h);
+        redraw(&mut h);
+        let actual = h
+            .composer
+            .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+        assert_eq!(
+            actual, target,
+            "scroll offset snapped away from {target:?} to {actual:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn wheel_scrolling_over_a_code_block_scrolls_the_composer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "wheel-code");
+    let mut md = String::from("```rust\n");
+    for i in 0..25 {
+        md.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    md.push_str("```\n\nafter");
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.set_text(&md, window, cx);
+        composer.focus(window, cx);
+    });
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let (view, before) = h.composer.read_with(&h.cx, |composer, _| {
+        (
+            composer.editor_scroll.bounds(),
+            composer.editor_scroll.offset().y,
+        )
+    });
+    assert!(
+        before < px(0.),
+        "caret at bottom should start scrolled down"
+    );
+
+    h.cx.simulate_event(gpui_kit::ScrollEvent {
+        position: view.center(),
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(80.))),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        ..Default::default()
+    });
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let after = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+    assert!(
+        after > before,
+        "wheel scroll over a code block should scroll the composer (before={before:?}, after={after:?})"
+    );
+}
+
+#[gpui_kit::test]
+fn drag_autoscroll_scrolls_and_clears_when_mouse_moves_without_button(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "drag-autoscroll");
+    let lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.set_text(&lines.join("\n"), window, cx);
+        composer.focus(window, cx);
+    });
+    redraw(&mut h);
+    redraw(&mut h);
+
+    let (view, before) = h.composer.read_with(&h.cx, |composer, _| {
+        (
+            composer.editor_scroll.bounds(),
+            composer.editor_scroll.offset().y,
+        )
+    });
+    assert!(before < px(0.));
+
+    let start = gpui_kit::point(view.left() + px(24.), view.bottom() - px(24.));
+    let above = gpui_kit::point(view.left() + px(24.), view.top() - px(40.));
+    h.cx.simulate_mouse_down(
+        start,
+        gpui_kit::MouseButton::Left,
+        gpui_kit::Modifiers::none(),
+    );
+    redraw(&mut h);
+    let origin = h.composer.read_with(&h.cx, |composer, cx| {
+        composer.editor.read(cx).active_input().unwrap().clone()
+    });
+    h.cx.simulate_mouse_move(
+        above,
+        Some(gpui_kit::MouseButton::Left),
+        gpui_kit::Modifiers::none(),
+    );
+    redraw(&mut h);
+    let selected = origin.read_with(&h.cx, |input, _| input.selected_range());
+    assert!(!selected.is_empty());
+    let before_tick = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+    h.cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(80));
+    redraw(&mut h);
+
+    let after = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor_scroll.offset().y);
+    assert!(
+        after > before_tick,
+        "dragging above viewport should auto-scroll up (before={before_tick:?}, after={after:?})"
+    );
+    assert_eq!(
+        origin.read_with(&h.cx, |input, _| input.selected_range()),
+        selected
+    );
+
+    // Moving without Left button pressed (e.g. MouseUp missed outside window) stops drag & auto-scroll.
+    h.cx.simulate_mouse_move(above, None, gpui_kit::Modifiers::none());
+    redraw(&mut h);
+    let (dragging, scrolling) = h.composer.read_with(&h.cx, |composer, cx| {
+        (
+            composer.editor.read(cx).is_dragging(),
+            composer.drag_scroll.is_some(),
+        )
+    });
+    assert!(!dragging);
+    assert!(!scrolling);
 }

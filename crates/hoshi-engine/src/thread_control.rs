@@ -349,6 +349,7 @@ impl State {
                 )
             })?;
         let respond = Command::RequestRespond {
+            answer_attachments: Vec::new(),
             thread_id: thread_id.clone(),
             request_id: request_id.to_owned(),
             response: RequestResponse::Answers { answers },

@@ -192,7 +192,7 @@ impl Sidebar {
         )
     }
 
-    pub(super) fn step(&mut self, step: isize, attention: bool, cx: &mut Context<Self>) {
+    pub(crate) fn step(&mut self, step: isize, attention: bool, cx: &mut Context<Self>) {
         let order: Vec<String> = if attention {
             let workspace = self.workspace.read(cx);
             let threads: Vec<Thread> = workspace.listed_threads();

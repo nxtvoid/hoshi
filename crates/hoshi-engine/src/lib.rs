@@ -285,8 +285,8 @@ struct State {
     root_branches: HashMap<String, Option<String>>,
     /// In-flight off-lock forge checks for root branch switches, keyed by thread id.
     branch_checks: HashMap<String, (String, String)>,
-    /// Threads that re-checked out a previously finished pull request's branch name before sync replaced it.
-    reused_branches: HashSet<String>,
+    /// Previous finished pull request number for threads that re-checked out its branch name.
+    reused_branches: HashMap<String, u32>,
     pull_requests: PullRequestSync,
     /// The files of the pull request last read for each thread, with their patches, so the
     /// UI can ask for one patch at a time.
@@ -606,6 +606,7 @@ struct PullRequestJob {
 
 struct Turn {
     id: String,
+    questions: HashSet<String>,
     /// The agent process it runs in, by number.
     process: u64,
     running: Box<dyn RunningTurn>,
@@ -705,7 +706,7 @@ impl Engine {
             origins_read: HashSet::new(),
             root_branches: HashMap::new(),
             branch_checks: HashMap::new(),
-            reused_branches: HashSet::new(),
+            reused_branches: HashMap::new(),
             pull_requests,
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
@@ -1450,15 +1451,18 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
             lock(&shared).start_waiting_switches();
             lock(&shared).resume_limited_threads(unix_millis());
             let jobs = lock(&shared).due_pull_request_jobs();
-            for job in jobs {
+            for (job, revision) in jobs {
                 let result = job
                     .forge
                     .pull_request_for_branch(&job.repository, &job.branch);
                 let confirmed_none = matches!(result, Ok(None));
-                let watch = {
+                let (revision, watch) = {
                     let mut state = lock(&shared);
-                    state.record_pull_request(&job, result);
-                    state.watch_due(&job.thread_id)
+                    let Some(revision) = state.apply_pull_request_sync(&job, revision, result)
+                    else {
+                        continue;
+                    };
+                    (revision, state.watch_due(&job.thread_id))
                 };
                 if let Some((pull_request, viewer)) = watch {
                     let viewer = viewer.or_else(|| job.forge.viewer().ok());
@@ -1466,13 +1470,19 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                         .forge
                         .pull_request_detail(&job.repository, pull_request.number)
                     {
-                        Ok(detail) => lock(&shared).observe_watch(
-                            &job.thread_id,
-                            job.repository.forge,
-                            &pull_request,
-                            &detail,
-                            viewer,
-                        ),
+                        Ok(detail) => {
+                            let mut state = lock(&shared);
+                            if state.pull_requests.revision(&job.thread_id) != revision {
+                                continue;
+                            }
+                            state.observe_watch(
+                                &job.thread_id,
+                                job.repository.forge,
+                                &pull_request,
+                                &detail,
+                                viewer,
+                            )
+                        }
                         Err(error) => {
                             eprintln!("hoshi: couldn't read a watched pull request: {error}")
                         }
@@ -1487,10 +1497,12 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                     && git::branch_tip(&root, &head).is_none()
                 {
                     let mut state = lock(&shared);
-                    if state.model.thread(&job.thread_id).is_some_and(|thread| {
-                        thread.worktree_path.is_none()
-                            && thread.branch.as_deref() == Some(head.as_str())
-                    }) {
+                    if state.pull_requests.revision(&job.thread_id) == revision
+                        && state.model.thread(&job.thread_id).is_some_and(|thread| {
+                            thread.worktree_path.is_none()
+                                && thread.branch.as_deref() == Some(head.as_str())
+                        })
+                    {
                         match replace_with {
                             None => state.commit_branch_cleared(&job.thread_id),
                             Some(next) => state.commit_branch_read(&job.thread_id, Some(next)),
@@ -1689,6 +1701,7 @@ fn start_turn(
                 workspace,
                 checkpointed,
                 arrivals: 0,
+                questions: Default::default(),
                 cursor: None,
                 background,
                 compacting,
@@ -1733,6 +1746,7 @@ fn start_turn(
                 workspace,
                 checkpointed,
                 arrivals: 0,
+                questions: Default::default(),
                 cursor: None,
                 background: None,
                 compacting,

@@ -445,6 +445,8 @@ impl Composer {
         let Some(input) = self.input(cx) else {
             return;
         };
+        self.editor
+            .update(cx, |editor, cx| editor.clear_selection(cx));
         input.update(cx, |editor, cx| {
             if editor
                 .replace_range_with_token(range, token, window, cx)
@@ -465,6 +467,8 @@ impl Composer {
         let Some(input) = self.input(cx) else {
             return;
         };
+        self.editor
+            .update(cx, |editor, cx| editor.clear_selection(cx));
         input.update(cx, |editor, cx| {
             editor.set_selected_range(range, cx);
             editor.replace(text, window, cx);

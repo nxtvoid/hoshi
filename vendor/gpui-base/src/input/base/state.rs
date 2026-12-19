@@ -325,6 +325,8 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-y", Redo, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", Redo, Some(CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-.", ToggleCodeActions, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -447,6 +449,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) replaying_history: bool,
     pub(super) validated_token_edit: bool,
     pub(super) document_revision: u64,
+    text_revision: u64,
+    replay_revision: Option<u64>,
     pub(super) token_presentation: super::InlineTokenPresentation,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
@@ -483,6 +487,10 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) ime_marked_range: Option<CursorSelection>,
     /// Text before an unannounced IME composition, until the next change.
     ime_original_text: Option<Rope>,
+    /// Byte range targeted when the current IME composition began.
+    ime_original_range: Option<Range<usize>>,
+    /// Byte span `(start..old_end, new_end)` of the last single committed edit.
+    last_committed_span: Option<(Range<usize>, usize)>,
     pub(super) last_layout: Option<LastLayout>,
     /// Fresh caret geometry stashed during prepaint for caret-anchored popups.
     ///
@@ -991,6 +999,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             replaying_history: false,
             validated_token_edit: false,
             document_revision: 0,
+            text_revision: 0,
+            replay_revision: None,
             token_presentation: Default::default(),
             token_bounds: Default::default(),
             hovered_token: None,
@@ -1001,6 +1011,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             selected_word_range: None,
             ime_marked_range: None,
             ime_original_text: None,
+            ime_original_range: None,
+            last_committed_span: None,
             input_bounds: Bounds::default(),
             selecting: false,
             touch_selection: Default::default(),
@@ -1290,6 +1302,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.emit_events = false;
         self.replace_text(content.text().clone(), window, cx);
         self.ime_original_text = None;
+        self.ime_original_range = None;
+        self.last_committed_span = None;
         self.install_tokens(content);
         self.undo_manager.set_ignoring(false);
         self.emit_events = true;
@@ -1683,10 +1697,24 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Report the change with its own snapshot before the legacy notification.
     fn emit_change(&mut self, cx: &mut Context<Self>) {
         if let Some(original) = self.ime_original_text.take() {
+            let orig_range = self.ime_original_range.take();
+            self.last_committed_span = match (orig_range, self.last_input_edits.as_slice()) {
+                (Some(range), [(edit, _)]) => Some((range, edit.new_end_byte)),
+                (None, [(edit, _)]) => {
+                    Some((edit.start_byte..edit.old_end_byte, edit.new_end_byte))
+                }
+                _ => None,
+            };
             self.last_input_edits = vec![(
                 Self::full_input_edit(&original, &self.text),
                 self.text.clone(),
             )];
+        } else {
+            self.ime_original_range = None;
+            self.last_committed_span = match self.last_input_edits.as_slice() {
+                [(edit, _)] => Some((edit.start_byte..edit.old_end_byte, edit.new_end_byte)),
+                _ => None,
+            };
         }
         cx.emit(InputEditsEvent {
             edits: self.last_input_edits.clone(),
@@ -3366,6 +3394,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         selection_after: Option<CursorSelection>,
     ) -> bool {
         self.document_revision = self.document_revision.wrapping_add(1);
+        self.text_revision = self.text_revision.wrapping_add(1);
         let token_delta = self.edit_tokens(range, new_text.len());
         if self.undo_manager.is_ignoring() {
             return false;
@@ -3458,6 +3487,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.undo_manager.set_ignoring(false);
         self.replaying_history = false;
+        self.replay_revision = Some(self.text_revision);
         self.emit_events = emit_events;
         if token_aware {
             if emit_events {
@@ -3595,6 +3625,57 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.set_selected_range_with_direction(range, false, cx);
     }
 
+    /// Monotonic counter incremented on every committed text edit, excluding token-only updates.
+    pub fn text_revision(&self) -> u64 {
+        self.text_revision
+    }
+
+    /// Byte range `(start..old_end, new_end)` of the last single committed edit, if any.
+    pub fn last_edit_span(&self) -> Option<(Range<usize>, usize)> {
+        self.last_committed_span.clone()
+    }
+
+    /// Whether this input has an undo transaction of its own to replay.
+    pub fn can_undo(&self) -> bool {
+        self.undo_manager.can_undo()
+    }
+
+    /// Whether this input has a redo transaction of its own to replay.
+    pub fn can_redo(&self) -> bool {
+        self.undo_manager.can_redo()
+    }
+
+    pub fn last_edit_was_replay(&self) -> bool {
+        self.replay_revision == Some(self.text_revision)
+    }
+
+    pub fn undo_local(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replay_history(true, window, cx);
+    }
+
+    /// Start a new undo group and return the boundary before it.
+    pub fn history_checkpoint(&mut self) -> super::LocalHistory {
+        self.undo_manager.checkpoint()
+    }
+
+    /// Move local history out of an input, excluding any edits since the checkpoint.
+    pub fn take_history(
+        &mut self,
+        checkpoint: Option<&super::LocalHistory>,
+        keep_redo: bool,
+    ) -> Option<super::LocalHistory> {
+        self.undo_manager.take_history(checkpoint, keep_redo)
+    }
+
+    pub fn restore_history(&mut self, history: super::LocalHistory) {
+        self.undo_manager.restore_history(history);
+    }
+
+    /// Whether the active caret sticks to the end of a wrapped visual row.
+    pub fn cursor_line_end_affinity(&self) -> bool {
+        self.cursor_line_end_affinity
+    }
+
     /// Set the selected UTF-8 byte range and the active caret direction.
     ///
     /// With `reversed`, the caret is at the start and the anchor is at the end.
@@ -3605,6 +3686,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         &mut self,
         range: Range<usize>,
         reversed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_selected_range_with_affinity(range, reversed, false, cx);
+    }
+
+    /// Like [`Self::set_selected_range_with_direction`], carrying wrap-boundary affinity for the
+    /// moving caret.
+    pub fn set_selected_range_with_affinity(
+        &mut self,
+        range: Range<usize>,
+        reversed: bool,
+        line_end_affinity: bool,
         cx: &mut Context<Self>,
     ) {
         let range = self.normalize_token_range(range);
@@ -3620,7 +3713,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.move_to(anchor, None, cx);
         self.active_selection_mut().reversed = false;
         self.selected_word_range = None;
-        self.select_to(head, cx);
+        self.select_to_with_affinity(head, line_end_affinity, cx);
     }
 
     /// Add `range` as an additional selection, keeping the existing ones —
@@ -3677,7 +3770,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// end of that row rather than at the start of the next one. Callers that place or extend a
     /// selection must pass it on, or clicking past the last glyph of a wrapped row leaves a
     /// caret one row below the pointer.
-    pub(crate) fn index_for_mouse_position(&self, position: Point<Pixels>) -> (usize, bool) {
+    pub fn index_for_mouse_position(&self, position: Point<Pixels>) -> (usize, bool) {
         let (offset, line_end_affinity, _) = self.resolve_mouse_position(position);
         (offset, line_end_affinity)
     }
@@ -4017,6 +4110,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revealed_viewport = None;
+        self.auto_scroll.stop();
+        self.selecting = false;
         if M::is_context_menu_open(self, cx) {
             return;
         }
@@ -4096,10 +4191,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         if !self.focus_handle.is_focused(window) {
+            self.auto_scroll.stop();
+            self.selecting = false;
             return;
         }
 
         if !self.selecting {
+            self.auto_scroll.stop();
             return;
         }
 
@@ -4113,11 +4211,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.select_to_with_affinity(offset, line_end_affinity, cx);
         }
 
-        if !self.is_single_line() {
+        if self.overflows_vertically() {
             let delta = AutoScroll::compute_delta(event.position.y, self.input_bounds);
             // Input's ScrollHandle uses negative-y-is-down; negate the positive-towards-bottom delta.
             let scroll_delta = delta.map(|d| -d);
             self.auto_scroll.set(scroll_delta, cx, |delta, state, cx| {
+                if !state.selecting || !state.overflows_vertically() {
+                    state.auto_scroll.stop();
+                    return;
+                }
                 let current = state.scroll_handle.offset();
                 state.update_scroll_offset(Some(point(current.x, current.y + delta)), cx);
                 if let Some(pos) = state.auto_scroll.last_drag_position {
@@ -4131,6 +4233,8 @@ impl<M: InputModeKind> InputBaseState<M> {
                     }
                 }
             });
+        } else {
+            self.auto_scroll.stop();
         }
     }
 
@@ -4631,10 +4735,46 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ime_marked_range.take().is_some() {
+        let marked = self.ime_marked_range.take();
+        self.undo_manager.commit_transaction();
+        let original = self.ime_original_text.take();
+        let orig_range = self.ime_original_range.take();
+        if let Some(original) = original
+            && self.emit_events
+            && (original != self.text || marked.is_some())
+        {
+            let new_end = marked
+                .map(|r| r.end)
+                .or_else(|| {
+                    orig_range.as_ref().map(|r| {
+                        r.start
+                            + self
+                                .text
+                                .len()
+                                .saturating_sub(original.len().saturating_sub(r.len()))
+                    })
+                })
+                .unwrap_or(self.text.len())
+                .min(self.text.len());
+            self.last_committed_span = orig_range.map(|r| (r, new_end));
+            if original == self.text {
+                self.last_input_edits.clear();
+                cx.emit(InputEvent::Change);
+                cx.notify();
+                return;
+            }
+            self.last_input_edits = vec![(
+                Self::full_input_edit(&original, &self.text),
+                self.text.clone(),
+            )];
+            cx.emit(InputEditsEvent {
+                edits: self.last_input_edits.clone(),
+            });
+            cx.emit(InputEvent::Change);
+        }
+        if marked.is_some() {
             cx.notify();
         }
-        self.undo_manager.commit_transaction();
     }
 
     /// Replace text in range.
@@ -4968,6 +5108,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         if self.ime_original_text.is_none() {
             self.ime_original_text = Some(old_text.clone());
+            self.ime_original_range = Some(range.clone());
         }
         M::adjust_annotations(self, &range, new_text.len());
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
@@ -5030,6 +5171,23 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
         if new_text.is_empty() {
             self.undo_manager.commit_transaction();
+            let original = self.ime_original_text.take();
+            let orig_range = self.ime_original_range.take();
+            if let Some(original) = original
+                && self.emit_events
+                && original != self.text
+            {
+                let new_end = range.start.min(self.text.len());
+                self.last_committed_span = orig_range.map(|r| (r, new_end));
+                self.last_input_edits = vec![(
+                    Self::full_input_edit(&original, &self.text),
+                    self.text.clone(),
+                )];
+                cx.emit(InputEditsEvent {
+                    edits: self.last_input_edits.clone(),
+                });
+                cx.emit(InputEvent::Change);
+            }
         }
         cx.notify();
     }

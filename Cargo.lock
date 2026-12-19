@@ -3575,7 +3575,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-app"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "base64 0.23.1",
  "fontdb 0.24.0",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-core"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "chrono",
  "serde",
@@ -3603,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-engine"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "base64 0.23.1",
  "calamine",
@@ -3618,12 +3618,15 @@ dependencies = [
  "hoshi-providers",
  "hoshi-store",
  "ignore",
+ "image",
  "keyring",
+ "markdown",
  "netstat2",
  "notify",
  "pdfium-render",
  "portable-pty",
  "roxmltree 0.20.0",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3637,7 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-forge"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "base64 0.23.1",
  "hoshi-core",
@@ -3649,7 +3652,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-native"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -3679,7 +3682,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-providers"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3704,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-store"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "hoshi-core",
  "rusqlite",
@@ -3715,7 +3718,7 @@ dependencies = [
 
 [[package]]
 name = "hoshi-ui"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "futures",
  "gpui-kit",

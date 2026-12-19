@@ -618,6 +618,8 @@ pub enum ItemContent {
         questions: Vec<Question>,
         status: RequestStatus,
         answers: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answer_attachments: Vec<Vec<MessageAttachment>>,
     },
     /// The agent's task list as it stands, one per turn, kept up to date in place.
     TaskList {

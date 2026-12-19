@@ -1,6 +1,7 @@
 //! Claude's model manifest: which models exist, what each one supports, and
 //! which Claude Code release each needs.
 
+use crate::days_since_epoch;
 use crate::version::{Version, parse_version};
 use hoshi_core::{Effort, ModelInfo, ProviderModels};
 use serde::Deserialize;
@@ -328,22 +329,6 @@ impl Manifest {
 
 pub(crate) fn parse_effort(id: &str) -> Option<Effort> {
     serde_json::from_value(id.into()).ok()
-}
-
-/// Days since the Unix epoch for a `YYYY-MM-DD` date.
-pub(crate) fn days_since_epoch(date: &str) -> Option<i64> {
-    let mut parts = date.get(..10)?.split('-').map(str::parse::<i64>);
-    let (Some(Ok(year)), Some(Ok(month)), Some(Ok(day))) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
 }
 
 #[cfg(test)]

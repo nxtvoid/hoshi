@@ -515,6 +515,7 @@ pub fn decide(model: &ReadModel, command: Command, now: &str) -> Result<Vec<Even
             thread_id,
             request_id,
             response,
+            answer_attachments,
         } => {
             let Some(thread) = model.threads.get(&thread_id) else {
                 return Err(CommandError::ThreadNotFound { thread_id });
@@ -526,7 +527,7 @@ pub fn decide(model: &ReadModel, command: Command, now: &str) -> Result<Vec<Even
             else {
                 return Err(CommandError::RequestNotPending { request_id });
             };
-            let Some(content) = resolved(&item.content, &response) else {
+            let Some(content) = resolved(&item.content, &response, answer_attachments) else {
                 return Err(CommandError::RequestResponseInvalid { request_id });
             };
             let implements_plan = matches!(
@@ -563,7 +564,21 @@ pub fn decide(model: &ReadModel, command: Command, now: &str) -> Result<Vec<Even
 }
 
 /// The request with the user's response, or `None` when the response does not fit it.
-pub(super) fn resolved(content: &ItemContent, response: &RequestResponse) -> Option<ItemContent> {
+pub(super) fn resolved(
+    content: &ItemContent,
+    response: &RequestResponse,
+    answer_attachments: Vec<Vec<MessageAttachment>>,
+) -> Option<ItemContent> {
+    if !answer_attachments.is_empty()
+        && !matches!(response, RequestResponse::Answers { answers } if answers.len()==answer_attachments.len())
+    {
+        return None;
+    }
+    let answer_attachments = if answer_attachments.iter().all(Vec::is_empty) {
+        Vec::new()
+    } else {
+        answer_attachments
+    };
     let feedback = |decision: ApprovalDecision, feedback: &Option<String>| {
         let feedback = feedback.as_deref().map(str::trim).unwrap_or_default();
         (decision == ApprovalDecision::Decline && !feedback.is_empty()).then(|| feedback.to_owned())
@@ -631,6 +646,7 @@ pub(super) fn resolved(content: &ItemContent, response: &RequestResponse) -> Opt
                 questions,
                 status: RequestStatus::Resolved,
                 answers: Some(answers.clone()),
+                answer_attachments,
             })
         }
         _ => None,

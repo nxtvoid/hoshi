@@ -204,6 +204,7 @@ pub(crate) fn receive(
                 questions,
                 status: RequestStatus::Pending,
                 answers: None,
+                answer_attachments: Vec::new(),
             },
             None => {
                 let deny = json!({

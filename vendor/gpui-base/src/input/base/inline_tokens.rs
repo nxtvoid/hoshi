@@ -102,13 +102,23 @@ impl InputContent {
     /// must be nonempty, sit on grapheme boundaries, contain exactly the
     /// token's text and not overlap another token.
     pub fn with_token(
+        self,
+        range: Range<usize>,
+        token: InlineToken,
+    ) -> Result<Self, InlineTokenError> {
+        validate_range(&self.text, &range)?;
+        self.with_atomic_token(range, token)
+    }
+
+    /// Restore an existing atomic token whose edges separate it from adjacent
+    /// combining characters, even when the plain text would form one grapheme.
+    pub fn with_atomic_token(
         mut self,
         range: Range<usize>,
         token: InlineToken,
     ) -> Result<Self, InlineTokenError> {
         token.validate()?;
-        validate_range(&self.text, &range)?;
-        if range.is_empty() {
+        if range.is_empty() || self.text.get(range.clone()).is_none() {
             return Err(InlineTokenError::InvalidRange);
         }
         if &self.text[range.clone()] != token.text.as_ref() {

@@ -1651,6 +1651,7 @@ fn open(model: &mut ReadModel, request_id: &str, content: ItemContent) -> Vec<Ev
 
 fn respond(request_id: &str, response: RequestResponse) -> Command {
     Command::RequestRespond {
+        answer_attachments: Vec::new(),
         thread_id: "t".into(),
         request_id: request_id.into(),
         response,
@@ -1787,6 +1788,7 @@ fn questions_take_one_answer_each() {
             questions: vec![question.clone(), question],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     );
 
@@ -1797,13 +1799,28 @@ fn questions_take_one_answer_each() {
     let both = RequestResponse::Answers {
         answers: vec!["Red".into(), "Blue".into()],
     };
-    let events = run(&mut model, respond("r1", both)).unwrap();
+    let mut mismatched = respond("r1", both.clone());
+    if let Command::RequestRespond {
+        answer_attachments, ..
+    } = &mut mismatched
+    {
+        answer_attachments.push(Vec::new());
+    }
+    assert!(run(&mut model, mismatched).is_err());
+    let mut command = respond("r1", both);
+    if let Command::RequestRespond {
+        answer_attachments, ..
+    } = &mut command
+    {
+        *answer_attachments = vec![vec![], vec![]];
+    }
+    let events = run(&mut model, command).unwrap();
     assert!(matches!(
         &events[0],
         Event::ItemAdded { item } if matches!(
             &item.content,
-            ItemContent::Questions { answers: Some(answers), status: RequestStatus::Resolved, .. }
-                if answers.len() == 2
+            ItemContent::Questions { answers: Some(answers), status: RequestStatus::Resolved, answer_attachments,.. }
+                if answers.len() == 2 && answer_attachments.is_empty()
         )
     ));
 }
@@ -1889,6 +1906,7 @@ fn a_turn_the_app_cut_short_keeps_its_questions_for_an_answer_by_message() {
         }],
         status: RequestStatus::Pending,
         answers: None,
+        answer_attachments: Vec::new(),
     };
     open(&mut model, "r2", asked.clone());
 
@@ -1973,6 +1991,7 @@ fn a_rewind_drops_the_questions_it_takes_out_of_the_transcript() {
         }],
         status: RequestStatus::Pending,
         answers: None,
+        answer_attachments: Vec::new(),
     };
     open(&mut model, "r1", asked);
     for event in close_stale_turn(&model, "t", "m1", NOW) {
@@ -2315,6 +2334,7 @@ fn only_a_resumable_thread_nobody_waits_on_goes_on_alone() {
         questions: vec![question],
         status: RequestStatus::Pending,
         answers: None,
+        answer_attachments: Vec::new(),
     };
     open(&mut model, "r1", questions);
     assert!(may_continue_alone(&model, "t"));

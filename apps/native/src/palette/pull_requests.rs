@@ -42,6 +42,7 @@ pub fn thread_on<'a>(
     threads.into_iter().find(|thread| {
         thread.project_id.as_deref() == Some(project_id)
             && !thread.archived
+            && thread.parent_thread_id.is_none()
             && (pull_requests
                 .get(&thread.id)
                 .is_some_and(|known| known.number == pull_request.number)
@@ -275,8 +276,16 @@ mod tests {
     fn a_pull_request_finds_its_thread_by_number_or_branch() {
         let mut archived = thread("old", Some("fix"));
         archived.archived = true;
-        let threads = [archived, thread("a", Some("feat")), thread("b", None)];
+        let mut delegated = thread("task", Some("feat"));
+        delegated.parent_thread_id = Some("a".into());
+        let threads = [
+            archived,
+            delegated,
+            thread("a", Some("feat")),
+            thread("b", None),
+        ];
         let mut known = PullRequests::new();
+        known.insert("task".into(), pull_request(7, "other"));
         known.insert("b".into(), pull_request(7, "other"));
         let found = |number, branch| {
             thread_on(&threads, &known, "p", &pull_request(number, branch)).map(|t| t.id.clone())

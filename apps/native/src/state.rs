@@ -405,6 +405,47 @@ impl Workspace {
                     .and_then(|id| self.model.thread(&id))
                     .map(|thread| thread.project_id.clone());
                 self.model.apply(&envelope.event);
+                if let Event::ItemAdded { item } = &envelope.event
+                    && let hoshi_core::ItemContent::Questions {
+                        status,
+                        answer_attachments,
+                        ..
+                    } = &item.content
+                    && *status != hoshi_core::RequestStatus::Pending
+                {
+                    let keys: Vec<_> = self
+                        .drafts
+                        .keys()
+                        .filter(|key| crate::drafts::question_id(key) == Some(item.id.as_str()))
+                        .cloned()
+                        .collect();
+                    for key in &keys {
+                        if let Some(draft) = self.drafts.get_mut(key) {
+                            draft.attachments.retain(|file| {
+                                !answer_attachments
+                                    .iter()
+                                    .flatten()
+                                    .any(|sent| sent == &file.attachment)
+                            });
+                        }
+                    }
+                    self.forget_drafts(&keys, cx);
+                }
+                if matches!(
+                    envelope.event,
+                    Event::ThreadDeleted { .. } | Event::ProjectRemoved { .. }
+                ) {
+                    let keys: Vec<_> = self
+                        .drafts
+                        .keys()
+                        .filter(|key| {
+                            crate::drafts::question_id(key)
+                                .is_some_and(|id| self.model.pending_request(id).is_none())
+                        })
+                        .cloned()
+                        .collect();
+                    self.forget_drafts(&keys, cx);
+                }
                 self.unseen.take();
                 let model = &self.model;
                 self.visiting.retain(|thread_id, ended| {
@@ -933,11 +974,43 @@ impl Workspace {
     }
 
     /// Reads the unsent drafts and the new-thread choices kept in `home`.
-    pub fn load_drafts(&mut self, home: &std::path::Path) {
+    pub fn load_drafts(&mut self, home: &std::path::Path, cx: &mut Context<Self>) {
         self.drafts = crate::drafts::load(home);
         self.last_used = crate::choices::load(home);
         self.choices = self.last_used.clone();
         self.drafts_home = Some(home.to_path_buf());
+        let mut stale = Vec::new();
+        for (key, draft) in &mut self.drafts {
+            let Some(id) = crate::drafts::question_id(key) else {
+                continue;
+            };
+            if self.model.pending_request(id).is_some() {
+                continue;
+            }
+            let Some(thread_id) = key.split(':').nth(1) else {
+                continue;
+            };
+            if !draft.attachments.is_empty() {
+                let Ok(item) = self.engine.thread_item(thread_id, id) else {
+                    continue;
+                };
+                if let Some(hoshi_core::ItemContent::Questions {
+                    answer_attachments, ..
+                }) = item.map(|item| item.content)
+                {
+                    draft.attachments.retain(|file| {
+                        !answer_attachments
+                            .iter()
+                            .flatten()
+                            .any(|sent| sent == &file.attachment)
+                    });
+                }
+            }
+            stale.push(key.clone());
+        }
+        if !stale.is_empty() {
+            self.forget_drafts(&stale, cx);
+        }
     }
 
     /// The draft key of what the composer writes to now.

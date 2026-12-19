@@ -56,6 +56,7 @@ pub(crate) fn content(kind: Kind, params: &Value, tool: Option<ToolCall>) -> Ite
             questions: questions(params),
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         };
     }
     let reason = params["reason"]

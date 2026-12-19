@@ -226,10 +226,14 @@ fn a_busy_page_keeps_no_other_page_waiting() {
     for thread_id in ["slow", "other"] {
         let page = Page {
             connection: connection.clone(),
+            screen: Arc::default(),
             target_id: thread_id.into(),
             session_id: thread_id.into(),
             refs: Default::default(),
             dialog: Arc::default(),
+            viewport: Arc::new(Mutex::new(super::super::Viewport::new(DEFAULT_SIZE))),
+            metrics_lock: Arc::default(),
+            last_location: Arc::default(),
             acted_at: None,
             acted: false,
             console: Arc::default(),
@@ -385,4 +389,65 @@ fn agents_are_refused_the_browser_once_the_user_turns_it_off() {
     let refused = browsing.call("t", "preview_status", &json!({}));
     assert_eq!(refused, Err(NO_AGENT_ACCESS.to_owned()));
     assert!(browsing.state().browser.is_none());
+}
+
+#[test]
+fn same_size_fit_and_resize_announce_fitted_while_dialog_holds_page() {
+    let (sender, received) = std::sync::mpsc::channel();
+    let sender = Mutex::new(sender);
+    let notify: Notify = Arc::new(move |notification| {
+        if let Notification::BrowserPage(page) = notification {
+            let _ = lock(&sender).send(page);
+        }
+    });
+    let browsing = Browsing::new(std::env::temp_dir(), notify);
+    let connection = Arc::new(super::super::cdp::Connection::offline());
+    let page = Page {
+        connection,
+        screen: Arc::default(),
+        target_id: "t".into(),
+        session_id: "s".into(),
+        refs: Default::default(),
+        dialog: Arc::new(Mutex::new(Some(super::super::Dialog {
+            serial: 1,
+            kind: "alert".into(),
+            message: "hold".into(),
+            offered: String::new(),
+        }))),
+        viewport: Arc::new(Mutex::new(super::super::Viewport::new(DEFAULT_SIZE))),
+        metrics_lock: Arc::default(),
+        last_location: Arc::new(Mutex::new((
+            "https://example.com/".into(),
+            "Example".into(),
+        ))),
+        acted_at: None,
+        acted: false,
+        console: Arc::default(),
+        size: DEFAULT_SIZE,
+        zoom: 1.0,
+        scale: 1.0,
+    };
+    browsing.state().pages.insert(
+        "t".into(),
+        OpenPage {
+            page: Arc::new(Mutex::new(page)),
+            target_id: "t".into(),
+        },
+    );
+
+    browsing.user_fit("t", DEFAULT_SIZE).unwrap();
+    let fit_note = received.try_recv().unwrap();
+    assert_eq!(fit_note.fitted, Some(true));
+    assert_eq!(fit_note.url, "https://example.com/");
+    assert_eq!(fit_note.title, "Example");
+
+    browsing.user_resize("t", DEFAULT_SIZE).unwrap();
+    let resize_note = received.try_recv().unwrap();
+    assert_eq!(resize_note.fitted, Some(false));
+    assert_eq!(resize_note.url, "https://example.com/");
+    assert_eq!(resize_note.title, "Example");
+
+    let different = browsing.user_resize("t", (800, 600));
+    assert!(different.is_err());
+    assert!(different.unwrap_err().contains("dialog"));
 }

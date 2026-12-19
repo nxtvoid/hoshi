@@ -6,7 +6,7 @@ use hoshi_core::{MessageAttachment, PullRequestState};
 /// Adds a line per image, file and pull request, so the agent knows where each image and
 /// file is saved, which one an `[Image #n]` or `[File #n]` in the prompt is, and what the
 /// `#123` mentions are. Images and files are each numbered in the order they are attached.
-pub(crate) fn with_context(mut text: String, attachments: &[TurnAttachment]) -> String {
+pub fn with_context(mut text: String, attachments: &[TurnAttachment]) -> String {
     let (mut images, mut files) = (0, 0);
     for attachment in attachments {
         let line = match (&attachment.attachment, &attachment.path) {

@@ -63,6 +63,7 @@ pub fn init(cx: &mut App) {
 }
 
 /// Handles the sidebar's shortcuts on `element`, the window's root.
+#[cfg(test)]
 pub fn shortcuts(element: Div, sidebar: &Entity<Sidebar>) -> Div {
     let step = |sidebar: &Entity<Sidebar>, step: isize, attention: bool| {
         let sidebar = sidebar.clone();
