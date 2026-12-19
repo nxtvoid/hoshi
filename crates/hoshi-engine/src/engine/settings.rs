@@ -8,8 +8,12 @@ impl Engine {
     /// Who uses the browser and how its pages open. Agents running now keep the tools they
     /// were given until their session starts again; they are refused once access is off.
     pub fn set_browser(&self, settings: BrowserSettings) {
+        let release = !settings.agent_access;
         lock(&self.state).browser = settings.clone();
         *hold(&self.browser_settings) = settings;
+        if release {
+            self.browsing.release_agent_presses();
+        }
     }
 
     /// How agents choose the model and effort of their subagents, from their next turn on.

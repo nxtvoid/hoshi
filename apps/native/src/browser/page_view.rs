@@ -4,8 +4,7 @@ use hoshi_core::BrowserInput;
 use hoshi_ui::prelude::*;
 use std::time::Duration;
 
-/// Wheel turns closer than this go to the page as one.
-const WHEEL_BATCH: Duration = Duration::from_millis(16);
+const POINTER_BATCH: Duration = Duration::from_millis(16);
 const AGENT_MARKER: f32 = 32.;
 
 /// How the frame takes the view.
@@ -25,7 +24,7 @@ struct Wheel {
     delta: (f64, f64),
 }
 
-/// The thread's page as it last painted, which takes clicks, scrolls and keys. It streams
+/// The thread's page as it last painted, which takes pointer and keyboard input. It streams
 /// while viewed.
 pub struct PageView {
     thread_id: String,
@@ -39,7 +38,11 @@ pub struct PageView {
     viewport: Option<Bounds<Pixels>>,
     /// The window's scale, which the page paints at.
     scale: Option<f32>,
-    pressed: bool,
+    pressed: Option<MouseButton>,
+    pointer: Option<(f64, f64)>,
+    sent_pointer: bool,
+    pending_move: Option<Task<()>>,
+    window_events: Option<[Subscription; 2]>,
     wheel: Option<Wheel>,
     _subscriptions: [Subscription; 3],
 }
@@ -57,6 +60,7 @@ impl PageView {
         let changes = cx.observe(&browsers, |_, _, cx| cx.notify());
         let release = cx.on_release(|this, cx| {
             if this.viewing {
+                this.cancel_pointer(cx);
                 let thread_id = this.thread_id.clone();
                 this.browsers
                     .update(cx, |browsers, _| browsers.view(&thread_id, false));
@@ -89,7 +93,11 @@ impl PageView {
             viewing: true,
             viewport: None,
             scale: None,
-            pressed: false,
+            pressed: None,
+            pointer: None,
+            sent_pointer: false,
+            pending_move: None,
+            window_events: None,
             wheel: None,
             _subscriptions: [changes, release, tab],
         }
@@ -115,6 +123,9 @@ impl PageView {
             return;
         }
         self.viewing = viewing;
+        if !viewing {
+            self.cancel_pointer(cx);
+        }
         let thread_id = self.thread_id.clone();
         self.browsers
             .update(cx, |browsers, _| browsers.view(&thread_id, viewing));
@@ -163,8 +174,131 @@ impl PageView {
         page_point(shown, frame_width, position)
     }
 
+    fn drag_point(&self, position: Point<Pixels>, cx: &App) -> Option<(f64, f64)> {
+        let (shown, width) = self.shown_page(cx)?;
+        let visible = shown.intersect(&self.viewport?);
+        if visible.size.width < px(1.) || visible.size.height < px(1.) {
+            return None;
+        }
+        let edge = point(
+            position.x.clamp(visible.left(), visible.right() - px(1.)),
+            position.y.clamp(visible.top(), visible.bottom() - px(1.)),
+        );
+        page_point(shown, width, edge)
+    }
+
     fn send(&self, input: BrowserInput, cx: &App) {
         self.browsers.read(cx).input(&self.thread_id, input);
+    }
+
+    fn leave(&mut self, cx: &App) {
+        if self.pressed.is_some() {
+            return;
+        }
+        self.pending_move = None;
+        self.pointer = None;
+        if std::mem::take(&mut self.sent_pointer)
+            && self.browsers.read(cx).page(&self.thread_id).is_some()
+        {
+            self.send(BrowserInput::Leave, cx);
+        }
+    }
+
+    fn cancel_pointer(&mut self, cx: &App) {
+        if self.pressed.is_some() {
+            self.release_at(None, cx);
+        } else {
+            self.leave(cx);
+        }
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if self.pressed.is_some() {
+            return;
+        }
+        if let Some((x, y)) = self.page_point(event.position, cx) {
+            if event.button == MouseButton::Left {
+                gpui_kit::base::GlobalState::suppress_text_selection(cx);
+            }
+            self.pending_move = None;
+            self.pointer = Some((x, y));
+            self.sent_pointer = true;
+            self.pressed = Some(event.button);
+            self.send(
+                BrowserInput::MouseDown {
+                    x,
+                    y,
+                    right: event.button == MouseButton::Right,
+                    click_count: event.click_count,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pressed == Some(event.button) {
+            let at = self.page_point(event.position, cx);
+            if at.is_none()
+                && self.browsers.read(cx).page(&self.thread_id).is_some()
+                && let Some((x, y)) = self.drag_point(event.position, cx)
+            {
+                self.send(BrowserInput::Hover { x, y }, cx);
+            }
+            self.release_at(at, cx);
+        }
+    }
+
+    fn release_at(&mut self, point: Option<(f64, f64)>, cx: &App) {
+        self.pending_move = None;
+        self.pressed = None;
+        self.pointer = point;
+        self.sent_pointer = point.is_some();
+        if self.browsers.read(cx).page(&self.thread_id).is_some() {
+            self.send(
+                match point {
+                    Some((x, y)) => BrowserInput::MouseUp { x, y },
+                    None => BrowserInput::CancelPress,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.pressed.is_some() && self.pressed != event.pressed_button {
+            self.cancel_pointer(cx);
+        }
+        let at = if self.pressed.is_some() {
+            self.drag_point(event.position, cx)
+        } else {
+            self.page_point(event.position, cx)
+        };
+        let Some(point) = at else {
+            self.leave(cx);
+            return;
+        };
+        if !self.viewing || self.pointer == Some(point) {
+            return;
+        }
+        self.pointer = Some(point);
+        if self.pending_move.is_some() {
+            return;
+        }
+        self.pending_move = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(POINTER_BATCH).await;
+            this.update(cx, |this, cx| {
+                this.pending_move = None;
+                if let Some((x, y)) = this.pointer
+                    && this.browsers.read(cx).page(&this.thread_id).is_some()
+                {
+                    this.sent_pointer = true;
+                    this.send(BrowserInput::Hover { x, y }, cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     fn scroll(&mut self, point: (f64, f64), delta: (f64, f64), cx: &mut Context<Self>) {
@@ -178,7 +312,7 @@ impl PageView {
             return;
         }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(WHEEL_BATCH).await;
+            cx.background_executor().timer(POINTER_BATCH).await;
             this.update(cx, |this, cx| {
                 if let Some(Wheel { point, delta }) = this.wheel.take() {
                     this.send(
@@ -229,7 +363,21 @@ impl PageView {
 }
 
 impl Render for PageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_events.get_or_insert_with(|| {
+            [
+                cx.on_blur(&self.focus, window, |this, _, cx| {
+                    if this.pressed.is_some() {
+                        this.cancel_pointer(cx);
+                    }
+                }),
+                cx.observe_window_activation(window, |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.cancel_pointer(cx);
+                    }
+                }),
+            ]
+        });
         let colors = cx.hoshi().clone();
         let browsers = self.browsers.read(cx);
         let page = browsers.page(&self.thread_id);
@@ -244,6 +392,7 @@ impl Render for PageView {
         let (viewport, shown_scale) = (self.viewport, self.scale);
 
         let this = cx.weak_entity();
+        let tracking = this.clone();
         let measure = canvas(
             move |bounds, window, cx| {
                 let scale = window.scale_factor();
@@ -254,7 +403,19 @@ impl Render for PageView {
                     });
                 }
             },
-            |_, _, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        tracking
+                            .update(cx, |this, cx| {
+                                if this.pressed.is_some() {
+                                    this.mouse_move(event, window, cx);
+                                }
+                            })
+                            .ok();
+                    }
+                });
+            },
         )
         .absolute()
         .size_full();
@@ -298,24 +459,19 @@ impl Render for PageView {
             .debug_selector(move || selector.into())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.focus, cx);
-                    this.pressed = true;
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                    if !std::mem::take(&mut this.pressed) {
-                        return;
-                    }
-                    if let Some((x, y)) = this.page_point(event.position, cx) {
-                        this.send(BrowserInput::Click { x, y }, cx);
-                    }
-                }),
-            )
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered {
+                    this.leave(cx);
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 if !this.scrolls {
                     return;
