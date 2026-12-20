@@ -336,7 +336,20 @@ fn an_agent_opens_reads_uses_and_closes_its_page() {
             &json!({ "expression": "document.querySelector('button').textContent" }),
         )
         .unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let page = browsing.page("t").unwrap();
+    while !lock(&page)
+        .console(10)
+        .iter()
+        .any(|line| line == "error: boom")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "console never logged error: boom"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(page);
     let status = browsing.call("t", "preview_status", &json!({})).unwrap();
     let other = browsing.call("other", "preview_snapshot", &json!({}));
     browsing.call("t", "preview_close", &json!({})).unwrap();
@@ -500,6 +513,7 @@ fn a_browser_that_went_away_starts_again_on_the_next_open() {
         assert!(std::time::Instant::now() < deadline, "the browser stayed");
         std::thread::sleep(Duration::from_millis(20));
     }
+    drop(browser);
 
     let lost = browsing.call("t", "preview_status", &json!({})).unwrap();
     let reopened = browsing.call("t", "preview_open", &page).unwrap();
@@ -788,6 +802,7 @@ fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
     );
 
     let guard = lock(&page);
+    let admitted = browsing.notify_before_act_lock();
     let queued = browsing.clone();
     let call = std::thread::spawn(move || {
         queued.call(
@@ -796,7 +811,7 @@ fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
             &json!({ "action": "mouseDown", "x": 10, "y": 10 }),
         )
     });
-    std::thread::sleep(Duration::from_millis(50));
+    admitted.recv_timeout(Duration::from_secs(5)).unwrap();
     browsing.release_agent_press("t");
     drop(guard);
 
@@ -806,6 +821,7 @@ fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
 
     // A queued non-press preview_act action is also rejected after turn end or access disable.
     let guard = lock(&page);
+    let admitted = browsing.notify_before_act_lock();
     let queued = browsing.clone();
     let move_call = std::thread::spawn(move || {
         queued.call(
@@ -814,13 +830,14 @@ fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
             &json!({ "action": "mouseMove", "x": 20, "y": 20 }),
         )
     });
-    std::thread::sleep(Duration::from_millis(50));
+    admitted.recv_timeout(Duration::from_secs(5)).unwrap();
     browsing.release_agent_press("t");
     drop(guard);
     let move_error = move_call.join().unwrap().unwrap_err();
     assert!(move_error.contains("agent press cancelled"), "{move_error}");
 
     let guard = lock(&page);
+    let admitted = browsing.notify_before_act_lock();
     let queued = browsing.clone();
     let scroll_call = std::thread::spawn(move || {
         queued.call(
@@ -829,7 +846,7 @@ fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
             &json!({ "action": "scroll", "deltaY": 40 }),
         )
     });
-    std::thread::sleep(Duration::from_millis(50));
+    admitted.recv_timeout(Duration::from_secs(5)).unwrap();
     browsing.configure(BrowserSettings {
         agent_access: false,
         ..BrowserSettings::default()

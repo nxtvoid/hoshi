@@ -640,15 +640,57 @@ impl Drop for ClearRetry<'_> {
     }
 }
 
+#[cfg(test)]
+struct TestBrowserSlot(usize);
+
+#[cfg(test)]
+impl TestBrowserSlot {
+    const MAX: usize = 2;
+
+    fn pool() -> &'static (Mutex<usize>, Condvar) {
+        static ACTIVE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+        &ACTIVE
+    }
+
+    fn acquire_n(permits: usize) -> Self {
+        debug_assert!(permits <= Self::MAX);
+        let (active, ready) = Self::pool();
+        let mut count = lock(active);
+        while *count + permits > Self::MAX {
+            count = ready.wait(count).unwrap_or_else(PoisonError::into_inner);
+        }
+        *count += permits;
+        Self(permits)
+    }
+
+    fn acquire() -> Self {
+        Self::acquire_n(1)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBrowserSlot {
+    fn drop(&mut self) {
+        let (active, ready) = Self::pool();
+        let mut count = lock(active);
+        *count = count.saturating_sub(self.0);
+        ready.notify_all();
+    }
+}
+
 pub struct Browser {
     connection: Arc<Connection>,
     screen: Arc<Screen>,
     _process: BrowserProcess,
+    #[cfg(test)]
+    _test_slot: TestBrowserSlot,
 }
 
 impl Browser {
     /// Starts `executable` headless, with its profile under `profile`.
     pub fn start(executable: &Path, profile: &Path) -> Result<Self, String> {
+        #[cfg(test)]
+        let _test_slot = TestBrowserSlot::acquire();
         let process = launch::launch(executable, profile)?;
         let connection = Arc::new(Connection::connect(&process.url)?);
         let screen = Arc::new(Screen::discover(&connection));
@@ -656,6 +698,8 @@ impl Browser {
             connection,
             screen,
             _process: process,
+            #[cfg(test)]
+            _test_slot,
         })
     }
 
@@ -1719,8 +1763,11 @@ mod tests {
         );
         assert_eq!(page.evaluate("document.title === ''").unwrap(), json!(true));
         assert!(!page.screenshot().unwrap().is_empty());
-        thread::sleep(Duration::from_millis(200));
-        assert!(page.console(10).iter().any(|line| line == "log: done"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !page.console(10).iter().any(|line| line == "log: done") {
+            assert!(Instant::now() < deadline, "console never logged done");
+            thread::sleep(Duration::from_millis(20));
+        }
         page.close();
         drop(browser);
         let _ = std::fs::remove_dir_all(&profile);

@@ -137,6 +137,31 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Warm up Edge
+        run: |
+          pf86="$(printenv 'ProgramFiles(x86)' || true)"
+          pf="$(printenv 'ProgramFiles' || true)"
+          pf_upper="$(printenv 'PROGRAMFILES' || true)"
+          localapp="$(printenv 'LocalAppData' || true)"
+          localapp_upper="$(printenv 'LOCALAPPDATA' || true)"
+          for root in "$pf86" "$pf" "$pf_upper" "$localapp" "$localapp_upper"; do
+            [ -n "$root" ] || continue
+            for rel in \
+              "Microsoft/Edge/Application/msedge.exe" \
+              "Google/Chrome/Application/chrome.exe"; do
+              browser="$(cygpath -u "$root")/$rel"
+              if [ -f "$browser" ]; then
+                if ! /usr/bin/timeout 120 "$browser" \
+                  --headless=new --disable-gpu --no-first-run --no-default-browser-check \
+                  --dump-dom about:blank > /dev/null; then
+                  echo "::warning::browser warm-up failed for $browser"
+                fi
+                exit 0
+              fi
+            done
+          done
+          echo "::warning::no browser found for warm-up"
+
       - name: Test
         run: bun run test
 
