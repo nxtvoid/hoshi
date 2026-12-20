@@ -35,6 +35,7 @@ pub fn read_current_branch(dir: &str) -> Result<Option<String>, String> {
                 if stderr
                     .to_ascii_lowercase()
                     .contains("not a git repository (or any ")
+                    && !Path::new(dir).join(".git").exists()
                 {
                     return Ok(None);
                 }
@@ -721,6 +722,13 @@ pub(crate) mod tests {
 
         let missing = repo.join("does-not-exist");
         assert!(read_current_branch(&missing.to_string_lossy()).is_err());
+
+        let broken_repo =
+            std::env::temp_dir().join(format!("hoshi-broken-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&broken_repo);
+        std::fs::create_dir_all(broken_repo.join(".git")).unwrap();
+        assert!(read_current_branch(&broken_repo.to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&broken_repo);
 
         let removing = reserve_removal(&dir).unwrap();
         assert!(read_current_branch(&dir).is_err());

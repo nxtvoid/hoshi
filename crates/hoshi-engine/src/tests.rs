@@ -6035,6 +6035,87 @@ fn a_failed_branch_read_does_not_clear_the_thread_branch() {
 }
 
 #[test]
+fn a_failed_branch_read_still_completes_worktree_adoption_and_session_moves() {
+    let repo = git::tests::temp_repository("engine-move-branch-read-error");
+    let config_path = repo.join(".git").join("config");
+    let discovered = repo.with_extension("discovered");
+    let _ = std::fs::remove_dir_all(&discovered);
+    let harness = Harness::new(
+        "move-branch-read-error",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let before = git::worktrees(&harness.root).unwrap();
+    git::add_worktree(&harness.root, &discovered, "feat/discovered").unwrap();
+    let discovered_str = git::normalize(&discovered.to_string_lossy());
+    let dot_git = discovered.join(".git");
+    let original_dot_git = std::fs::read(&dot_git).unwrap();
+    std::fs::write(&dot_git, "gitdir: nonexistent\n").unwrap();
+
+    let mut workspace = worktree::TurnWorkspace {
+        repository: harness.root.clone(),
+        worktrees_before: before,
+        tool_inputs: Vec::new(),
+        moved: false,
+    };
+    workspace.record_tool_input(&format!("cd {discovered_str} && ls"));
+    let check = WorktreeCheck {
+        turn_id: "turn-1".into(),
+        workspace,
+        claimed: Vec::new(),
+    };
+    let weak = Arc::downgrade(&harness.engine.state);
+    attach_created_worktree(&weak, "t", &check);
+
+    let thread = harness.thread("t");
+    assert_eq!(
+        thread.worktree_path.as_deref(),
+        Some(discovered_str.as_str())
+    );
+    assert!(thread.worktree_adopted);
+
+    std::fs::write(&dot_git, &original_dot_git).unwrap();
+    read_branches(&weak, &["t".into()]);
+    assert_eq!(
+        harness.thread("t").branch.as_deref(),
+        Some("feat/discovered")
+    );
+
+    let original_config = std::fs::read(&config_path).unwrap();
+    std::fs::write(&config_path, "[broken\n").unwrap();
+    {
+        let mut state = lock(&harness.engine.state);
+        state
+            .session_moves
+            .insert("t".into(), git::normalize(&harness.root));
+    }
+    follow_session_move(
+        weak.clone(),
+        "t".into(),
+        git::normalize(&harness.root),
+        check,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.thread("t").worktree_path.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "session move back to root was abandoned on branch read failure"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        harness.thread("t").branch.as_deref(),
+        Some("feat/discovered")
+    );
+
+    std::fs::write(&config_path, &original_config).unwrap();
+    read_branches(&weak, &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("main"));
+    let _ = git::remove_worktree(&harness.root, &discovered_str);
+}
+
+#[test]
 fn cleaning_up_a_merged_thread_removes_only_local_things() {
     let repo = git::tests::temp_repository("engine-cleanup");
     let harness = Harness::new(

@@ -966,8 +966,8 @@ fn refresh_after_turn(state: Weak<Mutex<State>>, thread_id: String, check: Optio
     });
 }
 
-/// The worktree the turn created and worked in, with its branch, if git shows one.
-fn created_worktree(check: &WorktreeCheck) -> Option<(String, Option<String>)> {
+/// The worktree the turn created and worked in, with its branch read result, if git shows one.
+fn created_worktree(check: &WorktreeCheck) -> Option<(String, Result<Option<String>, String>)> {
     let after = git::worktrees(&check.workspace.repository)?;
     let claimed: Vec<String> = check
         .claimed
@@ -975,7 +975,7 @@ fn created_worktree(check: &WorktreeCheck) -> Option<(String, Option<String>)> {
         .map(|path| git::normalize(path))
         .collect();
     let path = worktree::created_by_turn(&check.workspace, &after, &claimed)?;
-    let branch = git::read_current_branch(&path).ok()?;
+    let branch = git::read_current_branch(&path);
     Some((path, branch))
 }
 
@@ -988,6 +988,8 @@ fn attach_created_worktree(state: &Weak<Mutex<State>>, thread_id: &str, check: &
     let (Some((path, branch)), Some(shared)) = (created_worktree(check), state.upgrade()) else {
         return;
     };
+    let retry_branch = branch.is_err();
+    let branch = branch.ok().flatten();
     let mut state = lock(&shared);
     let events = record_worktree(&state.model, thread_id, path.clone(), branch, true);
     if events.is_empty() {
@@ -999,6 +1001,9 @@ fn attach_created_worktree(state: &Weak<Mutex<State>>, thread_id: &str, check: &
     }
     state.follow_turn(thread_id, &check.turn_id, &path, true);
     state.agent_moved(thread_id, &check.turn_id, &path);
+    if retry_branch {
+        refresh_branches(state.this.clone(), vec![thread_id.to_owned()]);
+    }
 }
 
 /// Moves the thread where its agent's session went, once git shows it is the project root
@@ -1015,17 +1020,16 @@ fn follow_session_move(
         let in_root = path == git::normalize(root);
         let found =
             in_root || git::worktrees(root).is_some_and(|worktrees| worktrees.contains(&path));
-        let branch = found
-            .then(|| git::read_current_branch(if in_root { root } else { &path }).ok())
-            .flatten();
-        let found = branch.is_some();
-        let branch = branch.flatten();
+        let branch_read =
+            found.then(|| git::read_current_branch(if in_root { root } else { &path }));
+        let retry_branch = branch_read.as_ref().is_some_and(Result::is_err);
+        let branch = branch_read.and_then(Result::ok).flatten();
         let created = !in_root && !check.workspace.worktrees_before.contains(&path);
         let folder = if in_root { root.clone() } else { path.clone() };
         let Some(shared) = state.upgrade() else {
             return;
         };
-        let keep_finished = if in_root {
+        let keep_finished = if in_root && !retry_branch {
             let candidate = {
                 let state = lock(&shared);
                 state.model.thread(&thread_id).and_then(|thread| {
@@ -1049,7 +1053,14 @@ fn follow_session_move(
             return;
         }
         let events = if in_root {
-            let next_branch = (!keep_finished).then_some(branch).flatten();
+            let next_branch = if retry_branch {
+                state
+                    .model
+                    .thread(&thread_id)
+                    .and_then(|thread| thread.branch.clone())
+            } else {
+                (!keep_finished).then_some(branch).flatten()
+            };
             record_worktree_left(&state.model, &thread_id, next_branch)
         } else {
             record_worktree(&state.model, &thread_id, path, branch, true)
@@ -1068,6 +1079,9 @@ fn follow_session_move(
             return;
         }
         state.follow_turn(&thread_id, &check.turn_id, &folder, created);
+        if retry_branch {
+            refresh_branches(state.this.clone(), vec![thread_id]);
+        }
     });
 }
 
