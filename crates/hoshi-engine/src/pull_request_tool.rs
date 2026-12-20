@@ -14,7 +14,7 @@ impl State {
     /// Whether the thread's agent opens pull requests through hoshi: its repository is on
     /// Bitbucket, which has no CLI the agent could sign in with.
     pub(crate) fn opens_pull_requests(&self, thread_id: &str) -> bool {
-        self.pull_request_target_of(thread_id)
+        self.project_forge(thread_id)
             .is_some_and(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
     }
 }
@@ -53,7 +53,12 @@ pub(crate) fn create_pull_request(
     let shared = state.upgrade().ok_or("hoshi is closing")?;
     let (cwd, target) = {
         let state = lock(&shared);
-        (state.cwd(caller), state.pull_request_target_of(caller))
+        if let Some(number) = state.pull_request_links.get(caller) {
+            return Err(format!(
+                "This thread is linked to pull request #{number}. Use unlink_pull_request before publishing the checkout branch."
+            ));
+        }
+        (state.cwd(caller), state.project_forge(caller))
     };
     let cwd = cwd.ok_or("this thread no longer exists")?;
     let (forge, repository) = target
@@ -110,18 +115,23 @@ pub(crate) fn create_pull_request(
         Err(error) => return Err(agent_error(&error, &repository)),
     };
     read_branches(state, &[caller.to_owned()]);
-    {
+    let displayed = {
         let mut state = lock(&shared);
         let job = PullRequestJob {
             thread_id: caller.to_owned(),
-            branch: branch.clone(),
+            source: crate::PullRequestSource::Branch(branch.clone()),
             repository,
             forge: Arc::clone(&forge),
         };
         state.record_pull_request(&job, Ok(Some(created.clone())));
         state.pull_requests.check_soon(caller);
         state.wake_sync();
-    }
+        state.current_pull_request_job(&job)
+            && state
+                .pull_requests
+                .get(caller)
+                .is_some_and(|pr| pr.url == created.url)
+    };
     let mut answer = json!({
         "number": created.number,
         "url": created.url,
@@ -130,6 +140,11 @@ pub(crate) fn create_pull_request(
         "base": base,
         "pushed": pushed,
     });
+    if !displayed {
+        answer["warning"] = json!(
+            "The pull request was created but the thread is not showing it. Check the thread's branch and explicit PR link before changing either."
+        );
+    }
     if status.has_changes {
         answer["note"] = json!("Uncommitted changes are not in the pull request.");
     }

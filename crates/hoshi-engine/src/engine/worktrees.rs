@@ -5,7 +5,7 @@ impl Engine {
     /// message creates the folder again. Refused while it has uncommitted or untracked files,
     /// while the agent works, or while a terminal is open in it. Everything stays local.
     pub fn release_worktree(&self, thread_id: &str) -> Result<(), CommandError> {
-        release_worktree(&self.state, &self.terminals, thread_id)
+        release_worktree(&self.state, &self.terminals, thread_id, None)
     }
 
     /// Removes now the worktree folders [`merged_worktrees`] would, and tells what it did.
@@ -51,7 +51,11 @@ impl Engine {
             let pull_request = state
                 .pull_requests
                 .get(thread_id)
-                .filter(|pull_request| pull_request.state == hoshi_core::PullRequestState::Merged)
+                .filter(|pull_request| {
+                    pull_request.state == hoshi_core::PullRequestState::Merged
+                        && !state.pull_request_links.contains_key(thread_id)
+                        && thread.branch.as_ref() == Some(&pull_request.head_branch)
+                })
                 .cloned()
                 .ok_or_else(|| CommandError::PullRequestNotMerged {
                     thread_id: thread_id.to_owned(),

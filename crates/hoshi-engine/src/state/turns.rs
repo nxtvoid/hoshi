@@ -365,8 +365,13 @@ impl State {
                 let mut state = lock(&shared);
                 let now = now();
                 if let Some((path, branch)) = created {
-                    let events =
-                        record_worktree(&state.model, &thread_id, path.clone(), branch, true);
+                    let events = record_worktree(
+                        &state.model,
+                        &thread_id,
+                        path.clone(),
+                        branch.ok().flatten(),
+                        true,
+                    );
                     match state.commit(&events, &now) {
                         Ok(()) if !events.is_empty() => {
                             state.agent_moved(&thread_id, &turn_id, &path);
@@ -483,6 +488,8 @@ impl State {
         }
         self.delegations.remove(thread_id);
         self.pull_requests.forget(thread_id);
+        self.pull_request_links.remove(thread_id);
+        self.link_requests.remove(thread_id);
         self.pull_request_cache.forget(thread_id);
         self.queued.remove(thread_id);
         self.after_compaction.remove(thread_id);

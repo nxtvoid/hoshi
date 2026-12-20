@@ -257,6 +257,7 @@ pub fn done_text(result: &GitActionResult) -> (String, Option<String>) {
 
 pub fn error_text(error: &CommandError) -> String {
     match error {
+        CommandError::PullRequestLinked => m::unlink_before_create_pr(),
         CommandError::NothingToCommit { .. } => m::git_error_nothing_to_commit(),
         CommandError::CommitMessageUnavailable { .. } => m::git_error_commit_message(),
         CommandError::PushBehind { .. } => m::git_error_push_behind(),

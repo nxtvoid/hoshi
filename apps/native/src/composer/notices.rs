@@ -20,10 +20,25 @@ pub struct Notices {
     branch_shown: Option<String>,
     /// The thread an action of a notice runs for.
     running: Option<String>,
-    /// How many review comments waited when the user asked the agent to address them.
-    addressed: HashMap<String, u32>,
-    /// Threads whose pull request detail was asked for, to address their comments.
-    detail_asked: HashSet<String>,
+    reviews: HashMap<String, ReviewNotice>,
+}
+
+#[derive(Default)]
+struct ReviewNotice {
+    url: String,
+    addressed: Option<u32>,
+    detail_asked: bool,
+}
+
+impl ReviewNotice {
+    fn select(&mut self, url: &str) {
+        if self.url != url {
+            *self = Self {
+                url: url.into(),
+                ..Self::default()
+            };
+        }
+    }
 }
 
 /// What the branch notice is about; a new pair of branches shows it again.
@@ -87,6 +102,8 @@ impl Composer {
         notices.extend(self.branch_notice(&thread, root, working, cx));
         if let Some(pull_request) = &pull_request {
             notices.extend(self.review_notice(&thread, pull_request, working, cx));
+        } else {
+            self.notices.reviews.remove(&thread.id);
         }
         notices
     }
@@ -176,10 +193,12 @@ impl Composer {
             return None;
         }
         let workspace = self.workspace.read(cx);
+        let review = self.notices.reviews.entry(thread.id.clone()).or_default();
+        review.select(&pull_request.url);
         let count = waiting_comments(
             pull_request.state,
             crate::sections::comments_to_address(pull_request, &workspace.logins),
-            self.notices.addressed.get(&thread.id).copied(),
+            review.addressed,
         )?;
         let detail = workspace
             .pull_request_details
@@ -190,12 +209,14 @@ impl Composer {
                 .filter(|prompt| !prompt.tasks_only)
                 .map(|prompt| prompt.text)
         });
-        if detail.is_none() && self.notices.detail_asked.insert(thread.id.clone()) {
+        if detail.is_none() && !review.detail_asked {
+            review.detail_asked = true;
             self.read_pull_request_detail(thread.id.clone(), cx);
         }
         let colors = cx.hoshi().clone();
         let running = self.notices.running.as_deref() == Some(thread.id.as_str());
         let thread_id = thread.id.clone();
+        let url = pull_request.url.clone();
         Some(
             line(
                 "review-notice",
@@ -209,7 +230,7 @@ impl Composer {
                     .disabled(prompt.is_none() || running)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(prompt) = prompt.clone() {
-                            this.address_comments(thread_id.clone(), prompt, count, cx)
+                            this.address_comments(thread_id.clone(), url.clone(), prompt, count, cx)
                         }
                     })),
             )
@@ -223,13 +244,20 @@ impl Composer {
         cx.spawn(async move |_, cx| {
             let read = thread_id.clone();
             let detail = cx
-                .background_spawn(async move { engine.pull_request_detail(&read) })
+                .background_spawn(async move { engine.pull_request_detail_with_url(&read) })
                 .await;
-            let Some(detail) = detail else {
+            let Some((url, detail)) = detail else {
                 return;
             };
             workspace
                 .update(cx, |workspace, cx| {
+                    if workspace
+                        .pull_requests
+                        .get(&thread_id)
+                        .is_none_or(|pr| pr.url != url)
+                    {
+                        return;
+                    }
                     let shown = workspace.pull_request_details.entry(thread_id).or_default();
                     if shown.is_none() {
                         *shown = Some(detail);
@@ -244,11 +272,20 @@ impl Composer {
     fn address_comments(
         &mut self,
         thread_id: String,
+        url: String,
         prompt: String,
         count: u32,
         cx: &mut Context<Self>,
     ) {
-        let engine = self.workspace.read(cx).engine.clone();
+        let workspace = self.workspace.read(cx);
+        if workspace
+            .pull_requests
+            .get(&thread_id)
+            .is_none_or(|pr| pr.url != url)
+        {
+            return;
+        }
+        let engine = workspace.engine.clone();
         self.notices.running = Some(thread_id.clone());
         cx.notify();
         let send = Command::MessageSend {
@@ -266,7 +303,14 @@ impl Composer {
                 this.notices.running = None;
                 match result {
                     Ok(()) => {
-                        this.notices.addressed.insert(thread_id, count);
+                        if let Some(review) = this
+                            .notices
+                            .reviews
+                            .get_mut(&thread_id)
+                            .filter(|r| r.url == url)
+                        {
+                            review.addressed = Some(count);
+                        }
                     }
                     Err(error) => this.error = Some(command_error_message(&error).into()),
                 }
@@ -282,6 +326,20 @@ impl Composer {
 mod tests {
     use super::waiting_comments;
     use hoshi_core::PullRequestState::{Merged, Open};
+
+    #[test]
+    fn switching_prs_resets_review_notices_even_for_equal_counts() {
+        let mut review = super::ReviewNotice {
+            url: "first".into(),
+            addressed: Some(2),
+            detail_asked: true,
+        };
+        review.select("first");
+        assert_eq!(waiting_comments(Open, 2, review.addressed), None);
+        review.select("second");
+        assert_eq!(waiting_comments(Open, 2, review.addressed), Some(2));
+        assert!(!review.detail_asked);
+    }
 
     #[test]
     fn comments_wait_on_an_open_pull_request_until_the_agent_is_asked_about_them() {

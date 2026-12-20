@@ -20,15 +20,30 @@ impl Engine {
     /// missing or old, it is read again in the background and arrives as a
     /// [`Notification::PullRequestDetail`].
     pub fn pull_request_detail(&self, thread_id: &str) -> Option<PullRequestDetail> {
+        self.pull_request_detail_with_url(thread_id)
+            .map(|(_, detail)| detail)
+    }
+
+    pub fn pull_request_detail_with_url(
+        &self,
+        thread_id: &str,
+    ) -> Option<(String, PullRequestDetail)> {
         let mut state = lock(&self.state);
-        let version = Version::of(state.pull_requests.get(thread_id)?);
+        let pr = state.pull_requests.get(thread_id)?;
+        let url = pr.url.clone();
+        let version = Version::of(pr);
         let (detail, read) = state
             .pull_request_cache
             .detail(thread_id, &version, Instant::now());
         if read {
-            read_detail(state.this.clone(), thread_id.to_owned(), version);
+            read_detail(
+                state.this.clone(),
+                thread_id.to_owned(),
+                version,
+                state.pull_request_cache.identity(thread_id),
+            );
         }
-        detail
+        detail.map(|detail| (url, detail))
     }
 
     /// The pull request a web link points to. `None` when the link is not a pull request
@@ -72,7 +87,8 @@ impl Engine {
         if read {
             let this = state.this.clone();
             let thread_id = thread_id.to_owned();
-            thread::spawn(move || read_files(&this, &thread_id, version));
+            let identity = state.pull_request_cache.identity(&thread_id);
+            thread::spawn(move || read_files(&this, &thread_id, version, identity));
         }
     }
 
@@ -90,10 +106,12 @@ impl Engine {
             if let Some(files) = files {
                 return Some(files.iter().map(|file| file.file.clone()).collect());
             }
-            drop(state);
             if read {
-                return read_files(&Arc::downgrade(&self.state), thread_id, version);
+                let identity = state.pull_request_cache.identity(thread_id);
+                drop(state);
+                return read_files(&Arc::downgrade(&self.state), thread_id, version, identity);
             }
+            drop(state);
             if waited_since.elapsed() > FILES_WAIT_LIMIT {
                 return None;
             }
@@ -121,14 +139,27 @@ impl Engine {
     pub fn run_pull_request_action(
         &self,
         thread_id: &str,
+        url: &str,
         forge_id: &str,
         action: &PullRequestAction,
     ) -> Result<(), CommandError> {
-        let (forge, repository, number) = self
-            .pull_request_target(thread_id)
-            .ok_or(CommandError::ForgeUnavailable)?;
-        let (ticket, viewer, asked) = {
+        let (forge, repository, number, ticket, viewer, asked, identity) = {
             let mut state = lock(&self.state);
+            let (forge, repository) = state
+                .pull_request_target_of(thread_id)
+                .ok_or(CommandError::ForgeUnavailable)?;
+            let number = state
+                .pull_requests
+                .get(thread_id)
+                .filter(|pr| pr.url == url)
+                .ok_or(CommandError::ForgeUnavailable)?
+                .number;
+            if parse_pull_request_url(url).is_none_or(|(repo, n)| {
+                n != number || !pull_request_link::same_repository(&repo, &repository)
+            }) {
+                return Err(CommandError::ForgeUnavailable);
+            }
+            let identity = state.pull_request_cache.identity(thread_id);
             let viewer = state.viewers.get(&forge.kind()).cloned();
             let asked = action.shows_at_once().then(|| {
                 let (id, shown) = state.pull_request_cache.ask(
@@ -141,13 +172,30 @@ impl Engine {
                 state.show_pull_request_detail(thread_id, shown);
                 id
             });
-            (self.pull_request_turns.take(thread_id), viewer, asked)
+            (
+                forge,
+                repository,
+                number,
+                self.pull_request_turns.take(thread_id),
+                viewer,
+                asked,
+                identity,
+            )
         };
         let turn = self.pull_request_turns.wait(thread_id, ticket);
+        if !lock(&self.state)
+            .pull_request_cache
+            .is_current(thread_id, &identity)
+        {
+            return Err(CommandError::ForgeUnavailable);
+        }
         let result = forge.act(&repository, number, forge_id, action);
         {
             let mut state = lock(&self.state);
             let cache = &mut state.pull_request_cache;
+            if !cache.is_current(thread_id, &identity) {
+                return result.map_err(forge_error);
+            }
             let shown = match asked {
                 Some(id) => cache.answer(thread_id, id, result.is_ok()),
                 None if result.is_ok() => {
@@ -194,9 +242,7 @@ impl Engine {
         thread_id: &str,
     ) -> Option<(Arc<dyn Forge>, RepositoryRef, u32)> {
         let state = lock(&self.state);
-        let thread = state.model.thread(thread_id)?;
-        let repository = state.repositories.get(thread.project_id.as_ref()?)?.clone();
-        let forge = state.forges.get(&repository.forge)?.clone();
+        let (forge, repository) = state.pull_request_target_of(thread_id)?;
         let number = state.pull_requests.number(thread_id)?;
         Some((forge, repository, number))
     }

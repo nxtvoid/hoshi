@@ -3682,6 +3682,18 @@ fn task_with_a_task_of_its_own(name: &str) -> (Harness, Arc<FakeAdapter>, String
 }
 
 #[test]
+fn adoption_refuses_an_answered_task_with_a_pending_descendant() {
+    let (harness, adapter, child, _) = task_with_a_task_of_its_own("adopt-nested");
+    child_turn_ends(&harness, &adapter, 1);
+    assert!(harness.thread(&child).task_answered);
+    let args = serde_json::json!({"taskId":child,"branch":"feature"});
+    assert_eq!(
+        task_branch::adopt(&Arc::downgrade(&harness.engine.state), "t", &args).unwrap_err(),
+        "expected a finished task in its own worktree"
+    );
+}
+
+#[test]
 fn a_task_waiting_on_a_task_of_its_own_says_so_and_answers_again() {
     let (harness, adapter, child, grandchild) = task_with_a_task_of_its_own("delegate-nested");
     let turn_started = |event: Event| matches!(event, Event::TurnStarted { .. }).then_some(());
@@ -5642,7 +5654,19 @@ fn an_agent_on_bitbucket_pushes_its_branch_and_opens_its_pull_request() {
     );
     assert!(lock(&harness.engine.state).opens_pull_requests("t"));
 
+    lock(&harness.engine.state)
+        .pull_request_links
+        .insert("t".into(), 99);
+    assert!(
+        open(arguments.clone())
+            .unwrap_err()
+            .contains("unlink_pull_request")
+    );
+    assert!(forge.opened.lock().unwrap().is_empty());
+    assert!(git::branch_tip(&origin_dir, "fix/login").is_none());
+    lock(&harness.engine.state).pull_request_links.remove("t");
     let opened = open(arguments.clone()).unwrap();
+    assert!(opened.get("warning").is_none());
 
     assert_eq!(opened["number"], 12);
     assert_eq!(opened["state"], "open");
@@ -5943,6 +5967,82 @@ fn cleaning_up_waits_for_a_merge_and_keeps_local_only_commits() {
 }
 
 #[test]
+fn a_linked_merge_does_not_authorize_manual_or_automatic_cleanup() {
+    let repo = git::tests::temp_repository("linked-merge");
+    let harness = Harness::new(
+        "linked-merge",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let id = "f1234567-rest";
+    harness
+        .create_thread(id, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let path = harness.thread(id).worktree_path.unwrap();
+    let head = commit_in(&path, "feature.txt");
+    set_pull_request(
+        &harness,
+        id,
+        hoshi_core::PullRequestState::Merged,
+        Some(head),
+    );
+    lock(&harness.engine.state)
+        .pull_request_links
+        .insert(id.into(), 7);
+    assert!(matches!(
+        harness.engine.clean_up_thread(id),
+        Err(CommandError::PullRequestNotMerged { .. })
+    ));
+    assert!(harness.engine.delete_merged_worktrees().removed.is_empty());
+    assert!(Path::new(&path).is_dir());
+}
+
+#[test]
+fn neither_manual_cleanup_nor_a_sweep_can_release_a_successor_checkout() {
+    let repo = git::tests::temp_repository("sweep-changed");
+    let harness = Harness::new(
+        "sweep-changed",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let id = "g1234567-rest";
+    harness
+        .create_thread(id, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let path = harness.thread(id).worktree_path.unwrap();
+    let head = commit_in(&path, "feature.txt");
+    set_pull_request(
+        &harness,
+        id,
+        hoshi_core::PullRequestState::Merged,
+        Some(head),
+    );
+    let engine = &harness.engine;
+    let candidate = merged_worktrees::Candidate::for_thread(&lock(&engine.state), id).unwrap();
+    assert!(candidate.matches_checkout());
+    git::stdout(&path, &["switch", "-c", "successor"]).unwrap();
+    assert!(!candidate.matches_checkout());
+    let refused = || {
+        assert!(matches!(
+            engine.clean_up_thread(id),
+            Err(CommandError::PullRequestNotMerged { .. })
+        ));
+        assert!(!harness.thread(id).archived);
+        assert_eq!(git::current_branch(&path).as_deref(), Some("successor"));
+    };
+    refused();
+    lock(&engine.state).commit_branch_read(id, Some("successor".into()));
+    refused();
+    assert!(matches!(
+        release_worktree(&engine.state, &engine.terminals, id, Some(&candidate)),
+        Err(CommandError::PullRequestNotMerged { .. })
+    ));
+    assert!(Path::new(&path).is_dir());
+}
+
+#[test]
 fn the_sweep_removes_merged_worktrees_and_keeps_their_branches() {
     let repo = git::tests::temp_repository("engine-merged-sweep");
     let harness = Harness::new(
@@ -6020,6 +6120,204 @@ fn the_sweep_removes_merged_worktrees_and_keeps_their_branches() {
         Path::new(&moved_on).is_dir(),
         "commits after the merge stay checked out"
     );
+}
+
+#[test]
+fn releasing_a_worktree_waits_for_concurrent_branch_reads() {
+    let repo = git::tests::temp_repository("engine-release-branch-race");
+    let harness = Harness::new(
+        "release-branch-race",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let ids: Vec<String> = (0..6).map(|i| format!("w{i}123456-rest")).collect();
+    for id in &ids {
+        harness
+            .create_thread(id, ThreadWorkspace::NewWorktree)
+            .unwrap();
+    }
+    let worktrees: Vec<String> = ids
+        .iter()
+        .map(|id| harness.thread(id).worktree_path.unwrap())
+        .collect();
+    let weak = Arc::downgrade(&harness.engine.state);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_ids = ids.clone();
+    let reader_stop = stop.clone();
+    let (started, ready) = std::sync::mpsc::sync_channel(0);
+    let reader = thread::spawn(move || {
+        started.send(()).unwrap();
+        while !reader_stop.load(Ordering::Relaxed) {
+            read_branches(&weak, &reader_ids);
+        }
+    });
+    ready.recv().unwrap();
+
+    for id in &ids {
+        harness.engine.release_worktree(id).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+
+    for (id, worktree) in ids.iter().zip(&worktrees) {
+        assert!(!Path::new(worktree).exists());
+        assert!(harness.thread(id).worktree_released);
+    }
+}
+
+#[test]
+fn a_failed_branch_read_does_not_clear_the_thread_branch() {
+    let repo = git::tests::temp_repository("engine-failed-branch-read");
+    let config_path = repo.join(".git").join("config");
+    let harness = Harness::new(
+        "failed-branch-read",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness
+        .create_thread("s1234567-rest", ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let worktree = harness.thread("s1234567-rest").worktree_path.unwrap();
+    let weak = Arc::downgrade(&harness.engine.state);
+
+    let original_config = std::fs::read(&config_path).unwrap();
+    read_root_branches(&weak, &["p".into()]);
+    assert_eq!(
+        harness.engine.snapshot().project_branches,
+        vec![hoshi_core::ProjectBranch {
+            project_id: "p".into(),
+            branch: Some("main".into()),
+        }]
+    );
+    std::fs::write(&config_path, "[broken\n").unwrap();
+    read_branches(&weak, &["s1234567-rest".into()]);
+    read_root_branches(&weak, &["p".into()]);
+    std::fs::write(&config_path, &original_config).unwrap();
+
+    assert_eq!(
+        harness.thread("s1234567-rest").branch.as_deref(),
+        Some("hoshi/s1234567")
+    );
+    assert_eq!(
+        harness.engine.snapshot().project_branches,
+        vec![hoshi_core::ProjectBranch {
+            project_id: "p".into(),
+            branch: Some("main".into()),
+        }]
+    );
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _lock = loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&config_path)
+            {
+                Ok(file) => break file,
+                Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("failed to lock {}: {error}", config_path.display()),
+            }
+        };
+        read_branches(&weak, &["s1234567-rest".into()]);
+        drop(_lock);
+        assert_eq!(
+            harness.thread("s1234567-rest").branch.as_deref(),
+            Some("hoshi/s1234567")
+        );
+    }
+
+    git::stdout(&worktree, &["checkout", "--detach", "HEAD"]).unwrap();
+    read_branches(&weak, &["s1234567-rest".into()]);
+    assert_eq!(harness.thread("s1234567-rest").branch, None);
+}
+
+#[test]
+fn a_failed_branch_read_still_completes_worktree_adoption_and_session_moves() {
+    let repo = git::tests::temp_repository("engine-move-branch-read-error");
+    let config_path = repo.join(".git").join("config");
+    let discovered = repo.with_extension("discovered");
+    let _ = std::fs::remove_dir_all(&discovered);
+    let harness = Harness::new(
+        "move-branch-read-error",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let before = git::worktrees(&harness.root).unwrap();
+    git::add_worktree(&harness.root, &discovered, "feat/discovered").unwrap();
+    let discovered_str = git::normalize(&discovered.to_string_lossy());
+    let dot_git = discovered.join(".git");
+    let original_dot_git = std::fs::read(&dot_git).unwrap();
+    std::fs::write(&dot_git, "gitdir: nonexistent\n").unwrap();
+
+    let mut workspace = worktree::TurnWorkspace {
+        repository: harness.root.clone(),
+        worktrees_before: before,
+        tool_inputs: Vec::new(),
+        moved: false,
+    };
+    workspace.record_tool_input(&format!("cd {discovered_str} && ls"));
+    let check = WorktreeCheck {
+        turn_id: "turn-1".into(),
+        workspace,
+        claimed: Vec::new(),
+    };
+    let weak = Arc::downgrade(&harness.engine.state);
+    attach_created_worktree(&weak, "t", &check);
+
+    let thread = harness.thread("t");
+    assert_eq!(
+        thread.worktree_path.as_deref(),
+        Some(discovered_str.as_str())
+    );
+    assert!(thread.worktree_adopted);
+
+    std::fs::write(&dot_git, &original_dot_git).unwrap();
+    read_branches(&weak, &["t".into()]);
+    assert_eq!(
+        harness.thread("t").branch.as_deref(),
+        Some("feat/discovered")
+    );
+
+    let original_config = std::fs::read(&config_path).unwrap();
+    std::fs::write(&config_path, "[broken\n").unwrap();
+    {
+        let mut state = lock(&harness.engine.state);
+        state
+            .session_moves
+            .insert("t".into(), git::normalize(&harness.root));
+    }
+    follow_session_move(
+        weak.clone(),
+        "t".into(),
+        git::normalize(&harness.root),
+        check,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while harness.thread("t").worktree_path.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "session move back to root was abandoned on branch read failure"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        harness.thread("t").branch.as_deref(),
+        Some("feat/discovered")
+    );
+
+    std::fs::write(&config_path, &original_config).unwrap();
+    read_branches(&weak, &["t".into()]);
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("main"));
+    let _ = git::remove_worktree(&harness.root, &discovered_str);
 }
 
 #[test]
@@ -6637,6 +6935,40 @@ fn creating_a_worktree_leaves_the_engine_free_for_other_threads() {
     assert!(created_in >= Duration::from_millis(1500), "{created_in:?}");
     assert!(snapshot_in < Duration::from_millis(500), "{snapshot_in:?}");
     assert!(harness.thread("s1234567-rest").worktree_path.is_some());
+}
+
+#[test]
+fn a_parent_adopts_only_its_finished_tasks_branch() {
+    let repo = git::tests::temp_repository("task-adoption");
+    let harness = Harness::new(
+        "task-adoption",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let parent = "p1234567-rest";
+    harness
+        .create_thread(parent, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let adapter = adapter(Some(Arc::new(Mutex::new(Vec::new()))));
+    harness.engine.set_adapter(Some(adapter.clone()));
+    harness.send(parent, "m1", "split the work");
+    let weak = Arc::downgrade(&harness.engine.state);
+    let task = delegation::delegate_task(
+        &weak,
+        parent,
+        &serde_json::json!({"task":"prepare a change","isolation":"worktree"}),
+    )
+    .unwrap();
+    let child = task["taskId"].as_str().unwrap();
+    let branch = harness.thread(child).branch.unwrap();
+    let args = serde_json::json!({"taskId":child,"branch":branch});
+    assert!(task_branch::adopt(&weak, parent, &args).is_err());
+    child_turn_ends(&harness, &adapter, 1);
+    assert!(task_branch::adopt(&weak, "t", &args).is_err());
+    let result = task_branch::adopt(&weak, parent, &args).unwrap();
+    assert_eq!(harness.thread(parent).branch, Some(branch));
+    assert_eq!(harness.thread(child).branch.unwrap(), result["taskBranch"]);
 }
 
 #[test]
@@ -8330,8 +8662,8 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
             RepositoryRef {
                 forge: ForgeKind::Bitbucket,
                 host: "bitbucket.org".into(),
-                owner: "acme".into(),
-                name: "shop".into(),
+                owner: "Acme".into(),
+                name: "Shop".into(),
             },
         );
         state.viewers.insert(ForgeKind::Bitbucket, "ana".into());
@@ -8379,10 +8711,22 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
     let wait = Duration::from_secs(10);
 
     std::thread::scope(|scope| {
-        let first = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(true)));
+        let url = "https://bitbucket.org/acme/shop/pull-requests/12";
+        assert!(
+            engine
+                .run_pull_request_action(
+                    "t",
+                    "https://bitbucket.org/acme/shop/pull-requests/11",
+                    "11",
+                    &resolve(true)
+                )
+                .is_err()
+        );
+        let first = scope.spawn(|| engine.run_pull_request_action("t", url, "12", &resolve(true)));
         assert_eq!(asked.recv_timeout(wait).unwrap(), resolve(true));
         shown("a switch shows before the forge answers", &resolved);
-        let second = scope.spawn(|| engine.run_pull_request_action("t", "12", &resolve(false)));
+        let second =
+            scope.spawn(|| engine.run_pull_request_action("t", url, "12", &resolve(false)));
         shown("the later ask shows over the earlier", &|detail| {
             !resolved(detail)
         });
@@ -8397,7 +8741,7 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
         assert!(second.join().unwrap().is_err());
         shown("a refused change stops showing", &resolved);
 
-        let third = scope.spawn(|| engine.run_pull_request_action("t", "12", &reply));
+        let third = scope.spawn(|| engine.run_pull_request_action("t", url, "12", &reply));
         assert_eq!(asked.recv_timeout(wait).unwrap(), reply);
         let replies = |detail: &PullRequestDetail| detail.review_threads[0].comments.len();
         assert_eq!(

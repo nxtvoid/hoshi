@@ -374,6 +374,7 @@ struct RowContext {
     open: Option<String>,
     show_project: bool,
     project_titles: HashMap<String, String>,
+    linked_threads: HashSet<String>,
     pull_requests: HashMap<String, PullRequest>,
     unseen: std::rc::Rc<HashSet<String>>,
     /// Threads whose turn only waits for commands left running in the background.
@@ -439,7 +440,11 @@ fn merged_cleanup(thread: &Thread, pull_request: Option<&PullRequest>) -> Option
         return None;
     }
     if thread.worktree_path.is_some() {
-        return Some(MergedCleanup::Worktree);
+        return thread
+            .branch
+            .as_ref()
+            .is_some_and(|branch| branch == &pull_request.head_branch)
+            .then_some(MergedCleanup::Worktree);
     }
     let on_head = thread.branch.as_deref() == Some(pull_request.head_branch.as_str())
         && pull_request.head_branch != pull_request.base_branch;
@@ -1202,10 +1207,16 @@ mod tests {
         let merged = pull_request(PullRequestState::Merged);
         let mut thread = sample_thread("a");
         thread.worktree_path = Some("/tmp/a".into());
+        thread.branch = None;
+        assert_eq!(merged_cleanup(&thread, Some(&merged)), None);
+        thread.branch = Some(merged.head_branch.clone());
         assert_eq!(
             merged_cleanup(&thread, Some(&merged)),
             Some(MergedCleanup::Worktree)
         );
+        thread.branch = Some("another".into());
+        assert_eq!(merged_cleanup(&thread, Some(&merged)), None);
+        thread.branch = Some(merged.head_branch.clone());
         thread.worktree_adopted = true;
         assert_eq!(merged_cleanup(&thread, Some(&merged)), None);
 
