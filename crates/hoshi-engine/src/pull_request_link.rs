@@ -125,7 +125,7 @@ fn change_link(
 ) -> Result<Option<PullRequest>, CommandError> {
     let (forge, repository, number, previous) = {
         let mut state = lock(shared);
-        state.link_thread(caller)?;
+        state.check_link_change(caller)?;
         let previous = state.pull_request_links.get(caller).copied();
         let Some(url) = url else {
             if previous.is_none() {
@@ -183,8 +183,17 @@ impl State {
         Ok(thread)
     }
 
+    fn check_link_change(&self, caller: &str) -> Result<&hoshi_core::Thread, CommandError> {
+        if self.thread_ops.contains_key(caller) {
+            return Err(CommandError::ThreadBusy {
+                thread_id: caller.into(),
+            });
+        }
+        self.link_thread(caller)
+    }
+
     fn set_link(&mut self, caller: &str, pr: Option<PullRequest>) -> Result<(), CommandError> {
-        let watching = self.link_thread(caller)?.watching_pull_request;
+        let watching = self.check_link_change(caller)?.watching_pull_request;
         let changed =
             pr.as_ref().map(|pr| &pr.url) != self.pull_requests.get(caller).map(|pr| &pr.url);
         if watching && (pr.is_none() || changed) {

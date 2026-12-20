@@ -80,21 +80,43 @@ fn transfer(parent: &str, child: &str, branch: &str) -> Result<String, String> {
     if !git::is_clean(parent)? || !git::is_clean(child)? {
         return Err("both worktrees must be clean before adopting a branch".into());
     }
+    let replacement = move_branch(parent, child, branch, &original, &current, &tip)?;
+    for (dir, expected) in [(parent, branch), (child, replacement.as_str())] {
+        if git::current_branch(dir).as_deref() != Some(expected)
+            || git::branch_tip(dir, expected).as_ref() != Some(&tip)
+        {
+            return Err(format!(
+                "Branch changed during transfer. Inspect {branch} and {replacement} before resuming; both were expected at {tip}"
+            ));
+        }
+    }
+    finish(child, &replacement);
+    Ok(replacement)
+}
+
+fn move_branch(
+    parent: &str,
+    child: &str,
+    branch: &str,
+    original: &str,
+    current: &str,
+    tip: &str,
+) -> Result<String, String> {
     let marker = json!([parent, child, original, branch, tip]).to_string();
     let replacement = if current == branch {
         let name = format!("hoshi/{}", delegation::new_id());
-        git::stdout(child, &["branch", &name, "HEAD"])?;
+        git::stdout(child, &["branch", &name, tip])?;
         git::set_branch_config(child, &name, "hoshi-transfer", &marker)?;
         if let Err(error) = switch(child, &name) {
-            return restore(parent, child, &original, branch, &name, error);
+            return restore(parent, child, original, branch, &name, error);
         }
         name
     } else if current.starts_with("hoshi/")
-        && git::branch_tip(child, &current).as_ref() == Some(&tip)
+        && git::branch_tip(child, current).as_deref() == Some(tip)
     {
-        let pending = git::branch_config(child, &current, "hoshi-transfer");
+        let pending = git::branch_config(child, current, "hoshi-transfer");
         if original == branch {
-            let completed = git::branch_config(child, &current, "hoshi-adopted");
+            let completed = git::branch_config(child, current, "hoshi-adopted");
             let matches = pending
                 .as_ref()
                 .or(completed.as_ref())
@@ -103,21 +125,19 @@ fn transfer(parent: &str, child: &str, branch: &str) -> Result<String, String> {
                     from == parent && to == child && target == branch && sha == tip
                 });
             if matches {
-                finish(child, &current);
-                return Ok(current);
+                return Ok(current.to_owned());
             }
         }
         if pending.as_deref() != Some(&marker) {
             return Err("expected a matching interrupted task transfer".into());
         }
-        current
+        current.to_owned()
     } else {
         return Err("expected the task's current local branch".into());
     };
     if let Err(error) = switch(parent, branch) {
-        return restore(parent, child, &original, branch, &replacement, error);
+        return restore(parent, child, original, branch, &replacement, error);
     }
-    finish(child, &replacement);
     Ok(replacement)
 }
 
@@ -152,7 +172,6 @@ fn restore(
     let task = git::current_branch(child);
     if task.as_deref() == Some(replacement) {
         if owner.as_deref() == Some(branch) {
-            finish(child, replacement);
             return Ok(replacement.to_owned());
         }
         if owner.as_deref() == Some(original) && git::is_clean(child)? {
@@ -201,6 +220,44 @@ mod tests {
         assert_eq!(transfer(parent, child, "feature").unwrap(), name);
         assert!(git::branch_config(child, name, "hoshi-transfer").is_none());
         assert_eq!(git::current_branch(parent).as_deref(), Some("feature"));
+        git::remove_worktree(parent, child).unwrap();
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_task_tip_moved_during_the_parent_switch() {
+        let repo = git::tests::temp_repository("transfer-race");
+        let parent = repo.to_str().unwrap();
+        let path = repo.with_extension("task");
+        git::add_worktree(parent, &path, "feature").unwrap();
+        let child = path.to_str().unwrap();
+        let hook = repo.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            r#"#!/bin/sh
+if test "$(git branch --show-current)" = feature; then
+    git commit --allow-empty -m moved
+fi
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(
+            transfer(parent, child, "feature")
+                .unwrap_err()
+                .contains("changed during transfer")
+        );
+        let replacement = git::current_branch(child).unwrap();
+        assert_ne!(
+            git::branch_tip(parent, "feature"),
+            git::branch_tip(child, &replacement)
+        );
+        assert!(git::branch_config(child, &replacement, "hoshi-adopted").is_none());
         git::remove_worktree(parent, child).unwrap();
         std::fs::remove_dir_all(repo).unwrap();
     }

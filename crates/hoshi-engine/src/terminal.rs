@@ -29,6 +29,7 @@ pub struct Launch<'a> {
 #[derive(Default)]
 pub struct Terminals {
     sessions: Mutex<HashMap<String, Session>>,
+    transferring: Mutex<std::collections::HashSet<String>>,
 }
 
 struct Session {
@@ -75,7 +76,51 @@ impl Shared {
     }
 }
 
+pub(crate) struct TransferGuard<'a> {
+    terminals: &'a Terminals,
+    threads: [&'a str; 2],
+}
+
+impl Drop for TransferGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = guard(&self.terminals.transferring);
+        for id in self.threads {
+            busy.remove(id);
+        }
+    }
+}
+
 impl Terminals {
+    pub(crate) fn reserve_transfer<'a>(
+        &'a self,
+        threads: [&'a str; 2],
+    ) -> Result<TransferGuard<'a>, String> {
+        let mut busy = guard(&self.transferring);
+        for id in threads {
+            if busy.contains(id) || self.any_open_for(id) {
+                return Err("Close active terminals in both threads and wait for any branch transfer to finish.".into());
+            }
+        }
+        busy.extend(threads.map(str::to_owned));
+        Ok(TransferGuard {
+            terminals: self,
+            threads,
+        })
+    }
+
+    fn allow_launch(
+        &self,
+        thread_id: &str,
+    ) -> Result<MutexGuard<'_, std::collections::HashSet<String>>, CommandError> {
+        let busy = guard(&self.transferring);
+        if busy.contains(thread_id) {
+            return Err(CommandError::ThreadBusy {
+                thread_id: thread_id.into(),
+            });
+        }
+        Ok(busy)
+    }
+
     /// Attaches `sink` to the terminal, starting its shell first if it is not running.
     pub fn open(
         &self,
@@ -84,6 +129,7 @@ impl Terminals {
         size: (u16, u16),
         sink: TerminalSink,
     ) -> Result<TerminalAttach, CommandError> {
+        let _launch = self.allow_launch(launch.thread_id)?;
         let mut sessions = guard(&self.sessions);
         if !sessions.contains_key(terminal_id) {
             let session = spawn(terminal_id, &launch, size, None)?;
@@ -110,8 +156,10 @@ impl Terminals {
         launch: Launch<'_>,
         observer: TerminalSink,
     ) -> Result<(), CommandError> {
+        let permit = self.allow_launch(launch.thread_id)?;
         let session = spawn(terminal_id, &launch, (120, 30), Some(observer))?;
         let replaced = guard(&self.sessions).insert(terminal_id.to_owned(), session);
+        drop(permit);
         if let Some(replaced) = replaced {
             stop(replaced);
         }
@@ -435,6 +483,17 @@ impl Utf8Decoder {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn transfer_excludes_launches_only_for_the_participants() {
+        let terminals = Terminals::default();
+        let transfer = terminals.reserve_transfer(["parent", "child"]).unwrap();
+        assert!(terminals.allow_launch("parent").is_err());
+        assert!(terminals.allow_launch("child").is_err());
+        assert!(terminals.allow_launch("other").is_ok());
+        drop(transfer);
+        assert!(terminals.allow_launch("parent").is_ok());
+    }
 
     #[test]
     fn a_character_split_across_reads_is_kept_for_the_next_one() {

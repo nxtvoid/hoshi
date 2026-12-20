@@ -5549,7 +5549,19 @@ fn an_agent_on_bitbucket_pushes_its_branch_and_opens_its_pull_request() {
     );
     assert!(lock(&harness.engine.state).opens_pull_requests("t"));
 
+    lock(&harness.engine.state)
+        .pull_request_links
+        .insert("t".into(), 99);
+    assert!(
+        open(arguments.clone())
+            .unwrap_err()
+            .contains("unlink_pull_request")
+    );
+    assert!(forge.opened.lock().unwrap().is_empty());
+    assert!(git::branch_tip(&origin_dir, "fix/login").is_none());
+    lock(&harness.engine.state).pull_request_links.remove("t");
     let opened = open(arguments.clone()).unwrap();
+    assert!(opened.get("warning").is_none());
 
     assert_eq!(opened["number"], 12);
     assert_eq!(opened["state"], "open");

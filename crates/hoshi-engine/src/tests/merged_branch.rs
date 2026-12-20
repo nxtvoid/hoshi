@@ -1177,6 +1177,27 @@ fn a_link_can_be_replaced_after_the_origin_changes() {
 }
 
 #[test]
+fn cleanup_reserves_the_thread_against_link_changes() {
+    let repo = git::tests::temp_repository("busy-link");
+    let harness = Harness::new(
+        "busy-link",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let engine = &harness.engine;
+    let op = lock(&engine.state).begin_op("t", &[]).unwrap();
+    for url in [Some("https://github.com/acme/shop/pull/43"), None] {
+        assert!(matches!(
+            engine.set_pull_request_link("t", url),
+            Err(CommandError::ThreadBusy { .. })
+        ));
+    }
+    lock(&engine.state).end_op(op, None).unwrap();
+    engine.set_pull_request_link("t", None).unwrap();
+}
+
+#[test]
 fn watching_a_reopened_link_refreshes_by_number() {
     let repo = git::tests::temp_repository("watch-reopened");
     let harness = Harness::new(

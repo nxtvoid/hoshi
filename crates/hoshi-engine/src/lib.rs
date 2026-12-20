@@ -857,6 +857,7 @@ impl Engine {
         });
         let pages = browsing.clone();
         let html_pages = lock(&shared).pages.clone();
+        let task_terminals = terminals.clone();
         let tools: Arc<ToolHandler> = Arc::new(move |caller, tool, arguments| {
             if tool.starts_with("preview_") {
                 return pages.call(caller, tool, arguments);
@@ -896,7 +897,11 @@ impl Engine {
                 "link_pull_request" | "unlink_pull_request" | "watch_pull_request" => {
                     return pull_request_link::call(&weak, caller, tool, arguments);
                 }
-                "adopt_task_branch" => return task_branch::adopt(&weak, caller, arguments),
+                "adopt_task_branch" => {
+                    let task = arguments["taskId"].as_str().ok_or("expected a taskId")?;
+                    let _reservation = task_terminals.reserve_transfer([caller, task])?;
+                    return task_branch::adopt(&weak, caller, arguments);
+                }
                 pull_request_tool::TOOL => {
                     return pull_request_tool::create_pull_request(&weak, caller, arguments);
                 }
