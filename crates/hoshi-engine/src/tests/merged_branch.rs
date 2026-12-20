@@ -2,6 +2,7 @@ use super::*;
 use hoshi_core::{PullRequest, PullRequestState};
 
 struct StubForge {
+    before_number: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     by_number: Mutex<HashMap<u32, Result<PullRequest, ForgeError>>>,
     by_branch: Mutex<HashMap<String, Result<Option<PullRequest>, ForgeError>>>,
@@ -10,6 +11,7 @@ struct StubForge {
 impl StubForge {
     fn new() -> Self {
         Self {
+            before_number: Mutex::new(None),
             before_lookup: Mutex::new(None),
             by_number: Mutex::new(HashMap::new()),
             by_branch: Mutex::new(HashMap::new()),
@@ -65,6 +67,10 @@ impl Forge for StubForge {
     }
 
     fn pull_request(&self, _: &RepositoryRef, number: u32) -> Result<PullRequest, ForgeError> {
+        let hook = self.before_number.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.by_number
             .lock()
             .unwrap()
@@ -1174,6 +1180,94 @@ fn a_link_can_be_replaced_after_the_origin_changes() {
     forge.set_pull_request(pr.clone());
     engine.set_pull_request_link("t", Some(&pr.url)).unwrap();
     assert_eq!(engine.pull_request_target("t").unwrap().1.name, "another");
+}
+
+#[test]
+fn a_delayed_link_cannot_replace_a_restored_selection() {
+    let repo = git::tests::temp_repository("link-order");
+    let harness = Harness::new(
+        "link-order",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(StubForge::new());
+    let first = pull_request(41, "one", "main", PullRequestState::Open);
+    let delayed = pull_request(42, "two", "main", PullRequestState::Open);
+    forge.set_pull_request(first.clone());
+    forge.set_pull_request(delayed.clone());
+    attach_forge(&harness, forge.clone());
+    let engine = &harness.engine;
+    engine.set_pull_request_link("t", Some(&first.url)).unwrap();
+    let weak = Arc::downgrade(&engine.state);
+    *forge.before_number.lock().unwrap() = Some(Box::new(move || {
+        pull_request_link::call(&weak, "t", "unlink_pull_request", &serde_json::json!({})).unwrap();
+        pull_request_link::call(
+            &weak,
+            "t",
+            "link_pull_request",
+            &serde_json::json!({"url":first.url}),
+        )
+        .unwrap();
+    }));
+    assert!(matches!(
+        engine.set_pull_request_link("t", Some(&delayed.url)),
+        Err(CommandError::ThreadBusy { .. })
+    ));
+    assert_eq!(lock(&engine.state).pull_request_links["t"], 41);
+}
+
+#[test]
+fn branch_sync_keeps_wakes_across_a_gap_and_rejects_a_previous_repository() {
+    let repo = git::tests::temp_repository("wake-gap");
+    let harness = Harness::new(
+        "wake-gap",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    read_branches(&Arc::downgrade(&harness.engine.state), &["t".into()]);
+    attach_forge(&harness, Arc::new(StubForge::new()));
+    let mut state = lock(&harness.engine.state);
+    let (forge, repository) = state.project_forge("t").unwrap();
+    let job = PullRequestJob {
+        thread_id: "t".into(),
+        source: PullRequestSource::Branch("main".into()),
+        repository,
+        forge,
+    };
+    let open = pull_request(41, "main", "base", PullRequestState::Open);
+    state.record_pull_request(&job, Ok(Some(open.clone())));
+    assert_eq!(state.pull_requests.number("t"), Some(41));
+    state.pending_wakes.insert(
+        "t".into(),
+        vec![Wake {
+            update: hoshi_core::PullRequestUpdate {
+                number: 41,
+                ..Default::default()
+            },
+            text: "review".into(),
+        }],
+    );
+    state.record_pull_request(&job, Ok(None));
+    assert_eq!(state.pull_requests.number("t"), None);
+    state.record_pull_request(&job, Ok(Some(open.clone())));
+    assert_eq!(state.pending_wakes["t"].len(), 1);
+    state.record_pull_request(
+        &job,
+        Ok(Some(pull_request(
+            42,
+            "main",
+            "base",
+            PullRequestState::Open,
+        ))),
+    );
+    assert!(!state.pending_wakes.contains_key("t"));
+    let mut other = job.repository.clone();
+    other.name = "another".into();
+    state.set_repository("p", other);
+    state.record_pull_request(&job, Ok(Some(open)));
+    assert_eq!(state.pull_requests.number("t"), Some(42));
 }
 
 #[test]

@@ -123,12 +123,12 @@ fn change_link(
     caller: &str,
     url: Option<&str>,
 ) -> Result<Option<PullRequest>, CommandError> {
-    let (forge, repository, number, previous) = {
+    let (forge, repository, number, request) = {
         let mut state = lock(shared);
         state.check_link_change(caller)?;
-        let previous = state.pull_request_links.get(caller).copied();
         let Some(url) = url else {
-            if previous.is_none() {
+            state.link_requests.remove(caller);
+            if !state.pull_request_links.contains_key(caller) {
                 return Ok(None);
             }
             let old = state.pull_requests.get(caller).cloned();
@@ -144,16 +144,26 @@ fn change_link(
         if !same_repository(&target, &repository) {
             return Err(CommandError::InvalidPullRequestLink);
         }
-        (forge, repository, number, previous)
+        let request = Arc::new(());
+        state.link_requests.insert(caller.into(), request.clone());
+        (forge, repository, number, request)
     };
-    let pr = forge
-        .pull_request(&repository, number)
-        .map_err(forge_error)?;
+    let result = forge.pull_request(&repository, number);
     let mut state = lock(shared);
-    if state.pull_request_links.get(caller).copied() != previous
-        || state
-            .project_forge(caller)
-            .is_none_or(|(_, current)| !same_repository(&current, &repository))
+    if state
+        .link_requests
+        .get(caller)
+        .is_none_or(|latest| !Arc::ptr_eq(latest, &request))
+    {
+        return Err(CommandError::ThreadBusy {
+            thread_id: caller.into(),
+        });
+    }
+    state.link_requests.remove(caller);
+    let pr = result.map_err(forge_error)?;
+    if state
+        .project_forge(caller)
+        .is_none_or(|(_, current)| !same_repository(&current, &repository))
     {
         return Err(CommandError::ThreadBusy {
             thread_id: caller.into(),

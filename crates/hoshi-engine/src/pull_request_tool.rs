@@ -126,10 +126,11 @@ pub(crate) fn create_pull_request(
         state.record_pull_request(&job, Ok(Some(created.clone())));
         state.pull_requests.check_soon(caller);
         state.wake_sync();
-        state
-            .pull_requests
-            .get(caller)
-            .is_some_and(|pr| pr.url == created.url)
+        state.current_pull_request_job(&job)
+            && state
+                .pull_requests
+                .get(caller)
+                .is_some_and(|pr| pr.url == created.url)
     };
     let mut answer = json!({
         "number": created.number,

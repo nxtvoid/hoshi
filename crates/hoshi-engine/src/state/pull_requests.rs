@@ -136,15 +136,17 @@ impl State {
     pub(crate) fn current_pull_request_job(&self, job: &PullRequestJob) -> bool {
         self.model
             .thread(&job.thread_id)
+            .filter(|thread| {
+                thread
+                    .project_id
+                    .as_ref()
+                    .and_then(|id| self.repositories.get(id))
+                    .is_some_and(|repo| pull_request_link::same_repository(repo, &job.repository))
+            })
             .is_some_and(|thread| match &job.source {
                 PullRequestSource::Linked(number) => {
                     self.pull_request_links.get(&thread.id) == Some(number)
                         && self.link_matches(&thread.id, &job.repository)
-                        && thread
-                            .project_id
-                            .as_ref()
-                            .and_then(|id| self.repositories.get(id))
-                            == Some(&job.repository)
                 }
                 PullRequestSource::Branch(branch) => {
                     !self.pull_request_links.contains_key(&thread.id)
@@ -193,7 +195,14 @@ impl State {
             pull_request,
         };
         if previous != update.pull_request.as_ref().map(|pr| pr.number) {
-            self.pending_wakes.remove(&job.thread_id);
+            if let Some(pr) = &update.pull_request
+                && let Some(waiting) = self.pending_wakes.get_mut(&job.thread_id)
+            {
+                waiting.retain(|wake| wake.update.number == pr.number);
+                if waiting.is_empty() {
+                    self.pending_wakes.remove(&job.thread_id);
+                }
+            }
             self.pull_request_cache.forget(&job.thread_id);
         }
         let saved = match (&job.source, &update.pull_request) {

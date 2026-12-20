@@ -51,6 +51,11 @@ it: go to System Settings → Privacy & Security and choose Open Anyway.
 You also need at least one agent signed in: Claude Code, Codex or GitHub Copilot. hoshi can
 install and sign in to Codex for you.
 
+To keep linked worktrees on disk, turn off **Delete merged worktrees** under **Threads** in Settings
+before downgrading. Older versions ignore explicit links and can remove a clean worktree
+when its checked-out branch has a merged pull request. Upgrading again does not restore
+the folder automatically.
+
 If you downgrade to a version that only tracks pull requests by branch, it can send alerts
 for a different pull request or stop watching altogether. After upgrading again, check both
 the linked pull request and its watch status. Restart the watch if needed.

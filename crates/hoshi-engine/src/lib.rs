@@ -290,6 +290,7 @@ struct State {
     reused_branches: HashMap<String, u32>,
     pull_requests: PullRequestSync,
     pull_request_links: HashMap<String, u32>,
+    link_requests: HashMap<String, Arc<()>>,
     /// The files of the pull request last read for each thread, with their patches, so the
     /// UI can ask for one patch at a time.
     /// What the side panel last read of each thread's pull request.
@@ -755,6 +756,7 @@ impl Engine {
             reused_branches: HashMap::new(),
             pull_requests,
             pull_request_links,
+            link_requests: HashMap::new(),
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
             context_usages,

@@ -85,9 +85,24 @@ fn transfer(parent: &str, child: &str, branch: &str) -> Result<String, String> {
         if git::current_branch(dir).as_deref() != Some(expected)
             || git::branch_tip(dir, expected).as_ref() != Some(&tip)
         {
-            return Err(format!(
-                "Branch changed during transfer. Inspect {branch} and {replacement} before resuming; both were expected at {tip}"
-            ));
+            let error = format!(
+                "Branch changed during transfer. Inspect {branch} and {replacement}; expected {tip}"
+            );
+            if original != branch
+                && git::current_branch(parent).as_deref() == Some(branch)
+                && git::is_clean(parent)?
+            {
+                let rollback = switch(parent, &original);
+                if git::current_branch(parent).as_deref() != Some(&original) {
+                    return Err(format!(
+                        "{error}. Failed to restore {original}: {rollback:?}"
+                    ));
+                }
+                if git::branch_tip(child, &replacement).as_ref() == Some(&tip) {
+                    return restore(parent, child, &original, branch, &replacement, error);
+                }
+            }
+            return Err(error);
         }
     }
     finish(child, &replacement);
@@ -135,7 +150,9 @@ fn move_branch(
     } else {
         return Err("expected the task's current local branch".into());
     };
-    if let Err(error) = switch(parent, branch) {
+    if let Err(error) = switch(parent, branch)
+        && git::current_branch(parent).as_deref() != Some(branch)
+    {
         return restore(parent, child, original, branch, &replacement, error);
     }
     Ok(replacement)
@@ -170,17 +187,15 @@ fn restore(
 ) -> Result<String, String> {
     let owner = git::current_branch(parent);
     let task = git::current_branch(child);
-    if task.as_deref() == Some(replacement) {
-        if owner.as_deref() == Some(branch) {
-            return Ok(replacement.to_owned());
-        }
-        if owner.as_deref() == Some(original) && git::is_clean(child)? {
-            let rollback = switch(child, branch);
-            if git::current_branch(child).as_deref() != Some(branch) {
-                return Err(format!(
-                    "{error}; could not restore task branch: {rollback:?}. Retry adoption to resume"
-                ));
-            }
+    if task.as_deref() == Some(replacement)
+        && owner.as_deref() == Some(original)
+        && git::is_clean(child)?
+    {
+        let rollback = switch(child, branch);
+        if git::current_branch(child).as_deref() != Some(branch) {
+            return Err(format!(
+                "{error}; could not restore task branch: {rollback:?}. Retry adoption to resume"
+            ));
         }
     }
     if git::current_branch(child).as_deref() == Some(branch) {
@@ -237,6 +252,7 @@ mod tests {
             &hook,
             r#"#!/bin/sh
 if test "$(git branch --show-current)" = feature; then
+    rm "$0"
     git commit --allow-empty -m moved
 fi
 "#,
@@ -252,12 +268,12 @@ fi
                 .unwrap_err()
                 .contains("changed during transfer")
         );
-        let replacement = git::current_branch(child).unwrap();
-        assert_ne!(
-            git::branch_tip(parent, "feature"),
-            git::branch_tip(child, &replacement)
-        );
-        assert!(git::branch_config(child, &replacement, "hoshi-adopted").is_none());
+        assert_eq!(git::current_branch(parent).as_deref(), Some("main"));
+        assert_eq!(git::current_branch(child).as_deref(), Some("feature"));
+        let moved = git::branch_tip(child, "feature").unwrap();
+        assert_ne!(git::branch_tip(parent, "main").unwrap(), moved);
+        let replacement = transfer(parent, child, "feature").unwrap();
+        assert_eq!(git::branch_tip(child, &replacement), Some(moved));
         git::remove_worktree(parent, child).unwrap();
         std::fs::remove_dir_all(repo).unwrap();
     }
