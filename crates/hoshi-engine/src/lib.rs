@@ -975,7 +975,7 @@ fn created_worktree(check: &WorktreeCheck) -> Option<(String, Option<String>)> {
         .map(|path| git::normalize(path))
         .collect();
     let path = worktree::created_by_turn(&check.workspace, &after, &claimed)?;
-    let branch = git::current_branch(&path);
+    let branch = git::read_current_branch(&path).ok()?;
     Some((path, branch))
 }
 
@@ -1015,13 +1015,11 @@ fn follow_session_move(
         let in_root = path == git::normalize(root);
         let found =
             in_root || git::worktrees(root).is_some_and(|worktrees| worktrees.contains(&path));
-        let branch = if in_root {
-            git::current_branch(root)
-        } else if found {
-            git::current_branch(&path)
-        } else {
-            None
-        };
+        let branch = found
+            .then(|| git::read_current_branch(if in_root { root } else { &path }).ok())
+            .flatten();
+        let found = branch.is_some();
+        let branch = branch.flatten();
         let created = !in_root && !check.workspace.worktrees_before.contains(&path);
         let folder = if in_root { root.clone() } else { path.clone() };
         let Some(shared) = state.upgrade() else {
@@ -1038,7 +1036,7 @@ fn follow_session_move(
                         .then(|| old.to_owned())
                 })
             };
-            candidate.is_some_and(|old| git::branch_tip(root, &old).is_none())
+            candidate.is_some_and(|old| git::branch_missing(root, &old))
         } else {
             false
         };
@@ -1149,7 +1147,9 @@ fn read_root_branches(state: &Weak<Mutex<State>>, project_ids: &[String]) {
             .project(project_id)
             .map(|project| project.workspace_root.clone());
         let Some(root) = root else { continue };
-        let branch = git::current_branch(&root);
+        let Ok(branch) = git::read_current_branch(&root) else {
+            continue;
+        };
         let mut state = lock(&shared);
         if state.model.project(project_id).is_none()
             || state.root_branches.get(project_id) == Some(&branch)
@@ -1264,30 +1264,46 @@ fn read_branches(state: &Weak<Mutex<State>>, thread_ids: &[String]) {
             return;
         };
         loop {
-            let (cwd, old_branch, check_return) = {
+            let (cwd, old_branch, check_return, dir_guard) = {
                 let state = lock(&shared);
                 let Some(cwd) = state.model.thread_cwd(thread_id).map(str::to_owned) else {
                     break;
                 };
-                let thread = state.model.thread(thread_id);
-                let old_branch = thread.and_then(|thread| thread.branch.clone());
-                let is_root = thread.is_some_and(|thread| thread.worktree_path.is_none());
+                let Some(thread) = state.model.thread(thread_id) else {
+                    break;
+                };
+                let normalized = git::normalize(&cwd);
+                if thread.worktree_released
+                    || state.thread_ops.contains_key(thread_id)
+                    || state.folder_ops.contains(&normalized)
+                {
+                    break;
+                }
+                let old_branch = thread.branch.clone();
+                let is_root = thread.worktree_path.is_none();
                 let has_finished_pr = state
                     .pull_requests
                     .get(thread_id)
                     .is_some_and(|pr| pr.state.is_finished());
                 let check_return = is_root && (old_branch.is_some() || has_finished_pr);
-                (cwd, old_branch, check_return)
+                let Ok(dir_guard) = git::use_normalized_dir(&normalized) else {
+                    break;
+                };
+                (cwd, old_branch, check_return, dir_guard)
             };
-            let branch = git::current_branch(&cwd);
+            let Ok(branch) = git::read_current_branch(&cwd) else {
+                drop(dir_guard);
+                break;
+            };
             let (old_deleted, default_branch) = if check_return && old_branch != branch {
                 let old_deleted = old_branch
                     .as_deref()
-                    .is_some_and(|old| git::branch_tip(&cwd, old).is_none());
+                    .is_some_and(|old| git::branch_missing(&cwd, old));
                 (old_deleted, local_default_branch(&cwd))
             } else {
                 (false, None)
             };
+            drop(dir_guard);
             let plan = lock(&shared).plan_branch_read(
                 thread_id,
                 &cwd,
@@ -1327,9 +1343,16 @@ fn verify_branch_pull_request(
             .forge
             .pull_request_for_branch(&check.repository, &check.old),
     };
-    let old_deleted = git::branch_tip(&cwd, &check.old).is_none();
-    let current_branch = git::current_branch(&cwd);
+    let old_deleted = git::branch_missing(&cwd, &check.old);
+    let current_branch = git::read_current_branch(&cwd);
     let Some(shared) = state.upgrade() else {
+        return;
+    };
+    let Ok(current_branch) = current_branch else {
+        let mut state = lock(&shared);
+        if state.branch_checks.get(&thread_id) == Some(&(check.old, check.new)) {
+            state.branch_checks.remove(&thread_id);
+        }
         return;
     };
     let retry = !lock(&shared).finish_branch_pull_request_check(
@@ -1495,7 +1518,7 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                     confirmed_none,
                 );
                 if let Some((root, head, replace_with)) = maybe_reconcile
-                    && git::branch_tip(&root, &head).is_none()
+                    && git::branch_missing(&root, &head)
                 {
                     let mut state = lock(&shared);
                     if state.pull_requests.revision(&job.thread_id) == revision

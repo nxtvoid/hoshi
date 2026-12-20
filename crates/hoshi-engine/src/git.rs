@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -5,11 +6,62 @@ use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const BRANCH_READ_ATTEMPTS: usize = 3;
+const BRANCH_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
+#[cfg(windows)]
+const REMOVE_WORKTREE_RETRIES: u32 = 5;
+#[cfg(windows)]
+const REMOVE_WORKTREE_RETRY_STEP: Duration = Duration::from_millis(50);
+
 /// The branch checked out in `dir`, or `None` outside a repository or on a detached HEAD.
 pub fn current_branch(dir: &str) -> Option<String> {
-    let output = git(dir, &["branch", "--show-current"]).ok()?;
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && !branch.is_empty()).then_some(branch)
+    read_current_branch(dir).ok().flatten()
+}
+
+/// The branch checked out in `dir`: `Ok(Some(branch))` when attached, `Ok(None)` on a detached
+/// HEAD or outside a repository, or `Err` when git failed to read it.
+pub fn read_current_branch(dir: &str) -> Result<Option<String>, String> {
+    let mut last_error = String::new();
+    for attempt in 0..BRANCH_READ_ATTEMPTS {
+        let mut command = command(dir, &["branch", "--show-current"]);
+        command.env("LC_ALL", "C");
+        match execute(command, Pace::Quick, None) {
+            Ok(output) if output.status.success() => {
+                let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                return Ok((!branch.is_empty()).then_some(branch));
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                if stderr
+                    .to_ascii_lowercase()
+                    .contains("not a git repository (or any ")
+                {
+                    return Ok(None);
+                }
+                last_error = if stderr.is_empty() {
+                    format!("git branch failed with {}", output.status)
+                } else {
+                    stderr
+                };
+            }
+            Err(error) => {
+                let stop = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock
+                );
+                last_error = error.to_string();
+                if stop {
+                    return Err(last_error);
+                }
+            }
+        }
+        if attempt + 1 < BRANCH_READ_ATTEMPTS && Path::new(dir).is_dir() {
+            thread::sleep(BRANCH_READ_RETRY_DELAY);
+        } else {
+            break;
+        }
+    }
+    Err(last_error)
 }
 
 pub fn is_repository(dir: &str) -> bool {
@@ -62,7 +114,45 @@ pub fn add_branch_worktree(repository: &str, path: &Path, branch: &str) -> Resul
 /// Removes a worktree that has no uncommitted changes. Git refuses otherwise,
 /// which keeps unsaved work; the branch always stays.
 pub fn remove_worktree(repository: &str, path: &str) -> Result<(), String> {
-    slow(repository, &["worktree", "remove", path]).map(|_| ())
+    let exclusive = reserve_removal(path)?;
+    #[cfg(windows)]
+    let normalized = normalize(path);
+    #[cfg(windows)]
+    let registered =
+        worktrees(repository).is_some_and(|list| list.iter().any(|p| dir_key(p) == exclusive.key));
+    let removed = slow(repository, &["worktree", "remove", path]).map(|_| ());
+    #[cfg(windows)]
+    if removed.is_err()
+        && registered
+        && finish_deregistered_worktree_removal(repository, &normalized, &exclusive.key)
+    {
+        return Ok(());
+    }
+    drop(exclusive);
+    removed
+}
+
+#[cfg(windows)]
+fn finish_deregistered_worktree_removal(repository: &str, path: &str, key: &str) -> bool {
+    let dir = Path::new(path);
+    if !worktrees(repository).is_some_and(|list| list.iter().all(|p| dir_key(p) != key)) {
+        return false;
+    }
+    for attempt in 1..=REMOVE_WORKTREE_RETRIES {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => return true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(error)
+                if (error.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(error.raw_os_error(), Some(32 | 33)))
+                    && attempt < REMOVE_WORKTREE_RETRIES =>
+            {
+                thread::sleep(REMOVE_WORKTREE_RETRY_STEP * attempt);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Every worktree of the repository at `dir`, the main one included, as normalized paths.
@@ -130,6 +220,12 @@ pub fn branch_tip(repository: &str, branch: &str) -> Option<String> {
     .ok()
     .map(|output| output.trim().to_owned())
     .filter(|sha| !sha.is_empty())
+}
+
+pub fn branch_missing(repository: &str, branch: &str) -> bool {
+    let reference = format!("refs/heads/{branch}");
+    git(repository, &["show-ref", "--verify", "--quiet", &reference])
+        .is_ok_and(|out| out.status.code() == Some(1))
 }
 
 /// Whether some remote-tracking branch already holds `commit`.
@@ -318,6 +414,108 @@ const MAX_QUICK_PROCESSES: usize = 8;
 
 static RUNNING: Mutex<usize> = Mutex::new(0);
 static SLOT_FREED: Condvar = Condvar::new();
+#[derive(Default)]
+struct Directories {
+    users: HashMap<String, usize>,
+    removing: std::collections::HashSet<String>,
+}
+
+static ACTIVE_DIRS: std::sync::LazyLock<Mutex<Directories>> =
+    std::sync::LazyLock::new(Default::default);
+static DIR_RELEASED: Condvar = Condvar::new();
+
+pub(crate) struct DirUse {
+    key: String,
+    exclusive: bool,
+}
+
+impl Drop for DirUse {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.exclusive {
+            active.removing.remove(&self.key);
+        } else if let Some(count) = active.users.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                active.users.remove(&self.key);
+                DIR_RELEASED.notify_all();
+            }
+        }
+    }
+}
+
+fn dir_key(dir: &str) -> String {
+    dir_key_normalized(&normalize(dir))
+}
+
+fn dir_key_normalized(normalized: &str) -> String {
+    #[cfg(windows)]
+    {
+        normalized
+            .strip_prefix(r"\\?\")
+            .unwrap_or(normalized)
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        normalized.to_owned()
+    }
+}
+
+pub(crate) fn use_dir(dir: &str) -> std::io::Result<DirUse> {
+    use_dir_key(dir_key(dir))
+}
+
+pub(crate) fn use_normalized_dir(normalized: &str) -> std::io::Result<DirUse> {
+    use_dir_key(dir_key_normalized(normalized))
+}
+
+fn use_dir_key(key: String) -> std::io::Result<DirUse> {
+    let mut active = ACTIVE_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+    if active
+        .removing
+        .iter()
+        .any(|root| Path::new(&key).starts_with(root))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "worktree removal in progress",
+        ));
+    }
+    *active.users.entry(key.clone()).or_default() += 1;
+    Ok(DirUse {
+        key,
+        exclusive: false,
+    })
+}
+
+fn reserve_removal(dir: &str) -> Result<DirUse, String> {
+    let key = dir_key(dir);
+    let target = Path::new(&key);
+    let mut active = ACTIVE_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+    if active
+        .removing
+        .iter()
+        .any(|path| target.starts_with(path) || Path::new(path).starts_with(target))
+    {
+        return Err("worktree removal in progress".into());
+    }
+    active.removing.insert(key.clone());
+    while active
+        .users
+        .keys()
+        .any(|path| Path::new(path).starts_with(target))
+    {
+        active = DIR_RELEASED
+            .wait(active)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    Ok(DirUse {
+        key,
+        exclusive: true,
+    })
+}
 
 struct Slot;
 
@@ -344,6 +542,10 @@ impl Drop for Slot {
 
 /// Runs `command` to its end, killed once it takes longer than its pace allows.
 fn execute(mut command: Command, pace: Pace, input: Option<String>) -> std::io::Result<Output> {
+    let _dir_use = command
+        .get_current_dir()
+        .map(|dir| use_dir(&dir.to_string_lossy()))
+        .transpose()?;
     let (_slot, timeout) = match pace {
         Pace::Quick => (Some(Slot::take()), QUICK_TIMEOUT),
         Pace::Slow => (None, SLOW_TIMEOUT),
@@ -369,19 +571,26 @@ fn execute(mut command: Command, pace: Pace, input: Option<String>) -> std::io::
         let sender = sender.clone();
         thread::spawn(move || {
             let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            let _ = sender.send((index, bytes));
+            let result = match pipe {
+                Some(mut pipe) => pipe.read_to_end(&mut bytes).map(|_| bytes),
+                None => Ok(bytes),
+            };
+            let _ = sender.send((index, result));
         });
     }
     drop(sender);
     let deadline = Instant::now() + timeout;
     let mut streams = [Vec::new(), Vec::new()];
+    let mut read_error = None;
     for _ in 0..2 {
         let left = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(left) {
-            Ok((index, bytes)) => streams[index] = bytes,
+            Ok((index, Ok(bytes))) => streams[index] = bytes,
+            Ok((_, Err(error))) => {
+                if read_error.is_none() {
+                    read_error = Some(error);
+                }
+            }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -392,9 +601,13 @@ fn execute(mut command: Command, pace: Pace, input: Option<String>) -> std::io::
             }
         }
     }
+    let status = child.wait()?;
+    if let Some(error) = read_error {
+        return Err(error);
+    }
     let [stdout, stderr] = streams;
     Ok(Output {
-        status: child.wait()?,
+        status,
         stdout,
         stderr,
     })
@@ -486,6 +699,127 @@ pub(crate) mod tests {
 
         assert!(!is_repository(&dir_str));
         assert_eq!(current_branch(&dir_str), None);
+        assert_eq!(read_current_branch(&dir_str), Ok(None));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_current_branch_distinguishes_detached_and_errors() {
+        let repo = temp_repository("branch-read-states");
+        let dir = repo.to_string_lossy().into_owned();
+        let config = repo.join(".git").join("config");
+
+        assert_eq!(read_current_branch(&dir), Ok(Some("main".into())));
+        assert!(!branch_missing(&dir, "main"));
+        assert!(branch_missing(&dir, "nonexistent"));
+
+        let original_config = std::fs::read(&config).unwrap();
+        std::fs::write(&config, "[broken\n").unwrap();
+        assert!(read_current_branch(&dir).is_err());
+        assert!(!branch_missing(&dir, "main"));
+        std::fs::write(&config, &original_config).unwrap();
+
+        let missing = repo.join("does-not-exist");
+        assert!(read_current_branch(&missing.to_string_lossy()).is_err());
+
+        let removing = reserve_removal(&dir).unwrap();
+        assert!(read_current_branch(&dir).is_err());
+        drop(removing);
+
+        stdout(&dir, &["checkout", "--detach", "HEAD"]).unwrap();
+        assert_eq!(read_current_branch(&dir), Ok(None));
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deregistered_cleanup_preserves_local_files() {
+        let repo = temp_repository("preserve-local");
+        let path = repo.join("leftover");
+        std::fs::create_dir(&path).unwrap();
+        let file = path.join("draft.txt");
+        std::fs::write(&file, "local").unwrap();
+        let root = repo.to_str().unwrap();
+        let dir = path.to_str().unwrap();
+        let key = dir_key(dir);
+        assert!(!finish_deregistered_worktree_removal(root, dir, &key));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "local");
+        std::fs::remove_file(file).unwrap();
+        assert!(remove_worktree(root, dir).is_err());
+        assert!(path.exists());
+        assert!(finish_deregistered_worktree_removal(root, dir, &key));
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn removing_a_directory_blocks_new_git_reads() {
+        let repo = temp_repository("exclusive-removal");
+        let dir = repo.to_str().unwrap();
+        let guard = reserve_removal(dir).unwrap();
+        assert!(use_dir(dir).is_err());
+        assert!(use_dir(repo.join(".git").to_str().unwrap()).is_err());
+        assert!(reserve_removal(dir).is_err());
+        drop(guard);
+        assert!(use_dir(dir).is_ok());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_retries_a_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let repo = temp_repository("retry-sharing");
+        let path = repo.join("leftover");
+        std::fs::create_dir(&path).unwrap();
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x02000000)
+            .open(&path)
+            .unwrap();
+        assert!(std::fs::remove_dir(&path).is_err());
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(handle);
+        });
+        let key = dir_key(path.to_str().unwrap());
+        let clean = || {
+            finish_deregistered_worktree_removal(
+                repo.to_str().unwrap(),
+                path.to_str().unwrap(),
+                &key,
+            )
+        };
+        assert!(clean());
+        closer.join().unwrap();
+        assert!(!path.exists());
+        assert!(clean());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn remove_worktree_waits_for_active_dir_use() {
+        let repo = temp_repository("remove-waits");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let worktree = repo.with_extension("wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        add_worktree(&repo_str, &worktree, "hoshi/wait").unwrap();
+        let worktree_str = worktree.to_string_lossy().into_owned();
+
+        let guard = use_dir(&worktree_str).unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_in_worker = released.clone();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            released_in_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(guard);
+        });
+
+        remove_worktree(&repo_str, &worktree_str).unwrap();
+        assert!(released.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!worktree.exists());
+        releaser.join().unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

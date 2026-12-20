@@ -5918,6 +5918,123 @@ fn the_sweep_removes_merged_worktrees_and_keeps_their_branches() {
 }
 
 #[test]
+fn releasing_a_worktree_waits_for_concurrent_branch_reads() {
+    let repo = git::tests::temp_repository("engine-release-branch-race");
+    let harness = Harness::new(
+        "release-branch-race",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let ids: Vec<String> = (0..6).map(|i| format!("w{i}123456-rest")).collect();
+    for id in &ids {
+        harness
+            .create_thread(id, ThreadWorkspace::NewWorktree)
+            .unwrap();
+    }
+    let worktrees: Vec<String> = ids
+        .iter()
+        .map(|id| harness.thread(id).worktree_path.unwrap())
+        .collect();
+    let weak = Arc::downgrade(&harness.engine.state);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_ids = ids.clone();
+    let reader_stop = stop.clone();
+    let (started, ready) = std::sync::mpsc::sync_channel(0);
+    let reader = thread::spawn(move || {
+        started.send(()).unwrap();
+        while !reader_stop.load(Ordering::Relaxed) {
+            read_branches(&weak, &reader_ids);
+        }
+    });
+    ready.recv().unwrap();
+
+    for id in &ids {
+        harness.engine.release_worktree(id).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+
+    for (id, worktree) in ids.iter().zip(&worktrees) {
+        assert!(!Path::new(worktree).exists());
+        assert!(harness.thread(id).worktree_released);
+    }
+}
+
+#[test]
+fn a_failed_branch_read_does_not_clear_the_thread_branch() {
+    let repo = git::tests::temp_repository("engine-failed-branch-read");
+    let config_path = repo.join(".git").join("config");
+    let harness = Harness::new(
+        "failed-branch-read",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness
+        .create_thread("s1234567-rest", ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let worktree = harness.thread("s1234567-rest").worktree_path.unwrap();
+    let weak = Arc::downgrade(&harness.engine.state);
+
+    let original_config = std::fs::read(&config_path).unwrap();
+    read_root_branches(&weak, &["p".into()]);
+    assert_eq!(
+        harness.engine.snapshot().project_branches,
+        vec![hoshi_core::ProjectBranch {
+            project_id: "p".into(),
+            branch: Some("main".into()),
+        }]
+    );
+    std::fs::write(&config_path, "[broken\n").unwrap();
+    read_branches(&weak, &["s1234567-rest".into()]);
+    read_root_branches(&weak, &["p".into()]);
+    std::fs::write(&config_path, &original_config).unwrap();
+
+    assert_eq!(
+        harness.thread("s1234567-rest").branch.as_deref(),
+        Some("hoshi/s1234567")
+    );
+    assert_eq!(
+        harness.engine.snapshot().project_branches,
+        vec![hoshi_core::ProjectBranch {
+            project_id: "p".into(),
+            branch: Some("main".into()),
+        }]
+    );
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _lock = loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&config_path)
+            {
+                Ok(file) => break file,
+                Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("failed to lock {}: {error}", config_path.display()),
+            }
+        };
+        read_branches(&weak, &["s1234567-rest".into()]);
+        drop(_lock);
+        assert_eq!(
+            harness.thread("s1234567-rest").branch.as_deref(),
+            Some("hoshi/s1234567")
+        );
+    }
+
+    git::stdout(&worktree, &["checkout", "--detach", "HEAD"]).unwrap();
+    read_branches(&weak, &["s1234567-rest".into()]);
+    assert_eq!(harness.thread("s1234567-rest").branch, None);
+}
+
+#[test]
 fn cleaning_up_a_merged_thread_removes_only_local_things() {
     let repo = git::tests::temp_repository("engine-cleanup");
     let harness = Harness::new(
