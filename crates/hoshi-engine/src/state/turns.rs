@@ -361,8 +361,13 @@ impl State {
                 let mut state = lock(&shared);
                 let now = now();
                 if let Some((path, branch)) = created {
-                    let events =
-                        record_worktree(&state.model, &thread_id, path.clone(), branch, true);
+                    let events = record_worktree(
+                        &state.model,
+                        &thread_id,
+                        path.clone(),
+                        branch.ok().flatten(),
+                        true,
+                    );
                     match state.commit(&events, &now) {
                         Ok(()) if !events.is_empty() => {
                             state.agent_moved(&thread_id, &turn_id, &path);

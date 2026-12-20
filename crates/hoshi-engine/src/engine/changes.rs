@@ -207,12 +207,13 @@ impl Engine {
             }
             state.begin_op(thread_id, &[&cwd])?
         };
-        let switched =
-            git::switch(&cwd, branch).map_err(|detail| CommandError::GitFailed { detail });
-        lock(&self.state).end_op(op, None)?;
-        switched?;
-        let current = git::current_branch(&cwd);
-        lock(&self.state).record_switched_branch(thread_id, &cwd, current);
+        let switched = git::switch(&cwd, branch).and_then(|()| git::read_current_branch(&cwd));
+        {
+            let mut state = lock(&self.state);
+            state.end_op(op, None)?;
+            let current = switched.map_err(|detail| CommandError::GitFailed { detail })?;
+            state.record_switched_branch(thread_id, &cwd, current);
+        }
         let state = Arc::downgrade(&self.state);
         let project_id = lock(&self.state)
             .model
