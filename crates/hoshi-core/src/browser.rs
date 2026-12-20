@@ -62,6 +62,22 @@ pub struct BrowserPage {
     rename_all_fields = "camelCase"
 )]
 pub enum BrowserInput {
+    Hover {
+        x: f64,
+        y: f64,
+    },
+    Leave,
+    CancelPress,
+    MouseDown {
+        x: f64,
+        y: f64,
+        right: bool,
+        click_count: usize,
+    },
+    MouseUp {
+        x: f64,
+        y: f64,
+    },
     Click {
         x: f64,
         y: f64,

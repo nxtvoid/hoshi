@@ -34,6 +34,8 @@ pub(crate) struct Browsing {
     state: Mutex<State>,
     /// Held while the browser starts, so it starts once.
     launching: Mutex<()>,
+    #[cfg(test)]
+    before_act_lock: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 #[derive(Default)]
@@ -55,8 +57,11 @@ struct State {
     last_fit: Option<(u32, u32)>,
 }
 
+type PageHandle = (Arc<Mutex<Page>>, Arc<Mutex<super::act::HeldState>>);
+
 struct OpenPage {
     page: Arc<Mutex<Page>>,
+    held: Arc<Mutex<super::act::HeldState>>,
     /// To close it while it is busy.
     target_id: String,
 }
@@ -192,6 +197,8 @@ impl Browsing {
             settings: Arc::default(),
             state: Mutex::default(),
             launching: Mutex::new(()),
+            #[cfg(test)]
+            before_act_lock: Mutex::default(),
         }
     }
 
@@ -214,6 +221,13 @@ impl Browsing {
     #[cfg(test)]
     pub(crate) fn hold_launch(&self) -> MutexGuard<'_, ()> {
         lock(&self.launching)
+    }
+
+    #[cfg(test)]
+    fn notify_before_act_lock(&self) -> std::sync::mpsc::Receiver<()> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *lock(&self.before_act_lock) = Some(sender);
+        receiver
     }
 
     fn settings(&self) -> BrowserSettings {
@@ -463,6 +477,7 @@ impl Browsing {
             return Err(error);
         }
         let size = page.size();
+        let held = page.held.clone();
         let target_id = page.target_id.clone();
         let page = Arc::new(Mutex::new(page));
         let viewing = {
@@ -476,6 +491,7 @@ impl Browsing {
                 thread_id.to_owned(),
                 OpenPage {
                     page: page.clone(),
+                    held,
                     target_id,
                 },
             );
@@ -597,19 +613,111 @@ impl Browsing {
     pub(crate) fn user_input(&self, thread_id: &str, input: &BrowserInput) -> Result<(), String> {
         self.guarded(|| {
             let page = self.page(thread_id)?;
-            let page = lock(&page);
-            match input {
-                BrowserInput::Click { x, y } => page.click_at((*x, *y)),
+            let mut page = lock(&page);
+            if let BrowserInput::Key { key } = input
+                && matches!(key.as_str(), "Enter" | "Escape")
+                && page.dialog_says().is_some()
+            {
+                let answered = page.press(key);
+                page.resume_after_dialog(!self.settings().agent_access);
+                return answered;
+            }
+            let pointer = !matches!(input, BrowserInput::Key { .. } | BrowserInput::Text { .. });
+            if pointer && page.dialog_says().is_none() {
+                page.flush_pending_release()?;
+            }
+            if pointer && !self.settings().agent_access && page.agent_held() {
+                page.cancel_agent_press()?;
+            }
+            let held = page.held_button();
+            match *input {
+                BrowserInput::Key { ref key } => page.press(key),
+                BrowserInput::Text { ref text } => page.insert_text(text),
+                BrowserInput::MouseDown {
+                    x,
+                    y,
+                    right,
+                    click_count,
+                } => {
+                    if held.is_some_and(|h| h.by_agent) {
+                        page.cancel_agent_press()?;
+                    } else if held.is_some() {
+                        return Ok(());
+                    }
+                    page.mouse_down((x, y), right, click_count, false)
+                }
+                BrowserInput::Click { x, y } => {
+                    if held.is_some_and(|h| h.by_agent) {
+                        page.cancel_agent_press()?;
+                    } else if held.is_some() {
+                        return Ok(());
+                    }
+                    page.mouse_down((x, y), false, 1, false)?;
+                    page.mouse_up((x, y))
+                }
+                _ if held.is_some_and(|h| h.by_agent) => Ok(()),
+                BrowserInput::CancelPress => {
+                    let held_id = held.map(|h| h.id);
+                    page.cancel_press().inspect_err(|_| {
+                        if let Some(id) = held_id
+                            && page.dialog_says().is_some()
+                        {
+                            page.defer_release(id, (-1., -1.), false);
+                        }
+                    })
+                }
+                BrowserInput::Hover { x, y } => page.move_to((x, y)),
+                BrowserInput::Leave if held.is_some() => Ok(()),
+                BrowserInput::Leave => page.move_to((-1., -1.)),
+                BrowserInput::MouseUp { x, y } => {
+                    let held_id = held.map(|h| h.id);
+                    page.mouse_up((x, y)).inspect_err(|_| {
+                        if let Some(id) = held_id
+                            && page.dialog_says().is_some()
+                        {
+                            page.defer_release(id, (x, y), false);
+                        }
+                    })
+                }
                 BrowserInput::Scroll {
                     x,
                     y,
                     delta_x,
                     delta_y,
-                } => page.scroll_at((*x, *y), (*delta_x, *delta_y)),
-                BrowserInput::Key { key } => page.press(key),
-                BrowserInput::Text { text } => page.insert_text(text),
+                } => page.scroll_at((x, y), (delta_x, delta_y)),
             }
         })
+    }
+
+    pub(crate) fn release_agent_press(&self, thread_id: &str) {
+        let release = self.state().pages.get(thread_id).and_then(|open| {
+            let press_id = lock(&open.held).request_agent_cancel()?;
+            Some((open.page.clone(), press_id))
+        });
+        if let Some((page, press_id)) = release {
+            std::thread::spawn(move || {
+                let _ = lock(&page).cancel_agent_press_id(press_id);
+            });
+        }
+    }
+
+    pub(crate) fn release_agent_presses(&self) {
+        let releases: Vec<(Arc<Mutex<Page>>, u64)> = self
+            .state()
+            .pages
+            .values()
+            .filter_map(|open| {
+                let press_id = lock(&open.held).request_agent_cancel()?;
+                Some((open.page.clone(), press_id))
+            })
+            .collect();
+        if !releases.is_empty() {
+            std::thread::spawn(move || {
+                for (page, press_id) in releases {
+                    let _ = lock(&page).cancel_agent_press_id(press_id);
+                }
+            });
+        }
     }
 
     /// Runs `expression` in the thread's open page and gives its value.
@@ -636,9 +744,13 @@ impl Browsing {
     }
 
     fn page(&self, thread_id: &str) -> Result<Arc<Mutex<Page>>, String> {
+        self.page_and_held(thread_id).map(|(page, _)| page)
+    }
+
+    fn page_and_held(&self, thread_id: &str) -> Result<PageHandle, String> {
         let state = self.state();
         match state.pages.get(thread_id) {
-            Some(open) => Ok(open.page.clone()),
+            Some(open) => Ok((open.page.clone(), open.held.clone())),
             None if state.closed_by_user.contains(thread_id) => Err(CLOSED_BY_USER.into()),
             None => Err(NO_PAGE.into()),
         }
@@ -766,7 +878,24 @@ impl Browsing {
     }
 
     fn act_on(&self, caller: &str, tool: &str, arguments: &Value) -> Result<Value, String> {
-        let page = self.page(caller)?;
+        let (page, held) = self.page_and_held(caller)?;
+        let admitted_epoch = if tool == "preview_act" {
+            // Capture before waiting on the page mutex and before reading agent_access so a
+            // concurrent turn end, interrupt, or access disable invalidates a queued request.
+            let epoch = lock(&held).cancel_epoch;
+            if !self.settings().agent_access {
+                return Err(NO_AGENT_ACCESS.into());
+            }
+            Some(epoch)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if tool == "preview_act"
+            && let Some(notify) = lock(&self.before_act_lock).take()
+        {
+            let _ = notify.send(());
+        }
         let mut page = lock(&page);
         let page = &mut *page;
         match tool {
@@ -788,9 +917,24 @@ impl Browsing {
                 Ok(result)
             }
             "preview_act" => {
+                if !self.settings().agent_access {
+                    return Err(NO_AGENT_ACCESS.into());
+                }
                 let action = text(arguments, "action").ok_or("`action` is required")?;
-                page.begin_act();
+                let epoch = admitted_epoch.unwrap_or_else(|| page.cancel_epoch());
+                if page.cancel_epoch() != epoch {
+                    return Err("agent press cancelled".into());
+                }
+                let had_dialog = page.dialog_says().is_some();
+                page.begin_act_at(epoch);
                 let acted = act(page, action, arguments);
+                if acted.is_ok()
+                    && had_dialog
+                    && action == "press"
+                    && matches!(text(arguments, "key"), Some("Enter" | "Escape"))
+                {
+                    page.resume_after_dialog(false);
+                }
                 let opened = |page: &Page| {
                     let says = page.dialog_says().filter(|_| page.has_acted())?;
                     Some(json!({ "done": action, "dialog": says }))
@@ -871,11 +1015,15 @@ fn act(page: &mut Page, action: &str, arguments: &Value) -> Result<(), String> {
     let reference = text(arguments, "ref");
     let needs_ref = || reference.ok_or(format!("`ref` is required to {action}"));
     match action {
-        "click" => match (arguments["x"].as_f64(), arguments["y"].as_f64()) {
-            (Some(x), Some(y)) => page.click_point((x, y)),
-            _ => page.click(needs_ref()?),
-        },
-        "hover" => page.hover(needs_ref()?),
+        "click" | "doubleClick" | "rightClick" | "hover" | "mouseDown" | "mouseMove"
+        | "mouseUp" => {
+            let point = match (arguments["x"].as_f64(), arguments["y"].as_f64()) {
+                (Some(x), Some(y)) => Some((x, y)),
+                (None, None) => None,
+                _ => return Err("pass both x and y".into()),
+            };
+            page.pointer(action, reference, point)
+        }
         "type" => page.type_text(
             needs_ref()?,
             arguments["text"].as_str().unwrap_or_default(),

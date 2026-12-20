@@ -365,6 +365,7 @@ mod tests {
             eprintln!("no Chromium-based browser here; skipping");
             return;
         };
+        let _slots = super::super::TestBrowserSlot::acquire_n(2);
         let profile = std::env::temp_dir().join(format!("hoshi-held-{}", std::process::id()));
         let first = held(&executable, &profile);
         let started = Instant::now();
@@ -385,6 +386,7 @@ mod tests {
             eprintln!("no Chromium-based browser here; skipping");
             return;
         };
+        let _slots = super::super::TestBrowserSlot::acquire_n(2);
         let profile = std::env::temp_dir().join(format!("hoshi-left-{}", std::process::id()));
         let left = held(&executable, &profile);
         std::fs::write(profile.join(super::OWNER_FILE), "1 1").unwrap();

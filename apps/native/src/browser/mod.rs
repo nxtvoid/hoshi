@@ -534,7 +534,15 @@ fn start_worker(
                         }
                     }
                 };
-                run_request(&engine, &thread_id, request, &failures);
+                let mut current = request;
+                while matches!(current, Request::Input(BrowserInput::Hover { .. })) {
+                    let Ok(next) = receiver.try_recv() else { break };
+                    if !matches!(next, Request::Input(BrowserInput::Hover { .. })) {
+                        run_request(&engine, &thread_id, current, &failures);
+                    }
+                    current = next;
+                }
+                run_request(&engine, &thread_id, current, &failures);
             }
         });
     match spawned {
@@ -559,7 +567,7 @@ fn run_request(
         Request::Fit(width, height) => (engine.browser_fit(thread_id, width, height), false),
         Request::Resize(width, height) => (engine.browser_resize(thread_id, width, height), true),
         Request::Scale(scale) => (engine.browser_scale(thread_id, f64::from(scale)), false),
-        Request::Input(input) => (engine.browser_input(thread_id, &input), true),
+        Request::Input(input) => (engine.browser_input(thread_id, &input), false),
         Request::Evaluate(expression, reply) => {
             if let Ok(value) = engine.browser_evaluate(thread_id, &expression) {
                 let _ = reply.send(value);

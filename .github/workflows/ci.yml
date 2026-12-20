@@ -16,6 +16,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
   # "Check (Linux)" is a required status, so it has to report on every pull request. When only docs
   # change it is skipped instead, which counts as passing; when that can't be told, it runs.
@@ -75,15 +78,17 @@ jobs:
           bun-version: 1.4.4
           no-cache: true
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -98,6 +103,17 @@ jobs:
 
       - name: Test
         run: bun run test
+
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Not a required status yet: it reports how far hoshi is from building and passing on Windows.
   check-windows:
@@ -121,15 +137,17 @@ jobs:
           bun-version: 1.4.4
           no-cache: true
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -137,8 +155,44 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Warm up Edge
+        run: |
+          pf86="$(printenv 'ProgramFiles(x86)' || true)"
+          pf="$(printenv 'ProgramFiles' || true)"
+          pf_upper="$(printenv 'PROGRAMFILES' || true)"
+          localapp="$(printenv 'LocalAppData' || true)"
+          localapp_upper="$(printenv 'LOCALAPPDATA' || true)"
+          for root in "$pf86" "$pf" "$pf_upper" "$localapp" "$localapp_upper"; do
+            [ -n "$root" ] || continue
+            for rel in \
+              "Microsoft/Edge/Application/msedge.exe" \
+              "Google/Chrome/Application/chrome.exe"; do
+              browser="$(cygpath -u "$root")/$rel"
+              if [ -f "$browser" ]; then
+                if ! /usr/bin/timeout 120 "$browser" \
+                  --headless=new --disable-gpu --no-first-run --no-default-browser-check \
+                  --dump-dom about:blank > /dev/null; then
+                  echo "::warning::browser warm-up failed for $browser"
+                fi
+                exit 0
+              fi
+            done
+          done
+          echo "::warning::no browser found for warm-up"
+
       - name: Test
         run: bun run test
+
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Not a required status yet: it reports how far hoshi is from building and passing on macOS.
   check-macos:
@@ -159,15 +213,17 @@ jobs:
           bun-version: 1.4.4
           no-cache: true
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: cargo-${{ runner.os }}-
+          key: cargo-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-v2-${{ runner.os }}-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -195,3 +251,44 @@ jobs:
           cargo nextest run --workspace --exclude hoshi-providers --no-fail-fast
           cargo test -p hoshi-providers --no-fail-fast
           bun test ./scripts
+
+      - name: Save Cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  prune-caches:
+    name: Prune Cargo caches
+    needs: [check-linux, check-windows, check-macos]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    concurrency:
+      group: prune-caches
+      cancel-in-progress: false
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Delete superseded Cargo caches on main
+        run: |
+          set -euo pipefail
+          gh cache list --ref refs/heads/main --limit 100 --sort created_at --order desc --json id,key,createdAt --jq '
+            [.[] | select(.key | test("^cargo-(v[0-9]+-)?(Linux|Windows|macOS)-")) | {id, key, createdAt, os: (.key | capture("^cargo-(?:v[0-9]+-)?(?<os>Linux|Windows|macOS)-").os)}]
+            | group_by(.os)
+            | .[]
+            | sort_by(.createdAt)
+            | .[:-1][]
+            | "\(.id) \(.key)"' |
+          while read -r id name; do
+            echo "deleting $name"
+            gh cache delete "$id"
+          done
