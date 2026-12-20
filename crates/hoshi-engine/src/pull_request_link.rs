@@ -2,12 +2,10 @@ use crate::*;
 use serde_json::{Value, json};
 
 pub(crate) fn same_repository(a: &RepositoryRef, b: &RepositoryRef) -> bool {
-    a == b
-        || (a.forge == ForgeKind::Github
-            && b.forge == ForgeKind::Github
-            && a.host == b.host
-            && a.owner.eq_ignore_ascii_case(&b.owner)
-            && a.name.eq_ignore_ascii_case(&b.name))
+    a.forge == b.forge
+        && a.host.eq_ignore_ascii_case(&b.host)
+        && a.owner.eq_ignore_ascii_case(&b.owner)
+        && a.name.eq_ignore_ascii_case(&b.name)
 }
 
 pub(crate) fn call(
@@ -29,7 +27,7 @@ pub(crate) fn call(
         });
     }
     read_branches(weak, &[caller.to_owned()]);
-    let (forge, repository, branch, revision) = {
+    let (job, mut revision) = {
         let mut state = lock(&shared);
         let branch = state
             .link_thread(caller)
@@ -37,44 +35,65 @@ pub(crate) fn call(
             .branch
             .clone();
         state.read_origin(caller);
-        if state.pull_request_links.contains_key(caller)
-            && state.pull_request_target_of(caller).is_none()
-        {
-            return Err("linked repository unavailable, unlink the pull request first".into());
-        }
-        if state.pull_request_links.contains_key(caller)
-            || state.pull_requests.get(caller).is_some_and(|pr| {
-                !pr.state.is_finished() && Some(&pr.head_branch) == branch.as_ref()
-            })
-        {
+        let linked = state.pull_request_links.get(caller).copied();
+        let (forge, repository) =
+            state
+                .pull_request_target_of(caller)
+                .ok_or(if linked.is_some() {
+                    "linked repository unavailable, unlink the pull request first"
+                } else {
+                    "this project has no connected forge"
+                })?;
+        if state.pull_requests.get(caller).is_some_and(|pr| {
+            !pr.state.is_finished()
+                && linked.map_or(Some(&pr.head_branch) == branch.as_ref(), |n| n == pr.number)
+        }) {
             return state.watch_pull_request(caller);
         }
-        let (forge, repository) = state
-            .pull_request_target_of(caller)
-            .ok_or("this project has no connected forge")?;
+        let source = match linked {
+            Some(n) => PullRequestSource::Linked(n),
+            None => {
+                PullRequestSource::Branch(branch.ok_or("the thread has no checked out branch")?)
+            }
+        };
         (
-            forge,
-            repository,
-            branch,
+            PullRequestJob {
+                thread_id: caller.into(),
+                source,
+                repository,
+                forge,
+            },
             state.pull_requests.revision(caller),
         )
     };
-    let branch = branch.ok_or("the thread has no checked out branch")?;
-    let result = forge
-        .pull_request_for_branch(&repository, &branch)
-        .map_err(|e| e.to_string())?;
-    let job = PullRequestJob {
-        thread_id: caller.to_owned(),
-        source: PullRequestSource::Branch(branch),
-        repository,
-        forge,
-    };
-    let mut state = lock(&shared);
-    if !state.current_pull_request_job(&job) {
-        return Err("the thread's branch or linked pull request changed during lookup".into());
+    for attempt in 0..2 {
+        let result = job.read().map_err(|e| e.to_string())?;
+        let mut state = lock(&shared);
+        if !state.current_pull_request_job(&job)
+            || state
+                .pull_request_target_of(caller)
+                .is_none_or(|(_, repo)| !same_repository(&repo, &job.repository))
+        {
+            return Err("the thread's branch or linked pull request changed during lookup".into());
+        }
+        if state.pull_requests.revision(caller) == revision {
+            state.apply_pull_request_sync(&job, revision, Ok(result));
+            return state.watch_pull_request(caller);
+        }
+        if state.pull_requests.get(caller).is_some_and(|pr| {
+            !pr.state.is_finished()
+                && match &job.source {
+                    PullRequestSource::Linked(n) => pr.number == *n,
+                    PullRequestSource::Branch(branch) => pr.head_branch == *branch,
+                }
+        }) {
+            return state.watch_pull_request(caller);
+        }
+        if attempt == 0 {
+            revision = state.pull_requests.revision(caller);
+        }
     }
-    state.apply_pull_request_sync(&job, revision, Ok(result));
-    state.watch_pull_request(caller)
+    Err("the pull request changed during lookup, retry watching it".into())
 }
 
 impl Engine {
@@ -120,7 +139,7 @@ fn change_link(
             parse_pull_request_url(url.trim()).ok_or(CommandError::InvalidPullRequestLink)?;
         state.read_origin(caller);
         let (forge, repository) = state
-            .pull_request_target_of(caller)
+            .project_forge(caller)
             .ok_or(CommandError::ForgeUnavailable)?;
         if !same_repository(&target, &repository) {
             return Err(CommandError::InvalidPullRequestLink);
@@ -133,15 +152,18 @@ fn change_link(
     let mut state = lock(shared);
     if state.pull_request_links.get(caller).copied() != previous
         || state
-            .pull_request_target_of(caller)
+            .project_forge(caller)
             .is_none_or(|(_, current)| !same_repository(&current, &repository))
-        || pr.number != number
-        || parse_pull_request_url(&pr.url)
-            .is_none_or(|(repo, n)| n != number || !same_repository(&repo, &repository))
     {
         return Err(CommandError::ThreadBusy {
             thread_id: caller.into(),
         });
+    }
+    if pr.number != number
+        || parse_pull_request_url(&pr.url)
+            .is_none_or(|(repo, n)| n != number || !same_repository(&repo, &repository))
+    {
+        return Err(CommandError::InvalidPullRequestLink);
     }
     state.set_link(caller, Some(pr.clone()))?;
     Ok(Some(pr))
@@ -163,17 +185,26 @@ impl State {
 
     fn set_link(&mut self, caller: &str, pr: Option<PullRequest>) -> Result<(), CommandError> {
         let watching = self.link_thread(caller)?.watching_pull_request;
-        let number = pr.as_ref().map(|pr| pr.number);
-        if watching && (number.is_none() || number != self.pull_requests.number(caller)) {
+        let changed =
+            pr.as_ref().map(|pr| &pr.url) != self.pull_requests.get(caller).map(|pr| &pr.url);
+        if watching && (pr.is_none() || changed) {
             return Err(CommandError::PullRequestWatched);
         }
-        let changed = number != self.pull_requests.number(caller);
         let update = ThreadPullRequest {
             thread_id: caller.to_owned(),
             pull_request: pr,
         };
-        if let Some(pr) = &update.pull_request {
+        if changed || update.pull_request.is_none() {
+            self.store
+                .replace_pull_request_link(caller, update.pull_request.as_ref())
+                .map_err(internal)?;
+            self.watches.remove(caller);
+            self.watch_reads.remove(caller);
+            self.pending_wakes.remove(caller);
+        } else if let Some(pr) = &update.pull_request {
             self.store.link_pull_request(caller, pr).map_err(internal)?;
+        }
+        if let Some(pr) = &update.pull_request {
             self.pull_request_links.insert(caller.to_owned(), pr.number);
             self.pull_requests.record(
                 caller,
@@ -184,13 +215,9 @@ impl State {
                 Utc::now(),
             );
         } else {
-            self.store.unlink_pull_request(caller).map_err(internal)?;
             self.pull_request_links.remove(caller);
             self.pull_requests.forget(caller);
             self.wake_sync();
-        }
-        if changed || number.is_none() {
-            self.pending_wakes.remove(caller);
         }
         self.pull_request_cache.forget(caller);
         (self.notify)(Notification::PullRequest(update));

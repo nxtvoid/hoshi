@@ -142,6 +142,9 @@ impl Candidate {
     }
 
     pub(crate) fn matches_checkout(&self) -> bool {
+        if matches!(std::path::Path::new(&self.path).try_exists(), Ok(false)) {
+            return git::branch_tip(&self.root, &self.branch).as_ref() == Some(&self.head);
+        }
         git::current_branch(&self.path).as_ref() == Some(&self.branch)
             && git::branch_tip(&self.path, &self.branch).as_ref() == Some(&self.head)
     }
@@ -164,6 +167,10 @@ pub(crate) fn sweep(shared: &Arc<Mutex<State>>, terminals: &Terminals) -> Merged
     };
     for candidate in candidates {
         let thread_id = candidate.thread_id.clone();
+        if !candidate.matches_checkout() {
+            cleanup.kept.push((thread_id, KeptReason::NewCommits));
+            continue;
+        }
         match release_worktree(shared, terminals, &thread_id, Some(&candidate)) {
             Ok(()) => cleanup.removed.push(thread_id),
             Err(error) => {

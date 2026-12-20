@@ -14,7 +14,7 @@ impl State {
     /// Whether the thread's agent opens pull requests through hoshi: its repository is on
     /// Bitbucket, which has no CLI the agent could sign in with.
     pub(crate) fn opens_pull_requests(&self, thread_id: &str) -> bool {
-        self.pull_request_target_of(thread_id)
+        self.project_forge(thread_id)
             .is_some_and(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
     }
 }
@@ -53,7 +53,7 @@ pub(crate) fn create_pull_request(
     let shared = state.upgrade().ok_or("hoshi is closing")?;
     let (cwd, target) = {
         let state = lock(&shared);
-        (state.cwd(caller), state.pull_request_target_of(caller))
+        (state.cwd(caller), state.project_forge(caller))
     };
     let cwd = cwd.ok_or("this thread no longer exists")?;
     let (forge, repository) = target

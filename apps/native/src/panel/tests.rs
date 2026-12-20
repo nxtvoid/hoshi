@@ -850,6 +850,30 @@ fn actions(forge: &FakeForge) -> Vec<hoshi_core::PullRequestAction> {
 }
 
 #[gpui_kit::test]
+fn switching_prs_replaces_the_code_view_and_unlinking_drops_it(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "pr-code-switch", 0);
+    let surface = pull_request_surface(&mut h, Arc::new(FakeForge::default()));
+    surface.update(&mut h.cx, |s, cx| {
+        s.select(super::pull_request::Tab::Code, cx)
+    });
+    let first = surface.read_with(&h.cx, |s, _| s.code_id().unwrap());
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let pr = workspace.pull_requests.get_mut("t").unwrap();
+        pr.number = 52;
+        pr.url = "https://example.com/pull/52".into();
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    assert_ne!(surface.read_with(&h.cx, |s, _| s.code_id().unwrap()), first);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.pull_requests.remove("t");
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    assert!(surface.read_with(&h.cx, |s, _| s.code_id().is_none()));
+}
+
+#[gpui_kit::test]
 fn drafts_survive_refresh_but_cannot_be_saved_to_another_pr(cx: &mut TestAppContext) {
     use super::pull_request::Editing;
     let mut h = harness(cx, "pr-draft-switch", 0);
@@ -1050,6 +1074,35 @@ fn press(h: &mut Harness, key: &'static str) {
     });
     h.cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
     redraw(&mut h.cx);
+}
+
+#[gpui_kit::test]
+fn a_merge_confirmation_cannot_follow_a_different_pr(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "pr-switch-confirm", 0);
+    let forge = Arc::new(FakeForge::default());
+    let _surface = pull_request_surface(&mut h, forge.clone());
+    click(&mut h, "merge-menu");
+    press(&mut h, "down");
+    press(&mut h, "enter");
+    advance(&mut h, Duration::from_millis(500));
+    assert_eq!(
+        h.cx.update(|window, cx| hoshi_ui::DialogLayer::open_count(window, cx)),
+        1
+    );
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let pr = workspace.pull_requests.get_mut("t").unwrap();
+        pr.number = 51;
+        pr.url = "https://example.com/pull/51".into();
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    press(&mut h, "enter");
+    advance(&mut h, Duration::from_secs(1));
+    assert_eq!(
+        h.cx.update(|window, cx| hoshi_ui::DialogLayer::open_count(window, cx)),
+        0
+    );
+    assert!(actions(&forge).is_empty());
 }
 
 #[gpui_kit::test]

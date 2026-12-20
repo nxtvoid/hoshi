@@ -43,7 +43,7 @@ impl Engine {
             (
                 state.cwd(thread_id),
                 state.adapter.clone(),
-                state.pull_request_target_of(thread_id),
+                state.project_forge(thread_id),
                 state.notify.clone(),
             )
         };

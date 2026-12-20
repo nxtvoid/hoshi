@@ -628,20 +628,23 @@ struct PullRequestJob {
 type PullRequestRead = Result<Option<PullRequest>, ForgeError>;
 
 impl PullRequestJob {
+    fn read(&self) -> PullRequestRead {
+        match &self.source {
+            PullRequestSource::Linked(number) => {
+                self.forge.pull_request(&self.repository, *number).map(Some)
+            }
+            PullRequestSource::Branch(branch) => {
+                self.forge.pull_request_for_branch(&self.repository, branch)
+            }
+        }
+    }
     fn read_once<'a>(
         &'a self,
         reads: &mut HashMap<(&'a RepositoryRef, &'a PullRequestSource), PullRequestRead>,
     ) -> PullRequestRead {
         reads
             .entry((&self.repository, &self.source))
-            .or_insert_with(|| match &self.source {
-                PullRequestSource::Linked(number) => {
-                    self.forge.pull_request(&self.repository, *number).map(Some)
-                }
-                PullRequestSource::Branch(branch) => {
-                    self.forge.pull_request_for_branch(&self.repository, branch)
-                }
-            })
+            .or_insert_with(|| self.read())
             .clone()
     }
 }

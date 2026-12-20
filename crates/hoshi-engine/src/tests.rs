@@ -8347,8 +8347,8 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
             RepositoryRef {
                 forge: ForgeKind::Bitbucket,
                 host: "bitbucket.org".into(),
-                owner: "acme".into(),
-                name: "shop".into(),
+                owner: "Acme".into(),
+                name: "Shop".into(),
             },
         );
         state.viewers.insert(ForgeKind::Bitbucket, "ana".into());

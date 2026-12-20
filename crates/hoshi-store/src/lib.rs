@@ -474,6 +474,10 @@ impl Store {
                 DELETE FROM pull_requests WHERE linked_number IS NOT NULL;
                 ALTER TABLE pull_requests DROP COLUMN linked_number;")?;
         }
+        tx.execute(
+            "DELETE FROM pull_request_links WHERE thread_id NOT IN (SELECT id FROM threads)",
+            [],
+        )?;
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
         tx.commit()?;
         Ok(Self { conn })
@@ -819,29 +823,53 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?)
     }
 
-    pub fn link_pull_request(
+    pub fn replace_pull_request_link(
         &mut self,
         thread_id: &str,
-        pr: &hoshi_core::PullRequest,
+        pr: Option<&hoshi_core::PullRequest>,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO pull_request_links (thread_id, pull_request_json, linked_number) VALUES (?1, ?2, ?3)",
-            params![thread_id, serde_json::to_string(pr)?, pr.number],
-        )?;
-        Ok(())
-    }
-
-    pub fn unlink_pull_request(&mut self, thread_id: &str) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "DELETE FROM pull_request_links WHERE thread_id = ?1",
+            "DELETE FROM pull_request_details WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pull_request_watches WHERE thread_id = ?1",
             [thread_id],
         )?;
         tx.execute(
             "DELETE FROM pull_requests WHERE thread_id = ?1",
             [thread_id],
         )?;
+        if let Some(pr) = pr {
+            Self::write_link(&tx, thread_id, pr)?;
+        } else {
+            tx.execute(
+                "DELETE FROM pull_request_links WHERE thread_id = ?1",
+                [thread_id],
+            )?;
+        }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn link_pull_request(
+        &mut self,
+        thread_id: &str,
+        pr: &hoshi_core::PullRequest,
+    ) -> Result<(), StoreError> {
+        Self::write_link(&self.conn, thread_id, pr)
+    }
+
+    fn write_link(
+        conn: &Connection,
+        thread_id: &str,
+        pr: &hoshi_core::PullRequest,
+    ) -> Result<(), StoreError> {
+        conn.execute(
+            "INSERT OR REPLACE INTO pull_request_links (thread_id, pull_request_json, linked_number) VALUES (?1, ?2, ?3)",
+            params![thread_id, serde_json::to_string(pr)?, pr.number],
+        )?;
         Ok(())
     }
 

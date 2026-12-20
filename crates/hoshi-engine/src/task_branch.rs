@@ -45,13 +45,16 @@ pub(crate) fn adopt(
             .worktree_path
             .clone()
             .ok_or("task has no worktree")?;
-        if git::normalize(&parent) == git::normalize(&child)
+        let parent_path = git::normalize(&parent);
+        let child_path = git::normalize(&child);
+        if parent_path == child_path
             || state.model.threads().any(|t| {
                 t.id != caller
                     && t.id != task
-                    && t.worktree_path
-                        .as_ref()
-                        .is_some_and(|p| p == &child || p == &parent)
+                    && t.worktree_path.as_ref().is_some_and(|p| {
+                        let path = git::normalize(p);
+                        path == child_path || path == parent_path
+                    })
             })
         {
             return Err("adoption requires two unshared worktrees".into());

@@ -2,6 +2,7 @@ use super::*;
 use hoshi_core::{PullRequest, PullRequestState};
 
 struct StubForge {
+    before_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     by_number: Mutex<HashMap<u32, Result<PullRequest, ForgeError>>>,
     by_branch: Mutex<HashMap<String, Result<Option<PullRequest>, ForgeError>>>,
 }
@@ -9,6 +10,7 @@ struct StubForge {
 impl StubForge {
     fn new() -> Self {
         Self {
+            before_lookup: Mutex::new(None),
             by_number: Mutex::new(HashMap::new()),
             by_branch: Mutex::new(HashMap::new()),
         }
@@ -51,6 +53,9 @@ impl Forge for StubForge {
         _: &RepositoryRef,
         branch: &str,
     ) -> Result<Option<PullRequest>, ForgeError> {
+        if let Some(hook) = self.before_lookup.lock().unwrap().take() {
+            hook();
+        }
         self.by_branch
             .lock()
             .unwrap()
@@ -1116,6 +1121,7 @@ fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
         state.pull_requests.check_soon("t");
         assert!(state.due_pull_request_jobs().is_empty());
         assert!(state.pull_request_target_of("t").is_none());
+        assert!(state.project_forge("t").is_some());
         assert!(!state.model.thread("t").unwrap().watching_pull_request);
     }
     lock(&harness.engine.state)
@@ -1143,6 +1149,60 @@ fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
 }
 
 #[test]
+fn a_link_can_be_replaced_after_the_origin_changes() {
+    let repo = git::tests::temp_repository("replace-origin");
+    let harness = Harness::new(
+        "replace-origin",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(StubForge::new());
+    let mut pr = pull_request(43, "feature", "main", PullRequestState::Open);
+    forge.set_pull_request(pr.clone());
+    attach_forge(&harness, forge.clone());
+    let engine = &harness.engine;
+    engine.set_pull_request_link("t", Some(&pr.url)).unwrap();
+    {
+        let mut state = lock(&engine.state);
+        let mut other = state.repositories["p"].clone();
+        other.name = "another".into();
+        state.set_repository("p", other);
+        assert!(state.pull_request_target_of("t").is_none());
+    }
+    pr.url = "https://github.com/acme/another/pull/43".into();
+    forge.set_pull_request(pr.clone());
+    engine.set_pull_request_link("t", Some(&pr.url)).unwrap();
+    assert_eq!(engine.pull_request_target("t").unwrap().1.name, "another");
+}
+
+#[test]
+fn watching_a_reopened_link_refreshes_by_number() {
+    let repo = git::tests::temp_repository("watch-reopened");
+    let harness = Harness::new(
+        "watch-reopened",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(StubForge::new());
+    let mut pr = pull_request(43, "other", "main", PullRequestState::Closed);
+    forge.set_pull_request(pr.clone());
+    attach_forge(&harness, forge.clone());
+    harness
+        .engine
+        .set_pull_request_link("t", Some(&pr.url))
+        .unwrap();
+    pr.state = PullRequestState::Open;
+    forge.set_pull_request(pr);
+    let weak = Arc::downgrade(&harness.engine.state);
+    let result =
+        pull_request_link::call(&weak, "t", "watch_pull_request", &serde_json::json!({})).unwrap();
+    assert_eq!(result["number"], 43);
+    assert!(harness.thread("t").watching_pull_request);
+}
+
+#[test]
 fn watch_looks_up_a_new_pr_before_background_sync() {
     let repo = git::tests::temp_repository("watch-before-sync");
     let harness = Harness::new(
@@ -1160,6 +1220,36 @@ fn watch_looks_up_a_new_pr_before_background_sync() {
         pull_request_link::call(&weak, "t", "watch_pull_request", &serde_json::json!({})).unwrap();
     assert_eq!(result["number"], 7);
     assert!(harness.thread("t").watching_pull_request);
+}
+
+#[test]
+fn watch_retries_when_an_empty_poll_finishes_during_lookup() {
+    let repo = git::tests::temp_repository("watch-race");
+    let harness = Harness::new(
+        "watch-race",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let weak = Arc::downgrade(&harness.engine.state);
+    read_branches(&weak, &["t".into()]);
+    let forge = Arc::new(StubForge::new());
+    forge.set_pull_request(pull_request(7, "main", "release", PullRequestState::Open));
+    let shared = weak.clone();
+    *forge.before_lookup.lock().unwrap() = Some(Box::new(move || {
+        lock(&shared.upgrade().unwrap()).pull_requests.record(
+            "t",
+            ForgeKind::Github,
+            Ok(None),
+            false,
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+    }));
+    attach_forge(&harness, forge);
+    let result =
+        pull_request_link::call(&weak, "t", "watch_pull_request", &serde_json::json!({})).unwrap();
+    assert_eq!(result["number"], 7);
 }
 
 #[test]

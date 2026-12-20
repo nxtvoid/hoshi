@@ -23,7 +23,7 @@ fn project_created(id: &str) -> Event {
 
 #[test]
 fn upgrades_links_from_the_inline_schema() {
-    let store = Store::open_in_memory().unwrap();
+    let (store, _) = store_with_thread();
     store.conn.execute_batch("DROP TABLE pull_request_links;
         ALTER TABLE pull_requests ADD COLUMN linked_number INTEGER;
         INSERT INTO pull_requests (thread_id, pull_request_json, linked_number) VALUES ('t', '{}', 23);").unwrap();
@@ -523,6 +523,12 @@ fn a_cached_pull_request_survives_a_restart_and_goes_with_its_thread() {
         .link_pull_request("t", update.pull_request.as_ref().unwrap())
         .unwrap();
     store.save_pull_request(&update).unwrap();
+    store
+        .link_pull_request(
+            "deleted-during-downgrade",
+            update.pull_request.as_ref().unwrap(),
+        )
+        .unwrap();
     store.conn.execute("DELETE FROM pull_requests", []).unwrap();
     store
         .conn

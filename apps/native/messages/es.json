@@ -473,7 +473,7 @@
   "link_pr_from_clipboard": "Vincular PR desde el portapapeles",
   "unlink_pr_menu": "Desvincular PR",
   "invalid_pr_link": "Copia la URL de un pull request de este repositorio e inténtalo de nuevo.",
-  "unlink_pr_watched": "Deja de vigilar este pull request antes de desvincularlo.",
+  "unlink_pr_watched": "Deja de vigilar este pull request antes de cambiar o quitar el v?nculo.",
   "copy_branch_menu": "Copiar rama",
   "copied": "Copiado",
   "copy_code": "Copiar código",

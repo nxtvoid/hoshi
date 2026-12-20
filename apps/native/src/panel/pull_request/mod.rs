@@ -470,6 +470,11 @@ impl PullRequestSurface {
     }
 
     #[cfg(test)]
+    pub fn code_id(&self) -> Option<EntityId> {
+        self.code.as_ref().map(|code| code.entity_id())
+    }
+
+    #[cfg(test)]
     pub fn is_editing(&self, editing: &Editing) -> bool {
         match editing {
             Editing::Title => self.title.is_some(),
@@ -512,6 +517,16 @@ impl PullRequestSurface {
         self.workspace.read(cx).logins.get(&forge).cloned()
     }
 
+    fn same_target(&self, generation: u64, cx: &App) -> bool {
+        self.editor_generation == generation
+            && self
+                .workspace
+                .read(cx)
+                .pull_requests
+                .get(&self.thread_id)
+                .is_some_and(|pr| self.editor_url.as_ref() == Some(&pr.url))
+    }
+
     fn detail(&self, cx: &App) -> Option<PullRequestDetail> {
         self.workspace
             .read(cx)
@@ -530,6 +545,7 @@ impl PullRequestSurface {
         if self.editor_url != url {
             self.editor_url = url;
             self.editor_generation += 1;
+            self.code = None;
             self.title = None;
             self.body = None;
             self.replies.clear();
@@ -553,6 +569,8 @@ impl PullRequestSurface {
         }
         if let Some(code) = &self.code {
             code.update(cx, |code, cx| code.reload(cx));
+        } else if self.tab == Tab::Code {
+            self.select(Tab::Code, cx);
         }
         self.read_detail(cx);
     }
@@ -652,7 +670,7 @@ impl PullRequestSurface {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                if this.editor_generation != generation {
+                if !this.same_target(generation, cx) {
                     return;
                 }
                 match ask {

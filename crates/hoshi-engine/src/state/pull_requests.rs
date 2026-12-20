@@ -78,11 +78,14 @@ impl State {
         &self,
         thread_id: &str,
     ) -> Option<(Arc<dyn Forge>, RepositoryRef)> {
+        let (forge, repository) = self.project_forge(thread_id)?;
+        self.link_matches(thread_id, &repository)
+            .then_some((forge, repository))
+    }
+
+    pub(crate) fn project_forge(&self, thread_id: &str) -> Option<(Arc<dyn Forge>, RepositoryRef)> {
         let thread = self.model.thread(thread_id)?;
         let repository = self.repositories.get(thread.project_id.as_ref()?)?.clone();
-        if !self.link_matches(thread_id, &repository) {
-            return None;
-        }
         let forge = self.forges.get(&repository.forge)?.clone();
         Some((forge, repository))
     }
