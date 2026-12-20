@@ -2388,6 +2388,7 @@ fn an_answer_reaches_the_turn_that_asked() {
     harness
         .engine
         .dispatch(Command::RequestRespond {
+            answer_attachments: Vec::new(),
             thread_id: "t".into(),
             request_id: "r1".into(),
             response: response.clone(),
@@ -2437,20 +2438,185 @@ fn a_request_left_open_by_a_crash_is_cancelled_on_startup() {
 }
 
 #[test]
+fn a_custom_answer_references_its_image_once_on_the_waiting_turn() {
+    for native in [false, true] {
+        let harness = Harness::in_memory(
+            if native {
+                "question-native-image"
+            } else {
+                "question-image"
+            },
+            vec![ProviderOutput::RequestOpened {
+                request_id: "q1".into(),
+                content: ItemContent::Questions {
+                    questions: ["Color?", "Shape?"]
+                        .into_iter()
+                        .map(|question| hoshi_core::Question {
+                            header: String::new(),
+                            question: question.into(),
+                            options: Vec::new(),
+                            multi_select: false,
+                        })
+                        .collect(),
+                    status: RequestStatus::Pending,
+                    answers: None,
+                    answer_attachments: Vec::new(),
+                },
+            }],
+        );
+        let steers = Arc::new(Mutex::new(Vec::new()));
+        let active = if native {
+            let active = Arc::new(FakeAdapter {
+                requests: Mutex::default(),
+                script: harness.adapter.script.clone(),
+                title: None,
+                responses: Arc::default(),
+                steers: Some(steers.clone()),
+                finishers: Mutex::default(),
+            });
+            harness.engine.set_adapter(Some(active.clone()));
+            active
+        } else {
+            harness.adapter.clone()
+        };
+        harness.send("t", "m1", "paint it");
+        harness.wait_for(|event| match event {
+            Event::ThreadStatusSet { .. } => Some(()),
+            _ => None,
+        });
+        let image = harness
+            .engine
+            .save_image("sample.png", "image/png", "cG5n")
+            .unwrap();
+        let path = harness.engine.attachment_path(&image).unwrap();
+        let answers = vec!["Green".to_owned(), "Match this".to_owned()];
+        {
+            let mut state = lock(&harness.engine.state);
+            assert!(state.turns.get_mut("t").unwrap().questions.remove("q1"));
+            let command = || Command::RequestRespond {
+                thread_id: "t".into(),
+                request_id: "q1".into(),
+                response: RequestResponse::Answers {
+                    answers: answers.clone(),
+                },
+                answer_attachments: vec![vec![], vec![image.clone()]],
+            };
+            let err = state.run_command(command());
+            assert!(matches!(err, Err(CommandError::ThreadBusy { .. })));
+            assert!(state.model.pending_request("q1").is_some());
+            assert!(steers.lock().unwrap().is_empty());
+            assert!(active.responses.lock().unwrap().is_empty());
+            state
+                .turns
+                .get_mut("t")
+                .unwrap()
+                .questions
+                .insert("q1".into());
+
+            let path = harness.data_dir.join("rejected.sqlite");
+            let failing = Store::open(&path).unwrap();
+            rusqlite::Connection::open(&path).unwrap().execute_batch(
+                "CREATE TRIGGER reject_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'rejected'); END;"
+            ).unwrap();
+            let original = std::mem::replace(&mut state.store, failing);
+            assert!(matches!(
+                state.run_command(command()),
+                Err(CommandError::Internal { .. })
+            ));
+            assert!(state.model.pending_request("q1").is_some());
+            assert!(steers.lock().unwrap().is_empty());
+            assert!(active.responses.lock().unwrap().is_empty());
+            let turn = state.turns.remove("t").unwrap();
+            state.thread_ops.insert("t".into(), Vec::new());
+            assert!(matches!(
+                state.run_command(command()),
+                Err(CommandError::Internal { .. })
+            ));
+            assert!(state.thread_ops.remove("t").unwrap().is_empty());
+            state.turns.insert("t".into(), turn);
+            state.store = original;
+        }
+        harness
+            .engine
+            .dispatch(Command::RequestRespond {
+                thread_id: "t".into(),
+                request_id: "q1".into(),
+                response: RequestResponse::Answers { answers },
+                answer_attachments: vec![vec![], vec![image.clone()]],
+            })
+            .unwrap();
+        assert_eq!(
+            *active.responses.lock().unwrap(),
+            vec![(
+                "q1".into(),
+                RequestResponse::Answers {
+                    answers: vec![
+                        "Green".into(),
+                        if native {
+                            "Match this".into()
+                        } else {
+                            format!("Match this\n\n[Image #1 \"sample.png\" is saved at: {path}]")
+                        }
+                    ]
+                }
+            )]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"png");
+        assert_eq!(active.requests.lock().unwrap().len(), 1);
+        assert_eq!(steers.lock().unwrap().len(), usize::from(native));
+        let item = harness.engine.thread_item("t", "q1").unwrap().unwrap();
+        let ItemContent::Questions {
+            answers,
+            answer_attachments,
+            ..
+        } = item.content
+        else {
+            panic!("expected questions");
+        };
+        assert_eq!(answers.unwrap(), ["Green", "Match this"]);
+        assert_eq!(answer_attachments, vec![vec![], vec![image]]);
+        harness
+            .engine
+            .dispatch(Command::ThreadDelete {
+                thread_id: "t".into(),
+            })
+            .unwrap();
+        assert!(!std::path::Path::new(&path).exists());
+    }
+}
+
+#[test]
 fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
-    let dir = scratch_dir("crash-question");
+    check_crash_answer(false);
+    check_crash_answer(true);
+}
+fn check_crash_answer(deferred: bool) {
+    let dir = scratch_dir(if deferred {
+        "crash-deferred"
+    } else {
+        "crash-question"
+    });
     let database = dir.join("state.sqlite");
     let asked = vec![ProviderOutput::RequestOpened {
         request_id: "q1".into(),
         content: ItemContent::Questions {
-            questions: vec![hoshi_core::Question {
-                header: "Color".into(),
-                question: "Which color?".into(),
-                options: Vec::new(),
-                multi_select: false,
-            }],
+            questions: vec![
+                hoshi_core::Question {
+                    header: String::new(),
+                    question: "First?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                },
+                hoshi_core::Question {
+                    header: "Color".into(),
+                    question: "Which color?".into(),
+                    options: Vec::new(),
+                    multi_select: false,
+                },
+            ],
             status: RequestStatus::Pending,
             answers: None,
+            answer_attachments: Vec::new(),
         },
     }];
     let harness = Harness::new(
@@ -2472,32 +2638,58 @@ fn a_question_left_open_by_a_crash_is_answered_in_a_message() {
             let _ = sender.send(envelope.event);
         }
     });
-    let data_dir = scratch_dir("crash-question-reopened");
+    let data_dir = scratch_dir(if deferred {
+        "crash-deferred-reopened"
+    } else {
+        "crash-question-reopened"
+    });
     let engine = Engine::from_store(Store::open(&database).unwrap(), &data_dir, notify).unwrap();
     let again = adapter(None);
     engine.set_adapter(Some(again.clone()));
     assert_eq!(engine.snapshot().pending_requests.len(), 1);
     assert_eq!(engine.snapshot().threads[0].status, ThreadStatus::Idle);
 
+    let op = deferred.then(|| lock(&engine.state).begin_op("t", &[]).unwrap());
+    let first = engine.save_image("first.png", "image/png", "YWJj").unwrap();
+    let image = engine
+        .save_image("sample.png", "image/png", "cG5n")
+        .unwrap();
     engine
         .dispatch(Command::RequestRespond {
             thread_id: "t".into(),
             request_id: "q1".into(),
             response: RequestResponse::Answers {
-                answers: vec!["Blue".into()],
+                answers: vec![
+                    "[Image #1]".into(),
+                    "Blue [Image #1] and [Image #2]\n```\n[Image #1]\n```".into(),
+                ],
             },
+            answer_attachments: vec![vec![first.clone()], vec![image.clone()]],
         })
         .unwrap();
+    if let Some(op) = op {
+        let mut state = lock(&engine.state);
+        assert_eq!(
+            state.queued["t"][0].attachments,
+            [first.clone(), image.clone()]
+        );
+        assert!(again.requests.lock().unwrap().is_empty());
+        state.end_op(op, None).unwrap();
+    }
     events
         .iter()
         .find(|event| matches!(event, Event::TurnStarted { .. }))
         .unwrap();
 
     assert!(engine.snapshot().pending_requests.is_empty());
+    let sent = again.requests.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].attachments.len(), 2);
+    assert_eq!(sent[0].attachments[0].attachment, first);
+    assert_eq!(sent[0].attachments[1].attachment, image);
     assert_eq!(
-        again.requests.lock().unwrap()[0].prompt,
-        "Which color?
-Blue"
+        sent[0].prompt,
+        "First?\n[Image #1]\n\nWhich color?\nBlue [Image #2] and `[Image #2]`\n```\n[Image #1]\n```"
     );
 }
 

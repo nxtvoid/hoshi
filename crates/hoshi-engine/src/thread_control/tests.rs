@@ -385,16 +385,23 @@ fn pending_questions_are_listed_read_and_answered_but_never_approvals() {
         options: vec![option("Red"), option("Blue")],
         multi_select: false,
     };
-    add(
-        &engine,
-        "o",
-        "q1",
-        ItemContent::Questions {
-            questions: vec![question("Which color?"), question("Which shade?")],
-            status: RequestStatus::Pending,
-            answers: None,
-        },
-    );
+    {
+        let mut state = lock(&engine.state);
+        let turn_id = state.turns["o"].id.clone();
+        state.receive(
+            "o",
+            &turn_id,
+            ProviderOutput::RequestOpened {
+                request_id: "q1".into(),
+                content: ItemContent::Questions {
+                    questions: vec![question("Which color?"), question("Which shade?")],
+                    status: RequestStatus::Pending,
+                    answers: None,
+                    answer_attachments: Vec::new(),
+                },
+            },
+        );
+    }
     add(
         &engine,
         "o",

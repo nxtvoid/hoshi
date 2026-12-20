@@ -197,6 +197,9 @@ pub fn save(home: &Path, drafts: &HashMap<String, Draft>) -> std::io::Result<()>
     std::fs::write(file(home), serde_json::to_string(drafts)?)
 }
 
+pub fn question_id(key: &str) -> Option<&str> {
+    key.strip_prefix("question:")?.splitn(3, ':').nth(2)
+}
 #[cfg(test)]
 mod tests {
     use super::{Attachment, Draft, key, new_thread_project, parse};

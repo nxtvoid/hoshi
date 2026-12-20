@@ -1,0 +1,11 @@
+[test-groups.browser]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = 'package(hoshi-engine) & test(/^browser::/)'
+test-group = 'browser'
+
+[[profile.default.overrides]]
+filter = 'package(hoshi-engine) & test(/^browser::launch::tests::(a_profile_another_browser_holds_starts_on_a_spare_one|a_browser_whose_hoshi_is_gone_is_ended_and_its_profile_taken_back)$/)'
+test-group = 'browser'
+threads-required = 2

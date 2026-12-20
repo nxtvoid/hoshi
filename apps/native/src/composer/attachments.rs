@@ -466,6 +466,18 @@ impl Composer {
                     })
                     .await;
                 this.update(cx, |this, cx| {
+                    if draft_key
+                        .as_deref()
+                        .and_then(crate::drafts::question_id)
+                        .is_some_and(|id| {
+                            this.workspace.read(cx).model.pending_request(id).is_none()
+                        })
+                    {
+                        if let Ok(file) = saved {
+                            this.discard(file, cx);
+                        }
+                        return;
+                    }
                     let same_draft = this.draft_key == draft_key;
                     let Some(attachment) = same_draft
                         .then(|| {
@@ -675,6 +687,12 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .pending_request(cx)
+            .is_some_and(|r| self.sending.contains(&r.id))
+        {
+            return;
+        }
         let chip = attachment_chip_id(key);
         self.editor
             .update(cx, |editor, cx| editor.remove_tokens(&chip, window, cx));
@@ -708,7 +726,7 @@ impl Composer {
             .size(ButtonSize::IconSm)
             .variant(ButtonVariant::Ghost)
             .rounded_full()
-            .tooltip(Tooltip::new(m::composer_attach_files()))
+            .tooltip(Tooltip::new(m::composer_attach_files()).side_offset(super::TOOLTIP_OFFSET))
             .on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx)))
             .into_any_element()
     }

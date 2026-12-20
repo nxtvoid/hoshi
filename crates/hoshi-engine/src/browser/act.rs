@@ -1,6 +1,7 @@
 //! What agents and the user do on a page. An agent's action on an element first checks that a
 //! person could do it: that the element is the one it read, shown, enabled and not covered.
 
+use super::cdp::{CALL_TIMEOUT, CallOutcome};
 use super::keys::{self, Chord, Key};
 use super::refs::{Lost, Tree};
 use super::{Page, lock, script_result};
@@ -262,10 +263,152 @@ const SELECT: &str = r#"function (values) {
   return {};
 }"#;
 
+/// Sentinel returned by a `before_send` guard when navigation cancels an in-progress gesture.
+const STALE_PRESS: &str = "\0stale-press";
+const CANCELLED_BEFORE_RELEASE: &str = "navigation cancelled the press before its release";
+const CANCELLED_BEFORE_MOVE: &str = "navigation cancelled the press before the move finished";
+const AGENT_PRESS_CANCELLED: &str = "agent press cancelled";
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingRelease {
+    pub(super) id: u64,
+    point: (f64, f64),
+    by_agent: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HeldButton {
+    pub(super) id: u64,
+    seq: u64,
+    pub(super) by_agent: bool,
+    point: (f64, f64),
+    right: bool,
+    count: usize,
+}
+
+impl HeldButton {
+    fn buttons(self) -> u8 {
+        if self.right { 2 } else { 1 }
+    }
+
+    fn params_for(right: bool, count: usize, down: bool) -> Value {
+        json!({
+            "button": if right { "right" } else { "left" },
+            "buttons": if down { if right { 2 } else { 1 } } else { 0 },
+            "clickCount": count,
+        })
+    }
+
+    fn params(self, down: bool) -> Value {
+        Self::params_for(self.right, self.count, down)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct HeldState {
+    next_id: u64,
+    navigated_seq: u64,
+    pub(super) cancel_epoch: u64,
+    button: Option<HeldButton>,
+    pending_release: Option<PendingRelease>,
+}
+
+impl HeldState {
+    pub(super) fn button(&self) -> Option<HeldButton> {
+        self.button
+    }
+
+    pub(super) fn is_agent_held(&self) -> bool {
+        self.button.is_some_and(|button| button.by_agent)
+    }
+
+    pub(super) fn has(&self, id: u64) -> bool {
+        self.button.is_some_and(|button| button.id == id)
+    }
+
+    pub(super) fn request_agent_cancel(&mut self) -> Option<u64> {
+        self.cancel_epoch += 1;
+        self.button
+            .filter(|button| button.by_agent)
+            .map(|button| button.id)
+    }
+
+    pub(super) fn navigated(&mut self, seq: u64) {
+        self.navigated_seq = self.navigated_seq.max(seq);
+        if self.button.is_some_and(|button| button.seq < seq) {
+            self.button = None;
+            self.pending_release = None;
+        }
+    }
+
+    fn press(
+        &mut self,
+        seq: u64,
+        by_agent: bool,
+        point: (f64, f64),
+        right: bool,
+        count: usize,
+    ) -> Option<u64> {
+        if seq > self.navigated_seq {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.button = Some(HeldButton {
+                id,
+                seq,
+                by_agent,
+                point,
+                right,
+                count,
+            });
+            self.pending_release = None;
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    fn clear_if(&mut self, id: u64) {
+        if self.has(id) {
+            self.button = None;
+            self.pending_release = None;
+        }
+    }
+
+    fn defer_release(&mut self, id: u64, point: (f64, f64), by_agent: bool) {
+        if self
+            .button
+            .is_some_and(|button| button.id == id && (!by_agent || button.by_agent))
+        {
+            self.pending_release = Some(PendingRelease {
+                id,
+                point,
+                by_agent,
+            });
+        }
+    }
+
+    fn take_pending_release(&mut self) -> Option<PendingRelease> {
+        let pending = self.pending_release.take()?;
+        self.button
+            .is_some_and(|button| button.id == pending.id && (!pending.by_agent || button.by_agent))
+            .then_some(pending)
+    }
+}
+
 impl Page {
     /// The agent is about to act.
+    #[cfg(test)]
     pub fn begin_act(&mut self) {
+        self.begin_act_at(self.cancel_epoch());
+    }
+
+    pub(super) fn cancel_epoch(&self) -> u64 {
+        lock(&self.held).cancel_epoch
+    }
+
+    pub(super) fn begin_act_at(&mut self, epoch: u64) {
         self.acted = false;
+        self.act_epoch = Some(epoch);
     }
 
     /// What follows reaches the page, unless a dialog holds it.
@@ -417,7 +560,7 @@ impl Page {
                 && let (Some(x), Some(y)) = (problem["x"].as_f64(), problem["y"].as_f64())
             {
                 pointed = true;
-                self.mouse("mouseMoved", (x, y), json!({}))?;
+                self.move_to((x, y))?;
             }
             thread::sleep(ACTIONABLE_POLL);
         }
@@ -458,39 +601,409 @@ impl Page {
         lock(&self.dialog).as_ref().map(super::Dialog::says)
     }
 
-    fn mouse(&self, kind: &str, (x, y): (f64, f64), extra: Value) -> Result<(), String> {
+    pub(super) fn held_button(&self) -> Option<HeldButton> {
+        lock(&self.held).button()
+    }
+
+    pub(super) fn agent_held(&self) -> bool {
+        lock(&self.held).is_agent_held()
+    }
+
+    pub(super) fn defer_release(&self, id: u64, point: (f64, f64), by_agent: bool) {
+        lock(&self.held).defer_release(id, point, by_agent);
+    }
+
+    fn release_button(&self, held: HeldButton, point: (f64, f64)) -> CallOutcome {
+        let shared = self.held.clone();
+        let press_id = held.id;
+        let outcome = self.mouse_guarded(
+            "mouseReleased",
+            point,
+            held.params(false),
+            Some(Box::new(move || {
+                (!lock(&shared).has(press_id)).then(|| STALE_PRESS.to_owned())
+            })),
+        );
+        if outcome.result.is_ok() || (outcome.sent && self.dialog_says().is_some()) {
+            lock(&self.held).clear_if(held.id);
+        }
+        outcome
+    }
+
+    pub(super) fn nav_seq(&self) -> u64 {
+        lock(&self.held).navigated_seq
+    }
+
+    pub(super) fn resume_after_dialog(&self, cancel_agent: bool) {
+        if self.dialog_says().is_none() {
+            let _ = self.flush_pending_release();
+            if cancel_agent && self.agent_held() {
+                let _ = self.cancel_agent_press();
+            }
+        }
+    }
+
+    pub(super) fn flush_pending_release(&self) -> Result<(), String> {
+        if self.dialog_says().is_some() {
+            return Ok(());
+        }
+        let Some(pending) = lock(&self.held).take_pending_release() else {
+            return Ok(());
+        };
+        let Some(held) = self
+            .held_button()
+            .filter(|button| button.id == pending.id && (!pending.by_agent || button.by_agent))
+        else {
+            return Ok(());
+        };
+        let outcome = self.release_button(held, pending.point);
+        match outcome.result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => Ok(()),
+            Err(error) => {
+                lock(&self.held).defer_release(pending.id, pending.point, pending.by_agent);
+                Err(error)
+            }
+        }
+    }
+
+    fn mouse_guarded(
+        &self,
+        kind: &str,
+        (x, y): (f64, f64),
+        extra: Value,
+        before_send: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
+    ) -> CallOutcome {
         let mut params = json!({ "type": kind, "x": x, "y": y });
         if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
             params.extend(extra.clone());
         }
-        self.call("Input.dispatchMouseEvent", params).map(|_| ())
+        self.call_guarded(
+            "Input.dispatchMouseEvent",
+            params,
+            CALL_TIMEOUT,
+            before_send,
+        )
     }
 
+    fn mouse(&self, kind: &str, point: (f64, f64), extra: Value) -> Result<(), String> {
+        self.mouse_guarded(kind, point, extra, None)
+            .result
+            .map(|_| ())
+    }
+
+    #[cfg(test)]
     pub fn click(&mut self, reference: &str) -> Result<(), String> {
-        let point = self.aim(reference, true)?;
-        self.click_point(point)
+        self.pointer("click", Some(reference), None)
     }
 
-    /// Clicks `point` for the agent.
-    pub fn click_point(&mut self, point: (f64, f64)) -> Result<(), String> {
-        self.acted_at = Some(point);
-        self.mouse("mouseMoved", point, json!({}))?;
-        self.reaches_page();
-        self.click_at(point)
-    }
-
-    pub fn click_at(&self, point: (f64, f64)) -> Result<(), String> {
-        let press = json!({ "button": "left", "clickCount": 1 });
-        self.mouse("mouseMoved", point, json!({}))?;
-        self.mouse("mousePressed", point, press.clone())?;
-        self.mouse("mouseReleased", point, press)
-    }
-
+    #[cfg(test)]
     pub fn hover(&mut self, reference: &str) -> Result<(), String> {
-        let point = self.aim(reference, false)?;
+        self.pointer("hover", Some(reference), None)
+    }
+
+    pub fn pointer(
+        &mut self,
+        action: &str,
+        reference: Option<&str>,
+        point: Option<(f64, f64)>,
+    ) -> Result<(), String> {
+        let epoch = self.act_epoch.take().unwrap_or_else(|| self.cancel_epoch());
+        let held = self.held_button();
+        if held.is_some_and(|h| !h.by_agent) {
+            return Err("the user is holding the mouse button".into());
+        }
+        match action {
+            "mouseUp" if held.is_none() => return Err("no mouse button held".into()),
+            "hover" | "mouseMove" | "mouseUp" => (),
+            "click" | "doubleClick" | "rightClick" | "mouseDown" => {
+                if held.is_some() {
+                    return Err("release the held button with mouseUp first".into());
+                }
+            }
+            _ => return Err(format!("unknown action {action}")),
+        }
+        let point = match (point, reference) {
+            (Some(point), _) => point,
+            (_, Some(reference)) => self.aim(
+                reference,
+                !matches!(action, "hover" | "mouseMove" | "mouseUp"),
+            )?,
+            _ if action == "mouseUp" => held.ok_or("no mouse button held")?.point,
+            _ => return Err(format!("pass a ref or x and y to {action}")),
+        };
+        match action {
+            "hover" | "mouseMove" => self.move_to_steps(point, true),
+            "mouseDown" => self.mouse_down_at(point, false, 1, true, true, epoch, None),
+            "mouseUp" => self.mouse_up_at(point, true, true),
+            "doubleClick" => {
+                let had_dialog = self.dialog_says().is_some();
+                let nav_seq = self.nav_seq();
+                self.click_at(point, false, 1, false, epoch, None)
+                    .map_err(|error| {
+                        if (!had_dialog && self.dialog_says().is_some())
+                            || error == CANCELLED_BEFORE_RELEASE
+                        {
+                            format!("doubleClick stopped after the first click: {error}")
+                        } else {
+                            error
+                        }
+                    })?;
+                if self.nav_seq() != nav_seq {
+                    self.acted = false;
+                    return Err(
+                        "doubleClick stopped after the first click: navigation changed the page"
+                            .into(),
+                    );
+                }
+                self.click_at(point, false, 2, true, epoch, Some(nav_seq))
+            }
+            "rightClick" => self.click_at(point, true, 1, true, epoch, None),
+            "click" => self.click_at(point, false, 1, true, epoch, None),
+            _ => Err(format!("unknown action {action}")),
+        }?;
         self.acted_at = Some(point);
-        self.reaches_page();
-        self.mouse("mouseMoved", point, json!({}))
+        Ok(())
+    }
+
+    fn click_at(
+        &mut self,
+        point: (f64, f64),
+        right: bool,
+        count: usize,
+        mark_acted: bool,
+        epoch: u64,
+        expected_nav: Option<u64>,
+    ) -> Result<(), String> {
+        self.mouse_down_at(point, right, count, true, false, epoch, expected_nav)?;
+        self.mouse_up_at(point, mark_acted, true)
+    }
+
+    pub fn mouse_down(
+        &mut self,
+        point: (f64, f64),
+        right: bool,
+        count: usize,
+        by_agent: bool,
+    ) -> Result<(), String> {
+        let epoch = lock(&self.held).cancel_epoch;
+        self.mouse_down_at(point, right, count, by_agent, false, epoch, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mouse_down_at(
+        &mut self,
+        point: (f64, f64),
+        right: bool,
+        count: usize,
+        by_agent: bool,
+        mark_acted: bool,
+        epoch: u64,
+        expected_nav: Option<u64>,
+    ) -> Result<(), String> {
+        self.move_to_steps(point, false)?;
+        let params = HeldButton::params_for(right, count, true);
+        let shared = self.held.clone();
+        let before_send = (by_agent || expected_nav.is_some()).then(|| {
+            Box::new(move || {
+                let state = lock(&shared);
+                if by_agent && state.cancel_epoch != epoch {
+                    return Some(AGENT_PRESS_CANCELLED.to_owned());
+                }
+                if expected_nav.is_some_and(|nav| state.navigated_seq != nav) {
+                    return Some(
+                        "doubleClick stopped after the first click: navigation changed the page"
+                            .to_owned(),
+                    );
+                }
+                None
+            }) as Box<dyn FnOnce() -> Option<String> + Send>
+        });
+        if mark_acted {
+            self.reaches_page();
+        }
+        let outcome = self.mouse_guarded("mousePressed", point, params, before_send);
+        let opened_dialog = outcome.sent && self.dialog_says().is_some();
+        if !outcome.sent {
+            self.acted = false;
+        }
+        if outcome.result.is_ok() || opened_dialog {
+            let press_id = lock(&self.held).press(outcome.send_seq, by_agent, point, right, count);
+            if let Some(press_id) = press_id
+                && by_agent
+                && lock(&self.held).cancel_epoch != epoch
+            {
+                self.acted = false;
+                let _ = self.cancel_agent_press_id(press_id);
+                return Err(AGENT_PRESS_CANCELLED.into());
+            }
+        }
+        outcome.result?;
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, point: (f64, f64)) -> Result<(), String> {
+        self.move_to_steps(point, false)
+    }
+
+    fn move_to_steps(&mut self, point: (f64, f64), mark_acted: bool) -> Result<(), String> {
+        let Some(held) = self.held_button() else {
+            if mark_acted {
+                self.reaches_page();
+            }
+            let outcome = self.mouse_guarded("mouseMoved", point, json!({}), None);
+            if !outcome.sent {
+                self.acted = false;
+            }
+            return outcome.result.map(|_| ());
+        };
+        let params = json!({
+            "button": if held.right { "right" } else { "left" },
+            "buttons": held.buttons(),
+        });
+        let (dx, dy) = (point.0 - held.point.0, point.1 - held.point.1);
+        let steps = if held.by_agent {
+            (dx.hypot(dy) / 12.).ceil().clamp(1., 12.) as usize
+        } else {
+            1
+        };
+        for i in 1..=steps {
+            if !lock(&self.held).has(held.id) {
+                if mark_acted {
+                    self.acted = false;
+                    return Err(CANCELLED_BEFORE_MOVE.into());
+                }
+                return Ok(());
+            }
+            let t = i as f64 / steps as f64;
+            let at = (held.point.0 + dx * t, held.point.1 + dy * t);
+            if mark_acted && i == steps {
+                self.reaches_page();
+            }
+            let shared = self.held.clone();
+            let press_id = held.id;
+            let outcome = self.mouse_guarded(
+                "mouseMoved",
+                at,
+                params.clone(),
+                Some(Box::new(move || {
+                    (!lock(&shared).has(press_id)).then(|| STALE_PRESS.to_owned())
+                })),
+            );
+            if !outcome.sent {
+                self.acted = false;
+            }
+            match outcome.result {
+                Ok(_) => {
+                    let mut state = lock(&self.held);
+                    if let Some(current) = state.button.as_mut()
+                        && current.id == held.id
+                    {
+                        current.point = at;
+                    }
+                }
+                Err(error) if error == STALE_PRESS => {
+                    if mark_acted {
+                        self.acted = false;
+                        return Err(CANCELLED_BEFORE_MOVE.into());
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mouse_up(&mut self, point: (f64, f64)) -> Result<(), String> {
+        self.mouse_up_at(point, false, false)
+    }
+
+    fn mouse_up_at(
+        &mut self,
+        point: (f64, f64),
+        mark_acted: bool,
+        require_release: bool,
+    ) -> Result<(), String> {
+        let Some(held) = self.held_button() else {
+            return if require_release {
+                self.acted = false;
+                Err(CANCELLED_BEFORE_RELEASE.into())
+            } else {
+                Ok(())
+            };
+        };
+        if held.point != point {
+            self.move_to_steps(point, false)?;
+        }
+        let Some(held) = self.held_button().filter(|current| current.id == held.id) else {
+            return if require_release {
+                self.acted = false;
+                Err(CANCELLED_BEFORE_RELEASE.into())
+            } else {
+                Ok(())
+            };
+        };
+        if mark_acted {
+            self.reaches_page();
+        }
+        let outcome = self.release_button(held, point);
+        if !outcome.sent {
+            self.acted = false;
+        }
+        match outcome.result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => {
+                if require_release {
+                    self.acted = false;
+                    Err(CANCELLED_BEFORE_RELEASE.into())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn cancel_press(&self) -> Result<(), String> {
+        let Some(held) = self.held_button() else {
+            return Ok(());
+        };
+        match self.release_button(held, (-1., -1.)).result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn cancel_agent_press(&self) -> Result<(), String> {
+        let Some(press_id) = self
+            .held_button()
+            .filter(|held| held.by_agent)
+            .map(|held| held.id)
+        else {
+            return Ok(());
+        };
+        self.cancel_agent_press_id(press_id)
+    }
+
+    pub(super) fn cancel_agent_press_id(&self, press_id: u64) -> Result<(), String> {
+        let Some(held) = self
+            .held_button()
+            .filter(|held| held.by_agent && held.id == press_id)
+        else {
+            return Ok(());
+        };
+        match self.release_button(held, (-1., -1.)).result {
+            Ok(_) => Ok(()),
+            Err(error) if error == STALE_PRESS => Ok(()),
+            Err(error) => {
+                if self.dialog_says().is_some() {
+                    self.defer_release(press_id, (-1., -1.), true);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Scrolls by `delta` pixels, at the element when given, else at the page's center.

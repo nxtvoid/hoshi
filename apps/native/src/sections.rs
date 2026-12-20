@@ -136,6 +136,14 @@ fn needs_attention(pull_request: &PullRequest) -> bool {
             || authors_turn(pull_request))
 }
 
+pub fn comments_to_address(pull_request: &PullRequest, logins: &Logins) -> u32 {
+    if is_others(pull_request, logins) {
+        0
+    } else {
+        pull_request.unresolved_comments
+    }
+}
+
 /// `false` while the user's login is unknown.
 pub fn is_others(pull_request: &PullRequest, logins: &Logins) -> bool {
     logins.get(&pull_request.forge).is_some_and(|login| {

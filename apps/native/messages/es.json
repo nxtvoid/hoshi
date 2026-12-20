@@ -650,6 +650,7 @@
   "address_tasks_prompt": "Haz las tareas abiertas del pull request #{number} y luego resume lo que cambiaste.\n\n{tasks}",
   "open_tasks_prompt": "Haz también estas tareas abiertas:\n\n{tasks}",
   "address_comments": "Atender comentarios",
+  "address_tasks": "Atender tareas",
   "address_comments_prompt": "Atiende los comentarios de revisión sin resolver del pull request #{number}. Corrige lo que pide cada uno y luego resume lo que cambiaste.\n\n{comments}",
   "pr_state_open": "Abierto",
   "pr_state_draft": "Borrador",

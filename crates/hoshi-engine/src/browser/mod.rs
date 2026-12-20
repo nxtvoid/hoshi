@@ -14,12 +14,13 @@ pub use launch::find_browser;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use cdp::{CALL_TIMEOUT, Connection};
+use cdp::{CALL_TIMEOUT, CallOutcome, Connection};
 use launch::BrowserProcess;
 use refs::{Place, Refs, Tree, text_of};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -639,15 +640,57 @@ impl Drop for ClearRetry<'_> {
     }
 }
 
+#[cfg(test)]
+struct TestBrowserSlot(usize);
+
+#[cfg(test)]
+impl TestBrowserSlot {
+    const MAX: usize = 2;
+
+    fn pool() -> &'static (Mutex<usize>, Condvar) {
+        static ACTIVE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+        &ACTIVE
+    }
+
+    fn acquire_n(permits: usize) -> Self {
+        debug_assert!(permits <= Self::MAX);
+        let (active, ready) = Self::pool();
+        let mut count = lock(active);
+        while *count + permits > Self::MAX {
+            count = ready.wait(count).unwrap_or_else(PoisonError::into_inner);
+        }
+        *count += permits;
+        Self(permits)
+    }
+
+    fn acquire() -> Self {
+        Self::acquire_n(1)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestBrowserSlot {
+    fn drop(&mut self) {
+        let (active, ready) = Self::pool();
+        let mut count = lock(active);
+        *count = count.saturating_sub(self.0);
+        ready.notify_all();
+    }
+}
+
 pub struct Browser {
     connection: Arc<Connection>,
     screen: Arc<Screen>,
     _process: BrowserProcess,
+    #[cfg(test)]
+    _test_slot: TestBrowserSlot,
 }
 
 impl Browser {
     /// Starts `executable` headless, with its profile under `profile`.
     pub fn start(executable: &Path, profile: &Path) -> Result<Self, String> {
+        #[cfg(test)]
+        let _test_slot = TestBrowserSlot::acquire();
         let process = launch::launch(executable, profile)?;
         let connection = Arc::new(Connection::connect(&process.url)?);
         let screen = Arc::new(Screen::discover(&connection));
@@ -655,6 +698,8 @@ impl Browser {
             connection,
             screen,
             _process: process,
+            #[cfg(test)]
+            _test_slot,
         })
     }
 
@@ -681,6 +726,7 @@ impl Browser {
         let viewport = Arc::new(Mutex::new(Viewport::new(size)));
         let metrics_lock = Arc::new(TimedLock::new());
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
+        let held = Arc::default();
         listen(
             &self.connection,
             &session_id,
@@ -690,6 +736,7 @@ impl Browser {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::clone(&held),
             observer,
         );
         follow_dialogs(&self.connection, &session_id, Arc::downgrade(&dialog));
@@ -704,7 +751,9 @@ impl Browser {
             metrics_lock,
             last_location,
             acted_at: None,
+            held,
             acted: false,
+            act_epoch: None,
             console,
             size,
             zoom: 1.0,
@@ -879,9 +928,18 @@ fn listen(
     metrics_lock: Weak<TimedLock>,
     dialog: Weak<Mutex<Option<Dialog>>>,
     last_location: Weak<Mutex<(String, String)>>,
+    held: Arc<Mutex<act::HeldState>>,
     observer: Observer,
 ) {
-    let events = connection.subscribe();
+    let target = session.to_owned();
+    let events = connection.subscribe_with(move |event, seq| {
+        if event.method == "Page.frameNavigated"
+            && event.session_id.as_deref() == Some(&target)
+            && event.params["frame"]["parentId"].is_null()
+        {
+            lock(&held).navigated(seq);
+        }
+    });
     let connection = Arc::downgrade(connection);
     let session = session.to_owned();
     thread::spawn(move || {
@@ -1119,40 +1177,51 @@ fn follow_dialogs(
     session: &str,
     dialog: Weak<Mutex<Option<Dialog>>>,
 ) {
-    let events = connection.subscribe();
+    let target = session.to_owned();
+    let live = dialog.clone();
+    let serial = AtomicU64::new(0);
+    let events = connection.subscribe_with(move |event, _| {
+        if event.session_id.as_deref() != Some(target.as_str()) {
+            return;
+        }
+        let Some(dialog) = live.upgrade() else {
+            return;
+        };
+        match event.method.as_str() {
+            "Page.javascriptDialogOpening" if event.params["type"] != "beforeunload" => {
+                let next = serial.fetch_add(1, Ordering::Relaxed) + 1;
+                *lock(&dialog) = Some(Dialog {
+                    serial: next,
+                    offered: text_of(&event.params["defaultPrompt"]),
+                    kind: text_of(&event.params["type"]),
+                    message: text_of(&event.params["message"]),
+                });
+            }
+            "Page.javascriptDialogClosed" => *lock(&dialog) = None,
+            _ => {}
+        }
+    });
     let connection = Arc::downgrade(connection);
     let session = session.to_owned();
     thread::spawn(move || {
-        let mut serial = 0;
         for event in events {
-            let Some(dialog) = dialog.upgrade() else {
+            if dialog.upgrade().is_none() {
                 return;
-            };
+            }
             if event.session_id.as_deref() != Some(session.as_str()) {
                 continue;
             }
-            match event.method.as_str() {
-                "Page.javascriptDialogOpening" if event.params["type"] == "beforeunload" => {
-                    let Some(connection) = connection.upgrade() else {
-                        return;
-                    };
-                    let _ = connection.call(
-                        "Page.handleJavaScriptDialog",
-                        json!({ "accept": true }),
-                        Some(&session),
-                    );
-                }
-                "Page.javascriptDialogOpening" => {
-                    serial += 1;
-                    *lock(&dialog) = Some(Dialog {
-                        serial,
-                        offered: text_of(&event.params["defaultPrompt"]),
-                        kind: text_of(&event.params["type"]),
-                        message: text_of(&event.params["message"]),
-                    });
-                }
-                "Page.javascriptDialogClosed" => *lock(&dialog) = None,
-                _ => {}
+            if event.method == "Page.javascriptDialogOpening"
+                && event.params["type"] == "beforeunload"
+            {
+                let Some(connection) = connection.upgrade() else {
+                    return;
+                };
+                let _ = connection.call(
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": true }),
+                    Some(&session),
+                );
             }
         }
     });
@@ -1171,8 +1240,11 @@ pub struct Page {
     last_location: Arc<Mutex<(String, String)>>,
     /// Where the agent last acted on an element.
     acted_at: Option<(f64, f64)>,
+    held: Arc<Mutex<act::HeldState>>,
     /// Whether the agent's action reached the page.
     acted: bool,
+    /// Cancel epoch captured when the agent's action was admitted.
+    act_epoch: Option<u64>,
     console: Arc<Mutex<VecDeque<String>>>,
     size: (u32, u32),
     /// Page zoom: the page lays out at `size / zoom` CSS pixels and paints at `size`.
@@ -1196,16 +1268,46 @@ impl Page {
 
     /// Gives up at once while a dialog holds the page, which answers nothing until it closes.
     fn call_within(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.call_guarded(method, params, timeout, None).result
+    }
+
+    fn call_guarded(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        before_send: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
+    ) -> CallOutcome {
         let held = || lock(&self.dialog).as_ref().map(Dialog::says);
         if let Some(reason) = held() {
-            return Err(reason);
+            return CallOutcome {
+                result: Err(reason),
+                #[cfg(test)]
+                seq: 0,
+                send_seq: 0,
+                sent: false,
+            };
         }
-        self.connection
-            .call_unless(method, params, Some(&self.session_id), timeout, held)
-            .map_err(|error| match error.as_str() {
-                "Session with given id not found." => "the page was closed".into(),
-                _ => error,
-            })
+        let dialog = self.dialog.clone();
+        let guard: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
+            if let Some(reason) = lock(&dialog).as_ref().map(Dialog::says) {
+                return Some(reason);
+            }
+            before_send.and_then(|check| check())
+        });
+        let mut outcome = self.connection.call_guarded(
+            method,
+            params,
+            Some(&self.session_id),
+            timeout,
+            Some(guard),
+            held,
+        );
+        outcome.result = outcome.result.map_err(|error| match error.as_str() {
+            "Session with given id not found." => "the page was closed".into(),
+            _ => error,
+        });
+        outcome
     }
 
     /// Accepts or dismisses the dialog the page shows; `false` when it shows none.
@@ -1225,15 +1327,18 @@ impl Page {
         Ok(true)
     }
 
-    /// Dismisses the dialogs that would hold the page back from going elsewhere.
-    fn dismiss_dialogs(&self) -> Result<(), String> {
+    fn prepare_navigation(&mut self) -> Result<(), String> {
         for _ in 0..MAX_DISMISSED {
-            if !self.answer_dialog(false)? {
-                break;
+            if self.answer_dialog(false)? {
+                thread::sleep(READY_POLL);
+                continue;
             }
-            thread::sleep(READY_POLL);
+            match self.cancel_press() {
+                Err(_) if self.dialog_says().is_some() => continue,
+                result => return result,
+            }
         }
-        Ok(())
+        self.cancel_press()
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1242,7 +1347,7 @@ impl Page {
 
     /// Goes to `url` and waits until it loaded, or `timeout` passed.
     pub fn navigate(&mut self, url: &str, timeout: Duration) -> Result<(), String> {
-        self.dismiss_dialogs()?;
+        self.prepare_navigation()?;
         let result = self.call("Page.navigate", json!({ "url": url }))?;
         if let Some(error) = result["errorText"]
             .as_str()
@@ -1524,7 +1629,7 @@ impl Page {
 
     /// Back (`-1`) or forward (`1`) in the page's history.
     pub fn go(&mut self, delta: i32, timeout: Duration) -> Result<(), String> {
-        self.dismiss_dialogs()?;
+        self.prepare_navigation()?;
         self.evaluate(&format!("history.go({delta})"))?;
         self.refs.clear();
         thread::sleep(READY_POLL);
@@ -1534,7 +1639,7 @@ impl Page {
     }
 
     pub fn reload(&mut self, timeout: Duration) -> Result<(), String> {
-        self.dismiss_dialogs()?;
+        self.prepare_navigation()?;
         self.call("Page.reload", json!({}))?;
         self.refs.clear();
         thread::sleep(READY_POLL);
@@ -1605,6 +1710,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(|_| {}),
         );
         let elsewhere = cdp::CdpEvent {
@@ -1657,8 +1763,11 @@ mod tests {
         );
         assert_eq!(page.evaluate("document.title === ''").unwrap(), json!(true));
         assert!(!page.screenshot().unwrap().is_empty());
-        thread::sleep(Duration::from_millis(200));
-        assert!(page.console(10).iter().any(|line| line == "log: done"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !page.console(10).iter().any(|line| line == "log: done") {
+            assert!(Instant::now() < deadline, "console never logged done");
+            thread::sleep(Duration::from_millis(20));
+        }
         page.close();
         drop(browser);
         let _ = std::fs::remove_dir_all(&profile);
@@ -1888,6 +1997,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(move |event| {
                 if let PageEvent::Frame { width, height, .. } = event {
                     let _ = lock(&sender).send((width, height));
@@ -1934,6 +2044,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(move |event| {
                 if let PageEvent::Frame {
                     jpeg,
@@ -1992,6 +2103,7 @@ mod tests {
             Arc::downgrade(&metrics_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
+            Arc::default(),
             Arc::new(move |event| {
                 if let PageEvent::Frame { width, height, .. } = event {
                     let _ = lock(&sender).send((width, height));
@@ -2111,7 +2223,9 @@ mod tests {
             metrics_lock: metrics_lock.clone(),
             last_location: Arc::default(),
             acted_at: None,
+            held: Arc::default(),
             acted: false,
+            act_epoch: None,
             console: Arc::default(),
             size: DEFAULT_SIZE,
             zoom: 1.0,
@@ -2267,12 +2381,10 @@ mod tests {
                 }),
             )
             .unwrap();
-        let shows_pdf_fixture = |jpeg: &[u8]| {
-            let Ok(decoded) = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
-            else {
-                return false;
-            };
-            let rgb = decoded.to_rgb8();
+        let pdf_colors = |jpeg: &[u8]| {
+            let rgb = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+                .ok()?
+                .to_rgb8();
             let (mut yellow, mut dark) = (0usize, 0usize);
             for pixel in rgb.pixels() {
                 if pixel[0] > 200 && pixel[1] > 170 && pixel[2] < 60 {
@@ -2281,8 +2393,13 @@ mod tests {
                     dark += 1;
                 }
             }
-            yellow > 10_000 && dark > 5_000
+            Some((yellow, dark))
         };
+        let shows_pdf_fixture = |(yellow, dark)| yellow > 10_000 && dark > 5_000;
+        let product = browser
+            .connection
+            .call("Browser.getVersion", json!({}), None)
+            .map(|version| version["product"].clone());
 
         page.navigate(&format!("{base}/start"), Duration::from_secs(10))
             .unwrap();
@@ -2299,31 +2416,44 @@ mod tests {
             (initial_size, initial_w, initial_h),
             (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
         );
-        assert!(!shows_pdf_fixture(&start_jpeg));
+        assert!(!pdf_colors(&start_jpeg).is_some_and(shows_pdf_fixture));
 
         assert!(!page.screenshot().unwrap().is_empty());
         while frames.try_recv().is_ok() {}
-        page.navigate(&format!("{base}/doc.pdf"), Duration::from_secs(10))
-            .unwrap();
+        page.navigate(
+            &format!("{base}/doc.pdf#view=Fit&toolbar=0"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
         let pdf_deadline = Instant::now() + Duration::from_secs(15);
-        let mut pdf_frame = None;
-        while pdf_frame.is_none() {
-            let remaining = pdf_deadline.saturating_duration_since(Instant::now());
-            let (jpeg, size, width, height) = frames
-                .recv_timeout(remaining)
-                .expect("timed out waiting for full-size PDF frame");
+        let mut received = 0;
+        let mut undecodable = 0;
+        let mut last_colors = None;
+        loop {
+            let (jpeg, size, width, height) = pdf_deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(std::sync::mpsc::RecvTimeoutError::Timeout)
+                .and_then(|remaining| frames.recv_timeout(remaining))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "waiting for full-size PDF frame failed ({error:?}): {received} frames, {undecodable} undecodable, \
+                         last (yellow, dark)={last_colors:?}, dpr={dpr}, browser={product:?}"
+                    )
+                });
+            received += 1;
             assert_eq!(
                 (size, width, height),
                 (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
             );
-            if shows_pdf_fixture(&jpeg) {
-                pdf_frame = Some((size, width, height));
+            let Some(colors) = pdf_colors(&jpeg) else {
+                undecodable += 1;
+                continue;
+            };
+            if shows_pdf_fixture(colors) {
+                break;
             }
+            last_colors = Some(colors);
         }
-        assert_eq!(
-            pdf_frame,
-            Some((Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1))
-        );
         assert!(!page.screenshot().unwrap().is_empty());
         page.go(-1, Duration::from_secs(10)).unwrap();
         assert!(page.location().unwrap().0.ends_with("/start"));

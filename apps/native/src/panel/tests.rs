@@ -380,6 +380,42 @@ fn pull_request() -> hoshi_core::PullRequest {
     }
 }
 
+#[test]
+fn review_prompt_only_includes_threads_waiting_for_the_signed_in_author() {
+    let pr = pull_request();
+    let mut detail = detail();
+    let reviewer = crate::sections::Logins::from([(pr.forge, "ana".into())]);
+    let owner = crate::sections::Logins::from([(pr.forge, "NxtVoid".into())]);
+    assert!(super::address_prompt(&pr, &reviewer, &detail).is_none());
+
+    let mut answered = detail.review_threads[0].clone();
+    answered.id = "r2".into();
+    answered.comments[0].body = "Add coverage".into();
+    let mut reply = answered.comments[0].clone();
+    reply.author = Some("NXTVOID".into());
+    reply.body = "Done".into();
+    answered.comments.push(reply);
+    detail.review_threads.push(answered);
+    let prompt = super::address_prompt(&pr, &owner, &detail).unwrap();
+    assert!(!prompt.tasks_only);
+    assert!(prompt.text.contains("Rename this"));
+    assert!(!prompt.text.contains("Add coverage"));
+    detail.review_threads[0].resolved = true;
+    assert!(super::address_prompt(&pr, &owner, &detail).is_none());
+    detail.tasks.push(hoshi_core::PullRequestTask {
+        id: "1".into(),
+        body: "Add a test".into(),
+        resolved: false,
+        author: None,
+        comment_id: None,
+        created_at: "2026-11-12T10:00:00Z".into(),
+    });
+    let prompt = super::address_prompt(&pr, &owner, &detail).unwrap();
+    assert!(prompt.tasks_only);
+    assert!(prompt.text.contains("Add a test"));
+    assert!(!prompt.text.contains("Add coverage"));
+}
+
 fn detail() -> hoshi_core::PullRequestDetail {
     hoshi_core::PullRequestDetail {
         supports: hoshi_core::PullRequestSupport::github(),

@@ -166,12 +166,16 @@ pub fn thread_place(thread: &ReviewThread) -> String {
     }
 }
 
-/// The unresolved review threads as plain text for the agent: where each one is, then who
-/// said what.
-pub fn format_review_threads(threads: &[&ReviewThread]) -> String {
+fn format_review_threads(threads: &[ReviewThread], author: Option<&str>) -> String {
     threads
         .iter()
-        .filter(|thread| !thread.resolved && !thread.comments.is_empty())
+        .filter(|thread| {
+            !thread.resolved
+                && thread
+                    .comments
+                    .last()
+                    .is_some_and(|last| !is_viewer(last.author.as_deref(), author))
+        })
         .map(|thread| {
             let mut lines = vec![format!("- {}", thread_place(thread))];
             lines.extend(thread.comments.iter().map(|comment| {
@@ -194,14 +198,30 @@ pub fn format_tasks(tasks: &[PullRequestTask]) -> String {
         .join("\n")
 }
 
-/// What the agent is asked to address: the unresolved threads, then the open tasks; `None`
-/// when there is neither.
+pub struct AddressPrompt {
+    pub text: String,
+    pub tasks_only: bool,
+}
+
 pub fn address_prompt(
+    pull_request: &PullRequest,
+    logins: &crate::sections::Logins,
+    detail: &PullRequestDetail,
+) -> Option<AddressPrompt> {
+    if crate::sections::is_others(pull_request, logins) {
+        return None;
+    }
+    let threads = format_review_threads(&detail.review_threads, pull_request.author.as_deref());
+    let tasks_only = threads.is_empty();
+    let text = format_address_prompt(pull_request.number, threads, &detail.tasks)?;
+    Some(AddressPrompt { text, tasks_only })
+}
+
+fn format_address_prompt(
     number: u32,
-    threads: &[&ReviewThread],
+    threads: String,
     tasks: &[PullRequestTask],
 ) -> Option<String> {
-    let threads = format_review_threads(threads);
     let tasks = format_tasks(tasks);
     match (threads.is_empty(), tasks.is_empty()) {
         (true, true) => None,
@@ -1295,7 +1315,9 @@ impl Render for PullRequestSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::{InFlight, address_prompt, checks_summary, format_review_threads, label_color};
+    use super::{
+        InFlight, checks_summary, format_address_prompt, format_review_threads, label_color,
+    };
     use hoshi_core::{
         ChecksState, PullRequestAction, PullRequestCheck, PullRequestTask, ReviewComment,
         ReviewThread,
@@ -1396,7 +1418,7 @@ mod tests {
         };
 
         assert_eq!(
-            format_review_threads(&[&open, &resolved, &moved, &general]),
+            format_review_threads(&[open, resolved, moved, general], None),
             "- src/a.rs:12\n  - ana: Rename this\n    please\n  - ?: ok\n- b.rs\n  - bo: Why?\n- General comment\n  - cy: Add a changelog entry"
         );
     }
@@ -1435,14 +1457,15 @@ for login",
             }],
         };
 
-        assert_eq!(address_prompt(4, &[], &tasks[..1]), None);
-        let only_tasks = address_prompt(4, &[], &tasks).unwrap();
+        assert_eq!(format_address_prompt(4, String::new(), &tasks[..1]), None);
+        let only_tasks = format_address_prompt(4, String::new(), &tasks).unwrap();
         assert!(only_tasks.starts_with("Do the open tasks on pull request #4"));
         assert!(only_tasks.ends_with(
             "- Add a test
   for login"
         ));
-        let both = address_prompt(4, &[&thread], &tasks).unwrap();
+        let both =
+            format_address_prompt(4, format_review_threads(&[thread], None), &tasks).unwrap();
         assert!(both.contains(
             "- General comment
   - bo: Why?"

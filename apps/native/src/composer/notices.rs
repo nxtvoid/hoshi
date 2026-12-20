@@ -7,7 +7,7 @@ use crate::m;
 use crate::sidebar::branch_mismatch;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
-use hoshi_core::{Command, PullRequest, PullRequestState, ReviewThread, Thread, ThreadStatus};
+use hoshi_core::{Command, PullRequest, PullRequestState, Thread, ThreadStatus};
 use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -175,29 +175,24 @@ impl Composer {
         if working {
             return None;
         }
+        let workspace = self.workspace.read(cx);
         let count = waiting_comments(
             pull_request.state,
-            pull_request.unresolved_comments,
+            crate::sections::comments_to_address(pull_request, &workspace.logins),
             self.notices.addressed.get(&thread.id).copied(),
         )?;
-        let detail = self
-            .workspace
-            .read(cx)
+        let detail = workspace
             .pull_request_details
             .get(&thread.id)
-            .cloned()
-            .flatten();
+            .and_then(Option::as_ref);
+        let prompt = detail.and_then(|detail| {
+            crate::panel::address_prompt(pull_request, &workspace.logins, detail)
+                .filter(|prompt| !prompt.tasks_only)
+                .map(|prompt| prompt.text)
+        });
         if detail.is_none() && self.notices.detail_asked.insert(thread.id.clone()) {
             self.read_pull_request_detail(thread.id.clone(), cx);
         }
-        let prompt = detail.and_then(|detail| {
-            let unresolved: Vec<&ReviewThread> = detail
-                .review_threads
-                .iter()
-                .filter(|thread| !thread.resolved)
-                .collect();
-            crate::panel::address_prompt(pull_request.number, &unresolved, &detail.tasks)
-        });
         let colors = cx.hoshi().clone();
         let running = self.notices.running.as_deref() == Some(thread.id.as_str());
         let thread_id = thread.id.clone();

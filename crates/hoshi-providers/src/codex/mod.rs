@@ -786,6 +786,29 @@ struct CodexTurn {
 }
 
 impl RunningTurn for CodexTurn {
+    fn respond_with_attachments(
+        &self,
+        request_id: &str,
+        message_id: &str,
+        prompt: &str,
+        mut answers: Vec<String>,
+        groups: Vec<Vec<TurnAttachment>>,
+    ) -> bool {
+        let turn = self.turn.clone();
+        let request_id = request_id.to_owned();
+        let message_id = message_id.to_owned();
+        let prompt = prompt.to_owned();
+        thread::spawn(move || {
+            let files: Vec<_> = groups.iter().flatten().cloned().collect();
+            if !turn.steer(&message_id, &prompt, &files) {
+                for (answer, group) in answers.iter_mut().zip(groups) {
+                    *answer = crate::with_context(std::mem::take(answer), &group);
+                }
+            }
+            turn.respond(&request_id, &RequestResponse::Answers { answers });
+        });
+        true
+    }
     fn interrupt(&self) {
         if self.turn.finished.load(Ordering::SeqCst) {
             return;

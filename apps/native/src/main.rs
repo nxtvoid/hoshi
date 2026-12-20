@@ -950,7 +950,7 @@ fn main() {
                     let mut workspace = Workspace::new(engine, notifications, cx);
                     workspace.settings = settings;
                     workspace.settings_path = Some(settings_path);
-                    workspace.load_drafts(&home);
+                    workspace.load_drafts(&home, cx);
                     workspace
                 });
                 notifications::watch(&workspace, window, cx);

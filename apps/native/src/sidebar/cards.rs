@@ -570,16 +570,6 @@ pub(crate) fn pull_request_summary(
                             .child(div().size(px(6.)).rounded_full().bg(color))
                             .child(label),
                     )
-                })
-                .when(others && pull_request.unresolved_comments > 0, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(Icon::new(IconName::MessageSquare).size_3())
-                            .child(m::unresolved_comments(pull_request.unresolved_comments)),
-                    )
                 }),
         )
         .when_some(turn, |this, turn| this.child(turn_summary(turn, colors)))
