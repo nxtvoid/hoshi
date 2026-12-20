@@ -11,6 +11,7 @@ pub trait PullRequestForge: Send + Sync + 'static {
     fn act(
         &self,
         thread_id: &str,
+        url: &str,
         forge_id: &str,
         action: &PullRequestAction,
     ) -> Result<(), CommandError>;
@@ -28,10 +29,11 @@ impl PullRequestForge for Engine {
     fn act(
         &self,
         thread_id: &str,
+        url: &str,
         forge_id: &str,
         action: &PullRequestAction,
     ) -> Result<(), CommandError> {
-        self.run_pull_request_action(thread_id, forge_id, action)
+        self.run_pull_request_action(thread_id, url, forge_id, action)
     }
 
     fn reviewer_candidates(

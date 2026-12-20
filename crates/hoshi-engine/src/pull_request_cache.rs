@@ -133,6 +133,7 @@ struct Change {
 /// last read with the changes hoshi asked for since laid over it, in the order asked.
 #[derive(Default)]
 pub struct PullRequestCache {
+    identities: HashMap<String, std::sync::Arc<()>>,
     details: Cache<PullRequestDetail>,
     files: Cache<Vec<PullRequestFile>>,
     changes: HashMap<String, Vec<Change>>,
@@ -288,7 +289,18 @@ impl PullRequestCache {
         self.files.entries.get(thread_id).map(|entry| &entry.value)
     }
 
+    pub fn identity(&mut self, id: &str) -> std::sync::Arc<()> {
+        self.identities.entry(id.into()).or_default().clone()
+    }
+
+    pub fn is_current(&self, id: &str, identity: &std::sync::Arc<()>) -> bool {
+        self.identities
+            .get(id)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, identity))
+    }
+
     pub fn forget(&mut self, thread_id: &str) {
+        self.identities.remove(thread_id);
         self.details.forget(thread_id);
         self.files.forget(thread_id);
         self.changes.remove(thread_id);
@@ -306,6 +318,16 @@ mod tests {
             number,
             updated_at: updated_at.into(),
         }
+    }
+
+    #[test]
+    fn relinking_invalidates_in_flight_reads_even_when_returning_to_the_same_pr() {
+        let mut cache = PullRequestCache::default();
+        let old = cache.identity("t");
+        cache.forget("t");
+        let current = cache.identity("t");
+        assert!(!cache.is_current("t", &old));
+        assert!(cache.is_current("t", &current));
     }
 
     fn detail(pending: bool) -> PullRequestDetail {

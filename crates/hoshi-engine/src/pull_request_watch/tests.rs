@@ -353,5 +353,8 @@ fn waiting_updates_merge_into_one() {
     assert_eq!(merged.update.comments, 3);
     assert_eq!(merged.update.failed_checks, ["lint"]);
     assert_eq!(merged.text, "1\n\n2");
+    let mut old = wake(4, &["obsolete"]);
+    old.update.number = 6;
+    assert_eq!(merge(vec![old, wake(1, &[])]), Some(wake(1, &[])));
     assert_eq!(merge(Vec::new()), None);
 }

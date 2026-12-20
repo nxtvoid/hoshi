@@ -265,7 +265,12 @@ const MIGRATIONS: &[&str] = &[
     WHERE last_turn_ended_at IS NOT NULL
       AND (last_visited_at IS NULL OR julianday(last_visited_at) < julianday(last_turn_ended_at));
     ",
+    CREATE_PULL_REQUEST_LINKS,
 ];
+
+const CREATE_PULL_REQUEST_LINKS: &str = "CREATE TABLE IF NOT EXISTS pull_request_links (
+    thread_id TEXT PRIMARY KEY, linked_number INTEGER NOT NULL, pull_request_json TEXT NOT NULL
+);";
 
 const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
@@ -414,6 +419,8 @@ pub struct CachedPullRequestDetail {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("unsupported database version {0}, update hoshi before opening it")]
+    UnsupportedVersion(i64),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -451,11 +458,26 @@ impl Store {
                 })
             },
         )?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         let tx = conn.transaction()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !(0..=MIGRATIONS.len() as i64).contains(&version) {
+            return Err(StoreError::UnsupportedVersion(version));
+        }
         for migration in MIGRATIONS.iter().skip(version as usize) {
             tx.execute_batch(migration)?;
         }
+        // Early builds stored links in the replaceable PR cache at the same schema version.
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pull_requests') WHERE name = 'linked_number')", [], |row|row.get::<_,bool>(0))? {
+            tx.execute_batch(CREATE_PULL_REQUEST_LINKS)?;
+            tx.execute_batch("INSERT OR IGNORE INTO pull_request_links (thread_id, linked_number, pull_request_json)
+                SELECT thread_id, linked_number, pull_request_json FROM pull_requests WHERE linked_number IS NOT NULL;
+                DELETE FROM pull_requests WHERE linked_number IS NOT NULL;
+                ALTER TABLE pull_requests DROP COLUMN linked_number;")?;
+        }
+        tx.execute(
+            "DELETE FROM pull_request_links WHERE thread_id NOT IN (SELECT id FROM threads)",
+            [],
+        )?;
         tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
         tx.commit()?;
         Ok(Self { conn })
@@ -563,7 +585,11 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         let pull_requests = self
             .conn
-            .prepare("SELECT thread_id, pull_request_json FROM pull_requests")?
+            .prepare(
+                "SELECT thread_id, pull_request_json FROM pull_requests
+              WHERE thread_id NOT IN (SELECT thread_id FROM pull_request_links)
+              UNION ALL SELECT thread_id, pull_request_json FROM pull_request_links",
+            )?
             .query_map([], |row| {
                 Ok(ThreadPullRequest {
                     thread_id: row.get(0)?,
@@ -788,13 +814,72 @@ impl Store {
         Ok(())
     }
 
+    pub fn pull_request_links(&self) -> Result<Vec<(String, u32)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_id, linked_number FROM pull_request_links")?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn replace_pull_request_link(
+        &mut self,
+        thread_id: &str,
+        pr: Option<&hoshi_core::PullRequest>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM pull_request_details WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pull_request_watches WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pull_requests WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        if let Some(pr) = pr {
+            Self::write_link(&tx, thread_id, pr)?;
+        } else {
+            tx.execute(
+                "DELETE FROM pull_request_links WHERE thread_id = ?1",
+                [thread_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn link_pull_request(
+        &mut self,
+        thread_id: &str,
+        pr: &hoshi_core::PullRequest,
+    ) -> Result<(), StoreError> {
+        Self::write_link(&self.conn, thread_id, pr)
+    }
+
+    fn write_link(
+        conn: &Connection,
+        thread_id: &str,
+        pr: &hoshi_core::PullRequest,
+    ) -> Result<(), StoreError> {
+        conn.execute(
+            "INSERT OR REPLACE INTO pull_request_links (thread_id, pull_request_json, linked_number) VALUES (?1, ?2, ?3)",
+            params![thread_id, serde_json::to_string(pr)?, pr.number],
+        )?;
+        Ok(())
+    }
+
     /// Caches what a forge last said about a thread's pull request. Not an event: it is
     /// read again from the forge, and polling would flood the event log.
     pub fn save_pull_request(&mut self, update: &ThreadPullRequest) -> Result<(), StoreError> {
         match &update.pull_request {
             Some(pull_request) => self.conn.execute(
-                "INSERT OR REPLACE INTO pull_requests (thread_id, pull_request_json)
-                 VALUES (?1, ?2)",
+                "INSERT INTO pull_requests (thread_id, pull_request_json)
+                 VALUES (?1, ?2) ON CONFLICT(thread_id) DO UPDATE SET pull_request_json = excluded.pull_request_json",
                 params![update.thread_id, serde_json::to_string(pull_request)?],
             )?,
             None => self.conn.execute(
@@ -1122,6 +1207,11 @@ fn execute(tx: &Transaction, sql: &str, params: impl rusqlite::Params) -> Result
 /// Drops a thread's rows, its subagents' transcripts, and the events before `sequence`
 /// that carried them.
 fn forget_thread(tx: &Transaction, thread_id: &str, sequence: i64) -> Result<(), StoreError> {
+    execute(
+        tx,
+        "DELETE FROM pull_request_links WHERE thread_id = ?1",
+        [thread_id],
+    )?;
     execute(tx, DELETE_THREAD_ITEMS, [thread_id])?;
     execute(tx, DELETE_THREAD_EVENTS, params![thread_id, sequence])?;
     execute(

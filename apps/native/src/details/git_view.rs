@@ -212,6 +212,14 @@ impl ThreadDetails {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let draft = self.prefs.draft_pull_requests;
+        let link_thread = self.shown_thread.clone().filter(|id| {
+            self.workspace
+                .read(cx)
+                .model
+                .thread(id)
+                .is_some_and(|t| t.parent_thread_id.is_none() && t.project_id.is_some())
+        });
+        let engine = self.engine(cx);
         let actions = status.map(|status| (git::menu_blockers(status), status.forge));
         let busy = working
             || self
@@ -242,6 +250,37 @@ impl ThreadDetails {
                             cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()))
                         })
                 });
+                let link = link_thread.map(|id| {
+                    let linked = engine.has_pull_request_link(&id);
+                    let this = this.clone();
+                    let (key, label) = if linked {
+                        ("details-git-unlink", m::unlink_pr_menu())
+                    } else {
+                        ("details-git-link", m::link_pr_from_clipboard())
+                    };
+                    MenuOption::new(key, label)
+                        .icon(IconName::Link)
+                        .on_select(move |_, cx| {
+                            this.update(cx, |this, cx| {
+                                if this.shown_thread.as_ref() != Some(&id) {
+                                    return;
+                                }
+                                let url = (!linked).then(|| {
+                                    cx.read_from_clipboard()
+                                        .and_then(|item| item.text())
+                                        .unwrap_or_default()
+                                });
+                                let engine = engine.clone();
+                                let id = id.clone();
+                                this.run(
+                                    move || engine.set_pull_request_link(&id, url.as_deref()),
+                                    cx,
+                                );
+                            })
+                            .ok();
+                        })
+                });
+                let copy = copy.into_iter().chain(link);
                 let Some((blockers, forge)) = actions else {
                     return menu.items(copy);
                 };

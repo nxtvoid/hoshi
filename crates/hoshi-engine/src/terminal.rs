@@ -29,6 +29,37 @@ pub struct Launch<'a> {
 #[derive(Default)]
 pub struct Terminals {
     sessions: Mutex<HashMap<String, Session>>,
+    running: Arc<Mutex<HashMap<String, usize>>>,
+    transferring: Mutex<std::collections::HashSet<String>>,
+}
+
+struct RunningShell {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    thread_id: String,
+}
+
+impl RunningShell {
+    fn new(terminals: &Terminals, thread_id: &str) -> Self {
+        *guard(&terminals.running)
+            .entry(thread_id.into())
+            .or_default() += 1;
+        Self {
+            counts: terminals.running.clone(),
+            thread_id: thread_id.into(),
+        }
+    }
+}
+
+impl Drop for RunningShell {
+    fn drop(&mut self) {
+        let mut counts = guard(&self.counts);
+        if let Some(count) = counts.get_mut(&self.thread_id) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.thread_id);
+            }
+        }
+    }
 }
 
 struct Session {
@@ -75,7 +106,51 @@ impl Shared {
     }
 }
 
+pub(crate) struct TransferGuard<'a> {
+    terminals: &'a Terminals,
+    threads: [&'a str; 2],
+}
+
+impl Drop for TransferGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = guard(&self.terminals.transferring);
+        for id in self.threads {
+            busy.remove(id);
+        }
+    }
+}
+
 impl Terminals {
+    pub(crate) fn reserve_transfer<'a>(
+        &'a self,
+        threads: [&'a str; 2],
+    ) -> Result<TransferGuard<'a>, String> {
+        let mut busy = guard(&self.transferring);
+        for id in threads {
+            if busy.contains(id) || self.any_open_for(id) {
+                return Err("Close active terminals in both threads and wait for any branch transfer to finish.".into());
+            }
+        }
+        busy.extend(threads.map(str::to_owned));
+        Ok(TransferGuard {
+            terminals: self,
+            threads,
+        })
+    }
+
+    fn allow_launch(
+        &self,
+        thread_id: &str,
+    ) -> Result<MutexGuard<'_, std::collections::HashSet<String>>, CommandError> {
+        let busy = guard(&self.transferring);
+        if busy.contains(thread_id) {
+            return Err(CommandError::ThreadBusy {
+                thread_id: thread_id.into(),
+            });
+        }
+        Ok(busy)
+    }
+
     /// Attaches `sink` to the terminal, starting its shell first if it is not running.
     pub fn open(
         &self,
@@ -84,9 +159,10 @@ impl Terminals {
         size: (u16, u16),
         sink: TerminalSink,
     ) -> Result<TerminalAttach, CommandError> {
+        let _launch = self.allow_launch(launch.thread_id)?;
         let mut sessions = guard(&self.sessions);
         if !sessions.contains_key(terminal_id) {
-            let session = spawn(terminal_id, &launch, size, None)?;
+            let session = spawn(self, terminal_id, &launch, size, None)?;
             sessions.insert(terminal_id.to_owned(), session);
         }
         let session = &sessions[terminal_id];
@@ -110,8 +186,10 @@ impl Terminals {
         launch: Launch<'_>,
         observer: TerminalSink,
     ) -> Result<(), CommandError> {
-        let session = spawn(terminal_id, &launch, (120, 30), Some(observer))?;
+        let permit = self.allow_launch(launch.thread_id)?;
+        let session = spawn(self, terminal_id, &launch, (120, 30), Some(observer))?;
         let replaced = guard(&self.sessions).insert(terminal_id.to_owned(), session);
+        drop(permit);
         if let Some(replaced) = replaced {
             stop(replaced);
         }
@@ -153,9 +231,7 @@ impl Terminals {
 
     /// Whether a shell still runs for the thread; one that exited keeps only its output.
     pub fn any_open_for(&self, thread_id: &str) -> bool {
-        guard(&self.sessions)
-            .values()
-            .any(|session| session.thread_id == thread_id && guard(&session.shared).exit.is_none())
+        guard(&self.running).contains_key(thread_id)
     }
 
     /// Closes the terminals of every thread `keep` rejects.
@@ -208,22 +284,19 @@ fn stop(mut session: Session) {
 }
 
 fn spawn(
+    terminals: &Terminals,
     terminal_id: &str,
     launch: &Launch<'_>,
     size: (u16, u16),
     observer: Option<TerminalSink>,
 ) -> Result<Session, CommandError> {
+    let running = RunningShell::new(terminals, launch.thread_id);
     let failed = |error: &dyn std::fmt::Display| CommandError::TerminalFailed {
         detail: error.to_string(),
     };
     let pair = native_pty_system()
         .openpty(pty_size(size))
         .map_err(|error| failed(&error))?;
-    let mut child = pair
-        .slave
-        .spawn_command(shell_command(terminal_id, launch))
-        .map_err(|error| failed(&error))?;
-    drop(pair.slave);
     let reader = pair
         .master
         .try_clone_reader()
@@ -231,6 +304,11 @@ fn spawn(
     let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
         pair.master.take_writer().map_err(|error| failed(&error))?,
     ));
+    let mut child = pair
+        .slave
+        .spawn_command(shell_command(terminal_id, launch))
+        .map_err(|error| failed(&error))?;
+    drop(pair.slave);
     let killer = child.clone_killer();
     let shared = Arc::new(Mutex::new(Shared {
         history: String::new(),
@@ -248,6 +326,7 @@ fn spawn(
     let waited = shared.clone();
     thread::spawn(move || {
         let code = child.wait().ok().map(|status| status.exit_code());
+        drop(running);
         let master = {
             let mut shared = guard(&waited);
             shared.exit = Some(TerminalExit { code });
@@ -435,6 +514,30 @@ impl Utf8Decoder {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn transfer_waits_for_removed_shells_until_the_last_waiter_finishes() {
+        let terminals = Terminals::default();
+        let closing = RunningShell::new(&terminals, "child");
+        assert!(terminals.any_open_for("child"));
+        let replacement = RunningShell::new(&terminals, "child");
+        drop(replacement);
+        assert!(terminals.reserve_transfer(["parent", "child"]).is_err());
+        drop(closing);
+        assert!(!terminals.any_open_for("child"));
+        assert!(terminals.reserve_transfer(["parent", "child"]).is_ok());
+    }
+
+    #[test]
+    fn transfer_excludes_launches_only_for_the_participants() {
+        let terminals = Terminals::default();
+        let transfer = terminals.reserve_transfer(["parent", "child"]).unwrap();
+        assert!(terminals.allow_launch("parent").is_err());
+        assert!(terminals.allow_launch("child").is_err());
+        assert!(terminals.allow_launch("other").is_ok());
+        drop(transfer);
+        assert!(terminals.allow_launch("parent").is_ok());
+    }
 
     #[test]
     fn a_character_split_across_reads_is_kept_for_the_next_one() {

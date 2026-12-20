@@ -37,14 +37,24 @@ impl PullRequestSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let generation = self.editor_generation;
         let this = cx.weak_entity();
         window.defer(cx, move |window, cx| {
+            if this
+                .update(cx, |this, cx| this.same_target(generation, cx))
+                .ok()
+                != Some(true)
+            {
+                return;
+            }
             let confirmed = DialogLayer::confirm(request, window, cx);
             window
                 .spawn(cx, async move |cx| {
                     if confirmed.await {
                         this.update_in(cx, |this, window, cx| {
-                            this.run(action, window, cx, |_, _, _| {})
+                            if this.same_target(generation, cx) {
+                                this.run(action, window, cx, |_, _, _| {})
+                            }
                         })
                         .ok();
                     }
@@ -85,6 +95,7 @@ impl PullRequestSurface {
 
     /// Approve, or Approved to take the approval back.
     fn vote_button(&self, votes: Votes, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let generation = self.editor_generation;
         let approved = votes.approved;
         let button = Button::new("pr-approve")
             .label(if approved {
@@ -106,6 +117,9 @@ impl PullRequestSurface {
                 .side(Side::Bottom),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.same_target(generation, cx) {
+                    return;
+                }
                 this.run(
                     PullRequestAction::SetApproved {
                         approved: !approved,
@@ -410,6 +424,7 @@ impl PullRequestSurface {
         let menu = if disabled {
             trigger(false).into_any_element()
         } else {
+            let generation = self.editor_generation;
             let this = cx.weak_entity();
             let methods = detail.merge_methods.clone();
             Popover::new("merge-menu")
@@ -424,8 +439,12 @@ impl PullRequestSurface {
                             merge_method_label(method),
                         )
                         .on_select(move |window, cx| {
-                            this.update(cx, |this, cx| this.merge(method, window, cx))
-                                .ok();
+                            this.update(cx, |this, cx| {
+                                if this.same_target(generation, cx) {
+                                    this.merge(method, window, cx)
+                                }
+                            })
+                            .ok();
                         })
                     }))
                 })
@@ -447,6 +466,7 @@ impl PullRequestSurface {
         vote: Option<Votes>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let generation = self.editor_generation;
         let this = cx.weak_entity();
         let actions = state_actions(pull_request, detail);
         let (url, checkout) = (pull_request.url.clone(), checkout_command(pull_request));
@@ -499,6 +519,9 @@ impl PullRequestSurface {
                         .disabled(pending)
                         .on_select(move |window, cx| {
                             this.update(cx, |this, cx| {
+                                if !this.same_target(generation, cx) {
+                                    return;
+                                }
                                 this.run(
                                     PullRequestAction::SetChangesRequested {
                                         requested: !requested,
@@ -529,6 +552,9 @@ impl PullRequestSurface {
                         .disabled(pending)
                         .on_select(move |window, cx| {
                             this.update(cx, |this, cx| {
+                                if !this.same_target(generation, cx) {
+                                    return;
+                                }
                                 this.run(
                                     PullRequestAction::SetDraft { draft: !draft },
                                     window,
@@ -553,8 +579,12 @@ impl PullRequestSurface {
                     )
                     .disabled(pending)
                     .on_select(move |window, cx| {
-                        this.update(cx, |this, cx| this.set_open(!open, window, cx))
-                            .ok();
+                        this.update(cx, |this, cx| {
+                            if this.same_target(generation, cx) {
+                                this.set_open(!open, window, cx)
+                            }
+                        })
+                        .ok();
                     });
                     menu = menu.item(if open { option.destructive() } else { option });
                 }

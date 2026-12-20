@@ -811,6 +811,7 @@ impl State {
                 thread_id: thread_id.to_owned(),
             });
         }
+        self.link_requests.remove(thread_id);
         self.thread_ops.insert(thread_id.to_owned(), Vec::new());
         self.folder_ops.extend(folders.iter().cloned());
         Ok(WorkspaceOp {

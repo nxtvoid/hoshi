@@ -470,6 +470,11 @@
   "pr_no_activity": "No activity yet",
   "none": "None",
   "copy_branch": "Copy {branch}",
+  "link_pr_from_clipboard": "Link PR from clipboard",
+  "unlink_pr_menu": "Unlink PR",
+  "invalid_pr_link": "Copy a pull request URL from this repository and try again.",
+  "unlink_before_create_pr": "Unlink the current pull request before creating another one.",
+  "unlink_pr_watched": "Stop watching this pull request before changing or removing the link.",
   "copy_branch_menu": "Copy branch",
   "copied": "Copied",
   "copy_code": "Copy code",
@@ -1130,6 +1135,12 @@
   "hoshi_tool_done_move_to_worktree": "Moved to a worktree",
   "hoshi_tool_live_open_pull_request": "Opening a pull request",
   "hoshi_tool_done_open_pull_request": "Opened a pull request",
+  "hoshi_tool_live_link_pull_request": "Linking a pull request",
+  "hoshi_tool_done_link_pull_request": "Linked a pull request",
+  "hoshi_tool_live_unlink_pull_request": "Unlinking a pull request",
+  "hoshi_tool_done_unlink_pull_request": "Unlinked a pull request",
+  "hoshi_tool_live_adopt_task_branch": "Adopting a task branch",
+  "hoshi_tool_done_adopt_task_branch": "Adopted a task branch",
   "hoshi_tool_live_watch_pull_request": "Watching a pull request",
   "hoshi_tool_done_watch_pull_request": "Watching a pull request",
   "hoshi_tool_live_unwatch_pull_request": "Unwatching a pull request",
@@ -1293,6 +1304,36 @@
       "match": {
         "countPlural=one": "opened {count} pull request",
         "countPlural=*": "opened {count} pull requests"
+      }
+    }
+  ],
+  "hoshi_summary_link_pull_request": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "linking {count} pull request",
+        "countPlural=*": "linking {count} pull requests"
+      }
+    }
+  ],
+  "hoshi_summary_unlink_pull_request": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "unlinking {count} pull request",
+        "countPlural=*": "unlinking {count} pull requests"
+      }
+    }
+  ],
+  "hoshi_summary_adopt_task_branch": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "adopting {count} task branch",
+        "countPlural=*": "adopting {count} task branches"
       }
     }
   ],

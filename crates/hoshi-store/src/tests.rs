@@ -22,6 +22,31 @@ fn project_created(id: &str) -> Event {
 }
 
 #[test]
+fn upgrades_links_from_the_inline_schema() {
+    let (store, _) = store_with_thread();
+    store.conn.execute_batch("DROP TABLE pull_request_links;
+        ALTER TABLE pull_requests ADD COLUMN linked_number INTEGER;
+        INSERT INTO pull_requests (thread_id, pull_request_json, linked_number) VALUES ('t', '{}', 23);").unwrap();
+    let store = Store::init(store.conn).unwrap();
+    assert_eq!(store.pull_request_links().unwrap(), [("t".into(), 23)]);
+    assert_eq!(
+        Store::init(store.conn)
+            .unwrap()
+            .pull_request_links()
+            .unwrap(),
+        [("t".into(), 23)]
+    );
+}
+
+#[test]
+fn unsupported_schema_is_rejected() {
+    let conn = Connection::open_in_memory().unwrap();
+    let newer = MIGRATIONS.len() as i64 + 1;
+    conn.pragma_update(None, "user_version", newer).unwrap();
+    assert!(matches!(Store::init(conn), Err(StoreError::UnsupportedVersion(v)) if v == newer));
+}
+
+#[test]
 fn a_worktree_setup_saved_before_files_existed_still_loads() {
     let mut store = Store::open_in_memory().unwrap();
     store.append(&[project_created("p")], NOW).unwrap();
@@ -493,6 +518,24 @@ fn a_cached_pull_request_survives_a_restart_and_goes_with_its_thread() {
     };
 
     store.save_pull_request(&update).unwrap();
+    assert!(store.pull_request_links().unwrap().is_empty());
+    store
+        .link_pull_request("t", update.pull_request.as_ref().unwrap())
+        .unwrap();
+    store.save_pull_request(&update).unwrap();
+    store
+        .link_pull_request(
+            "deleted-during-downgrade",
+            update.pull_request.as_ref().unwrap(),
+        )
+        .unwrap();
+    store.conn.execute("DELETE FROM pull_requests", []).unwrap();
+    store
+        .conn
+        .pragma_update(None, "user_version", MIGRATIONS.len() as i64 - 1)
+        .unwrap();
+    let mut store = Store::init(store.conn).unwrap();
+    assert_eq!(store.pull_request_links().unwrap(), [("t".to_owned(), 42)]);
     assert_eq!(store.snapshot().unwrap().pull_requests, [update]);
 
     let delete = Command::ThreadDelete {
@@ -502,6 +545,7 @@ fn a_cached_pull_request_survives_a_restart_and_goes_with_its_thread() {
         .append(&decide(&model, delete, NOW).unwrap(), NOW)
         .unwrap();
     assert!(store.snapshot().unwrap().pull_requests.is_empty());
+    assert!(store.pull_request_links().unwrap().is_empty());
 }
 
 #[test]
@@ -727,8 +771,14 @@ fn a_turn_left_unseen_stays_unseen_after_a_restart_until_a_visit() {
 #[test]
 fn turns_that_ended_before_visits_were_kept_count_as_seen() {
     let mut conn = Connection::open_in_memory().unwrap();
+    let before = MIGRATIONS
+        .iter()
+        .position(|migration| {
+            migration.contains("UPDATE threads SET last_visited_at = last_turn_ended_at")
+        })
+        .unwrap();
     let tx = conn.transaction().unwrap();
-    for migration in &MIGRATIONS[..MIGRATIONS.len() - 1] {
+    for migration in &MIGRATIONS[..before] {
         tx.execute_batch(migration).unwrap();
     }
     for (id, visited, ended) in [
@@ -753,7 +803,7 @@ fn turns_that_ended_before_visits_were_kept_count_as_seen() {
         )
         .unwrap();
     }
-    tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64 - 1)
+    tx.pragma_update(None, "user_version", before as i64)
         .unwrap();
     tx.commit().unwrap();
 

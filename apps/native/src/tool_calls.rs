@@ -35,6 +35,9 @@ pub enum HoshiTool {
     SendToUser,
     MoveToWorktree,
     OpenPullRequest,
+    LinkPullRequest,
+    UnlinkPullRequest,
+    AdoptTaskBranch,
     WatchPullRequest,
     UnwatchPullRequest,
     BackgroundWait,
@@ -65,6 +68,9 @@ fn hoshi_group(tool: &str) -> Option<HoshiTool> {
         "send_to_user" => HoshiTool::SendToUser,
         "move_to_worktree" => HoshiTool::MoveToWorktree,
         "create_pull_request" => HoshiTool::OpenPullRequest,
+        "link_pull_request" => HoshiTool::LinkPullRequest,
+        "unlink_pull_request" => HoshiTool::UnlinkPullRequest,
+        "adopt_task_branch" => HoshiTool::AdoptTaskBranch,
         "watch_pull_request" => HoshiTool::WatchPullRequest,
         "unwatch_pull_request" => HoshiTool::UnwatchPullRequest,
         "await_background_tasks" => HoshiTool::BackgroundWait,
@@ -139,6 +145,18 @@ pub fn hoshi_label(name: &str, running: bool) -> Option<String> {
         "create_pull_request" => (
             m::hoshi_tool_live_open_pull_request(),
             m::hoshi_tool_done_open_pull_request(),
+        ),
+        "link_pull_request" => (
+            m::hoshi_tool_live_link_pull_request(),
+            m::hoshi_tool_done_link_pull_request(),
+        ),
+        "unlink_pull_request" => (
+            m::hoshi_tool_live_unlink_pull_request(),
+            m::hoshi_tool_done_unlink_pull_request(),
+        ),
+        "adopt_task_branch" => (
+            m::hoshi_tool_live_adopt_task_branch(),
+            m::hoshi_tool_done_adopt_task_branch(),
         ),
         "watch_pull_request" => (
             m::hoshi_tool_live_watch_pull_request(),
@@ -1245,6 +1263,9 @@ fn hoshi_summary(tool: HoshiTool, count: usize) -> String {
         HoshiTool::SendToUser => m::hoshi_summary_send_to_user(count),
         HoshiTool::MoveToWorktree => m::hoshi_summary_move_to_worktree(count),
         HoshiTool::OpenPullRequest => m::hoshi_summary_open_pull_request(count),
+        HoshiTool::LinkPullRequest => m::hoshi_summary_link_pull_request(count),
+        HoshiTool::UnlinkPullRequest => m::hoshi_summary_unlink_pull_request(count),
+        HoshiTool::AdoptTaskBranch => m::hoshi_summary_adopt_task_branch(count),
         HoshiTool::WatchPullRequest => m::hoshi_summary_watch_pull_request(count),
         HoshiTool::UnwatchPullRequest => m::hoshi_summary_unwatch_pull_request(count),
         HoshiTool::BackgroundWait => m::hoshi_summary_background_wait(count),

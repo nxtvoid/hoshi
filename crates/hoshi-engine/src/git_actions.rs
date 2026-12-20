@@ -26,6 +26,10 @@ impl Engine {
         thread_id: &str,
         request: &GitActionRequest,
     ) -> Result<GitActionResult, CommandError> {
+        let opens = matches!(
+            request.action,
+            GitAction::CommitPushPullRequest | GitAction::CreatePullRequest
+        );
         let (cwd, adapter, target, notify) = {
             let state = lock(&self.state);
             let thread =
@@ -35,6 +39,9 @@ impl Engine {
                     .ok_or_else(|| CommandError::ThreadNotFound {
                         thread_id: thread_id.to_owned(),
                     })?;
+            if opens && state.pull_request_links.contains_key(thread_id) {
+                return Err(CommandError::PullRequestLinked);
+            }
             if thread.active_turn_id.is_some() {
                 return Err(CommandError::ThreadBusy {
                     thread_id: thread_id.to_owned(),
@@ -43,7 +50,7 @@ impl Engine {
             (
                 state.cwd(thread_id),
                 state.adapter.clone(),
-                state.pull_request_target_of(thread_id),
+                state.project_forge(thread_id),
                 state.notify.clone(),
             )
         };
@@ -130,10 +137,6 @@ impl Engine {
                 | GitAction::Push
                 | GitAction::CreatePullRequest
         );
-        let opens = matches!(
-            action,
-            GitAction::CommitPushPullRequest | GitAction::CreatePullRequest
-        );
         if pushes {
             let branch = git::current_branch(&cwd)
                 .ok_or_else(|| CommandError::DetachedHead { thread_id: owned() })?;
@@ -211,7 +214,7 @@ impl Engine {
                 });
                 let job = PullRequestJob {
                     thread_id: owned(),
-                    branch,
+                    source: crate::PullRequestSource::Branch(branch),
                     repository,
                     forge: Arc::clone(&forge),
                 };

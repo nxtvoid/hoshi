@@ -145,21 +145,23 @@ impl PullRequestSurface {
             })
             .collect();
         let tasks_only = prompt.as_ref().is_some_and(|prompt| prompt.tasks_only);
-        let address_button =
-            prompt.map(|prompt| {
-                let (id, label) = if tasks_only {
-                    ("address-tasks", m::address_tasks())
-                } else {
-                    ("address-comments", m::address_comments())
-                };
-                Button::new(id)
-                    .label(label)
-                    .size(ButtonSize::Xs)
-                    .disabled(working || self.sending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        let generation = self.editor_generation;
+        let address_button = prompt.map(|prompt| {
+            let (id, label) = if tasks_only {
+                ("address-tasks", m::address_tasks())
+            } else {
+                ("address-comments", m::address_comments())
+            };
+            Button::new(id)
+                .label(label)
+                .size(ButtonSize::Xs)
+                .disabled(working || self.sending)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.same_target(generation, cx) {
                         this.address_comments(prompt.text.clone(), cx)
-                    }))
-            });
+                    }
+                }))
+        });
         let (thread_button, task_button) = if tasks_only {
             (None, address_button)
         } else {
@@ -593,6 +595,7 @@ impl PullRequestSurface {
     /// The ⋯ on the signed-in account's own comment: edit or delete it.
     fn comment_menu(&self, comment: &ReviewComment, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.weak_entity();
+        let generation = self.editor_generation;
         let id = comment.id.clone();
         let body = if comment.source.is_empty() {
             comment.body.clone()
@@ -624,7 +627,9 @@ impl PullRequestSurface {
                         .on_select(move |window, cx| {
                             let (id, body) = (edit_id.clone(), body.clone());
                             edit.update(cx, |this, cx| {
-                                this.start_edit_comment(id, &body, window, cx)
+                                if this.same_target(generation, cx) {
+                                    this.start_edit_comment(id, &body, window, cx)
+                                }
                             })
                             .ok();
                         }),
@@ -636,7 +641,11 @@ impl PullRequestSurface {
                         .on_select(move |window, cx| {
                             let id = delete_id.clone();
                             delete
-                                .update(cx, |this, cx| this.delete_comment(id, window, cx))
+                                .update(cx, |this, cx| {
+                                    if this.same_target(generation, cx) {
+                                        this.delete_comment(id, window, cx)
+                                    }
+                                })
                                 .ok();
                         }),
                 )

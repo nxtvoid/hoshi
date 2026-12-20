@@ -156,7 +156,8 @@ pub(crate) fn thread_menu(
     };
     let has_draft = workspace.drafts.contains_key(thread_id)
         && state.shown_thread.as_deref() != Some(thread_id);
-    let can_clean = merged_cleanup(&thread, workspace.pull_requests.get(thread_id)).is_some();
+    let can_clean = !workspace.engine.has_pull_request_link(thread_id)
+        && merged_cleanup(&thread, workspace.pull_requests.get(thread_id)).is_some();
     let can_release =
         thread.worktree_path.is_some() && !thread.worktree_released && !thread.worktree_adopted;
     let snoozed = is_snoozed(&workspace.model, &thread, Utc::now());
