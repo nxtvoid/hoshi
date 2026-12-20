@@ -473,6 +473,7 @@
   "link_pr_from_clipboard": "Link PR from clipboard",
   "unlink_pr_menu": "Unlink PR",
   "invalid_pr_link": "Copy a pull request URL from this repository and try again.",
+  "unlink_before_create_pr": "Unlink the current pull request before creating another one.",
   "unlink_pr_watched": "Stop watching this pull request before changing or removing the link.",
   "copy_branch_menu": "Copy branch",
   "copied": "Copied",

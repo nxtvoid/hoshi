@@ -145,21 +145,23 @@ impl PullRequestSurface {
             })
             .collect();
         let tasks_only = prompt.as_ref().is_some_and(|prompt| prompt.tasks_only);
-        let address_button =
-            prompt.map(|prompt| {
-                let (id, label) = if tasks_only {
-                    ("address-tasks", m::address_tasks())
-                } else {
-                    ("address-comments", m::address_comments())
-                };
-                Button::new(id)
-                    .label(label)
-                    .size(ButtonSize::Xs)
-                    .disabled(working || self.sending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        let generation = self.editor_generation;
+        let address_button = prompt.map(|prompt| {
+            let (id, label) = if tasks_only {
+                ("address-tasks", m::address_tasks())
+            } else {
+                ("address-comments", m::address_comments())
+            };
+            Button::new(id)
+                .label(label)
+                .size(ButtonSize::Xs)
+                .disabled(working || self.sending)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.same_target(generation, cx) {
                         this.address_comments(prompt.text.clone(), cx)
-                    }))
-            });
+                    }
+                }))
+        });
         let (thread_button, task_button) = if tasks_only {
             (None, address_button)
         } else {

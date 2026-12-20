@@ -46,20 +46,57 @@ impl State {
     }
 
     pub(crate) fn set_repository(&mut self, project: &str, repository: RepositoryRef) {
-        let mismatched = self
-            .pull_request_links
-            .keys()
-            .filter(|id| {
-                self.model.thread(id).is_some_and(|thread| {
-                    thread.project_id.as_deref() == Some(project) && thread.watching_pull_request
-                }) && !self.link_matches(id, &repository)
+        let previous = self.repositories.insert(project.into(), repository.clone());
+        if previous
+            .as_ref()
+            .is_some_and(|old| pull_request_link::same_repository(old, &repository))
+        {
+            return;
+        }
+        let affected = self
+            .model
+            .threads()
+            .filter(|thread| thread.project_id.as_deref() == Some(project))
+            .filter(|thread| {
+                previous.is_some()
+                    || self.pull_requests.get(&thread.id).is_some_and(|pr| {
+                        parse_pull_request_url(&pr.url).is_some_and(|(repo, _)| {
+                            !pull_request_link::same_repository(&repo, &repository)
+                        })
+                    })
             })
-            .cloned()
+            .map(|thread| (thread.id.clone(), thread.watching_pull_request))
             .collect::<Vec<_>>();
-        self.repositories.insert(project.into(), repository);
-        for id in mismatched {
-            self.stop_watching(&id);
+        for (id, watching) in affected {
+            self.link_requests.remove(&id);
+            self.pull_request_cache.forget(&id);
             self.pending_wakes.remove(&id);
+            self.reused_branches.remove(&id);
+            if watching {
+                self.stop_watching(&id);
+            }
+            let had_watch = self.watches.remove(&id).is_some();
+            self.watch_reads.remove(&id);
+            let linked = self.pull_request_links.contains_key(&id);
+            let cached = self.pull_requests.get(&id);
+            if (cached.is_some() || (had_watch && !linked))
+                && let Err(error) = self
+                    .store
+                    .replace_pull_request_link(&id, cached.filter(|_| linked))
+            {
+                eprintln!("hoshi: failed to clear previous repository state: {error}");
+            }
+            if linked {
+                self.pull_requests.check_soon(&id);
+            } else if cached.is_some() {
+                self.pull_requests.forget(&id);
+                (self.notify)(Notification::PullRequest(ThreadPullRequest {
+                    thread_id: id,
+                    pull_request: None,
+                }));
+            } else {
+                self.pull_requests.forget(&id);
+            }
         }
     }
 
@@ -178,7 +215,10 @@ impl State {
         if result.is_ok() && !is_stale_reused {
             self.reused_branches.remove(&job.thread_id);
         }
-        let previous = self.pull_requests.number(&job.thread_id);
+        let previous = self
+            .pull_requests
+            .get(&job.thread_id)
+            .map(|pr| pr.url.clone());
         let changed = self.pull_requests.record(
             &job.thread_id,
             job.repository.forge,
@@ -194,8 +234,10 @@ impl State {
             thread_id: job.thread_id.clone(),
             pull_request,
         };
-        if previous != update.pull_request.as_ref().map(|pr| pr.number) {
-            if let Some(pr) = &update.pull_request
+        if previous.as_ref() != update.pull_request.as_ref().map(|pr| &pr.url) {
+            if previous.is_some() && update.pull_request.is_some() {
+                self.pending_wakes.remove(&job.thread_id);
+            } else if let Some(pr) = &update.pull_request
                 && let Some(waiting) = self.pending_wakes.get_mut(&job.thread_id)
             {
                 waiting.retain(|wake| wake.update.number == pr.number);

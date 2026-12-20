@@ -81,6 +81,8 @@ pub enum CommandError {
     InvalidPullRequestLink,
     #[error("stop watching the current pull request before changing its link")]
     PullRequestWatched,
+    #[error("unlink the current pull request before creating another one")]
+    PullRequestLinked,
     /// The thread has no pull request, or its project no forge account.
     #[error("no pull request or forge for this thread")]
     ForgeUnavailable,

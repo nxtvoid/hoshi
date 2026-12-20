@@ -1173,7 +1173,13 @@ fn a_link_can_be_replaced_after_the_origin_changes() {
         let mut state = lock(&engine.state);
         let mut other = state.repositories["p"].clone();
         other.name = "another".into();
+        let identity = state.pull_request_cache.identity("t");
         state.set_repository("p", other);
+        assert!(!state.pull_request_cache.is_current("t", &identity));
+        assert_eq!(
+            state.store.pull_request_links().unwrap(),
+            vec![("t".into(), 43)]
+        );
         assert!(state.pull_request_target_of("t").is_none());
     }
     pr.url = "https://github.com/acme/another/pull/43".into();
@@ -1265,9 +1271,95 @@ fn branch_sync_keeps_wakes_across_a_gap_and_rejects_a_previous_repository() {
     assert!(!state.pending_wakes.contains_key("t"));
     let mut other = job.repository.clone();
     other.name = "another".into();
-    state.set_repository("p", other);
+    let identity = state.pull_request_cache.identity("t");
+    state.watch_pull_request("t").unwrap();
+    state.pending_wakes.insert(
+        "t".into(),
+        vec![Wake {
+            update: hoshi_core::PullRequestUpdate {
+                number: 42,
+                ..Default::default()
+            },
+            text: "old review".into(),
+        }],
+    );
+    state.set_repository("p", other.clone());
     state.record_pull_request(&job, Ok(Some(open)));
-    assert_eq!(state.pull_requests.number("t"), Some(42));
+    assert_eq!(state.pull_requests.number("t"), None);
+    assert!(!state.pull_request_cache.is_current("t", &identity));
+    assert!(!state.model.thread("t").unwrap().watching_pull_request);
+    assert!(!state.pending_wakes.contains_key("t"));
+    let mut fresh = pull_request(42, "main", "base", PullRequestState::Open);
+    fresh.url = "https://github.com/acme/another/pull/42".into();
+    state.record_pull_request(
+        &PullRequestJob {
+            repository: other,
+            ..job
+        },
+        Ok(Some(fresh.clone())),
+    );
+    assert_eq!(state.pull_requests.get("t"), Some(&fresh));
+}
+
+#[test]
+fn a_link_lookup_cannot_outlive_a_workspace_operation() {
+    let repo = git::tests::temp_repository("link-operation");
+    let harness = Harness::new(
+        "link-operation",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(StubForge::new());
+    let pr = pull_request(42, "feature", "main", PullRequestState::Open);
+    forge.set_pull_request(pr.clone());
+    attach_forge(&harness, forge.clone());
+    let shared = harness.engine.state.clone();
+    *forge.before_number.lock().unwrap() = Some(Box::new(move || {
+        let mut state = lock(&shared);
+        let op = state.begin_op("t", &[]).unwrap();
+        state.end_op(op, None).unwrap();
+    }));
+    assert!(matches!(
+        harness.engine.set_pull_request_link("t", Some(&pr.url)),
+        Err(CommandError::ThreadBusy { .. })
+    ));
+    assert!(!harness.engine.has_pull_request_link("t"));
+}
+
+#[test]
+fn a_closed_link_blocks_both_publish_actions_before_any_git_work() {
+    let repo = git::tests::temp_repository("linked-publish");
+    let harness = Harness::new(
+        "linked-publish",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(StubForge::new());
+    let pr = pull_request(42, "feature", "main", PullRequestState::Closed);
+    forge.set_pull_request(pr.clone());
+    attach_forge(&harness, forge);
+    harness
+        .engine
+        .set_pull_request_link("t", Some(&pr.url))
+        .unwrap();
+    for action in [
+        GitAction::CreatePullRequest,
+        GitAction::CommitPushPullRequest,
+    ] {
+        let request = GitActionRequest {
+            action,
+            message: None,
+            paths: None,
+            new_branch: false,
+            draft: false,
+        };
+        assert_eq!(
+            harness.engine.run_git_action("t", &request).unwrap_err(),
+            CommandError::PullRequestLinked
+        );
+    }
 }
 
 #[test]

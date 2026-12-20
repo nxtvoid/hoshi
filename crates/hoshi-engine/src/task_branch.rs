@@ -105,6 +105,12 @@ fn transfer(parent: &str, child: &str, branch: &str) -> Result<String, String> {
             return Err(error);
         }
     }
+    if !git::is_clean(parent)? || !git::is_clean(child)? {
+        return Err(
+            "A worktree changed during transfer. Inspect both worktrees before retrying adoption."
+                .into(),
+        );
+    }
     finish(child, &replacement);
     Ok(replacement)
 }
@@ -150,9 +156,7 @@ fn move_branch(
     } else {
         return Err("expected the task's current local branch".into());
     };
-    if let Err(error) = switch(parent, branch)
-        && git::current_branch(parent).as_deref() != Some(branch)
-    {
+    if let Err(error) = switch(parent, branch) {
         return restore(parent, child, original, branch, &replacement, error);
     }
     Ok(replacement)
@@ -229,6 +233,16 @@ mod tests {
         let marker = json!([parent, child, "main", "feature", tip]).to_string();
         assert!(git::stdout(child, &["switch", "-c", name]).is_err());
         git::set_branch_config(child, name, "hoshi-transfer", &marker).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nprintf dirty > dirty.txt\nexit 1\n").unwrap();
+        assert!(transfer(parent, child, "feature").is_err());
+        assert_eq!(git::current_branch(parent).as_deref(), Some("feature"));
+        assert!(git::branch_config(child, name, "hoshi-adopted").is_none());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("dirty.txt")).unwrap(),
+            "dirty"
+        );
+        std::fs::remove_file(&hook).unwrap();
+        std::fs::remove_file(repo.join("dirty.txt")).unwrap();
         assert_eq!(transfer(parent, child, "feature").unwrap(), name);
         assert_eq!(transfer(parent, child, "feature").unwrap(), name);
         git::set_branch_config(child, name, "hoshi-transfer", &marker).unwrap();

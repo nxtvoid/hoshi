@@ -256,12 +256,14 @@ impl ThreadDetails {
             self.tick_in(wait, cx);
         }
 
-        let pull_request_open = pull_request.as_ref().is_some_and(|pull_request| {
-            matches!(
-                pull_request.state,
-                PullRequestState::Open | PullRequestState::Draft
-            )
-        });
+        let linked = self.engine(cx).has_pull_request_link(&thread.id);
+        let pull_request_open = linked
+            || pull_request.as_ref().is_some_and(|pull_request| {
+                matches!(
+                    pull_request.state,
+                    PullRequestState::Open | PullRequestState::Draft
+                )
+            });
         let working = thread.active_turn_id.is_some();
         let status = (thread.project_id.is_some() && !branch_removed)
             .then(|| self.statuses.get(thread_id).cloned())
@@ -314,7 +316,7 @@ impl ThreadDetails {
         if let Some(pull_request) = &pull_request {
             let pr_row = pull_request_row(pull_request, thread.watching_pull_request, &colors)
                 .on_click(cx.listener(|this, _, _, cx| this.show(Surface::PullRequest, cx)));
-            if !has_menu && self.engine(cx).has_pull_request_link(&thread.id) {
+            if !has_menu && linked {
                 let menu = self.git_menu(None, None, pull_request_open, working, &colors, cx);
                 place = place.child(
                     div()
