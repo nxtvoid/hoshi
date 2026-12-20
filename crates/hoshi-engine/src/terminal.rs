@@ -290,17 +290,13 @@ fn spawn(
     size: (u16, u16),
     observer: Option<TerminalSink>,
 ) -> Result<Session, CommandError> {
+    let running = RunningShell::new(terminals, launch.thread_id);
     let failed = |error: &dyn std::fmt::Display| CommandError::TerminalFailed {
         detail: error.to_string(),
     };
     let pair = native_pty_system()
         .openpty(pty_size(size))
         .map_err(|error| failed(&error))?;
-    let mut child = pair
-        .slave
-        .spawn_command(shell_command(terminal_id, launch))
-        .map_err(|error| failed(&error))?;
-    drop(pair.slave);
     let reader = pair
         .master
         .try_clone_reader()
@@ -308,6 +304,11 @@ fn spawn(
     let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
         pair.master.take_writer().map_err(|error| failed(&error))?,
     ));
+    let mut child = pair
+        .slave
+        .spawn_command(shell_command(terminal_id, launch))
+        .map_err(|error| failed(&error))?;
+    drop(pair.slave);
     let killer = child.clone_killer();
     let shared = Arc::new(Mutex::new(Shared {
         history: String::new(),
@@ -322,7 +323,6 @@ fn spawn(
     let output = shared.clone();
     let answers = writer.clone();
     thread::spawn(move || read_output(reader, &output, &answers));
-    let running = RunningShell::new(terminals, launch.thread_id);
     let waited = shared.clone();
     thread::spawn(move || {
         let code = child.wait().ok().map(|status| status.exit_code());
@@ -519,10 +519,12 @@ mod tests {
     fn transfer_waits_for_removed_shells_until_the_last_waiter_finishes() {
         let terminals = Terminals::default();
         let closing = RunningShell::new(&terminals, "child");
+        assert!(terminals.any_open_for("child"));
         let replacement = RunningShell::new(&terminals, "child");
         drop(replacement);
         assert!(terminals.reserve_transfer(["parent", "child"]).is_err());
         drop(closing);
+        assert!(!terminals.any_open_for("child"));
         assert!(terminals.reserve_transfer(["parent", "child"]).is_ok());
     }
 
