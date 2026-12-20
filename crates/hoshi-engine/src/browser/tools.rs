@@ -34,6 +34,8 @@ pub(crate) struct Browsing {
     state: Mutex<State>,
     /// Held while the browser starts, so it starts once.
     launching: Mutex<()>,
+    #[cfg(test)]
+    before_act_lock: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 #[derive(Default)]
@@ -195,6 +197,8 @@ impl Browsing {
             settings: Arc::default(),
             state: Mutex::default(),
             launching: Mutex::new(()),
+            #[cfg(test)]
+            before_act_lock: Mutex::default(),
         }
     }
 
@@ -217,6 +221,13 @@ impl Browsing {
     #[cfg(test)]
     pub(crate) fn hold_launch(&self) -> MutexGuard<'_, ()> {
         lock(&self.launching)
+    }
+
+    #[cfg(test)]
+    fn notify_before_act_lock(&self) -> std::sync::mpsc::Receiver<()> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *lock(&self.before_act_lock) = Some(sender);
+        receiver
     }
 
     fn settings(&self) -> BrowserSettings {
@@ -879,6 +890,12 @@ impl Browsing {
         } else {
             None
         };
+        #[cfg(test)]
+        if tool == "preview_act"
+            && let Some(notify) = lock(&self.before_act_lock).take()
+        {
+            let _ = notify.send(());
+        }
         let mut page = lock(&page);
         let page = &mut *page;
         match tool {
