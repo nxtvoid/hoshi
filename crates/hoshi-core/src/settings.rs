@@ -391,6 +391,7 @@ pub struct ClaudeCodeSettings {
     pub added: bool,
     pub enabled: bool,
     pub binary_path: Option<String>,
+    pub custom_models: Vec<String>,
     pub subagent_effort: SubagentEffort,
 }
 
@@ -400,6 +401,7 @@ impl Default for ClaudeCodeSettings {
             added: true,
             enabled: true,
             binary_path: None,
+            custom_models: Vec::new(),
             subagent_effort: SubagentEffort::default(),
         }
     }

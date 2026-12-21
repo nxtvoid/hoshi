@@ -40,7 +40,7 @@ use hoshi_core::{
     ProviderModels, ProviderOutput, RequestResponse, SlashCommand, StartupPhase, TurnFailure,
     TurnOutcome, UsageLimits,
 };
-use models::{TurnModel, manifest};
+use models::{Manifest, TurnModel, manifest};
 use output::LiveOutput;
 use prompt::MediaBudget;
 use requests::{Access, Grants, Requests};
@@ -65,8 +65,10 @@ pub struct ClaudeCodeAdapter {
     binary_path: Option<String>,
     /// Runs threads without a model of their own; empty means the manifest's default.
     model: Option<String>,
-    /// `None` until asked; then `Some(None)` when the CLI can't be run.
-    version: Mutex<Option<Option<Version>>>,
+    /// Last successfully read CLI version.
+    version: Mutex<Option<Version>>,
+    stale: std::sync::atomic::AtomicBool,
+    catalog: Arc<models::Catalog>,
     grants: Grants,
 }
 
@@ -76,8 +78,15 @@ impl ClaudeCodeAdapter {
             binary_path,
             model,
             version: Mutex::default(),
+            stale: true.into(),
+            catalog: Arc::default(),
             grants: Grants::default(),
         }
+    }
+
+    pub fn with_catalog(mut self, home: &Path, custom: &[String]) -> Self {
+        self.catalog = Arc::new(models::Catalog::load(home, custom));
+        self
     }
 
     /// Looked up on each use, so a CLI installed since hoshi started is found.
@@ -89,23 +98,36 @@ impl ClaudeCodeAdapter {
         )
     }
 
-    /// Asks the CLI once; `None` when it can't be run.
     fn version(&self) -> Option<Version> {
-        let mut version = self
-            .version
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *version.get_or_insert_with(|| {
-            let mut command = Command::new(self.binary()?);
-            crate::updater::with_search_path(&mut command);
-            command
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null());
-            hide_console(&mut command);
-            let output = command.output().ok()?;
-            parse_version(&String::from_utf8_lossy(&output.stdout))
-        })
+        if self.stale.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.refresh_version();
+        }
+        *self.version.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn refresh_version(&self) {
+        if let Some(version) = self.read_version() {
+            let mut known = self.version.lock().unwrap_or_else(|e| e.into_inner());
+            if known.is_some_and(|v| v != version) {
+                self.catalog.invalidate();
+            }
+            *known = Some(version);
+        }
+    }
+
+    fn read_version(&self) -> Option<Version> {
+        let mut command = Command::new(self.binary()?);
+        crate::updater::with_search_path(&mut command);
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        hide_console(&mut command);
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_version(&String::from_utf8_lossy(&output.stdout))
     }
 
     fn version_text(&self) -> Option<String> {
@@ -126,7 +148,27 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn models(&self) -> ProviderModels {
-        manifest().catalog(self.version(), crate::today())
+        self.catalog.list(self.version())
+    }
+
+    fn set_custom_models(&self, models: &[String]) {
+        self.catalog.set_custom(models);
+    }
+
+    fn can_add_custom_model(&self, id: &str) -> bool {
+        self.catalog.can_add(id)
+    }
+
+    fn invalidate_models(&self) {
+        self.catalog.invalidate();
+    }
+
+    fn live_catalog(&self) -> Option<ProviderModels> {
+        self.offline_models()
+    }
+
+    fn refresh_catalog(&self, picker: bool) -> bool {
+        self.catalog.refresh(self, picker)
     }
 
     fn offline_models(&self) -> Option<ProviderModels> {
@@ -134,7 +176,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             .version
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Some(manifest().catalog(known.flatten(), crate::today()))
+        Some(self.catalog.list(known))
     }
 
     fn reports_usage_limits(&self) -> bool {
@@ -164,15 +206,19 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn forget_version(&self) {
-        *self
-            .version
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.stale.store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn account_status(&self) -> ProviderAccountStatus {
-        let status = account::probe(self.binary().as_deref());
-        self.forget_version();
+        let generation = self.catalog.generation();
+        let (status, init) = account::probe(self.binary().as_deref());
+        if status != ProviderAccountStatus::Unknown {
+            self.catalog.account_models(
+                generation,
+                init.as_ref()
+                    .filter(|_| status == ProviderAccountStatus::Ready),
+            );
+        }
         status
     }
 
@@ -181,15 +227,15 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn generate_title(&self, request: &TitleRequest) -> Option<GeneratedTitle> {
-        titles::generate(&self.binary()?, request)
+        titles::generate(&self.catalog.snapshot(), &self.binary()?, request)
     }
 
     fn write_commit_message(&self, request: &CommitMessageRequest) -> Option<CommitMessage> {
-        writing::write_commit(&self.binary()?, request)
+        writing::write_commit(&self.catalog.snapshot(), &self.binary()?, request)
     }
 
     fn write_pull_request(&self, request: &PullRequestTextRequest) -> Option<PullRequestText> {
-        writing::write_pull_request(&self.binary()?, request)
+        writing::write_pull_request(&self.catalog.snapshot(), &self.binary()?, request)
     }
 
     fn compacts_idle_threads(&self) -> bool {
@@ -205,8 +251,9 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn context_window(&self, model: Option<&str>) -> Option<u64> {
-        let (slug, _) = manifest().run(model.or(self.model.as_deref()), None);
-        manifest().context_window(&slug)
+        let catalog = self.catalog.snapshot();
+        let (slug, _) = catalog.run(model.or(self.model.as_deref()), None);
+        catalog.context_window(&slug)
     }
 
     fn start_turn(
@@ -215,12 +262,13 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         sink: OutputSink,
     ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
         let request = request.with_inline_handoff();
-        let turn_model = turn_model(&request, self.model.as_deref());
+        let catalog = self.catalog.snapshot();
+        let turn_model = turn_model(&catalog, &request, self.model.as_deref());
         let tool_search = match &request.mcp {
             Some(_) => tool_search::effective(Path::new(&request.cwd)),
             None => ToolSearch::Deferred,
         };
-        let instructions = system_prompt(&request, self.model.as_deref(), tool_search);
+        let instructions = system_prompt(&catalog, &request, self.model.as_deref(), tool_search);
         let access = access(&request);
         let binary = self.binary().ok_or_else(|| TurnFailure::SpawnFailed {
             detail: "claude was not found".into(),
@@ -272,6 +320,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         }
         let queue = Queue::default();
         queue.state().access = access;
+        queue.state().catalog = catalog;
         let requests = Requests::new(self.grants.clone());
         let live_output = LiveOutput::default();
         let resuming = request.resume_session_id.is_some();
@@ -293,6 +342,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         });
         startup.launch(0)?;
         Ok(Box::new(ClaudeTurn {
+            catalog: self.catalog.clone(),
             process: startup.process.clone(),
             requests,
             grants: self.grants.clone(),

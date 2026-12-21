@@ -1,7 +1,7 @@
 //! Thread titles from a short, tool-less Claude Code run on a small model.
 
 use super::control;
-use super::models::manifest;
+use super::models::Manifest;
 use crate::process::hide_console;
 use crate::titles::{parse, prompt};
 use crate::{GeneratedTitle, TitleRequest};
@@ -31,9 +31,14 @@ fn schema() -> Value {
 }
 
 /// Runs the CLI outside any project, without tools, hooks or a saved session.
-pub(crate) fn generate(binary: &Path, request: &TitleRequest) -> Option<GeneratedTitle> {
+pub(crate) fn generate(
+    catalog: &Manifest,
+    binary: &Path,
+    request: &TitleRequest,
+) -> Option<GeneratedTitle> {
     let model = request.model.as_deref().unwrap_or(DEFAULT_MODEL);
     parse(&run_quick(
+        catalog,
         binary,
         model,
         &schema(),
@@ -45,13 +50,14 @@ pub(crate) fn generate(binary: &Path, request: &TitleRequest) -> Option<Generate
 /// One tool-less run of `model` at low effort that answers `prompt` as `schema` says;
 /// what the CLI printed, or `None` when it failed or took longer than `timeout`.
 pub(crate) fn run_quick(
+    catalog: &Manifest,
     binary: &Path,
     model: &str,
     schema: &Value,
     prompt: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let model = manifest().resolve(Some(model), Some(hoshi_core::Effort::Low), false, false);
+    let model = catalog.resolve(Some(model), Some(hoshi_core::Effort::Low), false, false);
     let mut command = Command::new(binary);
     crate::updater::with_search_path(&mut command);
     command

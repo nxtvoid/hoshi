@@ -1,7 +1,11 @@
 use super::*;
 
-pub(super) fn turn_model(request: &TurnRequest, default_model: Option<&str>) -> TurnModel {
-    manifest().resolve(
+pub(super) fn turn_model(
+    catalog: &Manifest,
+    request: &TurnRequest,
+    default_model: Option<&str>,
+) -> TurnModel {
+    catalog.resolve(
         request.model.as_deref().or(default_model),
         request.effort,
         request.fast_mode,
@@ -12,6 +16,7 @@ pub(super) fn turn_model(request: &TurnRequest, default_model: Option<&str>) -> 
 /// What the turn adds to the agent's system prompt: hoshi's instructions, then how to choose
 /// the model and effort of subagents.
 pub(super) fn system_prompt(
+    catalog: &Manifest,
     request: &TurnRequest,
     default_model: Option<&str>,
     tool_search: ToolSearch,
@@ -21,6 +26,7 @@ pub(super) fn system_prompt(
         _ => own.clone(),
     });
     let subagents = subagents::instructions(
+        catalog,
         request.subagent_effort,
         request.model.as_deref().or(default_model),
         request.effort,
@@ -92,6 +98,7 @@ pub(super) const BOOT_REQUEST_ID: &str = "hoshi-boot";
 pub(super) const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) struct ClaudeTurn {
+    pub(super) catalog: Arc<models::Catalog>,
     pub(super) process: LiveProcess,
     pub(super) requests: Requests,
     pub(super) grants: Grants,
@@ -216,6 +223,10 @@ impl RunningTurn for ClaudeTurn {
         let session = self.requests.session();
         let mut queue = self.queue.state();
         let request = request.clone().with_inline_handoff();
+        let current = self.catalog.snapshot();
+        if !Arc::ptr_eq(&queue.catalog, &current) && !queue.catalog.same_models(&current) {
+            return false;
+        }
         let woke = queue.woke;
         let lines = match next_turn(
             &self.launch,

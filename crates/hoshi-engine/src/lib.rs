@@ -2400,6 +2400,7 @@ fn run_provider_update(
         }
     };
     adapter.forget_version();
+    adapter.invalidate_models();
     let before = before.map(|(before, _)| before);
     let after = adapter.installation().or_else(|| before.clone());
     let moved = before

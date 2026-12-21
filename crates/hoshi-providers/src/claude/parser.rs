@@ -117,10 +117,18 @@ impl ClaudeParser {
 
     /// For a turn on `model`, `None` for the default one, at `effort`.
     pub fn for_turn(model: Option<&str>, effort: Option<Effort>) -> Self {
-        let (slug, _) = manifest().run(model, None);
+        Self::with_catalog(manifest(), model, effort)
+    }
+
+    pub(super) fn with_catalog(
+        catalog: Arc<Manifest>,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> Self {
+        let (slug, _) = catalog.run(model, None);
         Self {
-            context_window: manifest().context_window(&slug),
-            subagents: Subagents::for_turn(model, effort),
+            context_window: catalog.context_window(&slug),
+            subagents: Subagents::for_turn(catalog, model, effort),
             ..Self::default()
         }
     }
@@ -1524,7 +1532,8 @@ impl ClaudeParser {
 
     /// The turn switched the process to `model`, `None` for the default one, at `effort`.
     pub(super) fn retarget(&mut self, model: Option<&str>, effort: Option<Effort>) {
-        self.context_window = Self::for_turn(model, effort).context_window;
+        self.context_window =
+            Self::with_catalog(self.subagents.catalog(), model, effort).context_window;
         self.subagents.retarget(model, effort);
     }
 }

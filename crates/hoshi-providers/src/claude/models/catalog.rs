@@ -1,0 +1,572 @@
+use super::*;
+
+use crate::claude::{ClaudeCodeAdapter, control};
+use chrono::Utc;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+const URL: &str = "https://raw.githubusercontent.com/nxtvoid/hoshi/main/crates/hoshi-providers/src/claude/claude-models.json";
+const SHORT: i64 = 300;
+const HOUR: i64 = 3600;
+
+#[derive(Default)]
+pub(in crate::claude) struct Catalog {
+    path: Option<PathBuf>,
+    state: RwLock<State>,
+    refresh: Mutex<Times>,
+}
+
+struct State {
+    active: Arc<Manifest>,
+    custom: Vec<String>,
+    reported: Vec<Value>,
+    generation: u64,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            active: manifest(),
+            custom: vec![],
+            reported: vec![],
+            generation: 0,
+        }
+    }
+}
+
+impl State {
+    fn rebuild(&mut self) {
+        Arc::make_mut(&mut self.active).merge(&self.reported, &self.custom);
+    }
+}
+
+#[derive(Default)]
+struct Times {
+    fetched: Option<i64>,
+    attempted: Option<i64>,
+    probed: Option<i64>,
+    probe_attempted: Option<i64>,
+    generation: u64,
+}
+
+impl Times {
+    fn probe_due(&self, now: i64, ttl: i64) -> bool {
+        due(self.probed, now, ttl) && due(self.probe_attempted, now, SHORT)
+    }
+}
+
+fn due(last: Option<i64>, now: i64, ttl: i64) -> bool {
+    last.is_none_or(|last| !(0..ttl).contains(&now.saturating_sub(last)))
+}
+
+fn valid_id(id: &str) -> bool {
+    let id = id.strip_suffix("[1m]").unwrap_or(id);
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/@+".contains(&b))
+}
+
+fn key(id: &str) -> String {
+    let id = id.trim().to_ascii_lowercase();
+    id.strip_suffix("[1m]").unwrap_or(&id).to_owned()
+}
+
+fn canonical(id: &str) -> &str {
+    let id = id
+        .split_once("anthropic.")
+        .filter(|(p, _)| p.is_empty() || p.ends_with('.'))
+        .map_or(id, |(_, s)| s);
+    let id = id.split_once('@').map_or(id, |(s, _)| s);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let id = id
+        .rsplit_once("-v")
+        .filter(|(_, v)| v.split(':').all(digits))
+        .map_or(id, |(s, _)| s);
+    id.rsplit_once('-')
+        .filter(|(_, date)| date.len() == 8 && digits(date))
+        .map_or(id, |(s, _)| s)
+}
+
+impl Manifest {
+    fn valid(&self) -> bool {
+        let mut ids = HashSet::new();
+        self.version == 1
+            && self
+                .models
+                .iter()
+                .any(|m| m.slug == self.defaults.chat && m.status == Status::Current)
+            && self.profiles.values().all(|p| {
+                p.capabilities.option_descriptors.iter().all(|d| {
+                    !d.id.trim().is_empty()
+                        && d.options.iter().filter(|o| o.is_default).count() <= 1
+                        && d.options.iter().all(|o| !o.id.trim().is_empty())
+                })
+            })
+            && self.models.iter().all(|m| {
+                let range = m.adapter.claude_code.as_ref();
+                !m.name.trim().is_empty()
+                    && m.short_name.as_deref().is_none_or(|n| !n.trim().is_empty())
+                    && self.profiles.contains_key(&m.profile)
+                    && m.released_at
+                        .as_deref()
+                        .is_none_or(|date| release_time(date).is_some())
+                    && std::iter::once(&m.slug)
+                        .chain(&m.aliases)
+                        .all(|id| valid_id(id) && ids.insert(key(id)))
+                    && range.is_none_or(|r| {
+                        let parse = |v: &String| {
+                            parse_version(v)
+                                .filter(|_| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                        };
+                        r.min_version.as_ref().is_none_or(|v| parse(v).is_some())
+                            && r.max_version_exclusive
+                                .as_ref()
+                                .is_none_or(|v| parse(v).is_some())
+                            && r.min_version
+                                .as_ref()
+                                .zip(r.max_version_exclusive.as_ref())
+                                .is_none_or(|(a, b)| parse(a) < parse(b))
+                    })
+            })
+    }
+
+    fn merge(&mut self, reported: &[Value], custom: &[String]) {
+        self.routes.clear();
+        self.extras.clear();
+        let mut seen: HashSet<_> = self
+            .models
+            .iter()
+            .flat_map(|m| std::iter::once(&m.slug).chain(&m.aliases))
+            .map(|id| key(id))
+            .collect();
+        seen.insert("default".into());
+        for row in reported {
+            let value = row["value"].as_str().unwrap_or("").trim();
+            let alias = key(value);
+            if !valid_id(value) || alias == "default" {
+                continue;
+            }
+            let target = row["resolvedModel"].as_str().unwrap_or("").trim();
+            let target = if valid_id(target) { target } else { value };
+            let resolved = key(target);
+            let family = matches!(alias.as_str(), "sonnet" | "opus" | "haiku" | "fable");
+            if let Some(model) = self.find(canonical(&resolved)) {
+                let slug = model.slug.clone();
+                if canonical(&resolved) != resolved && (family || alias == resolved) {
+                    self.routes.insert(slug, target.to_owned());
+                }
+                continue;
+            }
+            let (id, info) = if family {
+                (
+                    target,
+                    reported
+                        .iter()
+                        .find(|other| other["value"].as_str().is_some_and(|s| key(s) == resolved)),
+                )
+            } else {
+                (value, Some(row))
+            };
+            if seen.contains(&key(id)) || seen.contains(&resolved) {
+                continue;
+            }
+            seen.insert(key(id));
+            seen.insert(resolved);
+            let name = info
+                .and_then(|r| r["displayName"].as_str())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(id);
+            let source = info
+                .filter(|r| r["supportsEffort"].is_boolean())
+                .unwrap_or(row);
+            let mut model = extra(id, name);
+            if source["supportsEffort"] == true {
+                model.efforts = source["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| parse_effort(v.as_str()?))
+                    .collect();
+            }
+            self.extras.push(model);
+        }
+        for id in custom {
+            if valid_id(id) && self.find(canonical(&key(id))).is_none() && seen.insert(key(id)) {
+                self.extras.push(extra(id, id));
+            }
+        }
+    }
+}
+
+fn extra(id: &str, name: &str) -> ModelInfo {
+    ModelInfo {
+        slug: id.into(),
+        name: name.into(),
+        short_name: name.into(),
+        legacy: false,
+        secondary: false,
+        is_new: false,
+        update_required: false,
+        efforts: vec![],
+        default_effort: None,
+        fast_mode: false,
+        ultracode: false,
+    }
+}
+
+fn decode(value: &Value, current: &Manifest) -> Option<Manifest> {
+    let next: Manifest = serde_json::from_value(value.clone()).ok()?;
+    (next.valid() && next.updated_at >= current.updated_at).then_some(next)
+}
+
+fn store(path: &Path, now: i64, value: Value) {
+    let cache = json!({"fetchedAt":now,"manifest":value});
+    let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(error) = fs::write(&tmp, cache.to_string())
+        .and_then(|_| crate::release::rename_with_retries(&tmp, path))
+    {
+        eprintln!("hoshi: could not cache Claude catalog: {error}");
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+impl Catalog {
+    pub(in crate::claude) fn can_add(&self, id: &str) -> bool {
+        let k = key(id);
+        let m = self.snapshot();
+        valid_id(id)
+            && k != "default"
+            && m.find(canonical(&k)).is_none()
+            && !m.extras.iter().any(|e| key(&e.slug) == k)
+    }
+
+    pub(in crate::claude) fn load(home: &Path, custom: &[String]) -> Self {
+        let path = home.join("caches/claude-manifest.json");
+        let mut times = Times::default();
+        let mut state = State {
+            custom: custom.to_vec(),
+            ..State::default()
+        };
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(cache) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(m) = decode(&cache["manifest"], &state.active)
+        {
+            state.active = Arc::new(m);
+            times.fetched = cache["fetchedAt"].as_i64();
+        }
+        state.rebuild();
+        Self {
+            path: Some(path),
+            state: RwLock::new(state),
+            refresh: Mutex::new(times),
+        }
+    }
+
+    pub(in crate::claude) fn snapshot(&self) -> Arc<Manifest> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .clone()
+    }
+
+    pub(in crate::claude) fn set_custom(&self, ids: &[String]) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.custom = ids.to_vec();
+        state.rebuild();
+    }
+
+    pub(in crate::claude) fn invalidate(&self) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.generation += 1;
+        state.reported.clear();
+        state.rebuild();
+    }
+
+    pub(in crate::claude) fn list(&self, version: Option<Version>) -> ProviderModels {
+        self.snapshot().catalog(version, Utc::now().timestamp())
+    }
+
+    pub(in crate::claude) fn generation(&self) -> u64 {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    pub(in crate::claude) fn account_models(&self, generation: u64, init: Option<&Value>) {
+        let rows = match init {
+            None => vec![],
+            Some(init) => match init["models"].as_array() {
+                Some(rows) => rows.clone(),
+                None => return,
+            },
+        };
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if generation != state.generation {
+            return;
+        }
+        if rows != state.reported {
+            state.generation += 1;
+            state.reported = rows;
+            state.rebuild();
+        }
+        if let Ok(mut times) = self.refresh.try_lock()
+            && times.generation == generation
+        {
+            times.generation = state.generation;
+            times.probed = init.map(|_| Utc::now().timestamp());
+        }
+    }
+
+    pub(in crate::claude) fn refresh(&self, adapter: &ClaudeCodeAdapter, picker: bool) -> bool {
+        let Some(path) = &self.path else { return false };
+        let Ok(mut times) = self.refresh.try_lock() else {
+            return false;
+        };
+        let now = Utc::now().timestamp();
+        let ttl = if picker { SHORT } else { HOUR };
+        if times.probe_due(now, ttl) {
+            adapter.refresh_version();
+        }
+        let generation = self.generation();
+        if times.generation != generation {
+            *times = Times {
+                generation,
+                ..Times::default()
+            };
+        }
+        let fetch = due(times.fetched, now, ttl) && due(times.attempted, now, SHORT);
+        let probe = times.probe_due(now, ttl);
+        if !fetch && !probe {
+            return false;
+        }
+        std::thread::scope(|scope| {
+            let remote = fetch.then(|| scope.spawn(|| crate::release::get_json(URL)));
+            if probe {
+                times.probe_attempted = Some(now);
+
+                if let Some(binary) = adapter.binary()
+                    && let Some(init) = control::machine_init(&binary, "hoshi-models")
+                    && let Some(rows) = init["models"].as_array()
+                {
+                    let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    if state.generation == generation {
+                        times.probed = Some(now);
+                        state.reported = rows.clone();
+                        state.rebuild();
+                    }
+                }
+            }
+            if let Some(remote) = remote {
+                times.attempted = Some(now);
+                if let Ok(Some(value)) = remote.join()
+                    && let Some(m) = decode(&value, &self.snapshot())
+                {
+                    times.fetched = Some(now);
+                    {
+                        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                        state.active = Arc::new(m);
+                        state.rebuild();
+                    }
+                    store(path, now, value);
+                }
+            }
+        });
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validates_bundle_and_rejects_invalid_updates() {
+        let mut value: Value = serde_json::from_str(MANIFEST).unwrap();
+        assert!(Manifest::parse(MANIFEST).unwrap().valid());
+        value["updatedAt"] = json!("2020-01-01T00:00:00Z");
+        assert!(decode(&value, &manifest()).is_none());
+        value["updatedAt"] = json!("2030-01-01T00:00:00Z");
+        value["models"][0]["profile"] = json!("missing");
+        assert!(decode(&value, &manifest()).is_none());
+        value["updatedAt"] = json!("invalid");
+        assert!(decode(&value, &manifest()).is_none());
+    }
+
+    #[test]
+    fn merges_routes_custom_ids_and_effort_without_bypassing_version_gates() {
+        let mut m = Manifest::parse(MANIFEST).unwrap();
+        let base = m.catalog(Some((2, 0, 0)), 0);
+        let reported = [
+            json!({"value":"default"}),
+            json!({"value":"opus[1m]"}),
+            json!({"value":"sonnet","resolvedModel":"gateway/test"}),
+            json!({"value":"gateway/test"}),
+            json!({"value":"test-alias","resolvedModel":"gateway/other"}),
+            json!({
+                "value":"future", "displayName":"Test", "supportsEffort":true,
+                "supportedEffortLevels":["high","unknown"]
+            }),
+        ];
+        m.merge(
+            &reported,
+            &[
+                "FUTURE".into(),
+                "custom".into(),
+                "--bad".into(),
+                "gateway/other".into(),
+            ],
+        );
+        let list = m.catalog(Some((2, 0, 0)), 0);
+        assert!(list.models.starts_with(&base.models));
+        let added = &list.models[base.models.len()..];
+        assert_eq!(
+            added.iter().map(|m| m.slug.as_str()).collect::<Vec<_>>(),
+            ["gateway/test", "test-alias", "future", "custom"]
+        );
+        assert_eq!(added[2].efforts, [Effort::High]);
+        assert_eq!(added[2].name, "Test");
+    }
+
+    #[test]
+    fn restores_a_valid_cache_and_ignores_a_broken_one() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = home.join("caches/claude-manifest.json");
+        store(&path, 42, serde_json::from_str(MANIFEST).unwrap());
+        let catalog = Catalog::load(&home, &[]);
+        assert_eq!(catalog.refresh.lock().unwrap().fetched, Some(42));
+        fs::write(path, "{").unwrap();
+        let catalog = Catalog::load(&home, &[]);
+        assert_eq!(catalog.refresh.lock().unwrap().fetched, None);
+        assert!(!catalog.list(None).models.is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn family_targets_keep_their_label_and_rejected_aliases_do_not_reserve_ids() {
+        let mut m = Manifest::parse(MANIFEST).unwrap();
+        m.merge(
+            &[
+                json!({"value":"sonnet[1m]","resolvedModel":"gateway/sonnet"}),
+                json!({"value":"gateway/sonnet","displayName":"Example"}),
+                json!({"value":"opus-5.5","resolvedModel":"gateway/opus"}),
+                json!({"value":"DEFAULT","resolvedModel":"gateway/test"}),
+            ],
+            &["gateway/opus".into(), "gateway/test".into()],
+        );
+        assert_eq!(m.extras.len(), 3);
+        assert_eq!(m.extras[0].name, "Example");
+        let model = m.resolve(Some("gateway/test"), Some(Effort::High), true, true);
+        assert_eq!(model.effort, None);
+        assert!(!model.fast_mode && !model.ultracode);
+    }
+
+    #[test]
+    fn backend_routes_preserve_profiles_and_do_not_leak_between_catalogs() {
+        for target in [
+            "us.anthropic.claude-opus-5-5-20260101-v1:0",
+            "claude-opus-5-5@20260101",
+            "claude-opus-5-5-20260101",
+        ] {
+            let a = Catalog::default();
+            let b = Catalog::default();
+            {
+                let mut state = a.state.write().unwrap();
+                state.reported = vec![json!({"value":"opus","resolvedModel":target})];
+                state.rebuild();
+            }
+            assert_eq!(a.list(None), b.list(None));
+            let turn = a.snapshot().resolve(Some("opus"), None, true, false);
+            assert_eq!(turn.slug, target);
+            assert!(turn.fast_mode);
+            assert_eq!(
+                b.snapshot().resolve(Some("opus"), None, true, false).slug,
+                "claude-opus-5-5"
+            );
+            a.invalidate();
+            assert_eq!(
+                a.snapshot().resolve(Some("opus"), None, true, false).slug,
+                "claude-opus-5-5"
+            );
+        }
+    }
+
+    #[test]
+    fn account_changes_discard_late_results_and_keep_custom_models() {
+        let catalog = Catalog::default();
+        catalog.set_custom(&["custom".into()]);
+        let old = catalog.generation();
+        let init = json!({"models":[{"value":"gateway/test"}]});
+        catalog.account_models(old, Some(&init));
+        assert_eq!(catalog.snapshot().extras.len(), 2);
+        catalog.invalidate();
+        catalog.account_models(old, Some(&init));
+        assert_eq!(catalog.snapshot().extras.len(), 1);
+        assert_eq!(catalog.snapshot().extras[0].slug, "custom");
+    }
+
+    #[test]
+    fn a_failed_probe_retries_after_five_minutes() {
+        let t = Times {
+            probe_attempted: Some(20),
+            ..Times::default()
+        };
+        assert!(!t.probe_due(319, HOUR));
+        assert!(t.probe_due(320, HOUR));
+        let t = Times {
+            probed: Some(20),
+            ..t
+        };
+        assert!(!t.probe_due(320, HOUR));
+        assert!(t.probe_due(320, SHORT));
+    }
+
+    #[test]
+    fn invalid_custom_context_suffixes_are_refused() {
+        for id in [
+            "[1m]",
+            "example[]",
+            "example[2m]",
+            "opus[1m]",
+            "default",
+            "example[1m][1m]",
+        ] {
+            assert!(!Catalog::default().can_add(id));
+        }
+    }
+
+    #[test]
+    fn checks_short_names_default_slug_and_release_time() {
+        let mut m = Manifest::parse(MANIFEST).unwrap();
+        m.defaults.chat = "opus".into();
+        assert!(!m.valid());
+        m.defaults.chat = m.models[0].slug.clone();
+        m.models[0].short_name = Some(" ".into());
+        assert!(!m.valid());
+        m.models[0].short_name = None;
+        m.models[0].released_at = Some("2026-11-09T23:00:00-05:00".into());
+        let now = release_time("2026-11-10T04:00:00Z").unwrap();
+        assert!(!m.catalog(None, now - 1).models[0].is_new);
+        assert!(m.catalog(None, now).models[0].is_new);
+        assert!(!m.catalog(None, now + 7 * 86400).models[0].is_new);
+    }
+
+    #[test]
+    fn refresh_windows_expire_and_tolerate_clock_rollback() {
+        assert!(!due(Some(0), 299, SHORT));
+        assert!(due(Some(0), 300, SHORT));
+        assert!(!due(Some(0), 300, HOUR));
+        assert!(due(Some(0), 3600, HOUR));
+        assert!(due(Some(5), 4, HOUR));
+    }
+}

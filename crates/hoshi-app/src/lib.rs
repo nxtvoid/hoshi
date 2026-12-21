@@ -48,7 +48,7 @@ pub fn apply_settings(
     settings::save_latest(path, next, |written| {
         let settings = &next.settings;
         let (before, after) = (&written.unwrap_or(previous).providers, &settings.providers);
-        if before.claude_code != after.claude_code
+        if !unchanged(before, after, DEFAULT_PROVIDER)
             || before.copilot != after.copilot
             || before.codex != after.codex
             || before.antigravity != after.antigravity
@@ -59,6 +59,11 @@ pub fn apply_settings(
                     .flatten()
             };
             engine.set_adapters(adapters_with(settings, home, &kept));
+        }
+        if before.claude_code.custom_models != after.claude_code.custom_models
+            && let Some(adapter) = engine.adapter_of(DEFAULT_PROVIDER)
+        {
+            adapter.set_custom_models(&after.claude_code.custom_models);
         }
         configure(engine, settings, home);
         if before.antigravity != after.antigravity {
@@ -84,7 +89,13 @@ fn configure(engine: &Engine, settings: &AppSettings, home: &Path) {
 /// stay: a sign-in may be running on it.
 fn unchanged(before: &ProviderSettings, after: &ProviderSettings, provider: &str) -> bool {
     match provider {
-        DEFAULT_PROVIDER => before.claude_code == after.claude_code,
+        DEFAULT_PROVIDER => {
+            let (a, b) = (&before.claude_code, &after.claude_code);
+            a.added == b.added
+                && a.enabled == b.enabled
+                && a.binary_path == b.binary_path
+                && a.subagent_effort == b.subagent_effort
+        }
         COPILOT => before.copilot == after.copilot,
         CODEX => before.codex == after.codex,
         ANTIGRAVITY => before.antigravity == after.antigravity,
@@ -159,11 +170,12 @@ fn adapters_with(settings: &AppSettings, home: &Path, kept: Kept) -> Vec<Arc<dyn
     let (claude, copilot) = (&settings.providers.claude_code, &settings.providers.copilot);
     let mut adapters: Vec<Arc<dyn ProviderAdapter>> = Vec::new();
     if claude.added && claude.enabled {
-        adapters.push(
-            kept(DEFAULT_PROVIDER).unwrap_or_else(|| {
-                Arc::new(ClaudeCodeAdapter::new(claude.binary_path.clone(), None))
-            }),
-        );
+        adapters.push(kept(DEFAULT_PROVIDER).unwrap_or_else(|| {
+            Arc::new(
+                ClaudeCodeAdapter::new(claude.binary_path.clone(), None)
+                    .with_catalog(home, &claude.custom_models),
+            )
+        }));
     }
     if copilot.added && copilot.enabled {
         adapters.push(

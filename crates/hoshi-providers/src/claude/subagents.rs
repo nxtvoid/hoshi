@@ -3,7 +3,7 @@
 //! again shows running again.
 
 use super::install;
-use super::models::{manifest, parse_effort};
+use super::models::{Manifest, manifest, parse_effort};
 use crate::truncate_json;
 use hoshi_core::{Effort, ProviderOutput, SubagentEffort, ToolDetail};
 use serde_json::Value;
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 /// Subagents of a turn, by the id of the call that started each.
 #[derive(Default)]
 pub(crate) struct Subagents {
+    catalog: Option<std::sync::Arc<Manifest>>,
     /// What the turn's own agent runs on, which its subagents inherit.
     turn: Option<Run>,
     started: HashMap<String, Subagent>,
@@ -50,8 +51,8 @@ struct Subagent {
 }
 
 impl Run {
-    fn resolve(model: Option<&str>, effort: Option<Effort>) -> Self {
-        let (model, effort) = manifest().run(model, effort);
+    fn resolve(catalog: &Manifest, model: Option<&str>, effort: Option<Effort>) -> Self {
+        let (model, effort) = catalog.run(model, effort);
         Self { model, effort }
     }
 }
@@ -78,17 +79,25 @@ impl Subagent {
 }
 
 impl Subagents {
+    pub(super) fn catalog(&self) -> std::sync::Arc<Manifest> {
+        self.catalog.clone().unwrap_or_else(manifest)
+    }
     /// For a turn on `model`, `None` for the default one, at `effort`.
-    pub(crate) fn for_turn(model: Option<&str>, effort: Option<Effort>) -> Self {
+    pub(crate) fn for_turn(
+        catalog: std::sync::Arc<Manifest>,
+        model: Option<&str>,
+        effort: Option<Effort>,
+    ) -> Self {
         Self {
-            turn: Some(Run::resolve(model, effort)),
+            turn: Some(Run::resolve(&catalog, model, effort)),
+            catalog: Some(catalog),
             ..Self::default()
         }
     }
 
     /// The turn's own agent switched to `model` at `effort`; the subagents it started stay.
     pub(crate) fn retarget(&mut self, model: Option<&str>, effort: Option<Effort>) {
-        self.turn = Some(Run::resolve(model, effort));
+        self.turn = Some(Run::resolve(&self.catalog(), model, effort));
     }
 
     /// Subagents of a turn whose sessions Claude Code keeps under `projects`.
@@ -194,7 +203,11 @@ impl Subagents {
             .or(inherited.effort);
         let subagent = Subagent {
             owner: owner.map(str::to_owned),
-            run: Run::resolve(Some(model), asked_effort),
+            run: Run::resolve(
+                &self.catalog.clone().unwrap_or_else(manifest),
+                Some(model),
+                asked_effort,
+            ),
             asked_effort,
             seen: false,
             agent_id: None,
@@ -210,7 +223,11 @@ impl Subagents {
         let model = model.filter(|model| !model.is_empty() && *model != "<synthetic>")?;
         let subagent = self.started.get_mut(id).filter(|subagent| !subagent.seen)?;
         subagent.seen = true;
-        let run = Run::resolve(Some(model), subagent.asked_effort);
+        let run = Run::resolve(
+            &self.catalog.clone().unwrap_or_else(manifest),
+            Some(model),
+            subagent.asked_effort,
+        );
         if run.model == subagent.run.model && run.effort == subagent.run.effort {
             return None;
         }
@@ -289,6 +306,7 @@ pub(crate) fn launch_on_disk(
 /// What tells the agent how to choose its subagents' model and effort; `None` when they
 /// run at the thread's own. `delegates` when it has hoshi's `delegate_task`.
 pub(crate) fn instructions(
+    catalog: &Manifest,
     policy: SubagentEffort,
     model: Option<&str>,
     effort: Option<Effort>,
@@ -297,8 +315,8 @@ pub(crate) fn instructions(
     if policy == SubagentEffort::Thread {
         return None;
     }
-    let (slug, effort) = manifest().run(model, effort);
-    let name = manifest().name(&slug).unwrap_or(&slug);
+    let (slug, effort) = catalog.run(model, effort);
+    let name = catalog.name(&slug).unwrap_or(&slug);
     let tools = if delegates {
         "each Agent call and delegate_task"
     } else {

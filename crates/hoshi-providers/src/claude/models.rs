@@ -1,31 +1,40 @@
 //! Claude's model manifest: which models exist, what each one supports, and
 //! which Claude Code release each needs.
 
+#[cfg(test)]
 use crate::days_since_epoch;
 use crate::version::{Version, parse_version};
 use hoshi_core::{Effort, ModelInfo, ProviderModels};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
+mod catalog;
+pub(super) use catalog::Catalog;
 
 const MANIFEST: &str = include_str!("claude-models.json");
 const NEW_FOR_DAYS: i64 = 7;
 pub(crate) const PROVIDER: &str = "claudeCode";
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Manifest {
+    #[serde(skip)]
+    routes: HashMap<String, String>,
+    #[serde(skip)]
+    extras: Vec<ModelInfo>,
+    version: u32,
+    updated_at: chrono::DateTime<chrono::Utc>,
     defaults: Defaults,
     models: Vec<ManifestModel>,
     profiles: HashMap<String, Profile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Defaults {
     chat: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ManifestModel {
     slug: String,
@@ -40,27 +49,27 @@ struct ManifestModel {
     adapter: ModelAdapter,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum Status {
     Current,
     Legacy,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ModelAdapter {
     claude_code: Option<VersionRange>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VersionRange {
     min_version: Option<String>,
     max_version_exclusive: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Profile {
     capabilities: Capabilities,
@@ -68,20 +77,20 @@ struct Profile {
     adapter: ProfileAdapter,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Capabilities {
     option_descriptors: Vec<Descriptor>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Descriptor {
     id: String,
     #[serde(default)]
     options: Vec<DescriptorOption>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DescriptorOption {
     id: String,
@@ -89,13 +98,13 @@ struct DescriptorOption {
     is_default: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ProfileAdapter {
     claude_code: Option<ClaudeProfile>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeProfile {
     /// Effort values Claude Code knows under another name; `null` sends none.
@@ -122,12 +131,20 @@ pub(crate) struct TurnModel {
     pub ultracode: bool,
 }
 
-pub(crate) fn manifest() -> &'static Manifest {
-    static PARSED: OnceLock<Manifest> = OnceLock::new();
-    PARSED.get_or_init(|| Manifest::parse(MANIFEST).expect("the bundled manifest is valid"))
+pub(crate) fn manifest() -> Arc<Manifest> {
+    static BUNDLE: OnceLock<Arc<Manifest>> = OnceLock::new();
+    BUNDLE
+        .get_or_init(|| Arc::new(Manifest::parse(MANIFEST).expect("the bundled manifest is valid")))
+        .clone()
 }
 
 impl Manifest {
+    pub(super) fn same_models(&self, other: &Self) -> bool {
+        self.updated_at == other.updated_at
+            && self.routes == other.routes
+            && self.extras == other.extras
+    }
+
     fn parse(text: &str) -> serde_json::Result<Self> {
         serde_json::from_str(text)
     }
@@ -135,7 +152,7 @@ impl Manifest {
     fn find(&self, id: &str) -> Option<&ManifestModel> {
         self.models
             .iter()
-            .find(|model| model.slug == id)
+            .find(|model| model.slug == id || self.routes.get(&model.slug).is_some_and(|r| r == id))
             .or_else(|| {
                 self.models.iter().find(|model| {
                     model
@@ -166,11 +183,12 @@ impl Manifest {
                 "ultracode" => Some(Effort::Xhigh),
                 id => parse_effort(id),
             });
+        let mut efforts: Vec<_> = options.iter().filter_map(|o| parse_effort(&o.id)).collect();
+        if ultracode && !efforts.contains(&Effort::Xhigh) {
+            efforts.push(Effort::Xhigh);
+        }
         Traits {
-            efforts: options
-                .iter()
-                .filter_map(|option| parse_effort(&option.id))
-                .collect(),
+            efforts,
             default_effort,
             fast_mode: descriptors
                 .iter()
@@ -210,6 +228,16 @@ impl Manifest {
     ) -> TurnModel {
         let id = model.unwrap_or(&self.defaults.chat);
         let Some(entry) = self.find(id) else {
+            if let Some(extra) = self.extras.iter().find(|m| m.slug == id) {
+                return TurnModel {
+                    slug: id.into(),
+                    effort: effort
+                        .filter(|e| extra.efforts.contains(e))
+                        .map(|e| e.as_str().into()),
+                    fast_mode: false,
+                    ultracode: false,
+                };
+            }
             return TurnModel {
                 slug: id.to_owned(),
                 effort: effort.map(|effort| effort.as_str().to_owned()),
@@ -231,7 +259,7 @@ impl Manifest {
                 }
             });
         TurnModel {
-            slug: entry.slug.clone(),
+            slug: self.routes.get(&entry.slug).unwrap_or(&entry.slug).clone(),
             effort,
             fast_mode: fast_mode && traits.fast_mode,
             ultracode: ultracode && traits.ultracode,
@@ -248,6 +276,12 @@ impl Manifest {
     ) -> (String, Option<Effort>) {
         let id = model.unwrap_or(&self.defaults.chat);
         let Some(entry) = self.find(id) else {
+            let effort = effort.filter(|e| {
+                self.extras
+                    .iter()
+                    .find(|m| m.slug == id)
+                    .is_none_or(|m| m.efforts.contains(e))
+            });
             return (id.to_owned(), effort);
         };
         let traits = self.traits(entry);
@@ -263,8 +297,8 @@ impl Manifest {
     }
 
     /// `version` is the installed Claude Code; when unknown, every model is offered.
-    /// `today` counts days since the Unix epoch.
-    pub(crate) fn catalog(&self, version: Option<Version>, today: i64) -> ProviderModels {
+    /// `now` counts seconds since the Unix epoch.
+    pub(crate) fn catalog(&self, version: Option<Version>, now: i64) -> ProviderModels {
         let models = self
             .models
             .iter()
@@ -304,9 +338,9 @@ impl Manifest {
                         && model
                             .released_at
                             .as_deref()
-                            .and_then(days_since_epoch)
+                            .and_then(release_time)
                             .is_some_and(|released| {
-                                (0..NEW_FOR_DAYS).contains(&(today - released))
+                                (0..NEW_FOR_DAYS * 86400).contains(&(now - released))
                             }),
                     update_required,
                     efforts: traits.efforts,
@@ -315,6 +349,7 @@ impl Manifest {
                     ultracode: traits.ultracode,
                 })
             })
+            .chain(self.extras.iter().cloned())
             .collect();
         ProviderModels {
             provider: PROVIDER.to_owned(),
@@ -325,6 +360,19 @@ impl Manifest {
             ..ProviderModels::default()
         }
     }
+}
+
+fn release_time(date: &str) -> Option<i64> {
+    if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(date) {
+        return Some(instant.timestamp());
+    }
+    Some(
+        chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .ok()?
+            .and_hms_opt(0, 0, 0)?
+            .and_utc()
+            .timestamp(),
+    )
 }
 
 pub(crate) fn parse_effort(id: &str) -> Option<Effort> {
@@ -391,10 +439,10 @@ mod tests {
                 .find(|model| model.slug == slug)
                 .cloned()
         };
-        let current = manifest().catalog(Some((2, 1, 321)), today);
+        let current = manifest().catalog(Some((2, 1, 321)), today * 86400);
         let fable = find(&current, "claude-fable-5-2").unwrap();
         assert!(fable.fast_mode && !fable.update_required);
-        let older = manifest().catalog(Some((2, 1, 319)), today);
+        let older = manifest().catalog(Some((2, 1, 319)), today * 86400);
         assert!(find(&older, "claude-fable-5-2").unwrap().update_required);
     }
 
@@ -409,7 +457,7 @@ mod tests {
     #[test]
     fn the_catalog_follows_the_installed_version() {
         let today = days_since_epoch("2026-11-07").unwrap();
-        let all = manifest().catalog(Some(V), today);
+        let all = manifest().catalog(Some(V), today * 86400);
         let opus = all
             .models
             .iter()
@@ -419,7 +467,7 @@ mod tests {
         assert!(opus.fast_mode && opus.ultracode && !opus.update_required);
         assert_eq!(all.default_model.as_deref(), Some("claude-opus-5-5"));
 
-        let old = manifest().catalog(Some((2, 1, 200)), today);
+        let old = manifest().catalog(Some((2, 1, 200)), today * 86400);
         let sonnet = old
             .models
             .iter()
@@ -434,7 +482,7 @@ mod tests {
         let released = days_since_epoch("2026-10-07").unwrap();
         let haiku = |today| {
             manifest()
-                .catalog(Some(V), today)
+                .catalog(Some(V), today * 86400)
                 .models
                 .into_iter()
                 .find(|model| model.slug == "claude-haiku-5-5")

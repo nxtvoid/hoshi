@@ -56,7 +56,11 @@ impl Startup {
             live_output: self.live_output.clone(),
             queue: self.queue.clone(),
             resuming: self.resuming,
-            ..ClaudeParser::for_turn(self.model.as_deref(), self.effort)
+            ..ClaudeParser::with_catalog(
+                self.queue.state().catalog.clone(),
+                self.model.as_deref(),
+                self.effort,
+            )
         };
         let (milestones, heard) = mpsc::channel();
         let (mut booted, mut registered) = (false, self.mcp.is_none());

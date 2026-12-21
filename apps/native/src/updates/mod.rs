@@ -822,7 +822,7 @@ fn reload_models(workspace: &Entity<Workspace>, cx: &mut Context<UpdatesButton>)
             .await;
         workspace
             .update(cx, |workspace, cx| {
-                workspace.models = models;
+                workspace.set_models(models, cx);
                 cx.notify();
             })
             .ok();

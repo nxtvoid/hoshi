@@ -209,7 +209,7 @@ impl Onboarding {
                 .await;
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| {
-                    workspace.models = models;
+                    workspace.set_models(models, cx);
                     workspace.set_providers(status);
                     cx.notify();
                 });

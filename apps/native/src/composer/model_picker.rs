@@ -77,7 +77,7 @@ pub(crate) fn default_tab(
 }
 
 fn matches(model: &ModelInfo, query: &str) -> bool {
-    let haystack = format!("{} {}", model.name, model.short_name).to_lowercase();
+    let haystack = format!("{} {} {}", model.name, model.short_name, model.slug).to_lowercase();
     query
         .split_whitespace()
         .all(|token| haystack.contains(token))
@@ -269,6 +269,8 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         if open {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.refresh_model_picker(cx));
             self.model_tab = None;
             self.model_search
                 .update(cx, |search, cx| search.set_value("", window, cx));
@@ -323,6 +325,12 @@ impl Composer {
         let colors = cx.hoshi().clone();
         let catalogs = self.picker_catalogs(cx);
         let workspace = self.workspace.read(cx);
+        let custom = workspace
+            .settings
+            .providers
+            .claude_code
+            .custom_models
+            .clone();
         let favorites = workspace.settings.favorite_models.clone();
         let provider = target.choice.provider.clone();
         let selected = workspace
@@ -340,6 +348,7 @@ impl Composer {
             ultracode: target.choice.ultracode,
         };
         let query = self.model_search.read(cx).value().to_string();
+        let can_add = workspace.can_add_custom_model(query.trim());
         let tab = self
             .model_tab
             .clone()
@@ -395,6 +404,8 @@ impl Composer {
             .content(move |_, _, cx| {
                 let colors = cx.hoshi().clone();
                 let list = PickerList {
+                    can_add,
+                    custom: custom.clone(),
                     catalogs: catalogs.clone(),
                     favorites: favorites.clone(),
                     tab: tab.clone(),
@@ -415,6 +426,8 @@ impl Composer {
 
 /// A picker's rail, search and rows, for whatever `H` does with a pick.
 pub(crate) struct PickerList {
+    pub can_add: bool,
+    pub custom: Vec<String>,
     pub catalogs: Vec<ProviderModels>,
     pub favorites: Vec<FavoriteModel>,
     pub tab: ModelTab,
@@ -428,6 +441,8 @@ pub(crate) struct PickerList {
 impl PickerList {
     pub fn render<H: PickerHost>(&self, this: WeakEntity<H>, colors: &Colors) -> Div {
         let Self {
+            can_add,
+            custom,
             catalogs,
             favorites,
             tab,
@@ -503,6 +518,58 @@ impl PickerList {
                     .ok();
                 })
         });
+        let id = query.trim();
+        let remove = custom.iter().any(|s| s.eq_ignore_ascii_case(id));
+        let action = (if searching {
+            *can_add && listing.rows.is_empty() || remove
+        } else {
+            matches!(tab, ModelTab::Provider(p) if p == hoshi_core::DEFAULT_PROVIDER)
+        })
+        .then(|| {
+            if id.is_empty() {
+                return Some(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(m::custom_model_hint())
+                        .into_any_element(),
+                );
+            }
+            let id = id.to_owned();
+            let this = this.clone();
+            Some(
+                div()
+                    .id("custom-model")
+                    .px_2()
+                    .py_1p5()
+                    .rounded_lg()
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.accent))
+                    .child(if remove {
+                        m::custom_model_remove()
+                    } else {
+                        m::custom_model_add()
+                    })
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |host, cx| {
+                            host.picker_workspace()
+                                .update(cx, |w, cx| w.toggle_custom_model(id.clone(), cx));
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .into_any_element(),
+            )
+        })
+        .flatten();
+        let empty = if searching && action.is_some() {
+            None
+        } else {
+            empty
+        };
         let list = div()
             .min_w_0()
             .flex_1()
@@ -540,6 +607,7 @@ impl PickerList {
                             .text_color(colors.muted_foreground)
                             .child(heading),
                     )
+                    .children(action)
                     .children(empty)
                     .children(rows)
                     .children(toggle_legacy)
@@ -572,7 +640,8 @@ fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel]) -> Pixe
             };
             let has_legacy =
                 shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.listed_later());
-            PADDING + HEADING + rows + if has_legacy { TOGGLE } else { 0. }
+            let custom=if matches!(tab,ModelTab::Provider(ref p) if p==hoshi_core::DEFAULT_PROVIDER){TOGGLE}else{0.};
+            PADDING + HEADING + rows + custom + if has_legacy { TOGGLE } else { 0. }
         })
         .fold(0., f32::max);
     px(tallest.min(MAX))
@@ -857,10 +926,10 @@ mod tests {
         let mut models = catalog();
         assert_eq!(
             rows_height(std::slice::from_ref(&models), &[]),
-            gpui_kit::px(182.)
+            gpui_kit::px(210.)
         );
         models.models.truncate(3);
-        assert_eq!(rows_height(&[models], &[]), gpui_kit::px(154.));
+        assert_eq!(rows_height(&[models], &[]), gpui_kit::px(182.));
     }
 
     #[test]
@@ -1063,6 +1132,43 @@ mod startup_tests {
         )
         .unwrap();
         assert_eq!(kept, catalog("Haiku 5.5 listed"));
+    }
+
+    #[gpui_kit::test]
+    fn adding_and_removing_a_custom_model_updates_the_picker(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        let (notify, notifications) = channel();
+        let engine = Arc::new(hoshi_engine::Engine::open(&home, notify).unwrap());
+        engine.set_adapter(Some(Arc::new(hoshi_providers::ClaudeCodeAdapter::new(
+            Some("missing-test-cli".into()),
+            None,
+        ))));
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::new(engine, notifications, cx)));
+        workspace.update(cx, |w, cx| {
+            let before = w.models.clone();
+            w.toggle_custom_model("example-model".into(), cx);
+            w.set_models(before, cx);
+            assert!(
+                w.chosen_model(DEFAULT_PROVIDER, Some("example-model"))
+                    .is_some()
+            );
+            let before = w.engine.provider_models();
+            w.toggle_custom_model("EXAMPLE-MODEL".into(), cx);
+            w.set_models(before, cx);
+            assert!(
+                !w.engine
+                    .known_provider_models()
+                    .iter()
+                    .any(|catalog| catalog.models.iter().any(|m| m.slug == "example-model"))
+            );
+            assert!(
+                w.chosen_model(DEFAULT_PROVIDER, Some("example-model"))
+                    .is_none()
+            );
+        });
     }
 
     #[gpui_kit::test]

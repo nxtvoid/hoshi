@@ -267,6 +267,7 @@ mod tests {
                     added: true,
                     enabled: false,
                     binary_path: Some("C:\\tools\\claude.exe".into()),
+                    custom_models: vec!["example-model".into()],
                     subagent_effort: SubagentEffort::Thread,
                 },
                 copilot: CopilotSettings {

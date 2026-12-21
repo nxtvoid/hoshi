@@ -576,6 +576,16 @@ impl SettingsView {
             .unwrap_or_else(|| default_tab(&catalogs, &favorites, provider));
         let search = self.model_picker.search.clone();
         PickerList {
+            can_add: self
+                .workspace
+                .read(cx)
+                .can_add_custom_model(search.read(cx).value().trim()),
+            custom: self
+                .settings(cx)
+                .providers
+                .claude_code
+                .custom_models
+                .clone(),
             query: search.read(cx).value().to_string(),
             catalogs,
             favorites,
@@ -625,6 +635,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if open {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.refresh_model_picker(cx));
             self.model_picker.tab = None;
             self.model_picker
                 .search

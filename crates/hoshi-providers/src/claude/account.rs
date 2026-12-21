@@ -2,23 +2,19 @@
 
 use super::control;
 use hoshi_core::ProviderAccountStatus;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
-use std::time::Duration;
 
 const REQUEST_ID: &str = "hoshi-account";
-const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Asks a CLI started only for this, from outside any project.
-pub(crate) fn probe(binary: Option<&Path>) -> ProviderAccountStatus {
+pub(crate) fn probe(binary: Option<&Path>) -> (ProviderAccountStatus, Option<Value>) {
     let Some(binary) = binary else {
-        return ProviderAccountStatus::NotInstalled;
+        return (ProviderAccountStatus::NotInstalled, None);
     };
-    let request = json!({ "subtype": "initialize" });
-    let temp = std::env::temp_dir();
-    match control::ask_within(binary, &temp, REQUEST_ID, request, TIMEOUT) {
-        Some(init) => account_status(&init),
-        None => ProviderAccountStatus::Unknown,
+    match control::machine_init(binary, REQUEST_ID) {
+        Some(init) => (account_status(&init), Some(init)),
+        None => (ProviderAccountStatus::Unknown, None),
     }
 }
 

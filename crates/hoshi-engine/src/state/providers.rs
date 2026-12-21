@@ -108,7 +108,9 @@ impl State {
     pub(crate) fn known_models(&self, provider: &str) -> Option<ProviderModels> {
         let adapter = self.adapter_for(provider)?;
         let kept = provider_cache::read(&self.provider_cache_dir, provider);
-        provider_cache::hydrate(adapter.offline_models(), kept)
+        adapter
+            .live_catalog()
+            .or_else(|| provider_cache::hydrate(adapter.offline_models(), kept))
     }
 
     /// Keeps what `adapter` found of its CLI, unless another adapter took its place.

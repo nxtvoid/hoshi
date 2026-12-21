@@ -266,7 +266,7 @@ impl Workspace {
                 .background_spawn(async move { catalog.provider_models() })
                 .await;
             this.update(cx, |this, cx| {
-                this.models = models;
+                this.set_models(models, cx);
                 cx.notify();
             })
             .ok();
@@ -303,7 +303,7 @@ impl Workspace {
                     if this
                         .update(cx, |this, cx| {
                             this.set_providers(status);
-                            this.models = models;
+                            this.set_models(models, cx);
                             cx.notify();
                         })
                         .is_err()
@@ -381,6 +381,72 @@ impl Workspace {
         }
     }
 
+    pub fn set_models(&mut self, models: Vec<ProviderModels>, cx: &mut Context<Self>) {
+        self.models = models;
+        self.apply_live_catalog();
+        self.refresh_catalog(false, cx);
+    }
+
+    fn apply_live_catalog(&mut self) {
+        if let Some(catalog) = self.engine.live_catalog() {
+            if let Some(old) = self
+                .models
+                .iter_mut()
+                .find(|m| m.provider == catalog.provider)
+            {
+                *old = catalog;
+            } else {
+                self.models.insert(0, catalog);
+            }
+        }
+    }
+
+    pub fn refresh_model_picker(&self, cx: &mut Context<Self>) {
+        self.refresh_catalog(true, cx);
+    }
+
+    fn refresh_catalog(&self, picker: bool, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            if cx
+                .background_spawn(async move { engine.refresh_model_picker(picker) })
+                .await
+            {
+                this.update(cx, |this, cx| {
+                    this.apply_live_catalog();
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub fn can_add_custom_model(&self, id: &str) -> bool {
+        !id.is_empty()
+            && self
+                .engine
+                .adapter_of(hoshi_core::DEFAULT_PROVIDER)
+                .is_some_and(|a| a.can_add_custom_model(id))
+    }
+
+    pub fn toggle_custom_model(&mut self, id: String, cx: &mut Context<Self>) {
+        let allowed = self.can_add_custom_model(&id);
+        let custom = &mut self.settings.providers.claude_code.custom_models;
+        if let Some(index) = custom.iter().position(|s| s.eq_ignore_ascii_case(&id)) {
+            custom.remove(index);
+        } else if allowed {
+            custom.push(id);
+        } else {
+            return;
+        }
+        if let Some(adapter) = self.engine.adapter_of(hoshi_core::DEFAULT_PROVIDER) {
+            adapter.set_custom_models(custom);
+            self.apply_live_catalog();
+        }
+        self.save_settings(cx);
+    }
+
     /// Reads the providers' models again, as when a CLI was just installed.
     pub fn reload_models(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
@@ -389,7 +455,7 @@ impl Workspace {
                 .background_spawn(async move { engine.provider_models() })
                 .await;
             this.update(cx, |this, cx| {
-                this.models = models;
+                this.set_models(models, cx);
                 cx.notify();
             })
             .ok();
