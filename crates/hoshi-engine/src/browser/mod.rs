@@ -35,9 +35,16 @@ const MAX_SCREENSHOT_SIDE: f64 = 1600.0;
 const READY_POLL: Duration = Duration::from_millis(100);
 const SCREENCAST_QUALITY: u8 = 85;
 const SCREENCAST_SETTLE_DELAY: Duration = Duration::from_millis(400);
+const SCREENCAST_BURST_SETTLE_DELAYS: &[Duration] = &[SCREENCAST_SETTLE_DELAY];
+const SCREENCAST_NAV_SETTLE_DELAYS: &[Duration] = &[
+    Duration::from_millis(400),
+    Duration::from_millis(1200),
+    Duration::from_millis(2500),
+    Duration::from_millis(4000),
+];
 const SCREENCAST_BURST_WINDOW: Duration = Duration::from_millis(400);
 const SCREENCAST_SETTLE_FRAME_TTL: Duration = Duration::from_secs(2);
-const MAX_SETTLE_TIMEOUT_RETRIES: usize = 3;
+const MAX_SETTLE_TIMEOUT_RETRIES: usize = 5;
 const MAX_SCALE: f64 = 3.0;
 const METRICS_RECOVERY_COOLDOWN: Duration = Duration::from_millis(250);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -488,6 +495,13 @@ impl Screen {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettlePlan {
+    epoch: u64,
+    navigation: bool,
+    nav_generation: u64,
+}
+
 struct Viewport {
     size: (u32, u32),
     zoom: f64,
@@ -502,6 +516,7 @@ struct Viewport {
     stream_epoch: u64,
     last_frame_at: Option<Instant>,
     navigated_seq: Option<u64>,
+    settle_nav_generation: u64,
     settle_pending: bool,
     settle_after: Option<(u64, Instant)>,
 }
@@ -522,6 +537,7 @@ impl Viewport {
             stream_epoch: 0,
             last_frame_at: None,
             navigated_seq: None,
+            settle_nav_generation: 0,
             settle_pending: false,
             settle_after: None,
         }
@@ -558,17 +574,22 @@ impl Viewport {
         }
     }
 
-    fn arm_navigation_settle(&mut self, now: Instant) -> Option<u64> {
+    fn arm_navigation_settle(&mut self, now: Instant) -> Option<SettlePlan> {
         if !self.streaming || self.navigated_seq.is_none() {
             return None;
         }
         self.last_frame_at = Some(now);
+        self.navigated_seq = None;
+        self.settle_nav_generation = self.settle_nav_generation.wrapping_add(1);
         if self.settle_pending {
             return None;
         }
-        self.navigated_seq = None;
         self.settle_pending = true;
-        Some(self.stream_epoch)
+        Some(SettlePlan {
+            epoch: self.stream_epoch,
+            navigation: true,
+            nav_generation: self.settle_nav_generation,
+        })
     }
 
     fn record_good_frame(
@@ -576,7 +597,7 @@ impl Viewport {
         received_at: Instant,
         event_seq: u64,
         coalesced: bool,
-    ) -> Option<u64> {
+    ) -> Option<SettlePlan> {
         self.good_frame_seq = self.good_frame_seq.wrapping_add(1);
         let nav_ready = self.navigated_seq.is_some_and(|nav| event_seq >= nav);
         if let Some((min_seq, deadline)) = self.settle_after {
@@ -590,6 +611,10 @@ impl Viewport {
             self.settle_after = None;
         }
         let prev = self.last_frame_at.replace(received_at);
+        if nav_ready {
+            self.navigated_seq = None;
+            self.settle_nav_generation = self.settle_nav_generation.wrapping_add(1);
+        }
         if !self.streaming || self.settle_pending {
             return None;
         }
@@ -598,11 +623,12 @@ impl Viewport {
                 .and_then(|at| received_at.checked_duration_since(at))
                 .is_some_and(|gap| gap < SCREENCAST_BURST_WINDOW);
         if in_burst || nav_ready {
-            if nav_ready {
-                self.navigated_seq = None;
-            }
             self.settle_pending = true;
-            Some(self.stream_epoch)
+            Some(SettlePlan {
+                epoch: self.stream_epoch,
+                navigation: nav_ready,
+                nav_generation: self.settle_nav_generation,
+            })
         } else {
             None
         }
@@ -1051,8 +1077,9 @@ impl Drop for ClearSettlePending {
     }
 }
 
-/// Restarts the screencast once after a frame burst settles so the final frame of an
-/// animation or PDF load is never lost to Chromium's `kMaxScreencastFramesInFlight` drop.
+/// Restarts the screencast after a frame burst settles (or in bounded stages after a
+/// top-level navigation) so the final frame of an animation or out-of-process PDF load is
+/// never lost to Chromium's `kMaxScreencastFramesInFlight` drop.
 #[allow(clippy::too_many_arguments)]
 fn schedule_screencast_settle(
     connection: &Arc<Connection>,
@@ -1062,9 +1089,14 @@ fn schedule_screencast_settle(
     screen: &Weak<Screen>,
     viewport: &Arc<Mutex<Viewport>>,
     dialog: &Weak<Mutex<Option<Dialog>>>,
-    epoch: u64,
+    plan: SettlePlan,
 ) {
-    schedule_screencast_settle_after(
+    let initial_delays = if plan.navigation {
+        SCREENCAST_NAV_SETTLE_DELAYS
+    } else {
+        SCREENCAST_BURST_SETTLE_DELAYS
+    };
+    schedule_screencast_settle_stages(
         connection,
         session,
         screencast_lock,
@@ -1072,13 +1104,15 @@ fn schedule_screencast_settle(
         screen,
         viewport,
         dialog,
-        epoch,
-        SCREENCAST_SETTLE_DELAY,
+        plan,
+        initial_delays,
+        SCREENCAST_NAV_SETTLE_DELAYS,
+        RECOVERY_TIMEOUT,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schedule_screencast_settle_after(
+fn schedule_screencast_settle_stages(
     connection: &Arc<Connection>,
     session: &str,
     screencast_lock: &Weak<TimedLock>,
@@ -1086,8 +1120,10 @@ fn schedule_screencast_settle_after(
     screen: &Weak<Screen>,
     viewport: &Arc<Mutex<Viewport>>,
     dialog: &Weak<Mutex<Option<Dialog>>>,
-    epoch: u64,
-    settle_delay: Duration,
+    plan: SettlePlan,
+    initial_delays: &'static [Duration],
+    nav_delays: &'static [Duration],
+    call_timeout: Duration,
 ) {
     let connection = Arc::downgrade(connection);
     let session = session.to_owned();
@@ -1096,13 +1132,19 @@ fn schedule_screencast_settle_after(
     let screen = screen.clone();
     let viewport = Arc::downgrade(viewport);
     let dialog = dialog.clone();
+    let epoch = plan.epoch;
     thread::spawn(move || {
         let _clear = ClearSettlePending {
             viewport: viewport.clone(),
             epoch,
         };
-        let retry_poll = settle_delay.clamp(Duration::from_millis(1), Duration::from_millis(50));
-        let mut wait = settle_delay;
+        let mut delays = initial_delays;
+        if delays.is_empty() {
+            return;
+        }
+        let mut stage = 0usize;
+        let mut observed_nav_gen = plan.nav_generation;
+        let mut wait = delays[0];
         let mut stop_confirmed = false;
         let mut stop_may_have_sent = false;
         let mut timeout_retries = 0usize;
@@ -1123,8 +1165,35 @@ fn schedule_screencast_settle_after(
             }
         };
         loop {
+            let retry_poll = delays[0].clamp(Duration::from_millis(1), Duration::from_millis(50));
+            let wake_slice = retry_poll.max(Duration::from_millis(50));
             if !wait.is_zero() {
-                thread::sleep(wait);
+                let wake_at = Instant::now() + wait;
+                loop {
+                    let remaining = wake_at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    thread::sleep(remaining.min(wake_slice));
+                    let (Some(conn), Some(vp)) = (connection.upgrade(), viewport.upgrade()) else {
+                        return;
+                    };
+                    if !conn.is_open() {
+                        return;
+                    }
+                    let state = lock(&vp);
+                    if !state.streaming || state.stream_epoch != epoch {
+                        return;
+                    }
+                    if !stop_may_have_sent && state.settle_nav_generation != observed_nav_gen {
+                        observed_nav_gen = state.settle_nav_generation;
+                        if !nav_delays.is_empty() {
+                            delays = nav_delays;
+                        }
+                        stage = 0;
+                        break;
+                    }
+                }
             }
             let (
                 Some(connection),
@@ -1150,6 +1219,23 @@ fn schedule_screencast_settle_after(
             if !stream_active() {
                 return;
             }
+            if !stop_may_have_sent {
+                let state = lock(&viewport_arc);
+                if state.settle_nav_generation != observed_nav_gen {
+                    observed_nav_gen = state.settle_nav_generation;
+                    if !nav_delays.is_empty() {
+                        delays = nav_delays;
+                    }
+                    stage = 0;
+                    wait = state
+                        .last_frame_at
+                        .and_then(|at| delays[0].checked_sub(at.elapsed()))
+                        .unwrap_or(Duration::ZERO);
+                    if !wait.is_zero() {
+                        continue;
+                    }
+                }
+            }
             let dialog_reason = || {
                 dialog
                     .upgrade()
@@ -1169,6 +1255,7 @@ fn schedule_screencast_settle_after(
                 wait = retry_poll;
                 continue;
             };
+            let burst_quiet = delays[0];
             let ready = {
                 let state = lock(&viewport_arc);
                 if !state.streaming || state.stream_epoch != epoch {
@@ -1178,7 +1265,7 @@ fn schedule_screencast_settle_after(
                 } else if !stop_may_have_sent
                     && let Some(remaining) = state
                         .last_frame_at
-                        .and_then(|at| settle_delay.checked_sub(at.elapsed()))
+                        .and_then(|at| burst_quiet.checked_sub(at.elapsed()))
                 {
                     Err(remaining)
                 } else {
@@ -1196,7 +1283,6 @@ fn schedule_screencast_settle_after(
                 }
             }
 
-            let attempt_deadline = Instant::now() + RECOVERY_TIMEOUT;
             if !stop_confirmed {
                 let stop_vp = viewport_arc.clone();
                 let stop_dialog = dialog.clone();
@@ -1219,12 +1305,11 @@ fn schedule_screencast_settle_after(
                     }
                     (!stream_active()).then(|| "stopped".into())
                 };
-                let remaining = attempt_deadline.saturating_duration_since(Instant::now());
                 let outcome = connection.call_guarded(
                     "Page.stopScreencast",
                     json!({}),
                     Some(&session),
-                    remaining,
+                    call_timeout,
                     Some(before_stop),
                     stop_cancelled,
                 );
@@ -1249,7 +1334,8 @@ fn schedule_screencast_settle_after(
                         timeout_retries += 1;
                         if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
                             drop(_screencast_guard);
-                            wait = Duration::from_millis(100 << (timeout_retries - 1));
+                            wait = Duration::from_millis(100 << (timeout_retries - 1))
+                                .min(Duration::from_millis(800));
                             continue;
                         }
                     }
@@ -1260,6 +1346,7 @@ fn schedule_screencast_settle_after(
                 }
                 stop_confirmed = true;
                 stop_may_have_sent = true;
+                timeout_retries = 0;
             }
 
             let size = {
@@ -1276,48 +1363,62 @@ fn schedule_screencast_settle_after(
                 }
                 device_pixels(state.size, state.scale)
             };
-            let remaining = attempt_deadline.saturating_duration_since(Instant::now());
             let recorded_seq = Arc::new(AtomicU64::new(0));
-            let start_outcome = if remaining.is_zero() {
-                cdp::CallOutcome {
-                    result: Err("the browser didn't answer Page.startScreencast in time".into()),
-                    #[cfg(test)]
-                    seq: 0,
-                    send_seq: 0,
-                    sent: false,
+            let start_vp = viewport_arc.clone();
+            let start_conn = connection.clone();
+            let start_seq = recorded_seq.clone();
+            let before_start: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
+                let mut state = lock(&start_vp);
+                if !state.streaming || state.stream_epoch != epoch {
+                    return Some("stopped".into());
                 }
-            } else {
-                let start_vp = viewport_arc.clone();
-                let start_conn = connection.clone();
-                let start_seq = recorded_seq.clone();
-                let before_start: Box<dyn FnOnce() -> Option<String> + Send> =
-                    Box::new(move || {
-                        let mut state = lock(&start_vp);
-                        if !state.streaming || state.stream_epoch != epoch {
-                            return Some("stopped".into());
-                        }
-                        let min_seq = start_conn.wire_seq();
-                        state.settle_after =
-                            Some((min_seq, Instant::now() + SCREENCAST_SETTLE_FRAME_TTL));
-                        start_seq.store(min_seq, Ordering::Release);
-                        None
-                    });
-                let start_stopped = || {
-                    if let Some(reason) = dialog_reason() {
-                        return Some(reason);
-                    }
-                    (!stream_active()).then(|| "stopped".into())
-                };
-                connection.call_guarded(
-                    "Page.startScreencast",
-                    screencast_params(size),
-                    Some(&session),
-                    remaining,
-                    Some(before_start),
-                    start_stopped,
-                )
+                let min_seq = start_conn.wire_seq();
+                state.settle_after = Some((min_seq, Instant::now() + SCREENCAST_SETTLE_FRAME_TTL));
+                start_seq.store(min_seq, Ordering::Release);
+                None
+            });
+            let start_stopped = || {
+                if let Some(reason) = dialog_reason() {
+                    return Some(reason);
+                }
+                (!stream_active()).then(|| "stopped".into())
             };
+            let start_outcome = connection.call_guarded(
+                "Page.startScreencast",
+                screencast_params(size),
+                Some(&session),
+                call_timeout,
+                Some(before_start),
+                start_stopped,
+            );
             if start_outcome.result.is_ok() {
+                drop(_metrics_guard);
+                drop(_screencast_guard);
+                stop_confirmed = false;
+                stop_may_have_sent = false;
+                timeout_retries = 0;
+                let nav_changed = {
+                    let state = lock(&viewport_arc);
+                    if !state.streaming || state.stream_epoch != epoch {
+                        return;
+                    }
+                    (state.settle_nav_generation != observed_nav_gen)
+                        .then_some(state.settle_nav_generation)
+                };
+                if let Some(next_gen) = nav_changed {
+                    observed_nav_gen = next_gen;
+                    if !nav_delays.is_empty() {
+                        delays = nav_delays;
+                    }
+                    stage = 0;
+                    wait = delays[0];
+                    continue;
+                }
+                stage += 1;
+                if stage < delays.len() {
+                    wait = delays[stage];
+                    continue;
+                }
                 return;
             }
             let min_seq = recorded_seq.load(Ordering::Acquire);
@@ -1349,7 +1450,8 @@ fn schedule_screencast_settle_after(
                 timeout_retries += 1;
                 if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
                     drop(_screencast_guard);
-                    wait = Duration::from_millis(100 << (timeout_retries - 1));
+                    wait = Duration::from_millis(100 << (timeout_retries - 1))
+                        .min(Duration::from_millis(800));
                     continue;
                 }
             }
@@ -1550,7 +1652,7 @@ fn listen(
                             }
                         };
                         match outcome {
-                            Ok(Some(epoch)) => {
+                            Ok(Some(plan)) => {
                                 schedule_screencast_settle(
                                     &connection,
                                     &session,
@@ -1559,7 +1661,7 @@ fn listen(
                                     &screen,
                                     viewport,
                                     &dialog,
-                                    epoch,
+                                    plan,
                                 );
                             }
                             Ok(None) => {}
@@ -1598,7 +1700,7 @@ fn listen(
                                 lock(&location).0 = url.to_owned();
                             }
                             if let Some(viewport) = viewport.upgrade()
-                                && let Some(epoch) =
+                                && let Some(plan) =
                                     lock(&viewport).arm_navigation_settle(Instant::now())
                             {
                                 schedule_screencast_settle(
@@ -1609,7 +1711,7 @@ fn listen(
                                     &screen,
                                     &viewport,
                                     &dialog,
-                                    epoch,
+                                    plan,
                                 );
                             }
                         }
@@ -2927,7 +3029,14 @@ mod tests {
         assert!(!viewport.settle_pending);
 
         let burst = t0 + Duration::from_millis(700);
-        assert_eq!(viewport.record_good_frame(burst, 12, false), Some(epoch));
+        assert_eq!(
+            viewport.record_good_frame(burst, 12, false),
+            Some(SettlePlan {
+                epoch,
+                navigation: false,
+                nav_generation: 0,
+            })
+        );
         assert_eq!(
             viewport.record_good_frame(burst + Duration::from_millis(50), 13, false),
             None
@@ -2959,7 +3068,14 @@ mod tests {
 
         // Coalesced frames arm burst settle even when the previous frame was far earlier.
         let later = burst + Duration::from_secs(5);
-        assert_eq!(viewport.record_good_frame(later, 40, true), Some(epoch));
+        assert_eq!(
+            viewport.record_good_frame(later, 40, true),
+            Some(SettlePlan {
+                epoch,
+                navigation: false,
+                nav_generation: 0,
+            })
+        );
         viewport.settle_pending = false;
 
         // Pre-navigation frames do not consume navigated_seq; post-navigation frames bypass settle_after.
@@ -2974,17 +3090,25 @@ mod tests {
         assert_eq!(viewport.navigated_seq, Some(50));
         assert_eq!(
             viewport.record_good_frame(later + Duration::from_millis(100), 52, false),
-            Some(epoch)
+            Some(SettlePlan {
+                epoch,
+                navigation: true,
+                nav_generation: 1,
+            })
         );
         assert!(viewport.settle_after.is_none());
         assert!(viewport.navigated_seq.is_none());
 
-        // A quiet top-level navigation arms settle even if no frame arrives afterwards.
+        // A quiet top-level navigation arms staged settle even if no frame arrives afterwards.
         viewport.settle_pending = false;
         viewport.note_navigation(60);
         assert_eq!(
             viewport.arm_navigation_settle(later + Duration::from_secs(2)),
-            Some(epoch)
+            Some(SettlePlan {
+                epoch,
+                navigation: true,
+                nav_generation: 2,
+            })
         );
         assert!(viewport.settle_pending);
         assert!(viewport.navigated_seq.is_none());
@@ -2992,6 +3116,15 @@ mod tests {
             viewport.arm_navigation_settle(later + Duration::from_secs(3)),
             None
         );
+
+        // A second navigation while settle_pending is active bumps nav_generation for the running worker.
+        viewport.note_navigation(70);
+        assert_eq!(
+            viewport.arm_navigation_settle(later + Duration::from_secs(4)),
+            None
+        );
+        assert_eq!(viewport.settle_nav_generation, 3);
+        assert!(viewport.navigated_seq.is_none());
 
         viewport.stop_stream();
         assert_ne!(viewport.stream_epoch, epoch);
@@ -3206,10 +3339,17 @@ mod tests {
             state.start_stream();
             state.settle_pending = true;
             state.last_frame_at = Some(Instant::now());
-            state.stream_epoch
+            SettlePlan {
+                epoch: state.stream_epoch,
+                navigation: false,
+                nav_generation: state.settle_nav_generation,
+            }
         };
+        const SINGLE_25: &[Duration] = &[Duration::from_millis(25)];
+        const SINGLE_20: &[Duration] = &[Duration::from_millis(20)];
+        const SINGLE_10: &[Duration] = &[Duration::from_millis(10)];
         let guard = metrics_lock.lock();
-        schedule_screencast_settle_after(
+        schedule_screencast_settle_stages(
             &connection,
             "s",
             &screencast_weak,
@@ -3218,7 +3358,9 @@ mod tests {
             &viewport,
             &dialog_weak,
             epoch1,
-            Duration::from_millis(25),
+            SINGLE_25,
+            SINGLE_25,
+            RECOVERY_TIMEOUT,
         );
         thread::sleep(Duration::from_millis(80));
         assert!(
@@ -3253,9 +3395,13 @@ mod tests {
             state.start_stream();
             state.settle_pending = true;
             state.last_frame_at = Some(Instant::now());
-            state.stream_epoch
+            SettlePlan {
+                epoch: state.stream_epoch,
+                navigation: false,
+                nav_generation: state.settle_nav_generation,
+            }
         };
-        schedule_screencast_settle_after(
+        schedule_screencast_settle_stages(
             &connection,
             "s",
             &screencast_weak,
@@ -3264,7 +3410,9 @@ mod tests {
             &viewport,
             &dialog_weak,
             epoch2,
-            Duration::from_millis(20),
+            SINGLE_20,
+            SINGLE_20,
+            RECOVERY_TIMEOUT,
         );
         stop_dialog_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         thread::sleep(Duration::from_millis(60));
@@ -3299,9 +3447,13 @@ mod tests {
             state.start_stream();
             state.settle_pending = true;
             state.last_frame_at = Some(Instant::now());
-            state.stream_epoch
+            SettlePlan {
+                epoch: state.stream_epoch,
+                navigation: false,
+                nav_generation: state.settle_nav_generation,
+            }
         };
-        schedule_screencast_settle_after(
+        schedule_screencast_settle_stages(
             &connection,
             "s",
             &screencast_weak,
@@ -3310,7 +3462,9 @@ mod tests {
             &viewport,
             &dialog_weak,
             epoch3,
-            Duration::from_millis(20),
+            SINGLE_20,
+            SINGLE_20,
+            RECOVERY_TIMEOUT,
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while lock(&viewport).settle_pending {
@@ -3332,9 +3486,13 @@ mod tests {
             state.start_stream();
             state.settle_pending = true;
             state.last_frame_at = Some(Instant::now());
-            state.stream_epoch
+            SettlePlan {
+                epoch: state.stream_epoch,
+                navigation: false,
+                nav_generation: state.settle_nav_generation,
+            }
         };
-        schedule_screencast_settle_after(
+        schedule_screencast_settle_stages(
             &connection,
             "s",
             &screencast_weak,
@@ -3343,12 +3501,184 @@ mod tests {
             &viewport,
             &dialog_weak,
             epoch4,
-            Duration::from_millis(10),
+            SINGLE_10,
+            SINGLE_10,
+            RECOVERY_TIMEOUT,
         );
         lock(&viewport).stop_stream();
         drop(sc_guard);
         thread::sleep(Duration::from_millis(80));
         assert!(lock(&seen).is_empty());
+
+        drop(connection);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn screencast_nav_settle_runs_bounded_stages_upgrades_burst_and_gives_start_fresh_timeout() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_server = seen.clone();
+        let slow_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_server = slow_reply.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            while let Ok(message) = socket.read() {
+                let tungstenite::Message::Text(text) = message else {
+                    break;
+                };
+                let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                let id = value["id"].as_u64().unwrap();
+                let method = value["method"].as_str().unwrap_or_default().to_owned();
+                lock(&seen_server).push(method);
+                if slow_server.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                let reply = json!({ "id": id, "result": {} }).to_string();
+                if socket.send(tungstenite::Message::text(reply)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let screen = Arc::new(Screen::default());
+        let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
+        let dialog: Arc<Mutex<Option<Dialog>>> = Arc::default();
+        let metrics_weak = Arc::downgrade(&metrics_lock);
+        let screencast_weak = Arc::downgrade(&screencast_lock);
+        let screen_weak = Arc::downgrade(&screen);
+        let dialog_weak = Arc::downgrade(&dialog);
+
+        const BURST_DELAYS: &[Duration] = &[Duration::from_millis(20)];
+        const NAV_DELAYS: &[Duration] = &[
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+            Duration::from_millis(40),
+        ];
+
+        // A quiet navigation runs all 3 bounded stages and exits cleanly.
+        let plan = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.note_navigation(1);
+            state.arm_navigation_settle(Instant::now()).unwrap()
+        };
+        schedule_screencast_settle_stages(
+            &connection,
+            "s",
+            &screencast_weak,
+            &metrics_weak,
+            &screen_weak,
+            &viewport,
+            &dialog_weak,
+            plan,
+            NAV_DELAYS,
+            NAV_DELAYS,
+            RECOVERY_TIMEOUT,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).settle_pending {
+            assert!(Instant::now() < deadline, "staged nav settle did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *lock(&seen),
+            vec![
+                "Page.stopScreencast",
+                "Page.startScreencast",
+                "Page.stopScreencast",
+                "Page.startScreencast",
+                "Page.stopScreencast",
+                "Page.startScreencast",
+            ]
+        );
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(lock(&seen).len(), 6);
+
+        // A single-stage burst settle upgrades to all 3 navigation stages if a navigation arrives before firing.
+        lock(&seen).clear();
+        let guard = metrics_lock.lock();
+        let burst_plan = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.settle_pending = true;
+            state.last_frame_at = Some(Instant::now());
+            SettlePlan {
+                epoch: state.stream_epoch,
+                navigation: false,
+                nav_generation: state.settle_nav_generation,
+            }
+        };
+        schedule_screencast_settle_stages(
+            &connection,
+            "s",
+            &screencast_weak,
+            &metrics_weak,
+            &screen_weak,
+            &viewport,
+            &dialog_weak,
+            burst_plan,
+            BURST_DELAYS,
+            NAV_DELAYS,
+            RECOVERY_TIMEOUT,
+        );
+        {
+            let mut state = lock(&viewport);
+            state.note_navigation(2);
+            assert_eq!(state.arm_navigation_settle(Instant::now()), None);
+        }
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).settle_pending {
+            assert!(Instant::now() < deadline, "upgraded settle did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(lock(&seen).len(), 6);
+
+        // Slow stopScreencast (120ms) does not starve startScreencast (120ms) under a 180ms per-call timeout.
+        lock(&seen).clear();
+        slow_reply.store(true, Ordering::Release);
+        let slow_plan = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.settle_pending = true;
+            state.last_frame_at = Some(Instant::now());
+            SettlePlan {
+                epoch: state.stream_epoch,
+                navigation: false,
+                nav_generation: state.settle_nav_generation,
+            }
+        };
+        schedule_screencast_settle_stages(
+            &connection,
+            "s",
+            &screencast_weak,
+            &metrics_weak,
+            &screen_weak,
+            &viewport,
+            &dialog_weak,
+            slow_plan,
+            BURST_DELAYS,
+            BURST_DELAYS,
+            Duration::from_millis(180),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).settle_pending {
+            assert!(Instant::now() < deadline, "slow settle did not complete");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *lock(&seen),
+            vec!["Page.stopScreencast", "Page.startScreencast"]
+        );
+        assert!(lock(&viewport).streaming);
 
         drop(connection);
         let _ = server.join();
