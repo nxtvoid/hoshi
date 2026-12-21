@@ -541,6 +541,7 @@ fn a_busy_page_keeps_no_other_page_waiting() {
             dialog: Arc::default(),
             viewport: Arc::new(Mutex::new(super::super::Viewport::new(DEFAULT_SIZE))),
             metrics_lock: Arc::default(),
+            screencast_lock: Arc::default(),
             last_location: Arc::default(),
             acted_at: None,
             held: Arc::default(),
@@ -728,6 +729,7 @@ fn same_size_fit_and_resize_announce_fitted_while_dialog_holds_page() {
         }))),
         viewport: Arc::new(Mutex::new(super::super::Viewport::new(DEFAULT_SIZE))),
         metrics_lock: Arc::default(),
+        screencast_lock: Arc::default(),
         last_location: Arc::new(Mutex::new((
             "https://example.com/".into(),
             "Example".into(),
@@ -782,6 +784,7 @@ fn queued_pointer_press_is_rejected_when_turn_ends_before_page_lock() {
         dialog: Arc::default(),
         viewport: Arc::new(Mutex::new(super::super::Viewport::new(DEFAULT_SIZE))),
         metrics_lock: Arc::default(),
+        screencast_lock: Arc::default(),
         last_location: Arc::default(),
         acted_at: None,
         held: held.clone(),

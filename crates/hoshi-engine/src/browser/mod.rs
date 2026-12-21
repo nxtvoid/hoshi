@@ -34,9 +34,23 @@ const MAX_DISMISSED: usize = 20;
 const MAX_SCREENSHOT_SIDE: f64 = 1600.0;
 const READY_POLL: Duration = Duration::from_millis(100);
 const SCREENCAST_QUALITY: u8 = 85;
+const SCREENCAST_SETTLE_DELAY: Duration = Duration::from_millis(400);
+const SCREENCAST_BURST_WINDOW: Duration = Duration::from_millis(400);
+const SCREENCAST_SETTLE_FRAME_TTL: Duration = Duration::from_secs(2);
+const MAX_SETTLE_TIMEOUT_RETRIES: usize = 3;
 const MAX_SCALE: f64 = 3.0;
 const METRICS_RECOVERY_COOLDOWN: Duration = Duration::from_millis(250);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn screencast_params((width, height): (u32, u32)) -> Value {
+    json!({
+        "format": "jpeg",
+        "quality": SCREENCAST_QUALITY,
+        "maxWidth": width,
+        "maxHeight": height,
+        "everyNthFrame": 1,
+    })
+}
 
 /// `size` in device pixels at `scale`.
 fn device_pixels(size: (u32, u32), scale: f64) -> (u32, u32) {
@@ -483,6 +497,13 @@ struct Viewport {
     recovered_at: Option<Instant>,
     retry_scheduled: bool,
     pending_recovery_seq: Option<u64>,
+    target_id: String,
+    streaming: bool,
+    stream_epoch: u64,
+    last_frame_at: Option<Instant>,
+    navigated_seq: Option<u64>,
+    settle_pending: bool,
+    settle_after: Option<(u64, Instant)>,
 }
 
 impl Viewport {
@@ -496,6 +517,87 @@ impl Viewport {
             recovered_at: None,
             retry_scheduled: false,
             pending_recovery_seq: None,
+            target_id: String::new(),
+            streaming: false,
+            stream_epoch: 0,
+            last_frame_at: None,
+            navigated_seq: None,
+            settle_pending: false,
+            settle_after: None,
+        }
+    }
+
+    fn bump_stream_epoch(&mut self) {
+        self.stream_epoch = self.stream_epoch.wrapping_add(1);
+        self.settle_pending = false;
+        self.settle_after = None;
+    }
+
+    fn start_stream(&mut self) {
+        self.streaming = true;
+        self.stream_epoch = self.stream_epoch.wrapping_add(1);
+        self.last_frame_at = None;
+        self.navigated_seq = None;
+        self.settle_pending = false;
+        self.settle_after = None;
+    }
+
+    fn stop_stream(&mut self) {
+        self.streaming = false;
+        self.stream_epoch = self.stream_epoch.wrapping_add(1);
+        self.last_frame_at = None;
+        self.navigated_seq = None;
+        self.settle_pending = false;
+        self.settle_after = None;
+    }
+
+    fn note_navigation(&mut self, seq: u64) {
+        if self.streaming {
+            self.navigated_seq = Some(seq);
+            self.settle_after = None;
+        }
+    }
+
+    fn record_good_frame(
+        &mut self,
+        received_at: Instant,
+        event_seq: u64,
+        coalesced: bool,
+    ) -> Option<u64> {
+        self.good_frame_seq = self.good_frame_seq.wrapping_add(1);
+        let nav_ready = self.navigated_seq.is_some_and(|nav| event_seq >= nav);
+        if let Some((min_seq, deadline)) = self.settle_after {
+            if received_at <= deadline && !nav_ready {
+                if event_seq > min_seq {
+                    self.settle_after = None;
+                    self.last_frame_at = None;
+                }
+                return None;
+            }
+            self.settle_after = None;
+        }
+        let prev = self.last_frame_at.replace(received_at);
+        if !self.streaming || self.settle_pending {
+            return None;
+        }
+        let in_burst = coalesced
+            || prev
+                .and_then(|at| received_at.checked_duration_since(at))
+                .is_some_and(|gap| gap < SCREENCAST_BURST_WINDOW);
+        if in_burst || nav_ready {
+            if nav_ready {
+                self.navigated_seq = None;
+            }
+            self.settle_pending = true;
+            Some(self.stream_epoch)
+        } else {
+            None
+        }
+    }
+
+    fn clear_settle_pending(&mut self, epoch: u64) {
+        if self.stream_epoch == epoch {
+            self.settle_pending = false;
         }
     }
 
@@ -723,8 +825,11 @@ impl Browser {
             .to_owned();
         let console = Arc::new(Mutex::new(VecDeque::new()));
         let dialog = Arc::new(Mutex::new(None));
-        let viewport = Arc::new(Mutex::new(Viewport::new(size)));
+        let mut initial_viewport = Viewport::new(size);
+        initial_viewport.target_id = target_id.clone();
+        let viewport = Arc::new(Mutex::new(initial_viewport));
         let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         let held = Arc::default();
         listen(
@@ -734,6 +839,7 @@ impl Browser {
             Arc::downgrade(&viewport),
             Arc::downgrade(&self.screen),
             Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&screencast_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
             Arc::clone(&held),
@@ -749,6 +855,7 @@ impl Browser {
             dialog,
             viewport,
             metrics_lock,
+            screencast_lock,
             last_location,
             acted_at: None,
             held,
@@ -918,6 +1025,337 @@ fn schedule_viewport_recovery(
     });
 }
 
+struct ClearSettlePending {
+    viewport: Weak<Mutex<Viewport>>,
+    epoch: u64,
+}
+
+impl Drop for ClearSettlePending {
+    fn drop(&mut self) {
+        if let Some(viewport) = self.viewport.upgrade() {
+            lock(&viewport).clear_settle_pending(self.epoch);
+        }
+    }
+}
+
+/// Restarts the screencast once after a frame burst settles so the final frame of an
+/// animation or PDF load is never lost to Chromium's `kMaxScreencastFramesInFlight` drop.
+#[allow(clippy::too_many_arguments)]
+fn schedule_screencast_settle(
+    connection: &Arc<Connection>,
+    session: &str,
+    screencast_lock: &Weak<TimedLock>,
+    metrics_lock: &Weak<TimedLock>,
+    screen: &Weak<Screen>,
+    viewport: &Arc<Mutex<Viewport>>,
+    dialog: &Weak<Mutex<Option<Dialog>>>,
+    epoch: u64,
+) {
+    schedule_screencast_settle_after(
+        connection,
+        session,
+        screencast_lock,
+        metrics_lock,
+        screen,
+        viewport,
+        dialog,
+        epoch,
+        SCREENCAST_SETTLE_DELAY,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn schedule_screencast_settle_after(
+    connection: &Arc<Connection>,
+    session: &str,
+    screencast_lock: &Weak<TimedLock>,
+    metrics_lock: &Weak<TimedLock>,
+    screen: &Weak<Screen>,
+    viewport: &Arc<Mutex<Viewport>>,
+    dialog: &Weak<Mutex<Option<Dialog>>>,
+    epoch: u64,
+    settle_delay: Duration,
+) {
+    let connection = Arc::downgrade(connection);
+    let session = session.to_owned();
+    let screencast_lock = screencast_lock.clone();
+    let metrics_lock = metrics_lock.clone();
+    let screen = screen.clone();
+    let viewport = Arc::downgrade(viewport);
+    let dialog = dialog.clone();
+    thread::spawn(move || {
+        let _clear = ClearSettlePending {
+            viewport: viewport.clone(),
+            epoch,
+        };
+        let retry_poll = settle_delay.clamp(Duration::from_millis(1), Duration::from_millis(50));
+        let mut wait = settle_delay;
+        let mut stop_confirmed = false;
+        let mut stop_may_have_sent = false;
+        let mut timeout_retries = 0usize;
+        let rollback_stream = |connection: &Arc<Connection>, viewport_arc: &Mutex<Viewport>| {
+            let target_id = {
+                let mut state = lock(viewport_arc);
+                if state.streaming && state.stream_epoch == epoch {
+                    state.stop_stream();
+                    Some(state.target_id.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(target_id) = target_id.filter(|id| !id.is_empty())
+                && let Some(screen_arc) = screen.upgrade()
+            {
+                screen_arc.set_streaming(connection, &target_id, false);
+            }
+        };
+        loop {
+            if !wait.is_zero() {
+                thread::sleep(wait);
+            }
+            let (
+                Some(connection),
+                Some(screencast_lock_arc),
+                Some(metrics_lock_arc),
+                Some(viewport_arc),
+            ) = (
+                connection.upgrade(),
+                screencast_lock.upgrade(),
+                metrics_lock.upgrade(),
+                viewport.upgrade(),
+            )
+            else {
+                return;
+            };
+            if !connection.is_open() {
+                return;
+            }
+            let stream_active = || {
+                let state = lock(&viewport_arc);
+                state.streaming && state.stream_epoch == epoch
+            };
+            if !stream_active() {
+                return;
+            }
+            let dialog_reason = || {
+                dialog
+                    .upgrade()
+                    .and_then(|d| lock(&d).as_ref().map(Dialog::says))
+            };
+            if dialog_reason().is_some() {
+                timeout_retries = 0;
+                wait = retry_poll;
+                continue;
+            }
+            let Some(_screencast_guard) = screencast_lock_arc.try_lock() else {
+                wait = retry_poll;
+                continue;
+            };
+            let Some(_metrics_guard) = metrics_lock_arc.try_lock() else {
+                drop(_screencast_guard);
+                wait = retry_poll;
+                continue;
+            };
+            let ready = {
+                let state = lock(&viewport_arc);
+                if !state.streaming || state.stream_epoch != epoch {
+                    Ok(false)
+                } else if state.suppress > 0 {
+                    Err(retry_poll)
+                } else if !stop_may_have_sent
+                    && let Some(remaining) = state
+                        .last_frame_at
+                        .and_then(|at| settle_delay.checked_sub(at.elapsed()))
+                {
+                    Err(remaining)
+                } else {
+                    Ok(true)
+                }
+            };
+            match ready {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(delay) => {
+                    drop(_metrics_guard);
+                    drop(_screencast_guard);
+                    wait = delay;
+                    continue;
+                }
+            }
+
+            let attempt_deadline = Instant::now() + RECOVERY_TIMEOUT;
+            if !stop_confirmed {
+                let stop_vp = viewport_arc.clone();
+                let stop_dialog = dialog.clone();
+                let before_stop: Box<dyn FnOnce() -> Option<String> + Send> = Box::new(move || {
+                    if let Some(reason) = stop_dialog
+                        .upgrade()
+                        .and_then(|d| lock(&d).as_ref().map(Dialog::says))
+                    {
+                        return Some(reason);
+                    }
+                    let state = lock(&stop_vp);
+                    if !state.streaming || state.stream_epoch != epoch || state.suppress > 0 {
+                        return Some("cancelled".into());
+                    }
+                    None
+                });
+                let stop_cancelled = || {
+                    if let Some(reason) = dialog_reason() {
+                        return Some(reason);
+                    }
+                    (!stream_active()).then(|| "stopped".into())
+                };
+                let remaining = attempt_deadline.saturating_duration_since(Instant::now());
+                let outcome = connection.call_guarded(
+                    "Page.stopScreencast",
+                    json!({}),
+                    Some(&session),
+                    remaining,
+                    Some(before_stop),
+                    stop_cancelled,
+                );
+                if outcome.sent {
+                    stop_may_have_sent = true;
+                }
+                if let Err(error) = outcome.result {
+                    if error == "Session with given id not found."
+                        || !connection.is_open()
+                        || !stream_active()
+                    {
+                        return;
+                    }
+                    drop(_metrics_guard);
+                    drop(_screencast_guard);
+                    if dialog_reason().is_some() {
+                        timeout_retries = 0;
+                        wait = retry_poll;
+                        continue;
+                    }
+                    if error.contains("didn't answer") {
+                        timeout_retries += 1;
+                        if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
+                            wait = Duration::from_millis(100 << (timeout_retries - 1));
+                            continue;
+                        }
+                    }
+                    if stop_may_have_sent {
+                        rollback_stream(&connection, &viewport_arc);
+                    }
+                    return;
+                }
+                stop_confirmed = true;
+                stop_may_have_sent = true;
+            }
+
+            let size = {
+                let state = lock(&viewport_arc);
+                if !state.streaming || state.stream_epoch != epoch {
+                    return;
+                }
+                if state.suppress > 0 {
+                    drop(state);
+                    drop(_metrics_guard);
+                    drop(_screencast_guard);
+                    wait = retry_poll;
+                    continue;
+                }
+                device_pixels(state.size, state.scale)
+            };
+            let remaining = attempt_deadline.saturating_duration_since(Instant::now());
+            let recorded_seq = Arc::new(AtomicU64::new(0));
+            let start_outcome = if remaining.is_zero() {
+                cdp::CallOutcome {
+                    result: Err("the browser didn't answer Page.startScreencast in time".into()),
+                    #[cfg(test)]
+                    seq: 0,
+                    send_seq: 0,
+                    sent: false,
+                }
+            } else {
+                let start_vp = viewport_arc.clone();
+                let start_conn = connection.clone();
+                let start_seq = recorded_seq.clone();
+                let before_start: Box<dyn FnOnce() -> Option<String> + Send> =
+                    Box::new(move || {
+                        let mut state = lock(&start_vp);
+                        if !state.streaming || state.stream_epoch != epoch {
+                            return Some("stopped".into());
+                        }
+                        let min_seq = start_conn.wire_seq();
+                        state.settle_after =
+                            Some((min_seq, Instant::now() + SCREENCAST_SETTLE_FRAME_TTL));
+                        start_seq.store(min_seq, Ordering::Release);
+                        None
+                    });
+                let start_stopped = || {
+                    if let Some(reason) = dialog_reason() {
+                        return Some(reason);
+                    }
+                    (!stream_active()).then(|| "stopped".into())
+                };
+                connection.call_guarded(
+                    "Page.startScreencast",
+                    screencast_params(size),
+                    Some(&session),
+                    remaining,
+                    Some(before_start),
+                    start_stopped,
+                )
+            };
+            if start_outcome.result.is_ok() {
+                return;
+            }
+            let min_seq = recorded_seq.load(Ordering::Acquire);
+            if min_seq > 0 {
+                let mut state = lock(&viewport_arc);
+                if state.stream_epoch == epoch
+                    && state.settle_after.is_some_and(|(seq, _)| seq == min_seq)
+                {
+                    state.settle_after = None;
+                }
+            }
+            let Err(error) = start_outcome.result else {
+                return;
+            };
+            if error == "Session with given id not found."
+                || !connection.is_open()
+                || !stream_active()
+            {
+                return;
+            }
+            drop(_metrics_guard);
+            drop(_screencast_guard);
+            if dialog_reason().is_some() {
+                timeout_retries = 0;
+                wait = retry_poll;
+                continue;
+            }
+            if error.contains("didn't answer") {
+                timeout_retries += 1;
+                if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
+                    wait = Duration::from_millis(100 << (timeout_retries - 1));
+                    continue;
+                }
+            }
+            rollback_stream(&connection, &viewport_arc);
+            return;
+        }
+    });
+}
+
+enum ListenItem {
+    Frame,
+    Event(cdp::CdpEvent),
+}
+
+struct PendingFrame {
+    event: cdp::CdpEvent,
+    seq: u64,
+    received_at: Instant,
+    coalesced: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn listen(
     connection: &Arc<Connection>,
@@ -926,40 +1364,85 @@ fn listen(
     viewport: Weak<Mutex<Viewport>>,
     screen: Weak<Screen>,
     metrics_lock: Weak<TimedLock>,
+    screencast_lock: Weak<TimedLock>,
     dialog: Weak<Mutex<Option<Dialog>>>,
     last_location: Weak<Mutex<(String, String)>>,
     held: Arc<Mutex<act::HeldState>>,
     observer: Observer,
 ) {
     let target = session.to_owned();
-    let events = connection.subscribe_with(move |event, seq| {
-        if event.method == "Page.frameNavigated"
-            && event.session_id.as_deref() == Some(&target)
-            && event.params["frame"]["parentId"].is_null()
-        {
-            lock(&held).navigated(seq);
+    let ack_connection = Arc::downgrade(connection);
+    let live = console.clone();
+    let viewport_wire = viewport.clone();
+    let latest_frame: Arc<Mutex<Option<PendingFrame>>> = Arc::default();
+    let latest_frame_wire = latest_frame.clone();
+    let (items_tx, items_rx) = std::sync::mpsc::channel();
+    connection.add_listener(move |event, seq| {
+        if live.strong_count() == 0 {
+            return false;
+        }
+        if event.session_id.as_deref() != Some(&target) {
+            return true;
+        }
+        match event.method.as_str() {
+            "Page.screencastFrame" => {
+                if let Some(connection) = ack_connection.upgrade() {
+                    connection.notify(
+                        "Page.screencastFrameAck",
+                        json!({ "sessionId": event.params["sessionId"] }),
+                        Some(&target),
+                    );
+                }
+                let wake = {
+                    let mut slot = lock(&latest_frame_wire);
+                    let was_none = slot.is_none();
+                    *slot = Some(PendingFrame {
+                        event: event.clone(),
+                        seq,
+                        received_at: Instant::now(),
+                        coalesced: !was_none,
+                    });
+                    was_none
+                };
+                !wake || items_tx.send(ListenItem::Frame).is_ok()
+            }
+            "Page.frameNavigated" => {
+                if event.params["frame"]["parentId"].is_null() {
+                    lock(&held).navigated(seq);
+                    if let Some(viewport) = viewport_wire.upgrade() {
+                        lock(&viewport).note_navigation(seq);
+                    }
+                }
+                items_tx.send(ListenItem::Event(event.clone())).is_ok()
+            }
+            "Page.loadEventFired"
+            | "Page.navigatedWithinDocument"
+            | "Runtime.consoleAPICalled"
+            | "Runtime.exceptionThrown" => items_tx.send(ListenItem::Event(event.clone())).is_ok(),
+            _ => true,
         }
     });
     let connection = Arc::downgrade(connection);
     let session = session.to_owned();
     thread::spawn(move || {
-        for event in events {
+        for item in items_rx {
             let Some(console) = console.upgrade() else {
                 return;
             };
-            if event.session_id.as_deref() != Some(session.as_str()) {
-                continue;
-            }
             let Some(connection) = connection.upgrade() else {
                 return;
             };
-            let changed = match event.method.as_str() {
-                "Page.screencastFrame" => {
-                    let _ = connection.call(
-                        "Page.screencastFrameAck",
-                        json!({ "sessionId": event.params["sessionId"] }),
-                        Some(&session),
-                    );
+            let changed = match item {
+                ListenItem::Frame => {
+                    let Some(PendingFrame {
+                        event,
+                        seq: event_seq,
+                        received_at,
+                        coalesced,
+                    }) = lock(&latest_frame).take()
+                    else {
+                        continue;
+                    };
                     let metadata = &event.params["metadata"];
                     let side = |key: &str| {
                         metadata[key]
@@ -1039,32 +1522,46 @@ fn listen(
                     if let Some(viewport) = viewport_arc.as_ref() {
                         let pixels = jpeg_size(&jpeg);
                         let screen_dpr = screen.upgrade().and_then(|screen| screen.applied_dpr());
-                        let deferred = {
+                        let outcome = {
                             let mut state = lock(viewport);
                             if state.matches(width, height)
                                 && state.matches_pixels(pixels, screen_dpr)
                             {
-                                state.good_frame_seq = state.good_frame_seq.wrapping_add(1);
-                                None
+                                Ok(state.record_good_frame(received_at, event_seq, coalesced))
                             } else {
                                 let dialog_open =
                                     dialog.upgrade().is_some_and(|held| lock(&held).is_some());
-                                Some(state.defer_recovery(dialog_open))
+                                Err(state.defer_recovery(dialog_open))
                             }
                         };
-                        if let Some(retry) = deferred {
-                            if let Some((delay, seq)) = retry {
-                                schedule_viewport_recovery(
+                        match outcome {
+                            Ok(Some(epoch)) => {
+                                schedule_screencast_settle(
                                     &connection,
                                     &session,
+                                    &screencast_lock,
                                     &metrics_lock,
+                                    &screen,
                                     viewport,
                                     &dialog,
-                                    delay,
-                                    seq,
+                                    epoch,
                                 );
                             }
-                            continue;
+                            Ok(None) => {}
+                            Err(retry) => {
+                                if let Some((delay, seq)) = retry {
+                                    schedule_viewport_recovery(
+                                        &connection,
+                                        &session,
+                                        &metrics_lock,
+                                        viewport,
+                                        &dialog,
+                                        delay,
+                                        seq,
+                                    );
+                                }
+                                continue;
+                            }
                         }
                     }
                     observer(PageEvent::Frame {
@@ -1074,40 +1571,53 @@ fn listen(
                     });
                     false
                 }
-                "Page.frameNavigated" => {
-                    let top = event.params["frame"]["parentId"].is_null();
-                    if top
-                        && let Some(url) = event.params["frame"]["url"]
-                            .as_str()
-                            .filter(|url| !url.is_empty())
-                        && let Some(location) = last_location.upgrade()
-                    {
-                        lock(&location).0 = url.to_owned();
+                ListenItem::Event(event) => match event.method.as_str() {
+                    "Page.frameNavigated" => {
+                        let top = event.params["frame"]["parentId"].is_null();
+                        if top
+                            && let Some(url) = event.params["frame"]["url"]
+                                .as_str()
+                                .filter(|url| !url.is_empty())
+                            && let Some(location) = last_location.upgrade()
+                        {
+                            lock(&location).0 = url.to_owned();
+                        }
+                        top
                     }
-                    top
-                }
-                "Page.loadEventFired" | "Page.navigatedWithinDocument" => true,
-                "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
-                    let line = console_line(&event.method, &event.params);
-                    let error = is_error(&line);
-                    let mut kept = lock(&console);
-                    if kept.len() >= CONSOLE_KEPT {
-                        kept.pop_front();
+                    "Page.loadEventFired" | "Page.navigatedWithinDocument" => true,
+                    "Runtime.consoleAPICalled" | "Runtime.exceptionThrown" => {
+                        let line = console_line(&event.method, &event.params);
+                        let error = is_error(&line);
+                        let mut kept = lock(&console);
+                        if kept.len() >= CONSOLE_KEPT {
+                            kept.pop_front();
+                        }
+                        kept.push_back(line);
+                        error
                     }
-                    kept.push_back(line);
-                    error
-                }
-                _ => false,
+                    _ => false,
+                },
             };
             if changed {
                 let errors = lock(&console).iter().filter(|line| is_error(line)).count() as u32;
-                let place = connection
-                    .call(
-                        "Runtime.evaluate",
-                        json!({ "expression": "[location.href, document.title]", "returnByValue": true }),
-                        Some(&session),
-                    )
-                    .ok();
+                let held = || {
+                    dialog
+                        .upgrade()
+                        .and_then(|d| lock(&d).as_ref().map(Dialog::says))
+                };
+                let place = if held().is_none() {
+                    connection
+                        .call_unless(
+                            "Runtime.evaluate",
+                            json!({ "expression": "[location.href, document.title]", "returnByValue": true }),
+                            Some(&session),
+                            RECOVERY_TIMEOUT,
+                            held,
+                        )
+                        .ok()
+                } else {
+                    None
+                };
                 let value = place.as_ref().map(|place| &place["result"]["value"]);
                 let text = |index: usize| {
                     value
@@ -1115,12 +1625,14 @@ fn listen(
                         .unwrap_or_default()
                         .to_owned()
                 };
-                let url = text(0);
-                let title = text(1);
-                if !url.is_empty()
-                    && let Some(location) = last_location.upgrade()
-                {
-                    *lock(&location) = (url.clone(), title.clone());
+                let (mut url, mut title) = (text(0), text(1));
+                if let Some(location) = last_location.upgrade() {
+                    let mut saved = lock(&location);
+                    if url.is_empty() {
+                        (url, title) = saved.clone();
+                    } else {
+                        *saved = (url.clone(), title.clone());
+                    }
                 }
                 observer(PageEvent::Changed { url, title, errors });
             }
@@ -1180,15 +1692,19 @@ fn follow_dialogs(
     let target = session.to_owned();
     let live = dialog.clone();
     let serial = AtomicU64::new(0);
-    let events = connection.subscribe_with(move |event, _| {
-        if event.session_id.as_deref() != Some(target.as_str()) {
-            return;
-        }
+    let (beforeunload_tx, beforeunload_rx) = std::sync::mpsc::channel();
+    connection.add_listener(move |event, _| {
         let Some(dialog) = live.upgrade() else {
-            return;
+            return false;
         };
+        if event.session_id.as_deref() != Some(target.as_str()) {
+            return true;
+        }
         match event.method.as_str() {
-            "Page.javascriptDialogOpening" if event.params["type"] != "beforeunload" => {
+            "Page.javascriptDialogOpening" if event.params["type"] == "beforeunload" => {
+                beforeunload_tx.send(()).is_ok()
+            }
+            "Page.javascriptDialogOpening" => {
                 let next = serial.fetch_add(1, Ordering::Relaxed) + 1;
                 *lock(&dialog) = Some(Dialog {
                     serial: next,
@@ -1196,33 +1712,30 @@ fn follow_dialogs(
                     kind: text_of(&event.params["type"]),
                     message: text_of(&event.params["message"]),
                 });
+                true
             }
-            "Page.javascriptDialogClosed" => *lock(&dialog) = None,
-            _ => {}
+            "Page.javascriptDialogClosed" => {
+                *lock(&dialog) = None;
+                true
+            }
+            _ => true,
         }
     });
     let connection = Arc::downgrade(connection);
     let session = session.to_owned();
     thread::spawn(move || {
-        for event in events {
+        for () in beforeunload_rx {
             if dialog.upgrade().is_none() {
                 return;
             }
-            if event.session_id.as_deref() != Some(session.as_str()) {
-                continue;
-            }
-            if event.method == "Page.javascriptDialogOpening"
-                && event.params["type"] == "beforeunload"
-            {
-                let Some(connection) = connection.upgrade() else {
-                    return;
-                };
-                let _ = connection.call(
-                    "Page.handleJavaScriptDialog",
-                    json!({ "accept": true }),
-                    Some(&session),
-                );
-            }
+            let Some(connection) = connection.upgrade() else {
+                return;
+            };
+            let _ = connection.call(
+                "Page.handleJavaScriptDialog",
+                json!({ "accept": true }),
+                Some(&session),
+            );
         }
     });
 }
@@ -1237,6 +1750,7 @@ pub struct Page {
     dialog: Arc<Mutex<Option<Dialog>>>,
     viewport: Arc<Mutex<Viewport>>,
     metrics_lock: Arc<TimedLock>,
+    screencast_lock: Arc<TimedLock>,
     last_location: Arc<Mutex<(String, String)>>,
     /// Where the agent last acted on an element.
     acted_at: Option<(f64, f64)>,
@@ -1255,6 +1769,7 @@ pub struct Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
+        lock(&self.viewport).stop_stream();
         if self.connection.is_open() {
             self.screen.release(&self.connection, &self.target_id);
         }
@@ -1585,15 +2100,25 @@ impl Page {
             .collect()
     }
 
-    /// Streams what the page paints to its observer, one device pixel per pixel.
-    pub fn start_screencast(&self) -> Result<(), String> {
+    fn start_screencast_inner(&self, stop_first: bool) -> Result<(), String> {
+        lock(&self.viewport).bump_stream_epoch();
+        let _screencast = self.screencast_lock.lock();
+        if stop_first {
+            let _ = self.connection.call_within(
+                "Page.stopScreencast",
+                json!({}),
+                Some(&self.session_id),
+                RECOVERY_TIMEOUT,
+            );
+        }
         self.screen
             .set_streaming(&self.connection, &self.target_id, true);
-        let (width, height) = self.device_size();
+        lock(&self.viewport).start_stream();
         if let Err(error) = self.call(
             "Page.startScreencast",
-            json!({ "format": "jpeg", "quality": SCREENCAST_QUALITY, "maxWidth": width, "maxHeight": height, "everyNthFrame": 1 }),
+            screencast_params(self.device_size()),
         ) {
+            lock(&self.viewport).stop_stream();
             self.screen
                 .set_streaming(&self.connection, &self.target_id, false);
             return Err(error);
@@ -1602,7 +2127,16 @@ impl Page {
         Ok(())
     }
 
+    /// Streams what the page paints to its observer, one device pixel per pixel.
+    pub fn start_screencast(&self) -> Result<(), String> {
+        self.start_screencast_inner(false)
+    }
+
     pub fn stop_screencast(&self) {
+        lock(&self.viewport).stop_stream();
+        let _screencast = self
+            .screencast_lock
+            .lock_until(Instant::now() + RECOVERY_TIMEOUT);
         let stopped = self.connection.call_within(
             "Page.stopScreencast",
             json!({}),
@@ -1618,13 +2152,7 @@ impl Page {
     }
 
     pub fn restart_screencast(&self) -> Result<(), String> {
-        let _ = self.connection.call_within(
-            "Page.stopScreencast",
-            json!({}),
-            Some(&self.session_id),
-            RECOVERY_TIMEOUT,
-        );
-        self.start_screencast()
+        self.start_screencast_inner(true)
     }
 
     /// Back (`-1`) or forward (`1`) in the page's history.
@@ -1668,6 +2196,7 @@ impl Page {
     }
 
     pub fn close(&self) {
+        lock(&self.viewport).stop_stream();
         self.screen.release(&self.connection, &self.target_id);
         let _ = self.connection.call(
             "Target.closeTarget",
@@ -1699,6 +2228,7 @@ mod tests {
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
         let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         listen(
@@ -1708,6 +2238,7 @@ mod tests {
             Arc::downgrade(&viewport),
             Arc::downgrade(&screen),
             Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&screencast_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
             Arc::default(),
@@ -1984,6 +2515,7 @@ mod tests {
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
         let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         let (sender, frames) = std::sync::mpsc::channel();
@@ -1995,6 +2527,7 @@ mod tests {
             Arc::downgrade(&viewport),
             Arc::downgrade(&screen),
             Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&screencast_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
             Arc::default(),
@@ -2005,7 +2538,20 @@ mod tests {
             }),
         );
         let data = STANDARD.encode([0xffu8, 0xd8, 0xff, 0xd9]);
-        for (width, height) in [(426, 266), (482, 88), (1280, 800)] {
+        let barrier = |expected: usize| {
+            connection.report(&cdp::CdpEvent {
+                method: "Runtime.consoleAPICalled".into(),
+                params: json!({ "type": "log", "args": [{ "value": "sync" }] }),
+                session_id: Some("page".into()),
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock(&console).len() < expected {
+                assert!(Instant::now() < deadline, "listener did not process frame");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for (index, (width, height)) in [(426, 266), (482, 88), (1280, 800)].into_iter().enumerate()
+        {
             connection.report(&cdp::CdpEvent {
                 method: "Page.screencastFrame".into(),
                 params: json!({
@@ -2015,6 +2561,7 @@ mod tests {
                 }),
                 session_id: Some("page".into()),
             });
+            barrier(index + 1);
         }
         assert_eq!(
             frames.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -2031,6 +2578,7 @@ mod tests {
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
         let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         let (sender, frames) = std::sync::mpsc::channel();
@@ -2042,6 +2590,7 @@ mod tests {
             Arc::downgrade(&viewport),
             Arc::downgrade(&screen),
             Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&screencast_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
             Arc::default(),
@@ -2064,7 +2613,22 @@ mod tests {
                 0xff, 0xd9,
             ])
         };
-        for (jpeg_w, jpeg_h) in [(1278, 798), (1280, 674), (1078, 674), (1280, 800)] {
+        let barrier = |expected: usize| {
+            connection.report(&cdp::CdpEvent {
+                method: "Runtime.consoleAPICalled".into(),
+                params: json!({ "type": "log", "args": [{ "value": "sync" }] }),
+                session_id: Some("page".into()),
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while lock(&console).len() < expected {
+                assert!(Instant::now() < deadline, "listener did not process frame");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for (index, (jpeg_w, jpeg_h)) in [(1278, 798), (1280, 674), (1078, 674), (1280, 800)]
+            .into_iter()
+            .enumerate()
+        {
             connection.report(&cdp::CdpEvent {
                 method: "Page.screencastFrame".into(),
                 params: json!({
@@ -2074,6 +2638,7 @@ mod tests {
                 }),
                 session_id: Some("page".into()),
             });
+            barrier(index + 1);
         }
         assert_eq!(
             frames.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -2090,6 +2655,7 @@ mod tests {
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
         let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
         let dialog = Arc::new(Mutex::new(None));
         let last_location = Arc::new(Mutex::new((String::new(), String::new())));
         let (sender, frames) = std::sync::mpsc::channel();
@@ -2101,6 +2667,7 @@ mod tests {
             Arc::downgrade(&viewport),
             Arc::downgrade(&screen),
             Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&screencast_lock),
             Arc::downgrade(&dialog),
             Arc::downgrade(&last_location),
             Arc::default(),
@@ -2221,6 +2788,7 @@ mod tests {
             dialog: Arc::default(),
             viewport: Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE))),
             metrics_lock: metrics_lock.clone(),
+            screencast_lock: Arc::new(TimedLock::new()),
             last_location: Arc::default(),
             acted_at: None,
             held: Arc::default(),
@@ -2310,6 +2878,435 @@ mod tests {
         );
         assert_eq!(state.applied, None);
         assert_eq!(state.needed(), Some(("screen-1".into(), SCREEN_SIZE, 1.0)));
+    }
+
+    #[test]
+    fn screencast_settle_ignores_isolated_slow_frames_and_guards_with_wire_seq() {
+        let mut viewport = Viewport::new(DEFAULT_SIZE);
+        let t0 = Instant::now();
+        assert_eq!(viewport.record_good_frame(t0, 1, false), None);
+
+        viewport.start_stream();
+        let epoch = viewport.stream_epoch;
+        assert_eq!(viewport.record_good_frame(t0, 10, false), None);
+        assert_eq!(
+            viewport.record_good_frame(t0 + Duration::from_millis(530), 11, false),
+            None
+        );
+        assert!(!viewport.settle_pending);
+
+        let burst = t0 + Duration::from_millis(700);
+        assert_eq!(viewport.record_good_frame(burst, 12, false), Some(epoch));
+        assert_eq!(
+            viewport.record_good_frame(burst + Duration::from_millis(50), 13, false),
+            None
+        );
+        assert!(viewport.settle_pending);
+
+        viewport.settle_pending = false;
+        viewport.settle_after = Some((20, burst + Duration::from_secs(2)));
+        assert_eq!(
+            viewport.record_good_frame(burst + Duration::from_millis(100), 19, false),
+            None
+        );
+        assert!(viewport.settle_after.is_some());
+
+        // Synthetic settle restart frame clears settle_after and does not sustain a 530ms caret loop.
+        assert_eq!(
+            viewport.record_good_frame(burst + Duration::from_millis(420), 21, false),
+            None
+        );
+        assert!(viewport.settle_after.is_none());
+        for cycle in 0..4u64 {
+            let blink_at = burst + Duration::from_millis(530 + cycle * 530);
+            assert_eq!(
+                viewport.record_good_frame(blink_at, 22 + cycle, false),
+                None
+            );
+            assert!(!viewport.settle_pending);
+        }
+
+        // Coalesced frames arm burst settle even when the previous frame was far earlier.
+        let later = burst + Duration::from_secs(5);
+        assert_eq!(viewport.record_good_frame(later, 40, true), Some(epoch));
+        viewport.settle_pending = false;
+
+        // Pre-navigation frames do not consume navigated_seq; post-navigation frames bypass settle_after.
+        viewport.settle_after = Some((45, later + Duration::from_secs(2)));
+        viewport.note_navigation(50);
+        assert!(viewport.settle_after.is_none());
+        viewport.settle_after = Some((51, later + Duration::from_secs(2)));
+        assert_eq!(
+            viewport.record_good_frame(later + Duration::from_millis(50), 49, false),
+            None
+        );
+        assert_eq!(viewport.navigated_seq, Some(50));
+        assert_eq!(
+            viewport.record_good_frame(later + Duration::from_millis(100), 52, false),
+            Some(epoch)
+        );
+        assert!(viewport.settle_after.is_none());
+        assert!(viewport.navigated_seq.is_none());
+
+        viewport.stop_stream();
+        assert_ne!(viewport.stream_epoch, epoch);
+        assert!(!viewport.streaming);
+        assert!(!viewport.settle_pending);
+    }
+
+    #[test]
+    fn screencast_frame_ack_is_immediate_latest_frame_wins_and_stops_after_drop() {
+        let (connection, sent) = Connection::unanswered();
+        let connection = Arc::new(connection);
+        let console = Arc::new(Mutex::new(VecDeque::new()));
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let screen = Arc::new(Screen::default());
+        let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
+        let dialog = Arc::new(Mutex::new(None));
+        let last_location = Arc::new(Mutex::new((
+            "https://example.com/kept".to_owned(),
+            "Kept Title".to_owned(),
+        )));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let seen_tx = Mutex::new(seen_tx);
+        let (changed_tx, changed_rx) = std::sync::mpsc::channel();
+        let changed_tx = Mutex::new(changed_tx);
+        let first_gate = Mutex::new(Some(started_tx));
+        listen(
+            &connection,
+            "page",
+            Arc::downgrade(&console),
+            Arc::downgrade(&viewport),
+            Arc::downgrade(&screen),
+            Arc::downgrade(&metrics_lock),
+            Arc::downgrade(&screencast_lock),
+            Arc::downgrade(&dialog),
+            Arc::downgrade(&last_location),
+            Arc::default(),
+            Arc::new(move |event| match event {
+                PageEvent::Frame { jpeg, .. } => {
+                    let _ = lock(&seen_tx).send(jpeg);
+                    if let Some(tx) = lock(&first_gate).take() {
+                        let _ = tx.send(());
+                        let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                PageEvent::Changed { url, title, errors } => {
+                    let _ = lock(&changed_tx).send((url, title, errors));
+                }
+            }),
+        );
+        let frame = |session_id: u64, marker: u8| cdp::CdpEvent {
+            method: "Page.screencastFrame".into(),
+            params: json!({
+                "sessionId": session_id,
+                "data": STANDARD.encode([0xffu8, 0xd8, 0xff, 0xd9, marker]),
+                "metadata": { "deviceWidth": 1280, "deviceHeight": 800 }
+            }),
+            session_id: Some("page".into()),
+        };
+
+        connection.report(&frame(1, 1));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        connection.report(&frame(2, 2));
+        connection.report(&frame(3, 3));
+
+        let acked: Vec<u64> = (0..3)
+            .map(|_| {
+                let outgoing = sent.try_recv().unwrap();
+                let payload: Value = serde_json::from_str(&outgoing.text).unwrap();
+                assert_eq!(payload["method"], "Page.screencastFrameAck");
+                assert_eq!(payload["sessionId"], "page");
+                payload["params"]["sessionId"].as_u64().unwrap()
+            })
+            .collect();
+        assert_eq!(acked, vec![1, 2, 3]);
+
+        let _ = release_tx.send(());
+        assert_eq!(seen_rx.recv_timeout(Duration::from_secs(5)).unwrap()[4], 1);
+        assert_eq!(seen_rx.recv_timeout(Duration::from_secs(5)).unwrap()[4], 3);
+        assert!(seen_rx.try_recv().is_err());
+
+        // Dialog open during PageEvent::Changed keeps last_location and skips Runtime.evaluate.
+        *lock(&dialog) = Some(Dialog {
+            serial: 1,
+            kind: "alert".into(),
+            message: "hold".into(),
+            offered: String::new(),
+        });
+        connection.report(&cdp::CdpEvent {
+            method: "Page.loadEventFired".into(),
+            params: json!({}),
+            session_id: Some("page".into()),
+        });
+        assert_eq!(
+            changed_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (
+                "https://example.com/kept".to_owned(),
+                "Kept Title".to_owned(),
+                0
+            )
+        );
+        assert!(sent.try_recv().is_err());
+
+        drop(console);
+        let elsewhere = cdp::CdpEvent {
+            method: "Page.screencastFrame".into(),
+            params: json!({}),
+            session_id: Some("other".into()),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while connection.report(&elsewhere) > 0 {
+            assert!(Instant::now() < deadline, "listener did not tear down");
+            thread::sleep(Duration::from_millis(5));
+        }
+        connection.report(&frame(4, 4));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn screencast_settle_defers_for_locks_retries_after_dialog_and_cancels_on_stop() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen_server = seen.clone();
+        let dialog: Arc<Mutex<Option<Dialog>>> = Arc::default();
+        let dialog_server = dialog.clone();
+        let open_dialog_on_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open_dialog_server = open_dialog_on_stop.clone();
+        let fail_start_session_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_start_server = fail_start_session_gone.clone();
+        let (stop_dialog_tx, stop_dialog_rx) = std::sync::mpsc::channel();
+        let (start_release_tx, start_release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            while let Ok(message) = socket.read() {
+                let tungstenite::Message::Text(text) = message else {
+                    break;
+                };
+                let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                let id = value["id"].as_u64().unwrap();
+                let method = value["method"].as_str().unwrap_or_default().to_owned();
+                let params = value["params"].clone();
+                lock(&seen_server).push((method.clone(), params));
+                if method == "Page.stopScreencast"
+                    && open_dialog_server.swap(false, Ordering::AcqRel)
+                {
+                    *lock(&dialog_server) = Some(Dialog {
+                        serial: 1,
+                        kind: "alert".into(),
+                        message: "pause".into(),
+                        offered: String::new(),
+                    });
+                    let reply = json!({ "id": id, "result": {} }).to_string();
+                    if socket.send(tungstenite::Message::text(reply)).is_err() {
+                        break;
+                    }
+                    let _ = stop_dialog_tx.send(());
+                    continue;
+                }
+                if method == "Page.startScreencast"
+                    && fail_start_server.swap(false, Ordering::AcqRel)
+                {
+                    *lock(&dialog_server) = Some(Dialog {
+                        serial: 2,
+                        kind: "alert".into(),
+                        message: "gone".into(),
+                        offered: String::new(),
+                    });
+                    let reply = json!({
+                        "id": id,
+                        "error": { "message": "Session with given id not found." }
+                    })
+                    .to_string();
+                    if socket.send(tungstenite::Message::text(reply)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if method == "Page.startScreencast" && lock(&dialog_server).is_some() {
+                    let _ = start_release_rx.recv_timeout(Duration::from_secs(5));
+                }
+                let reply = json!({ "id": id, "result": {} }).to_string();
+                if socket.send(tungstenite::Message::text(reply)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
+        connection.notify(
+            "Page.screencastFrameAck",
+            json!({ "sessionId": 7 }),
+            Some("s"),
+        );
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let screen = Arc::new(Screen::default());
+        let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
+        let metrics_weak = Arc::downgrade(&metrics_lock);
+        let screencast_weak = Arc::downgrade(&screencast_lock);
+        let screen_weak = Arc::downgrade(&screen);
+        let dialog_weak = Arc::downgrade(&dialog);
+
+        let epoch1 = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.settle_pending = true;
+            state.last_frame_at = Some(Instant::now());
+            state.stream_epoch
+        };
+        let guard = metrics_lock.lock();
+        schedule_screencast_settle_after(
+            &connection,
+            "s",
+            &screencast_weak,
+            &metrics_weak,
+            &screen_weak,
+            &viewport,
+            &dialog_weak,
+            epoch1,
+            Duration::from_millis(25),
+        );
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !lock(&seen).iter().any(|(m, _)| m == "Page.stopScreencast"),
+            "settle must not stop screencast while metrics_lock is held"
+        );
+        lock(&viewport).scale = 1.5;
+        drop(guard);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).settle_pending {
+            assert!(Instant::now() < deadline, "settle did not complete");
+            thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let recorded = lock(&seen);
+            assert!(recorded.iter().any(|(m, _)| m == "Page.screencastFrameAck"));
+            let start = recorded
+                .iter()
+                .find(|(m, _)| m == "Page.startScreencast")
+                .expect("expected settle Page.startScreencast");
+            assert_eq!(start.1["maxWidth"], 1920);
+            assert_eq!(start.1["maxHeight"], 1200);
+        }
+        assert!(lock(&viewport).settle_after.is_some());
+
+        // Dialog opening right after stopScreencast aborts the first startScreencast and retries once closed.
+        lock(&seen).clear();
+        open_dialog_on_stop.store(true, Ordering::Release);
+        let epoch2 = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.settle_pending = true;
+            state.last_frame_at = Some(Instant::now());
+            state.stream_epoch
+        };
+        schedule_screencast_settle_after(
+            &connection,
+            "s",
+            &screencast_weak,
+            &metrics_weak,
+            &screen_weak,
+            &viewport,
+            &dialog_weak,
+            epoch2,
+            Duration::from_millis(20),
+        );
+        stop_dialog_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::sleep(Duration::from_millis(60));
+        assert!(lock(&viewport).settle_pending);
+        *lock(&dialog) = None;
+        let _ = start_release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).settle_pending {
+            assert!(
+                Instant::now() < deadline,
+                "dialog-deferred settle did not complete"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let methods: Vec<String> = lock(&seen).iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(
+            methods.first().map(String::as_str),
+            Some("Page.stopScreencast")
+        );
+        assert_eq!(
+            methods.last().map(String::as_str),
+            Some("Page.startScreencast")
+        );
+        assert!(lock(&viewport).streaming);
+        assert!(lock(&viewport).settle_after.is_some());
+
+        // Session-not-found during startScreencast exits immediately even if a dialog is set.
+        lock(&seen).clear();
+        fail_start_session_gone.store(true, Ordering::Release);
+        let epoch3 = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.settle_pending = true;
+            state.last_frame_at = Some(Instant::now());
+            state.stream_epoch
+        };
+        schedule_screencast_settle_after(
+            &connection,
+            "s",
+            &screencast_weak,
+            &metrics_weak,
+            &screen_weak,
+            &viewport,
+            &dialog_weak,
+            epoch3,
+            Duration::from_millis(20),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).settle_pending {
+            assert!(
+                Instant::now() < deadline,
+                "session-gone settle did not exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        *lock(&dialog) = None;
+        let methods: Vec<String> = lock(&seen).iter().map(|(m, _)| m.clone()).collect();
+        assert_eq!(methods, vec!["Page.stopScreencast", "Page.startScreencast"]);
+
+        // Holding screencast_lock until stop_stream() deterministically cancels pending settle.
+        lock(&seen).clear();
+        let sc_guard = screencast_lock.lock();
+        let epoch4 = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.settle_pending = true;
+            state.last_frame_at = Some(Instant::now());
+            state.stream_epoch
+        };
+        schedule_screencast_settle_after(
+            &connection,
+            "s",
+            &screencast_weak,
+            &metrics_weak,
+            &screen_weak,
+            &viewport,
+            &dialog_weak,
+            epoch4,
+            Duration::from_millis(10),
+        );
+        lock(&viewport).stop_stream();
+        drop(sc_guard);
+        thread::sleep(Duration::from_millis(80));
+        assert!(lock(&seen).is_empty());
+
+        drop(connection);
+        let _ = server.join();
     }
 
     #[test]
