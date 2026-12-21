@@ -6681,6 +6681,123 @@ fn turn_completion_waits_for_initializing_worktree_before_starting_queued_turn()
 }
 
 #[test]
+fn pending_worktree_check_holds_fresh_sends_wakes_and_respects_compaction_eligibility() {
+    let repo = git::tests::temp_repository("engine-pending-holds");
+    let worktree = sibling(&repo, "held");
+    let store = Store::open_in_memory().unwrap();
+    let harness = Harness::new("pending-holds", repo.clone(), store, Vec::new());
+    git::add_worktree(&harness.root, &worktree, "feat/held").unwrap();
+    let worktree_str = git::normalize(&worktree.to_string_lossy());
+
+    {
+        let mut state = lock(&harness.engine.state);
+        state.idle_compaction = IdleCompaction::BeforeCacheExpires;
+        state.context_usages.insert(
+            "t".into(),
+            ContextUsage {
+                used_tokens: 250_000,
+                max_tokens: Some(1_000_000),
+                cache_ttl_secs: Some(3600),
+                cache_expires_at: Some(unix_millis() + 3_600_000),
+            },
+        );
+        state.pending_worktree_checks.insert(
+            "t".into(),
+            PendingWorktreeCheck {
+                turn_id: "m1".into(),
+                compacts_when_idle: false,
+                held: Vec::new(),
+            },
+        );
+    }
+
+    lock(&harness.engine.state).finish_pending_worktree_check("t", "m1");
+    assert!(
+        !lock(&harness.engine.state)
+            .idle_compactions
+            .contains_key("t")
+    );
+
+    lock(&harness.engine.state).pending_worktree_checks.insert(
+        "t".into(),
+        PendingWorktreeCheck {
+            turn_id: "m1b".into(),
+            compacts_when_idle: true,
+            held: Vec::new(),
+        },
+    );
+    lock(&harness.engine.state).finish_pending_worktree_check("t", "m1b");
+    assert!(
+        lock(&harness.engine.state)
+            .idle_compactions
+            .contains_key("t")
+    );
+    lock(&harness.engine.state).idle_compactions.remove("t");
+
+    lock(&harness.engine.state).pending_worktree_checks.insert(
+        "t".into(),
+        PendingWorktreeCheck {
+            turn_id: "m2".into(),
+            compacts_when_idle: false,
+            held: Vec::new(),
+        },
+    );
+    harness.send("t", "m3", "fresh message while check runs");
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
+    assert!(lock(&harness.engine.state).holds_user_message("t"));
+    {
+        let mut state = lock(&harness.engine.state);
+        let events = record_worktree(
+            &state.model,
+            "t",
+            worktree_str.clone(),
+            Some("feat/held".into()),
+            true,
+        );
+        state.commit(&events, &now()).unwrap();
+        state.finish_pending_worktree_check("t", "m2");
+    }
+    wait_until(|| !harness.adapter.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        harness.adapter.requests.lock().unwrap()[0].cwd,
+        worktree_str
+    );
+    interrupt(&harness);
+    harness.wait_for_turn_end();
+
+    {
+        let mut state = lock(&harness.engine.state);
+        state.pending_worktree_checks.insert(
+            "t".into(),
+            PendingWorktreeCheck {
+                turn_id: "m4".into(),
+                compacts_when_idle: false,
+                held: Vec::new(),
+            },
+        );
+        state.pending_wakes.insert(
+            "t".into(),
+            vec![Wake {
+                text: "PR updated".into(),
+                update: hoshi_core::PullRequestUpdate::default(),
+            }],
+        );
+        state.deliver_pending_wakes("t");
+        assert!(state.pending_wakes.contains_key("t"));
+        assert_eq!(harness.adapter.requests.lock().unwrap().len(), 1);
+        state.finish_pending_worktree_check("t", "m4");
+    }
+    wait_until(|| harness.adapter.requests.lock().unwrap().len() >= 2);
+    assert_eq!(
+        harness.adapter.requests.lock().unwrap()[1].cwd,
+        worktree_str
+    );
+    interrupt(&harness);
+    harness.wait_for_turn_end();
+    let _ = git::remove_worktree(&harness.root, &worktree_str);
+}
+
+#[test]
 fn a_worktree_the_agent_only_adds_leaves_the_thread_where_it_was() {
     let repo = git::tests::temp_repository("engine-unused-worktree");
     let worktree = sibling(&repo, "later");

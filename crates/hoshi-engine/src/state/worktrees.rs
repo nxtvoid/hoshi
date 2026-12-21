@@ -674,15 +674,25 @@ impl State {
     }
 
     pub(crate) fn finish_pending_worktree_check(&mut self, thread_id: &str, turn_id: &str) {
-        if self
+        let matches = self
             .pending_worktree_checks
             .get(thread_id)
-            .is_some_and(|pending| pending == turn_id)
-        {
-            self.pending_worktree_checks.remove(thread_id);
-            self.send_after_compaction(thread_id);
-            self.start_next_queued(thread_id);
-            self.deliver_pending_wakes(thread_id);
+            .is_some_and(|pending| pending.turn_id == turn_id);
+        if !matches {
+            return;
+        }
+        let Some(pending) = self.pending_worktree_checks.remove(thread_id) else {
+            return;
+        };
+        for command in pending.held {
+            if let Err(error) = self.run_command(command) {
+                eprintln!("hoshi: failed to run held command after worktree check: {error}");
+            }
+        }
+        self.send_after_compaction(thread_id);
+        self.start_next_queued(thread_id);
+        self.deliver_pending_wakes(thread_id);
+        if pending.compacts_when_idle {
             self.schedule_idle_compaction(thread_id);
         }
     }

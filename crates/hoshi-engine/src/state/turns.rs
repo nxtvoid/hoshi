@@ -297,8 +297,14 @@ impl State {
                 .filter(|workspace| !workspace.moved && !workspace.tool_inputs.is_empty())
                 .map(|workspace| self.worktree_check(thread_id, turn_id, workspace));
             if check.is_some() {
-                self.pending_worktree_checks
-                    .insert(thread_id.to_owned(), turn_id.to_owned());
+                self.pending_worktree_checks.insert(
+                    thread_id.to_owned(),
+                    PendingWorktreeCheck {
+                        turn_id: turn_id.to_owned(),
+                        compacts_when_idle,
+                        held: Vec::new(),
+                    },
+                );
             }
             match checkpointed {
                 Some((dir, arrivals)) => {

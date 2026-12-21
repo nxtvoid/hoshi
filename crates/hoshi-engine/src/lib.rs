@@ -339,8 +339,9 @@ struct State {
     session_moves: HashMap<String, String>,
     /// Threads currently polling an initializing worktree candidate during an active turn.
     worktree_retries: HashSet<String>,
-    /// Ended turns whose worktree discovery has not yet resolved, holding queued turns.
-    pending_worktree_checks: HashMap<String, String>,
+    /// Ended turns whose worktree discovery has not yet resolved, holding queued turns,
+    /// fresh sends and pull-request wakes.
+    pending_worktree_checks: HashMap<String, PendingWorktreeCheck>,
     /// What each thread its agent moved to a worktree goes on with there, once its turn ends.
     continuations: HashMap<String, String>,
     /// Messages sent while a thread's turn was ending, too late to join it, oldest first.
@@ -696,6 +697,12 @@ struct WorktreeCheck {
     claimed: Vec<String>,
     /// Normalized folder of the thread when the check started.
     cwd_before: Option<String>,
+}
+
+struct PendingWorktreeCheck {
+    turn_id: String,
+    compacts_when_idle: bool,
+    held: Vec<Command>,
 }
 
 impl Engine {
