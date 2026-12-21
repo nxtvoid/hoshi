@@ -615,10 +615,85 @@ impl State {
             .filter(|thread| thread.id != thread_id)
             .filter_map(|thread| thread.worktree_path.clone())
             .collect();
+        let cwd_before = self.model.thread_cwd(thread_id).map(git::normalize);
         WorktreeCheck {
             turn_id: turn_id.to_owned(),
             workspace,
             claimed,
+            cwd_before,
+        }
+    }
+
+    pub(crate) fn can_attach_discovered_worktree(
+        &self,
+        thread_id: &str,
+        check: &WorktreeCheck,
+        path: &str,
+    ) -> bool {
+        let Some(thread) = self.model.thread(thread_id) else {
+            return false;
+        };
+        if self.session_moves.contains_key(thread_id) {
+            return false;
+        }
+        if let Some(before) = check.cwd_before.as_deref()
+            && self
+                .model
+                .thread_cwd(thread_id)
+                .map(git::normalize)
+                .as_deref()
+                != Some(before)
+        {
+            return false;
+        }
+        match self.turns.get(thread_id) {
+            Some(turn) => {
+                if turn.id != check.turn_id
+                    || turn
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|workspace| workspace.moved)
+                {
+                    return false;
+                }
+            }
+            None => {
+                if thread.active_turn_id.is_some() {
+                    return false;
+                }
+            }
+        }
+        let target = git::normalize(path);
+        !self.model.threads().any(|other| {
+            other.id != thread_id
+                && other
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|claimed| git::normalize(claimed) == target)
+        })
+    }
+
+    pub(crate) fn finish_pending_worktree_check(&mut self, thread_id: &str, turn_id: &str) {
+        let matches = self
+            .pending_worktree_checks
+            .get(thread_id)
+            .is_some_and(|pending| pending.turn_id == turn_id);
+        if !matches {
+            return;
+        }
+        let Some(pending) = self.pending_worktree_checks.remove(thread_id) else {
+            return;
+        };
+        for command in pending.held {
+            if let Err(error) = self.run_command(command) {
+                eprintln!("hoshi: failed to run held command after worktree check: {error}");
+            }
+        }
+        self.send_after_compaction(thread_id);
+        self.start_next_queued(thread_id);
+        self.deliver_pending_wakes(thread_id);
+        if pending.compacts_when_idle {
+            self.schedule_idle_compaction(thread_id);
         }
     }
 }

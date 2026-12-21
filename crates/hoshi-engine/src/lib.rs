@@ -340,6 +340,11 @@ struct State {
     held_account_checks: HashMap<String, u64>,
     /// Where each thread's agent last moved its session, until git confirmed it.
     session_moves: HashMap<String, String>,
+    /// Threads currently polling an initializing worktree candidate during an active turn.
+    worktree_retries: HashSet<String>,
+    /// Ended turns whose worktree discovery has not yet resolved, holding queued turns,
+    /// fresh sends and pull-request wakes.
+    pending_worktree_checks: HashMap<String, PendingWorktreeCheck>,
     /// What each thread its agent moved to a worktree goes on with there, once its turn ends.
     continuations: HashMap<String, String>,
     /// Messages sent while a thread's turn was ending, too late to join it, oldest first.
@@ -687,11 +692,20 @@ struct Turn {
 }
 
 /// What a background check for a worktree the turn created needs from the state.
+#[derive(Clone)]
 struct WorktreeCheck {
     turn_id: String,
     workspace: TurnWorkspace,
     /// Worktrees of other threads.
     claimed: Vec<String>,
+    /// Normalized folder of the thread when the check started.
+    cwd_before: Option<String>,
+}
+
+struct PendingWorktreeCheck {
+    turn_id: String,
+    compacts_when_idle: bool,
+    held: Vec<Command>,
 }
 
 impl Engine {
@@ -780,6 +794,8 @@ impl Engine {
             account_checks: HashMap::new(),
             held_account_checks: HashMap::new(),
             session_moves: HashMap::new(),
+            worktree_retries: HashSet::new(),
+            pending_worktree_checks: HashMap::new(),
             continuations: HashMap::new(),
             queued: HashMap::new(),
             routes: HashMap::new(),
@@ -1040,11 +1056,26 @@ fn release_worktree(
     released
 }
 
+const WORKTREE_READY_TIMEOUT: Duration = Duration::from_secs(3);
+const WORKTREE_CHECKOUT_GRACE: Duration = Duration::from_secs(1);
+const WORKTREE_READY_POLL: Duration = Duration::from_millis(50);
+
+enum WorktreeDiscovery {
+    Ready(String, Result<Option<String>, String>),
+    Pending { path: String, checkout_only: bool },
+    None,
+}
+
 /// Attaches a worktree the turn created, then reads the thread's branch.
 fn refresh_after_turn(state: Weak<Mutex<State>>, thread_id: String, check: Option<WorktreeCheck>) {
     thread::spawn(move || {
         if let Some(check) = check {
-            attach_created_worktree(&state, &thread_id, &check);
+            if let Some((path, branch)) = wait_for_created_worktree(&state, &thread_id, &check) {
+                commit_discovered_worktree(&state, &thread_id, &check, path, branch);
+            }
+            if let Some(shared) = state.upgrade() {
+                lock(&shared).finish_pending_worktree_check(&thread_id, &check.turn_id);
+            }
         }
         read_branches(&state, std::slice::from_ref(&thread_id));
         // The turn may have pushed or opened a pull request.
@@ -1054,31 +1085,92 @@ fn refresh_after_turn(state: Weak<Mutex<State>>, thread_id: String, check: Optio
     });
 }
 
-/// The worktree the turn created and worked in, with its branch read result, if git shows one.
-fn created_worktree(check: &WorktreeCheck) -> Option<(String, Result<Option<String>, String>)> {
-    let after = git::worktrees(&check.workspace.repository)?;
+/// Inspects the worktree the turn created and worked in from the full worktree listing so
+/// initializing candidates still participate in ambiguity checks.
+fn discover_created_worktree(check: &WorktreeCheck) -> WorktreeDiscovery {
+    let Some(entries) = git::worktree_entries(&check.workspace.repository) else {
+        return WorktreeDiscovery::None;
+    };
+    let after: Vec<String> = entries
+        .iter()
+        .filter(|entry| !entry.bare)
+        .map(|entry| entry.path.clone())
+        .collect();
     let claimed: Vec<String> = check
         .claimed
         .iter()
         .map(|path| git::normalize(path))
         .collect();
-    let path = worktree::created_by_turn(&check.workspace, &after, &claimed)?;
-    let branch = git::read_current_branch(&path);
-    Some((path, branch))
+    let Some(path) = worktree::created_by_turn(&check.workspace, &after, &claimed) else {
+        return WorktreeDiscovery::None;
+    };
+    let Some(entry) = entries.iter().find(|entry| entry.path == path) else {
+        return WorktreeDiscovery::None;
+    };
+    match git::worktree_readiness(&check.workspace.repository, entry) {
+        git::WorktreeReadiness::Ready => {
+            let branch = git::read_current_branch(&path);
+            WorktreeDiscovery::Ready(path, branch)
+        }
+        git::WorktreeReadiness::Incomplete => WorktreeDiscovery::Pending {
+            path,
+            checkout_only: false,
+        },
+        git::WorktreeReadiness::CheckoutPending => WorktreeDiscovery::Pending {
+            path,
+            checkout_only: true,
+        },
+        git::WorktreeReadiness::Invalid => WorktreeDiscovery::None,
+    }
 }
 
-/// Moves a thread to the worktree its turn created and worked in. The agent made it, so
-/// hoshi never removes it.
-fn attach_created_worktree(state: &Weak<Mutex<State>>, thread_id: &str, check: &WorktreeCheck) {
-    if check.workspace.moved {
-        return;
+fn wait_for_created_worktree(
+    state: &Weak<Mutex<State>>,
+    thread_id: &str,
+    check: &WorktreeCheck,
+) -> Option<(String, Result<Option<String>, String>)> {
+    let started = Instant::now();
+    let deadline = started + WORKTREE_READY_TIMEOUT;
+    loop {
+        match discover_created_worktree(check) {
+            WorktreeDiscovery::Ready(path, branch) => return Some((path, branch)),
+            WorktreeDiscovery::Pending {
+                path,
+                checkout_only: true,
+            } if started.elapsed() >= WORKTREE_CHECKOUT_GRACE => {
+                let branch = git::read_current_branch(&path);
+                return Some((path, branch));
+            }
+            WorktreeDiscovery::Pending { path, .. } => {
+                let still_valid = state.upgrade().is_some_and(|shared| {
+                    lock(&shared).can_attach_discovered_worktree(thread_id, check, &path)
+                });
+                if !still_valid || Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(WORKTREE_READY_POLL);
+            }
+            WorktreeDiscovery::None => return None,
+        }
     }
-    let (Some((path, branch)), Some(shared)) = (created_worktree(check), state.upgrade()) else {
+}
+
+fn commit_discovered_worktree(
+    state: &Weak<Mutex<State>>,
+    thread_id: &str,
+    check: &WorktreeCheck,
+    path: String,
+    branch: Result<Option<String>, String>,
+) {
+    let Some(shared) = state.upgrade() else {
         return;
     };
     let retry_branch = branch.is_err();
     let branch = branch.ok().flatten();
     let mut state = lock(&shared);
+    if !state.can_attach_discovered_worktree(thread_id, check, &path) {
+        return;
+    }
     let events = record_worktree(&state.model, thread_id, path.clone(), branch, true);
     if events.is_empty() {
         return;
@@ -1094,6 +1186,121 @@ fn attach_created_worktree(state: &Weak<Mutex<State>>, thread_id: &str, check: &
     }
 }
 
+fn retry_pending_worktree(state: Weak<Mutex<State>>, thread_id: String, check: WorktreeCheck) {
+    let Some(shared) = state.upgrade() else {
+        return;
+    };
+    {
+        let mut locked = lock(&shared);
+        let active = locked
+            .turns
+            .get(&thread_id)
+            .is_some_and(|turn| turn.id == check.turn_id);
+        if !active || !locked.worktree_retries.insert(thread_id.clone()) {
+            return;
+        }
+    }
+    thread::spawn(move || {
+        let started = Instant::now();
+        let deadline = started + WORKTREE_READY_TIMEOUT;
+        while Instant::now() < deadline {
+            thread::sleep(WORKTREE_READY_POLL);
+            let Some(shared) = state.upgrade() else {
+                return;
+            };
+            let active = {
+                let locked = lock(&shared);
+                locked.turns.get(&thread_id).is_some_and(|turn| {
+                    turn.id == check.turn_id
+                        && turn
+                            .workspace
+                            .as_ref()
+                            .is_none_or(|workspace| !workspace.moved)
+                }) && !locked.session_moves.contains_key(&thread_id)
+            };
+            if !active {
+                break;
+            }
+            match discover_created_worktree(&check) {
+                WorktreeDiscovery::Ready(path, branch) => {
+                    commit_discovered_worktree(&state, &thread_id, &check, path, branch);
+                    break;
+                }
+                WorktreeDiscovery::Pending {
+                    path,
+                    checkout_only: true,
+                } if started.elapsed() >= WORKTREE_CHECKOUT_GRACE => {
+                    let branch = git::read_current_branch(&path);
+                    commit_discovered_worktree(&state, &thread_id, &check, path, branch);
+                    break;
+                }
+                WorktreeDiscovery::Pending { .. } => {}
+                WorktreeDiscovery::None => break,
+            }
+        }
+        if let Some(shared) = state.upgrade() {
+            lock(&shared).worktree_retries.remove(&thread_id);
+        }
+    });
+}
+
+/// Moves a thread to the worktree its turn created and worked in. The agent made it, so
+/// hoshi never removes it.
+fn attach_created_worktree(state: &Weak<Mutex<State>>, thread_id: &str, check: &WorktreeCheck) {
+    if check.workspace.moved {
+        return;
+    }
+    match discover_created_worktree(check) {
+        WorktreeDiscovery::Ready(path, branch) => {
+            commit_discovered_worktree(state, thread_id, check, path, branch);
+        }
+        WorktreeDiscovery::Pending { .. } => {
+            retry_pending_worktree(state.clone(), thread_id.to_owned(), check.clone());
+        }
+        WorktreeDiscovery::None => {}
+    }
+}
+
+fn wait_for_session_worktree(
+    state: &Weak<Mutex<State>>,
+    thread_id: &str,
+    root: &str,
+    path: &str,
+) -> bool {
+    let started = Instant::now();
+    let deadline = started + WORKTREE_READY_TIMEOUT;
+    loop {
+        let Some(entries) = git::worktree_entries(root) else {
+            return false;
+        };
+        let Some(entry) = entries.iter().find(|entry| entry.path == path) else {
+            return false;
+        };
+        match git::worktree_readiness(root, entry) {
+            git::WorktreeReadiness::Ready => return true,
+            git::WorktreeReadiness::CheckoutPending
+                if started.elapsed() >= WORKTREE_CHECKOUT_GRACE =>
+            {
+                return true;
+            }
+            git::WorktreeReadiness::Incomplete | git::WorktreeReadiness::CheckoutPending => {
+                let current = state.upgrade().is_some_and(|shared| {
+                    lock(&shared)
+                        .session_moves
+                        .get(thread_id)
+                        .map(String::as_str)
+                        == Some(path)
+                });
+                if !current || Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(WORKTREE_READY_POLL);
+            }
+            git::WorktreeReadiness::Invalid => return false,
+        }
+    }
+}
+
 /// Moves the thread where its agent's session went, once git shows it is the project root
 /// or one of its worktrees; anywhere else stays the agent's own business. hoshi never
 /// removes a worktree it did not create, so the thread adopts it.
@@ -1106,8 +1313,7 @@ fn follow_session_move(
     thread::spawn(move || {
         let root = &check.workspace.repository;
         let in_root = path == git::normalize(root);
-        let found =
-            in_root || git::worktrees(root).is_some_and(|worktrees| worktrees.contains(&path));
+        let found = in_root || wait_for_session_worktree(&state, &thread_id, root, &path);
         let branch_read =
             found.then(|| git::read_current_branch(if in_root { root } else { &path }));
         let retry_branch = branch_read.as_ref().is_some_and(Result::is_err);
@@ -1142,6 +1348,14 @@ fn follow_session_move(
         state.session_moves.remove(&thread_id);
         if !found {
             return;
+        }
+        if let Some(turn) = state
+            .turns
+            .get_mut(&thread_id)
+            .filter(|turn| turn.id == check.turn_id)
+            && let Some(workspace) = &mut turn.workspace
+        {
+            workspace.moved = true;
         }
         let events = if in_root {
             let next_branch = if retry_branch {

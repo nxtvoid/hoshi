@@ -233,6 +233,10 @@ impl State {
                 .thread_ops
                 .get(thread_id)
                 .is_some_and(|held| !held.is_empty())
+            || self
+                .pending_worktree_checks
+                .get(thread_id)
+                .is_some_and(|pending| !pending.held.is_empty())
             || self.setups.holds(thread_id)
     }
 
@@ -380,20 +384,27 @@ impl State {
             message_id,
             ..
         } = &command
-            && self.thread_ops.contains_key(thread_id)
+            && (self.thread_ops.contains_key(thread_id)
+                || self.pending_worktree_checks.contains_key(thread_id))
         {
             let picked = self.shown_choice(thread_id).map(Box::new);
             self.routes.entry(message_id.clone()).or_insert(picked);
             if let Some(held) = self.thread_ops.get_mut(thread_id) {
                 held.push(command);
+            } else if let Some(pending) = self.pending_worktree_checks.get_mut(thread_id) {
+                pending.held.push(command);
             }
             return Ok(());
         }
-        if let Command::WorktreeContinue { thread_id, .. } = &command
-            && let Some(held) = self.thread_ops.get_mut(thread_id)
-        {
-            held.push(command);
-            return Ok(());
+        if let Command::WorktreeContinue { thread_id, .. } = &command {
+            if let Some(held) = self.thread_ops.get_mut(thread_id) {
+                held.push(command);
+                return Ok(());
+            }
+            if let Some(pending) = self.pending_worktree_checks.get_mut(thread_id) {
+                pending.held.push(command);
+                return Ok(());
+            }
         }
         let restoring = match &command {
             Command::MessageSend { thread_id, .. }

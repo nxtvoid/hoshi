@@ -298,8 +298,18 @@ impl State {
             });
             // The agent may have created a worktree or switched branches.
             let check = workspace
-                .filter(|workspace| !workspace.moved)
+                .filter(|workspace| !workspace.moved && !workspace.tool_inputs.is_empty())
                 .map(|workspace| self.worktree_check(thread_id, turn_id, workspace));
+            if check.is_some() {
+                self.pending_worktree_checks.insert(
+                    thread_id.to_owned(),
+                    PendingWorktreeCheck {
+                        turn_id: turn_id.to_owned(),
+                        compacts_when_idle,
+                        held: Vec::new(),
+                    },
+                );
+            }
             match checkpointed {
                 Some((dir, arrivals)) => {
                     self.read_turn_changes(thread_id, turn_id, dir, arrivals, check);
@@ -342,7 +352,7 @@ impl State {
         self.checkpoints.queue(&dir.clone(), move || {
             let created = check
                 .as_ref()
-                .and_then(created_worktree)
+                .and_then(|check| wait_for_created_worktree(&weak, &thread_id, check))
                 .filter(|(path, _)| *path != git::normalize(&dir));
             let (folder, arrivals) = match &created {
                 Some((path, _)) => {
@@ -364,7 +374,10 @@ impl State {
                 let Some(shared) = weak.upgrade() else { return };
                 let mut state = lock(&shared);
                 let now = now();
-                if let Some((path, branch)) = created {
+                if let (Some(check), Some((path, branch))) = (check.as_ref(), created)
+                    && state.can_attach_discovered_worktree(&thread_id, check, &path)
+                {
+                    let retry_branch = branch.is_err();
                     let events = record_worktree(
                         &state.model,
                         &thread_id,
@@ -375,6 +388,9 @@ impl State {
                     match state.commit(&events, &now) {
                         Ok(()) if !events.is_empty() => {
                             state.agent_moved(&thread_id, &turn_id, &path);
+                            if retry_branch {
+                                refresh_branches(state.this.clone(), vec![thread_id.clone()]);
+                            }
                         }
                         Ok(()) => {}
                         Err(error) => eprintln!("hoshi: failed to record a worktree: {error}"),
@@ -385,6 +401,7 @@ impl State {
                 if let Err(error) = state.commit(&events, &now) {
                     eprintln!("hoshi: failed to record a turn's changes: {error}");
                 }
+                state.finish_pending_worktree_check(&thread_id, &turn_id);
                 drop(state);
                 refresh_after_turn(weak, thread_id, None);
             });
@@ -499,6 +516,8 @@ impl State {
         self.pending_wakes.remove(thread_id);
         self.titles_to_refine.remove(thread_id);
         self.session_moves.remove(thread_id);
+        self.worktree_retries.remove(thread_id);
+        self.pending_worktree_checks.remove(thread_id);
         self.continuations.remove(thread_id);
         self.recovery.forget(thread_id);
         if let Some(folder) = self.chat_folder(thread_id) {
@@ -630,14 +649,12 @@ impl State {
         }
         let Some(workspace) = self
             .turns
-            .get_mut(thread_id)
+            .get(thread_id)
             .filter(|turn| turn.id == turn_id)
-            .and_then(|turn| turn.workspace.as_mut())
+            .and_then(|turn| turn.workspace.clone())
         else {
             return;
         };
-        workspace.moved = true;
-        let workspace = workspace.clone();
         let check = self.worktree_check(thread_id, turn_id, workspace);
         self.session_moves
             .insert(thread_id.to_owned(), path.clone());
