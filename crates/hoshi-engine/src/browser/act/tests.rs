@@ -1213,6 +1213,7 @@ fn move_to_stops_immediately_when_navigation_cancels_the_press() {
     let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
     let screen = Arc::new(Screen::default());
     let metrics_lock = Arc::new(TimedLock::new());
+    let screencast_lock = Arc::new(TimedLock::new());
     let dialog = Arc::new(Mutex::new(None));
     let last_location = Arc::new(Mutex::new((String::new(), String::new())));
     let held = Arc::new(Mutex::new(super::HeldState::default()));
@@ -1223,6 +1224,7 @@ fn move_to_stops_immediately_when_navigation_cancels_the_press() {
         Arc::downgrade(&viewport),
         Arc::downgrade(&screen),
         Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&screencast_lock),
         Arc::downgrade(&dialog),
         Arc::downgrade(&last_location),
         Arc::clone(&held),
@@ -1237,6 +1239,7 @@ fn move_to_stops_immediately_when_navigation_cancels_the_press() {
         dialog,
         viewport,
         metrics_lock,
+        screencast_lock,
         last_location,
         acted_at: None,
         held,
@@ -1333,6 +1336,7 @@ fn navigation_during_explicit_actions_reports_error_and_skips_stale_release() {
     let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
     let screen = Arc::new(Screen::default());
     let metrics_lock = Arc::new(TimedLock::new());
+    let screencast_lock = Arc::new(TimedLock::new());
     let dialog = Arc::new(Mutex::new(None));
     let last_location = Arc::new(Mutex::new((String::new(), String::new())));
     let held = Arc::new(Mutex::new(super::HeldState::default()));
@@ -1343,6 +1347,7 @@ fn navigation_during_explicit_actions_reports_error_and_skips_stale_release() {
         Arc::downgrade(&viewport),
         Arc::downgrade(&screen),
         Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&screencast_lock),
         Arc::downgrade(&dialog),
         Arc::downgrade(&last_location),
         Arc::clone(&held),
@@ -1357,6 +1362,7 @@ fn navigation_during_explicit_actions_reports_error_and_skips_stale_release() {
         dialog,
         viewport,
         metrics_lock,
+        screencast_lock,
         last_location,
         acted_at: None,
         held,
@@ -1428,6 +1434,7 @@ fn double_click_reports_error_when_navigation_cancels_first_release() {
     let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
     let screen = Arc::new(Screen::default());
     let metrics_lock = Arc::new(TimedLock::new());
+    let screencast_lock = Arc::new(TimedLock::new());
     let dialog = Arc::new(Mutex::new(None));
     let last_location = Arc::new(Mutex::new((String::new(), String::new())));
     let held = Arc::new(Mutex::new(super::HeldState::default()));
@@ -1438,6 +1445,7 @@ fn double_click_reports_error_when_navigation_cancels_first_release() {
         Arc::downgrade(&viewport),
         Arc::downgrade(&screen),
         Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&screencast_lock),
         Arc::downgrade(&dialog),
         Arc::downgrade(&last_location),
         Arc::clone(&held),
@@ -1452,6 +1460,7 @@ fn double_click_reports_error_when_navigation_cancels_first_release() {
         dialog,
         viewport,
         metrics_lock,
+        screencast_lock,
         last_location,
         acted_at: None,
         held,
@@ -1529,6 +1538,7 @@ fn mouse_down_cancels_when_agent_cancel_fires_during_preparatory_move() {
         dialog: Arc::new(Mutex::new(None)),
         viewport: Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE))),
         metrics_lock: Arc::new(TimedLock::new()),
+        screencast_lock: Arc::new(TimedLock::new()),
         last_location: Arc::new(Mutex::new((String::new(), String::new()))),
         acted_at: None,
         held,
@@ -1591,6 +1601,7 @@ fn mouse_down_cancels_when_agent_cancel_fires_between_admission_and_pointer() {
         dialog: Arc::new(Mutex::new(None)),
         viewport: Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE))),
         metrics_lock: Arc::new(TimedLock::new()),
+        screencast_lock: Arc::new(TimedLock::new()),
         last_location: Arc::new(Mutex::new((String::new(), String::new()))),
         acted_at: None,
         held: held.clone(),
@@ -1712,6 +1723,7 @@ fn flush_pending_release_restores_record_on_non_dialog_error() {
         dialog: Arc::new(Mutex::new(None)),
         viewport: Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE))),
         metrics_lock: Arc::new(TimedLock::new()),
+        screencast_lock: Arc::new(TimedLock::new()),
         last_location: Arc::new(Mutex::new((String::new(), String::new()))),
         acted_at: None,
         held: held.clone(),
@@ -1773,6 +1785,7 @@ fn double_click_stops_when_navigation_changes_document_between_clicks() {
     let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
     let screen = Arc::new(Screen::default());
     let metrics_lock = Arc::new(TimedLock::new());
+    let screencast_lock = Arc::new(TimedLock::new());
     let dialog = Arc::new(Mutex::new(None));
     let last_location = Arc::new(Mutex::new((String::new(), String::new())));
     let held = Arc::new(Mutex::new(super::HeldState::default()));
@@ -1783,6 +1796,7 @@ fn double_click_stops_when_navigation_changes_document_between_clicks() {
         Arc::downgrade(&viewport),
         Arc::downgrade(&screen),
         Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&screencast_lock),
         Arc::downgrade(&dialog),
         Arc::downgrade(&last_location),
         Arc::clone(&held),
@@ -1797,6 +1811,7 @@ fn double_click_stops_when_navigation_changes_document_between_clicks() {
         dialog,
         viewport,
         metrics_lock,
+        screencast_lock,
         last_location,
         acted_at: None,
         held,
@@ -1859,6 +1874,7 @@ fn mouse_pressed_does_not_stick_when_navigation_arrives_before_reply() {
     let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
     let screen = Arc::new(Screen::default());
     let metrics_lock = Arc::new(TimedLock::new());
+    let screencast_lock = Arc::new(TimedLock::new());
     let dialog = Arc::new(Mutex::new(None));
     let last_location = Arc::new(Mutex::new((String::new(), String::new())));
     let held = Arc::new(Mutex::new(super::HeldState::default()));
@@ -1869,6 +1885,7 @@ fn mouse_pressed_does_not_stick_when_navigation_arrives_before_reply() {
         Arc::downgrade(&viewport),
         Arc::downgrade(&screen),
         Arc::downgrade(&metrics_lock),
+        Arc::downgrade(&screencast_lock),
         Arc::downgrade(&dialog),
         Arc::downgrade(&last_location),
         Arc::clone(&held),
@@ -1883,6 +1900,7 @@ fn mouse_pressed_does_not_stick_when_navigation_arrives_before_reply() {
         dialog,
         viewport,
         metrics_lock,
+        screencast_lock,
         last_location,
         acted_at: None,
         held,
