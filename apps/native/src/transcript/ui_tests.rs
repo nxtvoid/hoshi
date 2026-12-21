@@ -118,6 +118,7 @@ fn the_task_list_compaction_and_task_answers_show_and_the_compact_command_does_n
                 before_tokens: Some(150_000),
                 after_tokens: Some(12_000),
                 error: None,
+                unsupported: false,
             },
         ),
         user("u2", "Go on", None),

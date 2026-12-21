@@ -408,7 +408,7 @@ fn compact_compacts_the_thread() {
     let compacted = run(&adapter, request(&cwd, "/compact", session));
 
     println!("{compacted:#?}");
-    assert!(compacted.contains(&ProviderOutput::CompactionStarted));
+    assert!(compacted.contains(&ProviderOutput::CompactionStarted { id: None }));
     assert!(
         compacted
             .iter()

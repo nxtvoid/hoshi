@@ -670,6 +670,7 @@ pub(super) fn compaction(status: CompactionStatus) -> ItemContent {
         before_tokens: None,
         after_tokens: None,
         error: None,
+        unsupported: false,
     }
 }
 
@@ -754,7 +755,7 @@ pub(super) fn message_events(
             title: title_from(&text, &attachments),
         });
     }
-    let compacts = crate::is_compact_command(&text);
+    let compacts = crate::is_compact_message(&text, !attachments.is_empty());
     let shown = matches!(origin, Origin::User(_)) && !compacts;
     let switch = (thread.active_turn_id.is_none() && shown)
         .then(|| switch_provider(thread, &message_id))

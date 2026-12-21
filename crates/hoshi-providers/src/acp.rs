@@ -26,6 +26,19 @@ pub(crate) struct ToolCall {
     pub done: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactionPhase {
+    InProgress,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+struct CompactionRecord {
+    phase: Option<CompactionPhase>,
+    error: Option<String>,
+}
+
 /// Turns `session/update` notifications into provider output, item by item.
 #[derive(Debug, Default)]
 pub(crate) struct Translator {
@@ -35,6 +48,8 @@ pub(crate) struct Translator {
     unnamed: u64,
     /// Sets the ids it gives those messages apart from another translator's, a later turn's.
     run: Option<String>,
+    /// State of each compaction by `compactionId`, for ACP patch and deduplication semantics.
+    compactions: HashMap<String, CompactionRecord>,
 }
 
 impl Translator {
@@ -129,6 +144,93 @@ impl Translator {
                         cache_ttl_secs: None,
                         cache_expires_at: None,
                     }));
+                }
+            }
+            "compaction_update" => {
+                let id = update["compactionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                let parsed_error = compaction_error_patch(update);
+                let status = update["status"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|status| !status.is_empty());
+                match status {
+                    Some("completed") => {
+                        if let Some(id) = &id {
+                            let record = self.compactions.entry(id.clone()).or_default();
+                            if matches!(
+                                record.phase,
+                                Some(CompactionPhase::Completed | CompactionPhase::Failed)
+                            ) {
+                                return outputs;
+                            }
+                            record.phase = Some(CompactionPhase::Completed);
+                        }
+                        self.flush(&mut outputs);
+                        outputs.push(ProviderOutput::ContextUsageCleared);
+                        outputs.push(ProviderOutput::CompactionFinished {
+                            id,
+                            before_tokens: None,
+                            after_tokens: None,
+                        });
+                    }
+                    Some("failed" | "cancelled") => {
+                        let error = if let Some(id) = &id {
+                            let record = self.compactions.entry(id.clone()).or_default();
+                            if record.phase == Some(CompactionPhase::Completed) {
+                                return outputs;
+                            }
+                            let was_failed = record.phase == Some(CompactionPhase::Failed);
+                            let prev_error = record.error.clone();
+                            if let Some(next_error) = parsed_error {
+                                record.error = next_error;
+                            }
+                            record.phase = Some(CompactionPhase::Failed);
+                            if was_failed && record.error == prev_error {
+                                return outputs;
+                            }
+                            record.error.clone().unwrap_or_default()
+                        } else {
+                            parsed_error.flatten().unwrap_or_default()
+                        };
+                        self.flush(&mut outputs);
+                        outputs.push(ProviderOutput::CompactionFailed { id, error });
+                    }
+                    Some(_) => {
+                        if let Some(id) = &id {
+                            let record = self.compactions.entry(id.clone()).or_default();
+                            if let Some(next_error) = parsed_error {
+                                record.error = next_error;
+                            }
+                            if record.phase.is_some() {
+                                return outputs;
+                            }
+                            record.phase = Some(CompactionPhase::InProgress);
+                        }
+                        self.flush(&mut outputs);
+                        outputs.push(ProviderOutput::CompactionStarted { id });
+                    }
+                    None => {
+                        if let (Some(id), Some(next_error)) = (id, parsed_error) {
+                            let record = self.compactions.entry(id.clone()).or_default();
+                            if record.phase == Some(CompactionPhase::Failed)
+                                && record.error != next_error
+                            {
+                                record.error = next_error;
+                                let error = record.error.clone().unwrap_or_default();
+                                self.flush(&mut outputs);
+                                outputs.push(ProviderOutput::CompactionFailed {
+                                    id: Some(id),
+                                    error,
+                                });
+                            } else if record.phase != Some(CompactionPhase::Completed) {
+                                record.error = next_error;
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -257,6 +359,20 @@ pub(crate) fn normalize_tool(call: &Value) -> (String, Value) {
         }
         _ => (title.to_owned(), raw.clone()),
     }
+}
+
+/// ACP patch semantics for `compaction_update.error`: `None` when omitted (keep prior),
+/// `Some(None)` when `null` or blank (clear), `Some(Some(msg))` when set.
+fn compaction_error_patch(update: &Value) -> Option<Option<String>> {
+    let value = update.as_object()?.get("error")?;
+    if value.is_null() {
+        return Some(None);
+    }
+    let text = value
+        .as_str()
+        .or_else(|| value["message"].as_str())
+        .map(str::trim)?;
+    Some((!text.is_empty()).then(|| text.to_owned()))
 }
 
 /// hoshi's MCP tool a call titled `hoshi-<tool>` runs, as hoshi names it.
@@ -521,6 +637,177 @@ mod tests {
                 deletions: 1,
                 diff: Some("@@ -1,2 +1,2 @@\n-a\n+b\n same\n".into()),
             })
+        );
+    }
+
+    #[test]
+    fn compaction_updates_report_their_lifecycle() {
+        let mut translator = Translator::default();
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "in_progress",
+            })),
+            [ProviderOutput::CompactionStarted {
+                id: Some("c1".into()),
+            }]
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c1",
+                "status": "completed",
+            })),
+            [
+                ProviderOutput::ContextUsageCleared,
+                ProviderOutput::CompactionFinished {
+                    id: Some("c1".into()),
+                    before_tokens: None,
+                    after_tokens: None,
+                },
+            ]
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c1",
+                    "status": "completed",
+                }))
+                .is_empty()
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c1",
+                    "status": "in_progress",
+                }))
+                .is_empty()
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c2",
+                "status": "failed",
+            })),
+            [ProviderOutput::CompactionFailed {
+                id: Some("c2".into()),
+                error: String::new(),
+            }]
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c2",
+                "status": "failed",
+                "error": "  too short  ",
+            })),
+            [ProviderOutput::CompactionFailed {
+                id: Some("c2".into()),
+                error: "too short".into(),
+            }]
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c2",
+                    "status": "failed",
+                }))
+                .is_empty(),
+            "omitting error preserves the prior error without duplicating"
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c2",
+                "error": Value::Null,
+            })),
+            [ProviderOutput::CompactionFailed {
+                id: Some("c2".into()),
+                error: String::new(),
+            }]
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c3",
+                "status": "failed",
+                "error": { "message": "  budget exceeded  " },
+            })),
+            [ProviderOutput::CompactionFailed {
+                id: Some("c3".into()),
+                error: "budget exceeded".into(),
+            }]
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c4",
+                "status": "cancelled",
+            })),
+            [ProviderOutput::CompactionFailed {
+                id: Some("c4".into()),
+                error: String::new(),
+            }]
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c5",
+                }))
+                .is_empty()
+        );
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c5",
+                    "status": "  ",
+                }))
+                .is_empty()
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c6",
+                "status": "in_progress",
+            })),
+            [ProviderOutput::CompactionStarted {
+                id: Some("c6".into()),
+            }]
+        );
+        translator.update(&chunk("agent_message_chunk", Some("m-open"), "still "));
+        assert!(
+            translator
+                .update(&json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": "c6",
+                    "status": "in_progress",
+                    "error": "early hint",
+                }))
+                .is_empty(),
+            "repeated in_progress neither duplicates CompactionStarted nor flushes streaming text"
+        );
+        assert_eq!(
+            translator.update(&json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": "c6",
+                "status": "failed",
+            })),
+            [
+                ProviderOutput::AssistantMessage {
+                    item_id: "m-open".into(),
+                    text: "still ".into(),
+                },
+                ProviderOutput::CompactionFailed {
+                    id: Some("c6".into()),
+                    error: "early hint".into(),
+                },
+            ]
         );
     }
 }

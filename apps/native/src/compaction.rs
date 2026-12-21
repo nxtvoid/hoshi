@@ -10,16 +10,16 @@ use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::Colors;
 use std::time::Duration;
 
-pub use hoshi_core::is_compact_command;
-
 pub fn compaction_label(
     status: CompactionStatus,
     before_tokens: Option<u64>,
     after_tokens: Option<u64>,
     error: Option<&str>,
+    unsupported: bool,
 ) -> String {
     let label = match (status, before_tokens, after_tokens) {
         (CompactionStatus::Running, ..) => m::compaction_running(),
+        (CompactionStatus::Failed, ..) if unsupported => m::compaction_unsupported(),
         (CompactionStatus::Failed, ..) => m::compaction_failed(),
         (CompactionStatus::Done, Some(before), Some(after)) => {
             m::compaction_done_sizes(compact_number(after), compact_number(before))
@@ -83,8 +83,9 @@ pub fn compaction_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{compaction_label, is_compact_command};
+    use super::compaction_label;
     use hoshi_core::CompactionStatus;
+    use hoshi_core::is_compact_command;
 
     #[test]
     fn only_a_bare_compact_command_is_one() {
@@ -99,16 +100,32 @@ mod tests {
     #[test]
     fn a_done_compaction_tells_both_sizes_and_a_failure_its_reason() {
         assert_eq!(
-            compaction_label(CompactionStatus::Done, Some(152_300), Some(12_000), None),
+            compaction_label(
+                CompactionStatus::Done,
+                Some(152_300),
+                Some(12_000),
+                None,
+                false
+            ),
             "Context compacted · 152.3K → 12K tokens"
         );
         assert_eq!(
-            compaction_label(CompactionStatus::Done, None, None, None),
+            compaction_label(CompactionStatus::Done, None, None, None, false),
             "Context compacted"
         );
         assert_eq!(
-            compaction_label(CompactionStatus::Failed, None, None, Some("too long")),
+            compaction_label(
+                CompactionStatus::Failed,
+                None,
+                None,
+                Some("too long"),
+                false
+            ),
             "Context compaction failed · too long"
+        );
+        assert_eq!(
+            compaction_label(CompactionStatus::Failed, None, None, None, true),
+            "Context compaction is not supported by this session"
         );
     }
 }

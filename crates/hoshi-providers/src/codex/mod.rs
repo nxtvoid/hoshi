@@ -81,8 +81,6 @@ const MODEL_OUTPUT: [&str; 6] = [
 const CODEX_HOME: &str = "CODEX_HOME";
 /// What a plan the user accepted is answered with.
 const IMPLEMENT_PLAN: &str = "The plan is approved. Implement it now.";
-/// The prompt hoshi compacts a conversation with.
-const COMPACT_COMMAND: &str = "/compact";
 /// Notifications hoshi has no use for.
 const OPTED_OUT: [&str; 3] = [
     "turn/diff/updated",

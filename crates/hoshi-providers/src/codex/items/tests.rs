@@ -401,12 +401,13 @@ fn compaction_reports_the_context_before_and_after() {
         &json!({ "item": { "type": "contextCompaction", "id": "c1" } }),
     );
 
-    assert_eq!(started, [ProviderOutput::CompactionStarted]);
+    assert_eq!(started, [ProviderOutput::CompactionStarted { id: None }]);
     assert_eq!(
         finished,
         [ProviderOutput::CompactionFinished {
-            before_tokens: 13_403,
-            after_tokens: 4_000
+            id: None,
+            before_tokens: Some(13_403),
+            after_tokens: Some(4_000),
         }]
     );
 }

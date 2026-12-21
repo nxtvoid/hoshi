@@ -80,8 +80,9 @@ fn compact_shows_its_compaction_at_once_and_ends_it_with_the_turn() {
         &mut model,
         "c1",
         ProviderOutput::CompactionFinished {
-            before_tokens: 150_000,
-            after_tokens: 12_000,
+            id: None,
+            before_tokens: Some(150_000),
+            after_tokens: Some(12_000),
         },
     );
     assert_eq!(compaction_status(&done), Some(CompactionStatus::Done));
@@ -133,6 +134,160 @@ fn compact_shows_its_compaction_at_once_and_ends_it_with_the_turn() {
     };
     let started = start_queued_turn(&model, "t", "c3", Some(&queued), false, NOW);
     assert_eq!(compaction_status(&started), Some(CompactionStatus::Running));
+    for event in &started {
+        model.apply(event);
+    }
+    let done = record(
+        &mut model,
+        "c3",
+        ProviderOutput::CompactionFinished {
+            id: None,
+            before_tokens: None,
+            after_tokens: None,
+        },
+    );
+    assert_eq!(compaction_status(&done), Some(CompactionStatus::Done));
+    let ended = record(
+        &mut model,
+        "c3",
+        ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    assert_eq!(compaction_status(&ended), None);
+
+    run(&mut model, send("c4", "/compact")).unwrap();
+    let unsupported = record(&mut model, "c4", ProviderOutput::CompactionUnsupported);
+    assert!(matches!(
+        unsupported.as_slice(),
+        [Event::ItemAdded {
+            item: ThreadItem {
+                content: ItemContent::Compaction {
+                    status: CompactionStatus::Failed,
+                    error: None,
+                    unsupported: true,
+                    ..
+                },
+                ..
+            }
+        }]
+    ));
+    let ended = record(
+        &mut model,
+        "c4",
+        ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    assert_eq!(compaction_status(&ended), None);
+
+    run(&mut model, send("c5", "/compact")).unwrap();
+    let failed = record(
+        &mut model,
+        "c5",
+        ProviderOutput::CompactionFailed {
+            id: None,
+            error: "  too long  ".into(),
+        },
+    );
+    assert!(matches!(
+        failed.as_slice(),
+        [Event::ItemAdded {
+            item: ThreadItem {
+                content: ItemContent::Compaction {
+                    status: CompactionStatus::Failed,
+                    error: Some(error),
+                    unsupported: false,
+                    ..
+                },
+                ..
+            }
+        }] if error == "too long"
+    ));
+    record(
+        &mut model,
+        "c5",
+        ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        },
+    );
+
+    run(&mut model, send("m2", "work")).unwrap();
+    let first_done = record(
+        &mut model,
+        "m2",
+        ProviderOutput::CompactionFinished {
+            id: Some("cmp-1".into()),
+            before_tokens: None,
+            after_tokens: None,
+        },
+    );
+    let second_started = record(
+        &mut model,
+        "m2",
+        ProviderOutput::CompactionStarted {
+            id: Some("cmp-2".into()),
+        },
+    );
+    let ended = record(
+        &mut model,
+        "m2",
+        ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    let item_id = |events: &[Event]| -> Option<String> {
+        events.iter().find_map(|event| match event {
+            Event::ItemAdded {
+                item:
+                    ThreadItem {
+                        id,
+                        content: ItemContent::Compaction { .. },
+                        ..
+                    },
+            } => Some(id.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(item_id(&first_done).as_deref(), Some("m2:compaction:cmp-1"));
+    assert_eq!(
+        item_id(&second_started).as_deref(),
+        Some("m2:compaction:cmp-2")
+    );
+    assert_eq!(item_id(&ended).as_deref(), Some("m2:compaction:cmp-2"));
+    assert_eq!(compaction_status(&ended), Some(CompactionStatus::Failed));
+
+    let late = record_between_turn_compaction(
+        &model,
+        "t",
+        "m2",
+        ProviderOutput::CompactionFinished {
+            id: Some("cmp-2".into()),
+            before_tokens: None,
+            after_tokens: None,
+        },
+        NOW,
+    );
+    assert_eq!(item_id(&late).as_deref(), Some("m2:compaction:cmp-2"));
+    assert_eq!(compaction_status(&late), Some(CompactionStatus::Done));
+
+    let with_attachment = run(
+        &mut model,
+        Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: "c6".into(),
+            text: "/compact".into(),
+            attachments: vec![MessageAttachment::File {
+                id: "f1".into(),
+                name: "notes.txt".into(),
+                mime_type: "text/plain".into(),
+                size: 42,
+            }],
+            author: crate::MessageAuthor::User,
+        },
+    )
+    .unwrap();
+    assert_eq!(compaction_status(&with_attachment), None);
 }
 
 #[test]

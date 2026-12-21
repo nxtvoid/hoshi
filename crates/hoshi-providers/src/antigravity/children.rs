@@ -758,7 +758,12 @@ fn within(call: &str, outputs: Vec<ProviderOutput>) -> Vec<ProviderOutput> {
         .filter(|output| {
             !matches!(
                 output,
-                ProviderOutput::ContextUsage(_) | ProviderOutput::TaskList { .. }
+                ProviderOutput::ContextUsage(_)
+                    | ProviderOutput::ContextUsageCleared
+                    | ProviderOutput::TaskList { .. }
+                    | ProviderOutput::CompactionStarted { .. }
+                    | ProviderOutput::CompactionFinished { .. }
+                    | ProviderOutput::CompactionFailed { .. }
             )
         })
         .map(|output| ProviderOutput::Subagent {

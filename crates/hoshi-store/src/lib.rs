@@ -289,6 +289,12 @@ const OPEN_TOOL_CALLS: &str = "
       AND coalesce(json_extract(content_json, '$.interrupted'), 0) = 0
     ORDER BY ordinal";
 
+const OPEN_COMPACTIONS: &str = "
+    SELECT thread_id, id FROM thread_items
+    WHERE json_extract(content_json, '$.kind') = 'compaction'
+      AND json_extract(content_json, '$.status') = 'running'
+    ORDER BY ordinal";
+
 const THREAD_ITEM: &str = "
     SELECT id, thread_id, created_at, content_json
     FROM thread_items WHERE thread_id = ?1 AND id = ?2";
@@ -676,6 +682,13 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_context_usage(&mut self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached("DELETE FROM context_usages WHERE thread_id = ?1")?
+            .execute([thread_id])?;
+        Ok(())
+    }
+
     /// Each provider plan's limits as last read, by provider id, to show at once on the next
     /// start.
     pub fn provider_usage_limits(&self) -> Result<HashMap<String, UsageLimits>, StoreError> {
@@ -1032,6 +1045,15 @@ impl Store {
             .conn
             .prepare(ANSWERED_TASKS)?
             .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Compactions still marked running in the projection, oldest first, as `(thread_id, item_id)`.
+    pub fn open_compactions(&self) -> Result<Vec<(String, String)>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached(OPEN_COMPACTIONS)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?)
     }
 

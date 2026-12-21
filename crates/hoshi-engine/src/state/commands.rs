@@ -159,9 +159,10 @@ impl State {
                 ref thread_id,
                 ref message_id,
                 ref text,
+                ref attachments,
                 ..
             } => {
-                let switching = !hoshi_core::is_compact_command(text)
+                let switching = !hoshi_core::is_compact_message(text, !attachments.is_empty())
                     && self.moves_thread(thread_id, message_id);
                 if switching {
                     self.refuse_ending_background_work(thread_id)?;

@@ -31,6 +31,11 @@ pub fn is_compact_command(text: &str) -> bool {
             .is_none_or(char::is_whitespace)
 }
 
+/// Whether a user message asks to compact the conversation: `/compact` with no attachments.
+pub fn is_compact_message(text: &str, has_attachments: bool) -> bool {
+    !has_attachments && is_compact_command(text)
+}
+
 /// Whether the next message to an idle thread compacts its conversation first, under `mode`:
 /// the context is large and its prompt cache ran out, so the message would pay to read all
 /// of it again. `now` is in Unix milliseconds.

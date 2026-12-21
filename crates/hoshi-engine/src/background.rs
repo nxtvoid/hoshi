@@ -5,7 +5,8 @@
 use crate::thread_tools::Modes;
 use crate::{Notification, State, Turn, delegation, now};
 use hoshi_core::{
-    BackgroundTask, Event, ProviderOutput, ThreadBackgroundTasks, TurnOutcome, start_woken_turn,
+    BackgroundTask, Event, ProviderOutput, ThreadBackgroundTasks, TurnOutcome,
+    record_between_turn_compaction, start_woken_turn,
 };
 use hoshi_providers::{ProviderAdapter, RunningTurn};
 use serde_json::{Value, json};
@@ -309,6 +310,31 @@ impl State {
                 }
                 (self.notify)(Notification::BackgroundTasks(background));
                 self.save_recovery(thread_id);
+            }
+            ProviderOutput::ContextUsageCleared => {
+                self.clear_context_usage_for(thread_id);
+            }
+            output @ (ProviderOutput::CompactionFinished { .. }
+            | ProviderOutput::CompactionFailed { .. }) => {
+                if let Some(turn_id) = self
+                    .lingering
+                    .get(thread_id)
+                    .map(|lingering| lingering.turn_id.clone())
+                {
+                    let now = now();
+                    let events = record_between_turn_compaction(
+                        &self.model,
+                        thread_id,
+                        &turn_id,
+                        output,
+                        &now,
+                    );
+                    if !events.is_empty()
+                        && let Err(error) = self.commit(&events, &now)
+                    {
+                        eprintln!("hoshi: failed to record a between-turn compaction: {error}");
+                    }
+                }
             }
             ProviderOutput::Woke => self.wake(thread_id),
             ProviderOutput::ProcessEnded => {

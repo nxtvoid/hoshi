@@ -242,7 +242,7 @@ impl State {
         if thread.active_turn_id.is_none()
             || picked.is_none()
             || blank
-            || hoshi_core::is_compact_command(text)
+            || hoshi_core::is_compact_message(text, !attachments.is_empty())
             || self.thread_ops.contains_key(thread_id)
         {
             return false;

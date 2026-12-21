@@ -3,13 +3,13 @@
 //! resumes a copy of its source's session instead when its provider can. Also the fork and
 //! merge-back commands, which read their turn from the transcript first.
 
-use crate::{COMPACT_COMMAND, Engine, State, internal, lock, now};
+use crate::{Engine, State, internal, lock, now};
 use hoshi_core::{
     Command, CommandError, ContextHandoff, ForkOrigin, ForkPoint, HandoffBudget, HandoffDelivery,
     HandoffSection, HandoffSource, HandoffStrategy, ItemContent, MergeBackSummary,
     MessageAttachment, PendingHandoff, ThreadItem, TranscriptPage, TurnFailure, TurnOutcome,
     TurnPoint, TurnStatus, assemble_handoff, consume_handoffs, fork_without_native,
-    handoff_token_cap, history_section, turn_point,
+    handoff_token_cap, history_section, is_compact_message, turn_point,
 };
 use hoshi_providers::ProviderAdapter;
 use std::collections::HashSet;
@@ -52,7 +52,8 @@ impl State {
         let Some(thread) = self.model.thread(thread_id).cloned() else {
             return Ok(None);
         };
-        if thread.pending_handoffs.is_empty() || prompt.trim() == COMPACT_COMMAND {
+        if thread.pending_handoffs.is_empty() || is_compact_message(prompt, !attachments.is_empty())
+        {
             return Ok(None);
         }
         let mut sections = Vec::new();

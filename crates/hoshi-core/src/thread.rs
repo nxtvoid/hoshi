@@ -572,6 +572,9 @@ pub enum ItemContent {
         after_tokens: Option<u64>,
         /// Why it failed, in the provider's words.
         error: Option<String>,
+        /// The provider's session does not support compacting.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unsupported: bool,
     },
     /// The provider ran the turn on `model` rather than the one asked, for `reason`.
     ModelRerouted {

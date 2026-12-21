@@ -272,14 +272,14 @@ impl ClaudeParser {
                     return vec![outcome::retrying(&value)];
                 }
                 Some("status") if value["status"] == "compacting" => {
-                    return vec![ProviderOutput::CompactionStarted];
+                    return vec![ProviderOutput::CompactionStarted { id: None }];
                 }
                 Some("status") if value["compact_result"] == "failed" => {
                     let error = value["compact_error"]
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
-                    return vec![ProviderOutput::CompactionFailed { error }];
+                    return vec![ProviderOutput::CompactionFailed { id: None, error }];
                 }
                 Some("compact_boundary") => {
                     let metadata = &value["compact_metadata"];
@@ -288,8 +288,9 @@ impl ClaudeParser {
                     self.used_tokens = Some(after_tokens);
                     return vec![
                         ProviderOutput::CompactionFinished {
-                            before_tokens,
-                            after_tokens,
+                            id: None,
+                            before_tokens: Some(before_tokens),
+                            after_tokens: Some(after_tokens),
                         },
                         ProviderOutput::ContextUsage(ContextUsage {
                             used_tokens: after_tokens,

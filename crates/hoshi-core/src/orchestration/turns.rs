@@ -54,6 +54,32 @@ pub fn close_stale_turn(
     events
 }
 
+/// Marks any compactions still recorded as running on idle threads as failed, as after a
+/// crash or upgrade from a version that did not close them with their turn.
+pub fn close_stale_compactions(model: &ReadModel, now: &str) -> Vec<Event> {
+    let mut events = Vec::new();
+    for (thread_id, ids) in &model.compacting {
+        if model
+            .threads
+            .get(thread_id)
+            .is_none_or(|thread| thread.active_turn_id.is_some())
+        {
+            continue;
+        }
+        for id in ids {
+            events.push(Event::ItemAdded {
+                item: ThreadItem {
+                    id: id.clone(),
+                    thread_id: thread_id.clone(),
+                    created_at: now.to_owned(),
+                    content: compaction(CompactionStatus::Failed),
+                },
+            });
+        }
+    }
+    events
+}
+
 /// Whether hoshi may go on with the thread's conversation by itself, as after a restart or
 /// once a usage limit reset: nothing waits for the user but questions, which the user answers
 /// by message.
@@ -123,6 +149,7 @@ pub fn retry_settled(
             | ProviderOutput::SessionStarted { .. }
             | ProviderOutput::Startup { .. }
             | ProviderOutput::WorkingDirectory { .. }
+            | ProviderOutput::ContextUsageCleared
             | ProviderOutput::UsageLimits(_)
             | ProviderOutput::BackgroundTasks { .. }
             | ProviderOutput::ConversationCursor { .. }
@@ -225,6 +252,7 @@ fn record_turn_output(
         | ProviderOutput::ToolOutput { .. }
         | ProviderOutput::ToolCallWriting { .. }
         | ProviderOutput::ContextUsage(_)
+        | ProviderOutput::ContextUsageCleared
         | ProviderOutput::UsageLimits(_)
         | ProviderOutput::WorkingDirectory { .. }
         | ProviderOutput::BackgroundTasks { .. }
@@ -293,29 +321,45 @@ fn record_turn_output(
                 ItemContent::TaskList { tasks },
             )]
         }
-        ProviderOutput::CompactionStarted => vec![item(
-            format!("{turn_id}:compaction"),
+        ProviderOutput::CompactionStarted { id } => vec![item(
+            compaction_item_id(turn_id, id.as_deref()),
             compaction(CompactionStatus::Running),
         )],
         ProviderOutput::CompactionFinished {
+            id,
             before_tokens,
             after_tokens,
         } => vec![item(
-            format!("{turn_id}:compaction"),
+            compaction_item_id(turn_id, id.as_deref()),
             ItemContent::Compaction {
                 status: CompactionStatus::Done,
-                before_tokens: Some(before_tokens),
-                after_tokens: Some(after_tokens),
+                before_tokens,
+                after_tokens,
                 error: None,
+                unsupported: false,
             },
         )],
-        ProviderOutput::CompactionFailed { error } => vec![item(
+        ProviderOutput::CompactionFailed { id, error } => {
+            let error = error.trim();
+            vec![item(
+                compaction_item_id(turn_id, id.as_deref()),
+                ItemContent::Compaction {
+                    status: CompactionStatus::Failed,
+                    before_tokens: None,
+                    after_tokens: None,
+                    error: (!error.is_empty()).then(|| error.to_owned()),
+                    unsupported: false,
+                },
+            )]
+        }
+        ProviderOutput::CompactionUnsupported => vec![item(
             format!("{turn_id}:compaction"),
             ItemContent::Compaction {
                 status: CompactionStatus::Failed,
                 before_tokens: None,
                 after_tokens: None,
-                error: Some(error),
+                error: None,
+                unsupported: true,
             },
         )],
         ProviderOutput::RunEnded { run } => {
@@ -391,8 +435,10 @@ fn record_turn_output(
                         item_id: call.item_id.clone(),
                     }),
             );
-            if let Some(id) = model.compacting.get(thread_id) {
-                events.push(item(id.clone(), compaction(CompactionStatus::Failed)));
+            if let Some(ids) = model.compacting.get(thread_id) {
+                for id in ids {
+                    events.push(item(id.clone(), compaction(CompactionStatus::Failed)));
+                }
             }
             match &outcome {
                 TurnOutcome::Failed { reason } => events.push(item(
@@ -503,7 +549,9 @@ pub fn start_queued_turn(
 ) -> Vec<Event> {
     let compacts = matches!(
         message.map(|message| &message.content),
-        Some(ItemContent::UserMessage { text, .. }) if crate::is_compact_command(text)
+        Some(ItemContent::UserMessage {
+            text, attachments, ..
+        }) if crate::is_compact_message(text, !attachments.is_empty())
     );
     let shown = match message.map(|message| &message.content) {
         Some(ItemContent::UserMessage {
@@ -661,5 +709,68 @@ pub fn record_turn_changes(
 pub fn turn_failed(reason: TurnFailure) -> ProviderOutput {
     ProviderOutput::TurnCompleted {
         outcome: TurnOutcome::Failed { reason },
+    }
+}
+
+/// Records a terminal compaction update that arrived while the thread was between turns,
+/// such as a protocol `compaction_update` settling just after `session/prompt` returned.
+pub fn record_between_turn_compaction(
+    model: &ReadModel,
+    thread_id: &str,
+    turn_id: &str,
+    output: ProviderOutput,
+    now: &str,
+) -> Vec<Event> {
+    if model
+        .threads
+        .get(thread_id)
+        .is_none_or(|thread| thread.active_turn_id.is_some())
+    {
+        return Vec::new();
+    }
+    let (id, content) = match output {
+        ProviderOutput::CompactionFinished {
+            id,
+            before_tokens,
+            after_tokens,
+        } => (
+            id,
+            ItemContent::Compaction {
+                status: CompactionStatus::Done,
+                before_tokens,
+                after_tokens,
+                error: None,
+                unsupported: false,
+            },
+        ),
+        ProviderOutput::CompactionFailed { id, error } => {
+            let error = error.trim();
+            (
+                id,
+                ItemContent::Compaction {
+                    status: CompactionStatus::Failed,
+                    before_tokens: None,
+                    after_tokens: None,
+                    error: (!error.is_empty()).then(|| error.to_owned()),
+                    unsupported: false,
+                },
+            )
+        }
+        _ => return Vec::new(),
+    };
+    vec![Event::ItemAdded {
+        item: ThreadItem {
+            id: compaction_item_id(turn_id, id.as_deref()),
+            thread_id: thread_id.to_owned(),
+            created_at: now.to_owned(),
+            content,
+        },
+    }]
+}
+
+fn compaction_item_id(turn_id: &str, id: Option<&str>) -> String {
+    match id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => format!("{turn_id}:compaction:{id}"),
+        None => format!("{turn_id}:compaction"),
     }
 }

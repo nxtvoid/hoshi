@@ -2071,6 +2071,17 @@ fn a_message_held_for_a_compaction_a_restart_cut_short_still_goes() {
     drop(harness);
 
     let (engine, adapter, events) = reopen("restart-compaction", &database);
+    let compactions: Vec<_> = engine
+        .transcript("t", None)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.content {
+            ItemContent::Compaction { status, .. } => Some(status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(compactions, [hoshi_core::CompactionStatus::Failed]);
     engine.continue_cut_threads();
     let held = engine.snapshot().held_messages;
     assert_eq!(held.len(), 1);
@@ -2081,6 +2092,56 @@ fn a_message_held_for_a_compaction_a_restart_cut_short_still_goes() {
     assert_eq!(wait_for_turn_start(&engine, &events), "m1");
     assert_eq!(prompts(&adapter), ["carry on"]);
     assert!(engine.snapshot().held_messages.is_empty());
+}
+
+#[test]
+fn reopening_closes_orphaned_running_compactions_on_idle_threads() {
+    let dir = scratch_dir("restart-orphan-compaction");
+    let database = dir.join("state.sqlite");
+    let harness = Harness::new(
+        "restart-orphan-compaction",
+        dir,
+        Store::open(&database).unwrap(),
+        Vec::new(),
+    );
+    let orphan = Event::ItemAdded {
+        item: hoshi_core::ThreadItem {
+            id: "old-turn:compaction".into(),
+            thread_id: "t".into(),
+            created_at: now(),
+            content: ItemContent::Compaction {
+                status: hoshi_core::CompactionStatus::Running,
+                before_tokens: None,
+                after_tokens: None,
+                error: None,
+                unsupported: false,
+            },
+        },
+    };
+    lock(&harness.engine.state)
+        .commit(&[orphan], &now())
+        .unwrap();
+    assert!(harness.thread("t").active_turn_id.is_none());
+    drop(harness);
+
+    let (engine, _, _) = reopen("restart-orphan-compaction", &database);
+    let compactions: Vec<_> = engine
+        .transcript("t", None)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter_map(|item| match item.content {
+            ItemContent::Compaction { status, .. } => Some((item.id, status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        compactions,
+        [(
+            "old-turn:compaction".into(),
+            hoshi_core::CompactionStatus::Failed
+        )]
+    );
 }
 
 fn usage_limited(resets_at: &str) -> TurnOutcome {
@@ -4745,6 +4806,212 @@ fn a_message_sent_after_compacting_waits_for_the_compaction_turn() {
     let now = Utc::now().timestamp_millis() as u64;
     let expires = usage.cache_expires_at.unwrap();
     assert!(expires > now + 3_500_000 && expires <= now + 3_600_000);
+}
+
+#[test]
+fn clearing_context_usage_drops_it_from_state_store_and_notifications() {
+    let (cleared_tx, cleared_rx) = mpsc::channel();
+    let (ended_tx, ended_rx) = mpsc::channel();
+    let notify: Notify = Arc::new(move |notification| match notification {
+        Notification::ContextUsageCleared(thread_id) => {
+            let _ = cleared_tx.send(thread_id);
+        }
+        Notification::Event(envelope) if matches!(envelope.event, Event::TurnCompleted { .. }) => {
+            let _ = ended_tx.send(());
+        }
+        _ => {}
+    });
+    let dir = scratch_dir("clear-context-usage");
+    let root = scratch_dir("clear-context-usage-root");
+    let engine = Engine::from_store(Store::open_in_memory().unwrap(), &dir, notify).unwrap();
+    engine.set_adapter(Some(Arc::new(FakeAdapter {
+        requests: Mutex::new(Vec::new()),
+        script: vec![
+            ProviderOutput::SessionStarted {
+                session_id: "s".into(),
+            },
+            ProviderOutput::ContextUsage(ContextUsage {
+                used_tokens: 90_000,
+                max_tokens: Some(1_000_000),
+                cache_ttl_secs: None,
+                cache_expires_at: None,
+            }),
+            ProviderOutput::ContextUsageCleared,
+            ProviderOutput::CompactionFinished {
+                id: None,
+                before_tokens: None,
+                after_tokens: None,
+            },
+            ProviderOutput::TurnCompleted {
+                outcome: TurnOutcome::Completed,
+            },
+        ],
+        title: None,
+        responses: Arc::new(Mutex::new(Vec::new())),
+        steers: None,
+        finishers: Mutex::new(Vec::new()),
+    })));
+    engine
+        .dispatch(Command::ProjectCreate {
+            project_id: "p".into(),
+            title: "Project".into(),
+            workspace_root: root.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    engine
+        .dispatch(Command::ThreadCreate {
+            thread_id: "t".into(),
+            project_id: Some("p".into()),
+            title: String::new(),
+            workspace: ThreadWorkspace::Local,
+            provider: hoshi_core::DEFAULT_PROVIDER.into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: AccessMode::AcceptEdits,
+            plan_mode: false,
+        })
+        .unwrap();
+    engine
+        .dispatch(Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: "c1".into(),
+            text: "/compact".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
+        })
+        .unwrap();
+    ended_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert_eq!(cleared_rx.try_recv().ok().as_deref(), Some("t"));
+    assert!(!lock(&engine.state).context_usages.contains_key("t"));
+    assert!(engine.snapshot().context_usages.is_empty());
+    assert!(
+        lock(&engine.state)
+            .store
+            .snapshot()
+            .unwrap()
+            .context_usages
+            .is_empty()
+    );
+
+    let stale_usage = ContextUsage {
+        used_tokens: 12_000,
+        max_tokens: Some(1_000_000),
+        cache_ttl_secs: None,
+        cache_expires_at: None,
+    };
+    lock(&engine.state)
+        .context_usages
+        .insert("t".into(), stale_usage);
+    lock(&engine.state).clear_context_usage("t", "stale-turn");
+    assert_eq!(
+        lock(&engine.state).context_usages.get("t"),
+        Some(&stale_usage)
+    );
+    assert!(cleared_rx.try_recv().is_err());
+}
+
+#[test]
+fn between_turn_compaction_clears_usage_and_updates_transcript_item() {
+    let (harness, process) = leave_process_waiting("between-turn-compaction");
+    harness.send("t", "m2", "work");
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+    process.report(ProviderOutput::ContextUsage(ContextUsage {
+        used_tokens: 80_000,
+        max_tokens: Some(1_000_000),
+        cache_ttl_secs: None,
+        cache_expires_at: None,
+    }));
+    process.report(ProviderOutput::CompactionStarted {
+        id: Some("c1".into()),
+    });
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    assert!(lock(&harness.engine.state).context_usages.contains_key("t"));
+
+    process.report(ProviderOutput::ContextUsageCleared);
+    process.report(ProviderOutput::CompactionFinished {
+        id: Some("c1".into()),
+        before_tokens: None,
+        after_tokens: None,
+    });
+    assert!(!lock(&harness.engine.state).context_usages.contains_key("t"));
+    let item = harness
+        .engine
+        .transcript("t", None)
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|item| item.id == "m2:compaction:c1")
+        .expect("compaction item");
+    assert!(matches!(
+        item.content,
+        ItemContent::Compaction {
+            status: hoshi_core::CompactionStatus::Done,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn compact_with_arguments_skips_pending_handoffs() {
+    let harness = Harness::in_memory("compact-args-handoff", completed_turn());
+    harness.send("t", "m1", "first");
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    harness
+        .engine
+        .dispatch(Command::ThreadCreate {
+            thread_id: "t2".into(),
+            project_id: Some("p".into()),
+            title: String::new(),
+            workspace: ThreadWorkspace::Local,
+            provider: hoshi_core::DEFAULT_PROVIDER.into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: AccessMode::AcceptEdits,
+            plan_mode: false,
+        })
+        .unwrap();
+    lock(&harness.engine.state)
+        .model
+        .apply(&Event::ContextHandoffsSet {
+            thread_id: "t2".into(),
+            handoffs: vec![hoshi_core::PendingHandoff::Fork { native: false }],
+        });
+    harness
+        .engine
+        .dispatch(Command::MessageSend {
+            thread_id: "t2".into(),
+            message_id: "c1".into(),
+            text: "/compact keep plan".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
+        })
+        .unwrap();
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    let requests = harness.adapter.requests.lock().unwrap();
+    let last = requests.last().expect("compact request");
+    assert_eq!(last.prompt, "/compact keep plan");
+    drop(requests);
+    assert!(
+        !harness
+            .engine
+            .transcript("t2", None)
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| matches!(item.content, ItemContent::ContextHandoff { .. }))
+    );
+    assert_eq!(
+        harness.thread("t2").pending_handoffs,
+        [hoshi_core::PendingHandoff::Fork { native: false }]
+    );
 }
 
 fn large_cached_turn() -> Vec<ProviderOutput> {
@@ -7753,7 +8020,7 @@ fn a_step_of_starting_up_told_after_the_first_output_is_not_shown() {
     let harness = Harness::in_memory(
         "startup-late",
         vec![
-            ProviderOutput::CompactionStarted,
+            ProviderOutput::CompactionStarted { id: None },
             ProviderOutput::Startup {
                 phase: Some(StartupPhase::Connecting),
             },
