@@ -44,9 +44,9 @@ struct Pending {
     send_seq: Arc<AtomicU64>,
 }
 
-struct Outgoing {
+pub(super) struct Outgoing {
     id: u64,
-    text: String,
+    pub(super) text: String,
     cancel: Option<BeforeSend>,
     dispatch: Arc<AtomicU8>,
     send_seq: Arc<AtomicU64>,
@@ -66,7 +66,6 @@ pub struct Connection {
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     listeners: Arc<Mutex<Vec<Listener>>>,
     next_id: AtomicU64,
-    #[cfg(test)]
     wire_seq: Arc<AtomicU64>,
     /// Until the socket closes, as when the browser quits or crashes.
     open: Arc<AtomicBool>,
@@ -119,7 +118,6 @@ impl Connection {
             pending,
             listeners,
             next_id: AtomicU64::new(1),
-            #[cfg(test)]
             wire_seq,
             open,
         })
@@ -127,6 +125,10 @@ impl Connection {
 
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
+    }
+
+    pub fn wire_seq(&self) -> u64 {
+        self.wire_seq.load(Ordering::Acquire)
     }
 
     /// Calls `method` on the browser, or on a page when `session` names its session.
@@ -137,6 +139,22 @@ impl Connection {
         session: Option<&str>,
     ) -> Result<Value, String> {
         self.call_within(method, params, session, CALL_TIMEOUT)
+    }
+
+    /// Sends `method` without waiting for its reply.
+    pub fn notify(&self, method: &str, params: Value, session: Option<&str>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut message = json!({ "id": id, "method": method, "params": params });
+        if let Some(session) = session {
+            message["sessionId"] = json!(session);
+        }
+        let _ = self.outgoing.send(Outgoing {
+            id,
+            text: message.to_string(),
+            cancel: None,
+            dispatch: Arc::new(AtomicU8::new(QUEUED)),
+            send_seq: Arc::new(AtomicU64::new(0)),
+        });
     }
 
     pub fn call_within(
@@ -241,16 +259,23 @@ impl Connection {
         }
     }
 
+    /// Registers `listener` in wire order, before later replies; returning `false` removes it.
+    /// It must not wait for CDP.
+    pub fn add_listener(&self, listener: impl Fn(&CdpEvent, u64) -> bool + Send + 'static) {
+        lock(&self.listeners).push(Box::new(listener));
+    }
+
     /// Runs `observe` in wire order, before later replies. It must not wait for CDP.
+    #[cfg(test)]
     pub fn subscribe_with(
         &self,
         observe: impl Fn(&CdpEvent, u64) + Send + 'static,
     ) -> mpsc::Receiver<CdpEvent> {
         let (sender, receiver) = mpsc::channel();
-        lock(&self.listeners).push(Box::new(move |event, seq| {
+        self.add_listener(move |event, seq| {
             observe(event, seq);
             sender.send(event.clone()).is_ok()
-        }));
+        });
         receiver
     }
 }
@@ -271,7 +296,7 @@ impl Connection {
     }
 
     /// A connection to a browser that takes every call and never answers.
-    fn unanswered() -> (Self, mpsc::Receiver<Outgoing>) {
+    pub(super) fn unanswered() -> (Self, mpsc::Receiver<Outgoing>) {
         let (outgoing, sent) = mpsc::channel();
         let connection = Self {
             outgoing,
@@ -286,7 +311,7 @@ impl Connection {
 
     /// Hands `event` to every listener still there; returns how many took it.
     pub fn report(&self, event: &CdpEvent) -> usize {
-        let seq = self.wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self.wire_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let mut listeners = lock(&self.listeners);
         listeners.retain(|listener| listener(event, seq));
         listeners.len()
@@ -335,7 +360,7 @@ fn run(
                         continue;
                     }
                     // Store send_seq before CLAIMED so a caller observing CLAIMED always sees it.
-                    let send_seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    let send_seq = wire_seq.fetch_add(1, Ordering::AcqRel) + 1;
                     outgoing.send_seq.store(send_seq, Ordering::Release);
                     if outgoing
                         .dispatch
@@ -389,7 +414,7 @@ fn dispatch(
     };
     if let Some(id) = value["id"].as_u64() {
         #[cfg(test)]
-        let seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = wire_seq.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(entry) = lock(pending).remove(&id) {
             let result = match value.get("error") {
                 Some(error) => Err(error["message"]
@@ -411,7 +436,7 @@ fn dispatch(
     let Some(method) = value["method"].as_str() else {
         return;
     };
-    let seq = wire_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let seq = wire_seq.fetch_add(1, Ordering::AcqRel) + 1;
     let event = CdpEvent {
         method: method.to_owned(),
         params: value["params"].clone(),
