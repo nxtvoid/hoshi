@@ -558,6 +558,19 @@ impl Viewport {
         }
     }
 
+    fn arm_navigation_settle(&mut self, now: Instant) -> Option<u64> {
+        if !self.streaming || self.navigated_seq.is_none() {
+            return None;
+        }
+        self.last_frame_at = Some(now);
+        if self.settle_pending {
+            return None;
+        }
+        self.navigated_seq = None;
+        self.settle_pending = true;
+        Some(self.stream_epoch)
+    }
+
     fn record_good_frame(
         &mut self,
         received_at: Instant,
@@ -1226,8 +1239,8 @@ fn schedule_screencast_settle_after(
                         return;
                     }
                     drop(_metrics_guard);
-                    drop(_screencast_guard);
                     if dialog_reason().is_some() {
+                        drop(_screencast_guard);
                         timeout_retries = 0;
                         wait = retry_poll;
                         continue;
@@ -1235,6 +1248,7 @@ fn schedule_screencast_settle_after(
                     if error.contains("didn't answer") {
                         timeout_retries += 1;
                         if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
+                            drop(_screencast_guard);
                             wait = Duration::from_millis(100 << (timeout_retries - 1));
                             continue;
                         }
@@ -1325,8 +1339,8 @@ fn schedule_screencast_settle_after(
                 return;
             }
             drop(_metrics_guard);
-            drop(_screencast_guard);
             if dialog_reason().is_some() {
+                drop(_screencast_guard);
                 timeout_retries = 0;
                 wait = retry_poll;
                 continue;
@@ -1334,6 +1348,7 @@ fn schedule_screencast_settle_after(
             if error.contains("didn't answer") {
                 timeout_retries += 1;
                 if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
+                    drop(_screencast_guard);
                     wait = Duration::from_millis(100 << (timeout_retries - 1));
                     continue;
                 }
@@ -1574,13 +1589,29 @@ fn listen(
                 ListenItem::Event(event) => match event.method.as_str() {
                     "Page.frameNavigated" => {
                         let top = event.params["frame"]["parentId"].is_null();
-                        if top
-                            && let Some(url) = event.params["frame"]["url"]
+                        if top {
+                            if let Some(url) = event.params["frame"]["url"]
                                 .as_str()
                                 .filter(|url| !url.is_empty())
-                            && let Some(location) = last_location.upgrade()
-                        {
-                            lock(&location).0 = url.to_owned();
+                                && let Some(location) = last_location.upgrade()
+                            {
+                                lock(&location).0 = url.to_owned();
+                            }
+                            if let Some(viewport) = viewport.upgrade()
+                                && let Some(epoch) =
+                                    lock(&viewport).arm_navigation_settle(Instant::now())
+                            {
+                                schedule_screencast_settle(
+                                    &connection,
+                                    &session,
+                                    &screencast_lock,
+                                    &metrics_lock,
+                                    &screen,
+                                    &viewport,
+                                    &dialog,
+                                    epoch,
+                                );
+                            }
                         }
                         top
                     }
@@ -2947,6 +2978,20 @@ mod tests {
         );
         assert!(viewport.settle_after.is_none());
         assert!(viewport.navigated_seq.is_none());
+
+        // A quiet top-level navigation arms settle even if no frame arrives afterwards.
+        viewport.settle_pending = false;
+        viewport.note_navigation(60);
+        assert_eq!(
+            viewport.arm_navigation_settle(later + Duration::from_secs(2)),
+            Some(epoch)
+        );
+        assert!(viewport.settle_pending);
+        assert!(viewport.navigated_seq.is_none());
+        assert_eq!(
+            viewport.arm_navigation_settle(later + Duration::from_secs(3)),
+            None
+        );
 
         viewport.stop_stream();
         assert_ne!(viewport.stream_epoch, epoch);
