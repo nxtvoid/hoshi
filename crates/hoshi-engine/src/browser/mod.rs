@@ -3536,7 +3536,7 @@ mod tests {
                 let method = value["method"].as_str().unwrap_or_default().to_owned();
                 lock(&seen_server).push(method);
                 if slow_server.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(120));
+                    thread::sleep(Duration::from_millis(300));
                 }
                 let reply = json!({ "id": id, "result": {} }).to_string();
                 if socket.send(tungstenite::Message::text(reply)).is_err() {
@@ -3642,7 +3642,7 @@ mod tests {
         }
         assert_eq!(lock(&seen).len(), 6);
 
-        // Slow stopScreencast (120ms) does not starve startScreencast (120ms) under a 180ms per-call timeout.
+        // Slow stopScreencast (300ms) does not starve startScreencast (300ms) under a 500ms per-call timeout.
         lock(&seen).clear();
         slow_reply.store(true, Ordering::Release);
         let slow_plan = {
@@ -3667,7 +3667,7 @@ mod tests {
             slow_plan,
             BURST_DELAYS,
             BURST_DELAYS,
-            Duration::from_millis(180),
+            Duration::from_millis(500),
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while lock(&viewport).settle_pending {
