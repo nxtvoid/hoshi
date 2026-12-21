@@ -19,7 +19,6 @@ pub fn entries(items: &[ThreadItem]) -> Vec<Entry> {
     for item in items {
         let ItemContent::UserMessage {
             text,
-            attachments,
             author: MessageAuthor::User,
             task_result: None,
             pull_request_update: None,
@@ -30,7 +29,7 @@ pub fn entries(items: &[ThreadItem]) -> Vec<Entry> {
             continue;
         };
         let text = text.trim();
-        if text.is_empty() || hoshi_core::is_compact_message(text, !attachments.is_empty()) {
+        if text.is_empty() || hoshi_core::is_compact_command(text) {
             continue;
         }
         match entries.last_mut() {

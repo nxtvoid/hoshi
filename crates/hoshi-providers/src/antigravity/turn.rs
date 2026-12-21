@@ -671,14 +671,17 @@ impl Turn {
         if finished && !self.lingers() {
             return;
         }
-        if !finished
-            && raw_id.as_deref().is_some_and(|id| {
-                lock(&self.compaction_state)
-                    .synthetically_settled_ids
-                    .contains(id)
-            })
-        {
-            return;
+        if !finished {
+            let mut state = lock(&self.compaction_state);
+            if raw_id
+                .as_deref()
+                .is_some_and(|id| state.synthetically_settled_ids.contains(id))
+            {
+                return;
+            }
+            if state.manual_turn && state.manual_id.is_none() && raw_id.is_some() {
+                state.manual_id.clone_from(&raw_id);
+            }
         }
         let mut outputs = lock(&self.translator).update(update);
         if outputs.is_empty() {
@@ -689,9 +692,6 @@ impl Turn {
             let mut state = lock(&self.compaction_state);
             if !finished {
                 if state.manual_turn {
-                    if state.manual_id.is_none() && raw_id.is_some() {
-                        state.manual_id.clone_from(&raw_id);
-                    }
                     strip_compaction_ids(&mut outputs);
                 }
                 for output in &outputs {
@@ -731,7 +731,9 @@ impl Turn {
                 let has_finished = outputs
                     .iter()
                     .any(|output| matches!(output, ProviderOutput::CompactionFinished { .. }));
-                if has_finished {
+                let emits_finished =
+                    has_finished && !already_settled_manual && !already_settled_auto;
+                if emits_finished {
                     mark_instructions = true;
                 }
                 if matches_manual {
@@ -2264,16 +2266,33 @@ mod tests {
 
     #[test]
     fn stopping_a_woken_turn_ends_it_at_once_and_keeps_the_process() {
-        let (turn, seen) = recorded_turn();
-        let turn = Arc::new(turn);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = mpsc::channel();
+        let sink_seen = seen.clone();
+        let turn = Arc::new(Turn::new(
+            Box::new(move |output| {
+                let ended = matches!(output, ProviderOutput::TurnCompleted { .. });
+                lock(&sink_seen).push(output);
+                if ended {
+                    let _ = done_tx.send(());
+                }
+            }),
+            &TurnRequest {
+                access_mode: AccessMode::Ask,
+                ..request()
+            },
+            Vec::new(),
+            Profile::new("/home/dev/.hoshi/providers/antigravity".into()),
+            Arc::default(),
+        ));
+        *lock(&turn.session_id) = Some("parent".into());
         kept(&turn);
         turn.receive(update(said("The server stopped.")));
         let woken = turn.turn_number();
         assert!(turn.stop_woken());
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !turn.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TurnCompleted delivered");
         assert!(turn.is_finished() && turn.lingers());
         assert_eq!(
             lock(&seen).last(),
@@ -2290,11 +2309,16 @@ mod tests {
     fn stopping_a_woken_turn_never_calls_the_sink_synchronously() {
         let engine_lock = Arc::new(Mutex::new(()));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = mpsc::channel();
         let (sink_lock, sink_seen) = (engine_lock.clone(), seen.clone());
         let turn = Arc::new(Turn::new(
             Box::new(move |output| {
                 let _guard = lock(&sink_lock);
+                let ended = matches!(output, ProviderOutput::TurnCompleted { .. });
                 lock(&sink_seen).push(output);
+                if ended {
+                    let _ = done_tx.send(());
+                }
             }),
             &TurnRequest {
                 access_mode: AccessMode::Ask,
@@ -2310,10 +2334,9 @@ mod tests {
         let held = lock(&engine_lock);
         assert!(turn.stop_woken());
         drop(held);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !turn.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TurnCompleted delivered");
         assert!(turn.is_finished());
         assert_eq!(
             lock(&seen).last(),
@@ -2399,6 +2422,35 @@ mod tests {
         assert!(
             !lock(&turn.sessions_needing_instructions).contains("parent"),
             "late completed from Turn 1 must not re-mark Turn 2 for instructions"
+        );
+    }
+
+    #[test]
+    fn statusless_manual_patch_retains_id_and_discarded_idle_completion_skips_instructions() {
+        let (turn, seen) = recorded_turn();
+        turn.compacting.store(true, Ordering::SeqCst);
+        lock(&turn.compaction_state).manual_turn = true;
+        turn.receive(update(json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c-statusless",
+        })));
+        turn.end(TurnOutcome::Completed);
+        let after_finish = lock(&seen).len();
+        assert!(lock(&turn.sessions_needing_instructions).remove("parent"));
+
+        turn.receive(update(json!({
+            "sessionUpdate": "compaction_update",
+            "compactionId": "c-statusless",
+            "status": "completed",
+        })));
+        assert_eq!(
+            lock(&seen).len(),
+            after_finish,
+            "late completed for statusless manual id must not emit a duplicate compaction"
+        );
+        assert!(
+            !lock(&turn.sessions_needing_instructions).contains("parent"),
+            "discarded idle completion must not reschedule instructions"
         );
     }
 
