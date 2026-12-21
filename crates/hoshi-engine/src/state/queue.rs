@@ -26,7 +26,8 @@ impl State {
         let idle = self
             .model
             .thread(thread_id)
-            .is_some_and(|thread| thread.active_turn_id.is_none());
+            .is_some_and(|thread| thread.active_turn_id.is_none())
+            && !self.pending_worktree_checks.contains_key(thread_id);
         if !idle {
             return;
         }
@@ -82,6 +83,7 @@ impl State {
                 .is_some_and(|queued| !queued.is_empty())
             || self.after_compaction.contains_key(thread_id)
             || self.thread_ops.contains_key(thread_id)
+            || self.pending_worktree_checks.contains_key(thread_id)
             || self
                 .pending_wakes
                 .get(thread_id)
@@ -149,6 +151,7 @@ impl State {
             .thread(thread_id)
             .is_some_and(|thread| thread.active_turn_id.is_none())
             && !self.thread_ops.contains_key(thread_id)
+            && !self.pending_worktree_checks.contains_key(thread_id)
             && !self.setups.waiting(thread_id);
         let Some(queued) = self.queued.get_mut(thread_id).filter(|_| idle) else {
             return;
@@ -244,6 +247,7 @@ impl State {
             || blank
             || hoshi_core::is_compact_command(text)
             || self.thread_ops.contains_key(thread_id)
+            || self.pending_worktree_checks.contains_key(thread_id)
         {
             return false;
         }

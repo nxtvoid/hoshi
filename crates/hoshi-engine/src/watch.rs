@@ -3,10 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Quiet time after the last change before reacting; a checkout writes several files.
 const DEBOUNCE: Duration = Duration::from_millis(300);
+/// Upper bound on coalescing continuous events so sustained git activity never starves refreshes.
+const MAX_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// Watches each project's `.git` folder and reports projects whose checked-out
 /// branch or remote branches may have changed, whoever changed them: hoshi, an agent
@@ -29,21 +31,42 @@ impl GitWatcher {
     pub fn new(on_change: impl Fn(Vec<String>) + Send + 'static) -> notify::Result<Self> {
         let git_dirs = Arc::new(Mutex::new(HashMap::<String, PathBuf>::new()));
         let (sender, receiver) = mpsc::channel::<PathBuf>();
+        let watch_dirs = git_dirs.clone();
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             let Ok(event) = result else { return };
             if event.kind.is_access() {
                 return;
             }
-            for path in event.paths.into_iter().filter(|path| is_relevant(path)) {
-                let _ = sender.send(path);
+            let dirs = lock_dirs(&watch_dirs);
+            if event.need_rescan() {
+                for git_dir in dirs.values() {
+                    let _ = sender.send(git_dir.clone());
+                }
+                return;
+            }
+            for path in event.paths {
+                if dirs
+                    .values()
+                    .any(|git_dir| is_relevant_in_git_dir(git_dir, &path))
+                {
+                    let _ = sender.send(path);
+                }
             }
         })?;
         let lookup = git_dirs.clone();
         thread::spawn(move || {
             while let Ok(first) = receiver.recv() {
                 let mut changed = vec![first];
-                while let Ok(path) = receiver.recv_timeout(DEBOUNCE) {
-                    changed.push(path);
+                let deadline = Instant::now() + MAX_DEBOUNCE;
+                loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match receiver.recv_timeout(DEBOUNCE.min(remaining)) {
+                        Ok(path) => changed.push(path),
+                        Err(_) => break,
+                    }
                 }
                 let project_ids: Vec<String> = lock_dirs(&lookup)
                     .iter()
@@ -137,21 +160,28 @@ fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `refs/remotes` and `packed-refs` hold the remote branches. Copies under `logs` are
 /// history. A linked worktree's folder counts as it comes and goes: on Linux the watch on a
 /// new folder starts after git already wrote the `HEAD` in it.
-fn is_relevant(path: &Path) -> bool {
-    let has = |part: &str| {
-        path.components()
-            .any(|component| component == Component::Normal(part.as_ref()))
-    };
-    if has("logs") {
+fn is_relevant_in_git_dir(git_dir: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(git_dir) else {
         return false;
+    };
+    is_relevant_relative(relative)
+}
+
+fn is_relevant_relative(relative: &Path) -> bool {
+    let parts: Vec<&std::ffi::OsStr> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    match parts.as_slice() {
+        [name] => *name == "HEAD" || *name == "packed-refs" || *name == "worktrees",
+        [first, second, ..] if *first == "refs" && *second == "remotes" => true,
+        [first, _] if *first == "worktrees" => true,
+        [first, _, name] if *first == "worktrees" => *name == "HEAD" || *name == "locked",
+        _ => false,
     }
-    let name = path.file_name().unwrap_or_default();
-    let parent = path.parent().and_then(Path::file_name).unwrap_or_default();
-    name == "HEAD"
-        || name == "packed-refs"
-        || name == "worktrees"
-        || parent == "worktrees"
-        || (has("refs") && has("remotes"))
 }
 
 #[cfg(test)]
@@ -160,20 +190,83 @@ mod tests {
 
     #[test]
     fn heads_and_remote_branches_count_outside_logs() {
-        assert!(is_relevant(Path::new("/repo/.git/HEAD")));
-        assert!(is_relevant(Path::new("/repo/.git/worktrees/fix/HEAD")));
-        assert!(is_relevant(Path::new("/repo/.git/refs/remotes/origin/fix")));
-        assert!(is_relevant(Path::new("/repo/.git/packed-refs")));
-        assert!(is_relevant(Path::new("/repo/.git/worktrees")));
-        assert!(is_relevant(Path::new("/repo/.git/worktrees/fix")));
-        assert!(!is_relevant(Path::new("/repo/.git/worktrees/fix/index")));
-        assert!(!is_relevant(Path::new("/repo/.git/logs/HEAD")));
-        assert!(!is_relevant(Path::new(
-            "/repo/.git/logs/refs/remotes/origin/fix"
-        )));
-        assert!(!is_relevant(Path::new("/repo/.git/FETCH_HEAD")));
-        assert!(!is_relevant(Path::new("/repo/.git/HEAD.lock")));
-        assert!(!is_relevant(Path::new("/repo/.git/objects/ab/cdef")));
+        let git_dir = Path::new("/repo/.git");
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/HEAD")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/fix/HEAD")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/logs/HEAD")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/logs/locked")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/refs/remotes/origin/fix")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/packed-refs")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/fix")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/fix/locked")
+        ));
+        assert!(is_relevant_in_git_dir(
+            Path::new("/home/dev/logs/project/.git"),
+            Path::new("/home/dev/logs/project/.git/worktrees/fix/locked")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/fix/index")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/fix/nested/locked")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/logs/HEAD")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/logs/worktrees/fix/locked")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/worktrees/fix/logs/HEAD")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/logs/refs/remotes/origin/fix")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/FETCH_HEAD")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/HEAD.lock")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/objects/ab/cdef")
+        ));
     }
 
     #[test]

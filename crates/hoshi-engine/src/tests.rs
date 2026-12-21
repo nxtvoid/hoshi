@@ -6164,6 +6164,7 @@ fn a_failed_branch_read_still_completes_worktree_adoption_and_session_moves() {
         turn_id: "turn-1".into(),
         workspace,
         claimed: Vec::new(),
+        cwd_before: Some(git::normalize(&harness.root)),
     };
     let weak = Arc::downgrade(&harness.engine.state);
     attach_created_worktree(&weak, "t", &check);
@@ -6440,6 +6441,243 @@ fn a_worktree_the_agent_adds_beside_the_project_and_works_in_becomes_the_thread_
         .unwrap();
     assert!(worktree.is_dir());
     let _ = git::remove_worktree(&harness.root, &expected);
+}
+
+#[test]
+fn an_initializing_worktree_is_not_attached_until_ready() {
+    let repo = git::tests::temp_repository("engine-init-worktree");
+    let worktree = sibling(&repo, "init");
+    let locked_wt = sibling(&repo, "locked");
+    let store = Store::open_in_memory().unwrap();
+    let harness = Harness::new("init-worktree", repo.clone(), store, Vec::new());
+    let before = git::worktrees(&harness.root).unwrap();
+    git::add_worktree(&harness.root, &worktree, "feat/init").unwrap();
+    let worktree_str = git::normalize(&worktree.to_string_lossy());
+
+    let meta_name = worktree.file_name().unwrap().to_string_lossy().into_owned();
+    let admin_dir = repo.join(".git").join("worktrees").join(meta_name);
+    let lock_file = admin_dir.join("locked");
+    let dot_git = worktree.join(".git");
+    let original_dot_git = std::fs::read(&dot_git).unwrap();
+    std::fs::write(&lock_file, "inicializando\n").unwrap();
+    std::fs::remove_file(&dot_git).unwrap();
+
+    let mut workspace = worktree::TurnWorkspace {
+        repository: harness.root.clone(),
+        worktrees_before: before.clone(),
+        tool_inputs: Vec::new(),
+        moved: false,
+    };
+    workspace.record_tool_input(&format!("cd {worktree_str} && ls"));
+    let check = WorktreeCheck {
+        turn_id: "turn-1".into(),
+        workspace,
+        claimed: Vec::new(),
+        cwd_before: Some(git::normalize(&harness.root)),
+    };
+    let weak = Arc::downgrade(&harness.engine.state);
+    attach_created_worktree(&weak, "t", &check);
+    assert_eq!(harness.thread("t").worktree_path, None);
+
+    std::fs::write(&dot_git, &original_dot_git).unwrap();
+    let index_lock = admin_dir.join("index.lock");
+    std::fs::write(&index_lock, "").unwrap();
+    attach_created_worktree(&weak, "t", &check);
+    assert_eq!(harness.thread("t").worktree_path, None);
+
+    std::fs::remove_file(&index_lock).unwrap();
+    std::fs::remove_file(&lock_file).unwrap();
+    attach_created_worktree(&weak, "t", &check);
+    let thread = harness.thread("t");
+    assert_eq!(thread.worktree_path.as_deref(), Some(worktree_str.as_str()));
+    assert_eq!(thread.branch.as_deref(), Some("feat/init"));
+
+    let _ = git::stdout(
+        &harness.root,
+        &[
+            "worktree",
+            "add",
+            "--lock",
+            "--reason",
+            "review",
+            "-b",
+            "feat/locked",
+            &locked_wt.to_string_lossy(),
+            "HEAD",
+        ],
+    )
+    .unwrap();
+    let locked_str = git::normalize(&locked_wt.to_string_lossy());
+    let locked_admin = repo
+        .join(".git")
+        .join("worktrees")
+        .join(locked_wt.file_name().unwrap());
+    let locked_index_lock = locked_admin.join("index.lock");
+    std::fs::write(&locked_index_lock, "").unwrap();
+
+    let mut locked_workspace = worktree::TurnWorkspace {
+        repository: harness.root.clone(),
+        worktrees_before: before,
+        tool_inputs: Vec::new(),
+        moved: false,
+    };
+    locked_workspace.record_tool_input(&format!("cd {locked_str} && ls"));
+    let locked_check = WorktreeCheck {
+        turn_id: "turn-2".into(),
+        workspace: locked_workspace,
+        claimed: Vec::new(),
+        cwd_before: Some(worktree_str.clone()),
+    };
+    attach_created_worktree(&weak, "t", &locked_check);
+    assert_eq!(
+        harness.thread("t").worktree_path.as_deref(),
+        Some(worktree_str.as_str())
+    );
+
+    std::fs::remove_file(&locked_index_lock).unwrap();
+    attach_created_worktree(&weak, "t", &locked_check);
+    let thread = harness.thread("t");
+    assert_eq!(thread.worktree_path.as_deref(), Some(locked_str.as_str()));
+    assert_eq!(thread.branch.as_deref(), Some("feat/locked"));
+
+    let _ = git::unlock_worktree(&harness.root, &locked_str);
+    let _ = git::remove_worktree(&harness.root, &locked_str);
+    let _ = git::remove_worktree(&harness.root, &worktree_str);
+}
+
+#[test]
+fn an_initializing_sibling_preserves_ambiguity_and_stale_discovery_cannot_overwrite_a_move() {
+    let repo = git::tests::temp_repository("engine-ambiguous-init");
+    let wt_a = sibling(&repo, "alpha");
+    let wt_b = sibling(&repo, "beta");
+    let store = Store::open_in_memory().unwrap();
+    let harness = Harness::new("ambiguous-init", repo.clone(), store, Vec::new());
+    let before = git::worktrees(&harness.root).unwrap();
+    git::add_worktree(&harness.root, &wt_a, "feat/alpha").unwrap();
+    git::add_worktree(&harness.root, &wt_b, "feat/beta").unwrap();
+    let a_str = git::normalize(&wt_a.to_string_lossy());
+    let b_str = git::normalize(&wt_b.to_string_lossy());
+
+    let b_admin = repo
+        .join(".git")
+        .join("worktrees")
+        .join(wt_b.file_name().unwrap());
+    let b_lock = b_admin.join("locked");
+    std::fs::write(&b_lock, "initializing\n").unwrap();
+
+    let mut ambiguous = worktree::TurnWorkspace {
+        repository: harness.root.clone(),
+        worktrees_before: before.clone(),
+        tool_inputs: Vec::new(),
+        moved: false,
+    };
+    ambiguous.record_tool_input(&format!("diff -r {a_str} {b_str}"));
+    let ambiguous_check = WorktreeCheck {
+        turn_id: "turn-1".into(),
+        workspace: ambiguous,
+        claimed: Vec::new(),
+        cwd_before: Some(git::normalize(&harness.root)),
+    };
+    let weak = Arc::downgrade(&harness.engine.state);
+    attach_created_worktree(&weak, "t", &ambiguous_check);
+    assert_eq!(harness.thread("t").worktree_path, None);
+    std::fs::remove_file(&b_lock).unwrap();
+
+    let mut stale_workspace = worktree::TurnWorkspace {
+        repository: harness.root.clone(),
+        worktrees_before: before,
+        tool_inputs: Vec::new(),
+        moved: false,
+    };
+    stale_workspace.record_tool_input(&format!("cd {a_str} && ls"));
+    let stale_check = WorktreeCheck {
+        turn_id: "turn-1".into(),
+        workspace: stale_workspace,
+        claimed: Vec::new(),
+        cwd_before: Some(git::normalize(&harness.root)),
+    };
+    {
+        let mut state = lock(&harness.engine.state);
+        let events = record_worktree(
+            &state.model,
+            "t",
+            b_str.clone(),
+            Some("feat/beta".into()),
+            true,
+        );
+        state.commit(&events, &now()).unwrap();
+    }
+    attach_created_worktree(&weak, "t", &stale_check);
+    assert_eq!(
+        harness.thread("t").worktree_path.as_deref(),
+        Some(b_str.as_str())
+    );
+
+    let _ = git::remove_worktree(&harness.root, &a_str);
+    let _ = git::remove_worktree(&harness.root, &b_str);
+}
+
+#[test]
+fn turn_completion_waits_for_initializing_worktree_before_starting_queued_turn() {
+    let repo = git::tests::temp_repository("engine-deferred-queue");
+    commit_in(&repo.to_string_lossy(), "README.md");
+    let worktree = sibling(&repo, "deferred");
+    let name = worktree.file_name().unwrap().to_string_lossy().into_owned();
+    let script = vec![
+        bash(&format!("git worktree add ../{name} -b feat/deferred main")),
+        bash(&format!("cd ../{name} && echo ok > done.txt")),
+    ];
+    let store = Store::open_in_memory().unwrap();
+    let harness = Harness::new("deferred-queue", repo.clone(), store, script);
+    harness.send("t", "m1", "create worktree");
+    let before = checkpoint::reference("t", "m1", Moment::Before);
+    wait_until(|| checkpoint::exists(&harness.root, &before));
+
+    git::add_worktree(&harness.root, &worktree, "feat/deferred").unwrap();
+    std::fs::write(worktree.join("done.txt"), "ok\n").unwrap();
+    let worktree_str = git::normalize(&worktree.to_string_lossy());
+    let admin_dir = repo
+        .join(".git")
+        .join("worktrees")
+        .join(worktree.file_name().unwrap());
+    let lock_file = admin_dir.join("locked");
+    let dot_git = worktree.join(".git");
+    let original_dot_git = std::fs::read(&dot_git).unwrap();
+    std::fs::write(&lock_file, "initializing\n").unwrap();
+    std::fs::remove_file(&dot_git).unwrap();
+
+    {
+        let mut state = lock(&harness.engine.state);
+        state.own_turns.insert("m2".into());
+    }
+    harness.send("t", "m2", "follow up in new worktree");
+
+    let dot_git_restore = dot_git.clone();
+    let lock_file_remove = lock_file.clone();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        std::fs::write(&dot_git_restore, &original_dot_git).unwrap();
+        let _ = std::fs::remove_file(&lock_file_remove);
+    });
+
+    lock(&harness.engine.state).receive(
+        "t",
+        "m1",
+        ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    wait_until(|| harness.adapter.requests.lock().unwrap().len() >= 2);
+    releaser.join().unwrap();
+
+    assert_eq!(
+        harness.adapter.requests.lock().unwrap()[1].cwd,
+        worktree_str
+    );
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("feat/deferred"));
+    interrupt(&harness);
+    harness.wait_for_turn_end();
+    let _ = git::remove_worktree(&harness.root, &worktree_str);
 }
 
 #[test]

@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 const BRANCH_READ_ATTEMPTS: usize = 3;
 const BRANCH_READ_RETRY_DELAY: Duration = Duration::from_millis(25);
+const WORKTREE_LIST_ATTEMPTS: usize = 3;
+const WORKTREE_LIST_RETRY_DELAY: Duration = Duration::from_millis(25);
 #[cfg(windows)]
 const REMOVE_WORKTREE_RETRIES: u32 = 5;
 #[cfg(windows)]
@@ -156,18 +158,208 @@ fn finish_deregistered_worktree_removal(repository: &str, path: &str, key: &str)
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEntry {
+    pub path: String,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: Option<String>,
+    pub prunable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeReadiness {
+    Ready,
+    Incomplete,
+    CheckoutPending,
+    Invalid,
+}
+
 /// Every worktree of the repository at `dir`, the main one included, as normalized paths.
 pub fn worktrees(dir: &str) -> Option<Vec<String>> {
-    let output = git(dir, &["worktree", "list", "--porcelain"]).ok()?;
-    if !output.status.success() {
+    Some(
+        worktree_entries(dir)?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect(),
+    )
+}
+
+/// Every worktree entry of the repository at `dir`, with normalized paths.
+pub fn worktree_entries(dir: &str) -> Option<Vec<WorktreeEntry>> {
+    for attempt in 0..WORKTREE_LIST_ATTEMPTS {
+        let mut command = command(dir, &["worktree", "list", "--porcelain"]);
+        command.env("LC_ALL", "C");
+        match execute(command, Pace::Quick, None) {
+            Ok(output) if output.status.success() => {
+                let listing = String::from_utf8_lossy(&output.stdout);
+                let entries = parse_worktree_entries(&listing)
+                    .into_iter()
+                    .map(|mut entry| {
+                        entry.path = normalize(&entry.path);
+                        entry
+                    })
+                    .collect();
+                return Some(entries);
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+                if stderr.contains("not a git repository") {
+                    return None;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return None;
+            }
+            Err(_) => {}
+        }
+        if attempt + 1 < WORKTREE_LIST_ATTEMPTS && Path::new(dir).is_dir() {
+            thread::sleep(WORKTREE_LIST_RETRY_DELAY);
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn parse_worktree_entries(listing: &str) -> Vec<WorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut current: Option<WorktreeEntry> = None;
+    let finish = |entries: &mut Vec<WorktreeEntry>, current: &mut Option<WorktreeEntry>| {
+        if let Some(entry) = current.take() {
+            entries.push(entry);
+        }
+    };
+    for raw in listing.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            finish(&mut entries, &mut current);
+        } else if let Some(path) = line.strip_prefix("worktree ") {
+            finish(&mut entries, &mut current);
+            current = Some(WorktreeEntry {
+                path: path.to_owned(),
+                head: None,
+                branch: None,
+                detached: false,
+                bare: false,
+                locked: None,
+                prunable: false,
+            });
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                entry.head = Some(head.to_owned());
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                entry.branch = Some(branch.to_owned());
+            } else if line == "detached" {
+                entry.detached = true;
+            } else if line == "bare" {
+                entry.bare = true;
+            } else if line == "locked" {
+                entry.locked = Some(String::new());
+            } else if let Some(reason) = line.strip_prefix("locked ") {
+                entry.locked = Some(reason.to_owned());
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                entry.prunable = true;
+            }
+        }
+    }
+    finish(&mut entries, &mut current);
+    entries
+}
+
+pub fn worktree_readiness(repository: &str, entry: &WorktreeEntry) -> WorktreeReadiness {
+    if entry.prunable || entry.bare {
+        return WorktreeReadiness::Invalid;
+    }
+    let path = Path::new(&entry.path);
+    if !path.is_dir() {
+        return WorktreeReadiness::Invalid;
+    }
+    let dot_git = path.join(".git");
+    if !dot_git.exists() {
+        return WorktreeReadiness::Incomplete;
+    }
+    let mut admin_dir = None;
+    if dot_git.is_dir() {
+        if common_dir(&entry.path) != common_dir(repository) {
+            return WorktreeReadiness::Invalid;
+        }
+    } else if dot_git.is_file() {
+        let Some(gitdir) = linked_git_dir(path) else {
+            return WorktreeReadiness::Incomplete;
+        };
+        if gitdir.is_dir() {
+            let commondir_file = gitdir.join("commondir");
+            if !commondir_file.exists() {
+                return WorktreeReadiness::Incomplete;
+            }
+            let Ok(raw_common) = std::fs::read_to_string(&commondir_file) else {
+                return WorktreeReadiness::Incomplete;
+            };
+            let raw_common = raw_common.trim();
+            if raw_common.is_empty() {
+                return WorktreeReadiness::Incomplete;
+            }
+            if let Some(repo_common) = common_dir(repository) {
+                let candidate_common = PathBuf::from(raw_common);
+                let candidate_common = if candidate_common.is_absolute() {
+                    candidate_common
+                } else {
+                    gitdir.join(candidate_common)
+                };
+                if Path::new(&normalize(&candidate_common.to_string_lossy())) != repo_common {
+                    return WorktreeReadiness::Invalid;
+                }
+            }
+            if gitdir.join("HEAD.lock").exists() || gitdir.join("index.lock").exists() {
+                return WorktreeReadiness::Incomplete;
+            }
+            admin_dir = Some(gitdir);
+        }
+    } else {
+        return WorktreeReadiness::Incomplete;
+    }
+    let valid_head = entry.branch.is_some()
+        || (entry.detached && entry.head.as_deref().is_some_and(|oid| !is_zero_oid(oid)));
+    if !valid_head {
+        return WorktreeReadiness::Incomplete;
+    }
+    if entry.locked.as_deref() == Some("initializing") {
+        return WorktreeReadiness::CheckoutPending;
+    }
+    if entry.locked.is_some()
+        && admin_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.join("index").exists())
+    {
+        return WorktreeReadiness::CheckoutPending;
+    }
+    WorktreeReadiness::Ready
+}
+
+fn linked_git_dir(worktree_path: &Path) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
+    let target = content.trim().strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
         return None;
     }
-    let paths = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree "))
-        .map(normalize)
-        .collect();
-    Some(paths)
+    let target = PathBuf::from(target);
+    Some(if target.is_absolute() {
+        target
+    } else {
+        worktree_path.join(target)
+    })
+}
+
+fn is_zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|byte| byte == b'0')
 }
 
 /// Checks out an existing `branch` in a new worktree at `path`, as it was before it was
@@ -180,20 +372,11 @@ pub fn restore_worktree(repository: &str, path: &str, branch: &str) -> Result<()
 
 /// Why the worktree at `path` is locked: `Some` with git's reason (maybe empty) when it is.
 pub fn lock_reason(repository: &str, path: &str) -> Option<String> {
-    let listing = stdout(repository, &["worktree", "list", "--porcelain"]).ok()?;
     let wanted = normalize(path);
-    listing.split("\n\n").find_map(|entry| {
-        let mut lines = entry.lines();
-        let worktree = lines.next()?.strip_prefix("worktree ")?;
-        if normalize(worktree) != wanted {
-            return None;
-        }
-        lines.find_map(|line| {
-            (line == "locked")
-                .then(String::new)
-                .or_else(|| line.strip_prefix("locked ").map(str::to_owned))
-        })
-    })
+    worktree_entries(repository)?
+        .into_iter()
+        .find(|entry| entry.path == wanted)
+        .and_then(|entry| entry.locked)
 }
 
 pub fn unlock_worktree(repository: &str, path: &str) -> Result<(), String> {
@@ -829,5 +1012,147 @@ pub(crate) mod tests {
         assert!(!worktree.exists());
         releaser.join().unwrap();
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn parse_worktree_entries_preserves_structured_fields_across_crlf() {
+        let listing = "\
+worktree /repo\r\n\
+HEAD 1111111111111111111111111111111111111111\r\n\
+branch refs/heads/main\r\n\
+\r\n\
+worktree /wt-init\r\n\
+HEAD 0000000000000000000000000000000000000000\r\n\
+detached\r\n\
+locked inicializando\r\n\
+\r\n\
+worktree /wt-user-lock\r\n\
+HEAD 2222222222222222222222222222222222222222\r\n\
+branch refs/heads/feat/a\r\n\
+locked kept by hand\r\n\
+\r\n\
+worktree /wt-bare-lock\r\n\
+HEAD 3333333333333333333333333333333333333333\r\n\
+branch refs/heads/feat/b\r\n\
+locked\r\n\
+\r\n\
+worktree /wt-gone\r\n\
+HEAD 4444444444444444444444444444444444444444\r\n\
+detached\r\n\
+prunable gitdir file points to non-existent location\r\n";
+
+        let entries = parse_worktree_entries(listing);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].path, "/repo");
+        assert_eq!(entries[0].branch.as_deref(), Some("refs/heads/main"));
+        assert!(!entries[0].detached && !entries[0].prunable && entries[0].locked.is_none());
+
+        assert_eq!(entries[1].path, "/wt-init");
+        assert!(entries[1].detached);
+        assert_eq!(entries[1].locked.as_deref(), Some("inicializando"));
+        assert!(is_zero_oid(entries[1].head.as_deref().unwrap()));
+
+        assert_eq!(entries[2].locked.as_deref(), Some("kept by hand"));
+        assert_eq!(entries[3].locked.as_deref(), Some(""));
+        assert!(entries[4].prunable);
+    }
+
+    #[test]
+    fn worktree_readiness_checks_structure_locks_and_repository_identity() {
+        let repo = temp_repository("worktree-readiness");
+        let repo_str = repo.to_string_lossy().into_owned();
+        let other_repo = temp_repository("worktree-readiness-other");
+        let worktree = repo.with_extension("ready-wt");
+        let _ = std::fs::remove_dir_all(&worktree);
+        add_worktree(&repo_str, &worktree, "hoshi/ready").unwrap();
+        let worktree_str = normalize(&worktree.to_string_lossy());
+
+        let meta_name = worktree.file_name().unwrap().to_string_lossy().into_owned();
+        let admin_dir = repo.join(".git").join("worktrees").join(meta_name);
+        let lock_file = admin_dir.join("locked");
+        let dot_git = worktree.join(".git");
+        let original_dot_git = std::fs::read(&dot_git).unwrap();
+
+        let current_entry = || {
+            worktree_entries(&repo_str)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.path == worktree_str)
+                .unwrap()
+        };
+
+        assert_eq!(
+            worktree_readiness(&repo_str, &current_entry()),
+            WorktreeReadiness::Ready
+        );
+
+        std::fs::write(&lock_file, "inicializando\n").unwrap();
+        std::fs::remove_file(&dot_git).unwrap();
+        assert_eq!(
+            worktree_readiness(&repo_str, &current_entry()),
+            WorktreeReadiness::Incomplete
+        );
+
+        std::fs::write(&dot_git, &original_dot_git).unwrap();
+        let index_lock = admin_dir.join("index.lock");
+        std::fs::write(&index_lock, "").unwrap();
+        assert_eq!(
+            worktree_readiness(&repo_str, &current_entry()),
+            WorktreeReadiness::Incomplete
+        );
+        std::fs::remove_file(&index_lock).unwrap();
+
+        let index_file = admin_dir.join("index");
+        let original_index = std::fs::read(&index_file).unwrap();
+        std::fs::remove_file(&index_file).unwrap();
+        assert_eq!(
+            worktree_readiness(&repo_str, &current_entry()),
+            WorktreeReadiness::CheckoutPending
+        );
+        std::fs::write(&index_file, &original_index).unwrap();
+        assert_eq!(
+            worktree_readiness(&repo_str, &current_entry()),
+            WorktreeReadiness::Ready
+        );
+
+        std::fs::write(&lock_file, "initializing\n").unwrap();
+        assert_eq!(
+            worktree_readiness(&repo_str, &current_entry()),
+            WorktreeReadiness::CheckoutPending
+        );
+        std::fs::remove_file(&lock_file).unwrap();
+
+        let mut zero_detached = current_entry();
+        zero_detached.branch = None;
+        zero_detached.detached = true;
+        zero_detached.head = Some("0000000000000000000000000000000000000000".into());
+        assert_eq!(
+            worktree_readiness(&repo_str, &zero_detached),
+            WorktreeReadiness::Incomplete
+        );
+
+        let mut valid_detached = current_entry();
+        valid_detached.branch = None;
+        valid_detached.detached = true;
+        assert_eq!(
+            worktree_readiness(&repo_str, &valid_detached),
+            WorktreeReadiness::Ready
+        );
+
+        let mut prunable = current_entry();
+        prunable.prunable = true;
+        assert_eq!(
+            worktree_readiness(&repo_str, &prunable),
+            WorktreeReadiness::Invalid
+        );
+
+        assert_eq!(
+            worktree_readiness(&other_repo.to_string_lossy(), &current_entry()),
+            WorktreeReadiness::Invalid
+        );
+
+        remove_worktree(&repo_str, &worktree_str).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&other_repo);
     }
 }
