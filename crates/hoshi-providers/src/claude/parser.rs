@@ -1532,8 +1532,10 @@ impl ClaudeParser {
 
     /// The turn switched the process to `model`, `None` for the default one, at `effort`.
     pub(super) fn retarget(&mut self, model: Option<&str>, effort: Option<Effort>) {
-        self.context_window =
-            Self::with_catalog(self.subagents.catalog(), model, effort).context_window;
+        let catalog = self.queue.state().catalog.clone();
+        let (slug, _) = catalog.run(model, None);
+        self.context_window = catalog.context_window(&slug);
+        self.subagents.set_catalog(catalog);
         self.subagents.retarget(model, effort);
     }
 }

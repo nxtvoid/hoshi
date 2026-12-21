@@ -60,11 +60,6 @@ pub fn apply_settings(
             };
             engine.set_adapters(adapters_with(settings, home, &kept));
         }
-        if before.claude_code.custom_models != after.claude_code.custom_models
-            && let Some(adapter) = engine.adapter_of(DEFAULT_PROVIDER)
-        {
-            adapter.set_custom_models(&after.claude_code.custom_models);
-        }
         configure(engine, settings, home);
         if before.antigravity != after.antigravity {
             engine.check_provider_account(ANTIGRAVITY);

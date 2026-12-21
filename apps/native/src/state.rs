@@ -408,16 +408,13 @@ impl Workspace {
     fn refresh_catalog(&self, picker: bool, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
-            if cx
-                .background_spawn(async move { engine.refresh_model_picker(picker) })
-                .await
-            {
-                this.update(cx, |this, cx| {
-                    this.apply_live_catalog();
-                    cx.notify();
-                })
-                .ok();
-            }
+            cx.background_spawn(async move { engine.refresh_model_picker(picker) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.apply_live_catalog();
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -433,7 +430,7 @@ impl Workspace {
     pub fn toggle_custom_model(&mut self, id: String, cx: &mut Context<Self>) {
         let allowed = self.can_add_custom_model(&id);
         let custom = &mut self.settings.providers.claude_code.custom_models;
-        if let Some(index) = custom.iter().position(|s| s.eq_ignore_ascii_case(&id)) {
+        if let Some(index) = custom.iter().position(|s| s == &id) {
             custom.remove(index);
         } else if allowed {
             custom.push(id);
@@ -1017,10 +1014,39 @@ impl Workspace {
         if let Some(path) = self.settings_path.clone() {
             let snapshot = hoshi_app::settings::Snapshot::of(&self.settings);
             let (engine, previous) = (self.engine.clone(), self.settings.clone());
-            cx.background_spawn(async move {
-                hoshi_app::apply_settings(&engine, &path, &previous, &snapshot)
+            cx.spawn(async move |this, cx| {
+                let attempted = snapshot
+                    .settings
+                    .providers
+                    .claude_code
+                    .custom_models
+                    .clone();
+                let result = cx
+                    .background_spawn(async move {
+                        hoshi_app::apply_settings(&engine, &path, &previous, &snapshot).map_err(
+                            |error| (error, hoshi_app::settings::saved_custom_models(&path)),
+                        )
+                    })
+                    .await;
+                if let Err((error, saved)) = result {
+                    eprintln!("hoshi: could not save settings: {error}");
+                    this.update(cx, |this, cx| {
+                        let custom = &mut this.settings.providers.claude_code.custom_models;
+                        if *custom == attempted && *custom != saved {
+                            *custom = saved;
+                            if let Some(adapter) =
+                                this.engine.adapter_of(hoshi_core::DEFAULT_PROVIDER)
+                            {
+                                adapter.set_custom_models(custom);
+                                this.apply_live_catalog();
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
         }
         cx.notify();
     }

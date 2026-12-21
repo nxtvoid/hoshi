@@ -4,7 +4,6 @@ use crate::claude::{ClaudeCodeAdapter, control};
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -137,6 +136,14 @@ impl Manifest {
             })
     }
 
+    fn accepts_custom(&self, id: &str) -> bool {
+        let k = key(id);
+        valid_id(id)
+            && k != "default"
+            && self.find(canonical(&k)).is_none()
+            && !self.reported_ids.contains(&k)
+    }
+
     fn merge(&mut self, reported: &[Value], custom: &[String]) {
         self.routes.clear();
         self.extras.clear();
@@ -197,8 +204,10 @@ impl Manifest {
             }
             self.extras.push(model);
         }
+        self.reported_ids = seen;
+        let mut exact = HashSet::new();
         for id in custom {
-            if valid_id(id) && self.find(canonical(&key(id))).is_none() && seen.insert(key(id)) {
+            if self.accepts_custom(id) && exact.insert(id) {
                 self.extras.push(extra(id, id));
             }
         }
@@ -227,6 +236,15 @@ fn decode(value: &Value, current: &Manifest) -> Option<Manifest> {
 }
 
 fn store(path: &Path, now: i64, value: Value) {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(bytes) = fs::read(path)
+        && let Ok(cache) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(current) = decode(&cache["manifest"], &manifest())
+        && decode(&value, &current).is_none()
+    {
+        return;
+    }
     let cache = json!({"fetchedAt":now,"manifest":value});
     let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
     if let Some(parent) = path.parent() {
@@ -242,12 +260,8 @@ fn store(path: &Path, now: i64, value: Value) {
 
 impl Catalog {
     pub(in crate::claude) fn can_add(&self, id: &str) -> bool {
-        let k = key(id);
-        let m = self.snapshot();
-        valid_id(id)
-            && k != "default"
-            && m.find(canonical(&k)).is_none()
-            && !m.extras.iter().any(|e| key(&e.slug) == k)
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.active.accepts_custom(id) && !state.custom.iter().any(|s| s == id)
     }
 
     pub(in crate::claude) fn load(home: &Path, custom: &[String]) -> Self {
@@ -436,6 +450,50 @@ mod tests {
         );
         assert_eq!(added[2].efforts, [Effort::High]);
         assert_eq!(added[2].name, "Test");
+    }
+
+    #[test]
+    fn custom_ids_keep_case_but_reported_aliases_are_reserved() {
+        let catalog = Catalog::default();
+        catalog.set_custom(&["Team".into()]);
+        assert!(catalog.can_add("team"));
+        assert!(!catalog.can_add("Team"));
+        catalog.set_custom(&["Team".into(), "team".into(), "Team".into()]);
+        assert_eq!(catalog.snapshot().extras.len(), 2);
+        assert!(!catalog.can_add("OPUS"));
+    }
+
+    #[test]
+    fn a_correction_can_restore_previous_defaults_at_the_same_revision() {
+        let original: Value = serde_json::from_str(MANIFEST).unwrap();
+        let mut changed = original.clone();
+        changed["defaults"]["chat"] = json!("claude-sonnet-5-5");
+        let changed = decode(&changed, &manifest()).unwrap();
+        let corrected = decode(&original, &changed).unwrap();
+        assert_ne!(
+            changed.resolve(None, None, false, false),
+            corrected.resolve(None, None, false, false)
+        );
+        assert_eq!(
+            corrected.resolve(None, None, false, false),
+            manifest().resolve(None, None, false, false)
+        );
+    }
+
+    #[test]
+    fn a_late_writer_cannot_downgrade_the_cache() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = home.join("caches/claude-manifest.json");
+        let old: Value = serde_json::from_str(MANIFEST).unwrap();
+        let mut new = old.clone();
+        new["updatedAt"] = json!("2099-01-01T00:00:00Z");
+        store(&path, 42, new);
+        store(&path, 43, old);
+        assert_eq!(
+            Catalog::load(&home, &[]).refresh.lock().unwrap().fetched,
+            Some(42)
+        );
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

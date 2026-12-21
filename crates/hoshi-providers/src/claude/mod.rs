@@ -27,7 +27,7 @@ use process::*;
 use queue::*;
 use turn::*;
 
-use crate::process::{ProcessTurn, Stdin, hide_console, spawn_turn};
+use crate::process::{ProcessTurn, Stdin, spawn_turn};
 use crate::version::{Version, parse_version};
 use crate::{
     CommitMessage, CommitMessageRequest, DEFERRED_TOOLS, GeneratedTitle, Installation,
@@ -47,7 +47,7 @@ use requests::{Access, Grants, Requests};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -118,16 +118,12 @@ impl ClaudeCodeAdapter {
     fn read_version(&self) -> Option<Version> {
         let mut command = Command::new(self.binary()?);
         crate::updater::with_search_path(&mut command);
-        command
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        hide_console(&mut command);
-        let output = command.output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        parse_version(&String::from_utf8_lossy(&output.stdout))
+        command.arg("--version");
+        parse_version(&crate::process::output_within(
+            command,
+            Duration::from_secs(5),
+            64 * 1024,
+        )?)
     }
 
     fn version_text(&self) -> Option<String> {

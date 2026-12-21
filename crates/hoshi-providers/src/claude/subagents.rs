@@ -79,6 +79,9 @@ impl Subagent {
 }
 
 impl Subagents {
+    pub(super) fn set_catalog(&mut self, catalog: std::sync::Arc<Manifest>) {
+        self.catalog = Some(catalog);
+    }
     pub(super) fn catalog(&self) -> std::sync::Arc<Manifest> {
         self.catalog.clone().unwrap_or_else(manifest)
     }

@@ -391,6 +391,7 @@ pub struct ClaudeCodeSettings {
     pub added: bool,
     pub enabled: bool,
     pub binary_path: Option<String>,
+    #[serde(skip_serializing)]
     pub custom_models: Vec<String>,
     pub subagent_effort: SubagentEffort,
 }

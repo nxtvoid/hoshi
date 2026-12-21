@@ -6,7 +6,7 @@ use crate::days_since_epoch;
 use crate::version::{Version, parse_version};
 use hoshi_core::{Effort, ModelInfo, ProviderModels};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 mod catalog;
 pub(super) use catalog::Catalog;
@@ -22,6 +22,8 @@ pub(crate) struct Manifest {
     routes: HashMap<String, String>,
     #[serde(skip)]
     extras: Vec<ModelInfo>,
+    #[serde(skip)]
+    reported_ids: HashSet<String>,
     version: u32,
     updated_at: chrono::DateTime<chrono::Utc>,
     defaults: Defaults,
@@ -139,12 +141,6 @@ pub(crate) fn manifest() -> Arc<Manifest> {
 }
 
 impl Manifest {
-    pub(super) fn same_models(&self, other: &Self) -> bool {
-        self.updated_at == other.updated_at
-            && self.routes == other.routes
-            && self.extras == other.extras
-    }
-
     fn parse(text: &str) -> serde_json::Result<Self> {
         serde_json::from_str(text)
     }

@@ -519,9 +519,9 @@ impl PickerList {
                 })
         });
         let id = query.trim();
-        let remove = custom.iter().any(|s| s.eq_ignore_ascii_case(id));
+        let remove = custom.iter().any(|s| s == id);
         let action = (if searching {
-            *can_add && listing.rows.is_empty() || remove
+            *can_add || remove
         } else {
             matches!(tab, ModelTab::Provider(p) if p == hoshi_core::DEFAULT_PROVIDER)
         })
@@ -542,6 +542,7 @@ impl PickerList {
             Some(
                 div()
                     .id("custom-model")
+                    .debug_selector(|| "custom-model".into())
                     .px_2()
                     .py_1p5()
                     .rounded_lg()
@@ -766,6 +767,7 @@ fn model_row<H: PickerHost>(
     let foreground = colors.foreground;
     div()
         .id(("model-row", index))
+        .debug_selector(move || format!("model-row-{index}"))
         .group(group.clone())
         .flex()
         .items_center()
@@ -1157,6 +1159,11 @@ mod startup_tests {
             );
             let before = w.engine.provider_models();
             w.toggle_custom_model("EXAMPLE-MODEL".into(), cx);
+            assert!(
+                w.chosen_model(DEFAULT_PROVIDER, Some("example-model"))
+                    .is_some()
+            );
+            w.toggle_custom_model("example-model".into(), cx);
             w.set_models(before, cx);
             assert!(
                 !w.engine
@@ -1168,6 +1175,39 @@ mod startup_tests {
                 w.chosen_model(DEFAULT_PROVIDER, Some("example-model"))
                     .is_none()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picker_applies_cached_changes_and_rolls_back_a_failed_save(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&home).unwrap();
+        let (notify, notifications) = channel();
+        let engine = Arc::new(hoshi_engine::Engine::open(&home, notify).unwrap());
+        let adapter = Arc::new(hoshi_providers::ClaudeCodeAdapter::new(
+            Some("missing-test-cli".into()),
+            None,
+        ));
+        engine.set_adapter(Some(adapter.clone()));
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::new(engine, notifications, cx)));
+        cx.run_until_parked();
+        adapter.set_custom_models(&["example".into()]);
+        workspace.update(cx, |w, cx| w.refresh_model_picker(cx));
+        cx.run_until_parked();
+        workspace.update(cx, |w, cx| {
+            assert!(w.chosen_model(DEFAULT_PROVIDER, Some("example")).is_some());
+            let path = home.join("settings.json");
+            w.settings = hoshi_app::settings::load(&path);
+            w.settings_path = Some(path);
+            std::fs::create_dir(home.join("settings.claude-models.json.tmp")).unwrap();
+            w.toggle_custom_model("another".into(), cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| {
+            assert!(w.settings.providers.claude_code.custom_models.is_empty());
+            assert!(w.chosen_model(DEFAULT_PROVIDER, Some("another")).is_none());
         });
     }
 

@@ -223,10 +223,7 @@ impl RunningTurn for ClaudeTurn {
         let session = self.requests.session();
         let mut queue = self.queue.state();
         let request = request.clone().with_inline_handoff();
-        let current = self.catalog.snapshot();
-        if !Arc::ptr_eq(&queue.catalog, &current) && !queue.catalog.same_models(&current) {
-            return false;
-        }
+        let previous = std::mem::replace(&mut queue.catalog, self.catalog.snapshot());
         let woke = queue.woke;
         let lines = match next_turn(
             &self.launch,
@@ -237,12 +234,19 @@ impl RunningTurn for ClaudeTurn {
         ) {
             Ok(lines) => lines,
             Err(misfit) => {
+                queue.catalog = previous;
                 eprintln!(
                     "hoshi: the kept Claude Code process can't take the next turn: {misfit:?}"
                 );
                 return false;
             }
         };
+        if !Arc::ptr_eq(&previous, &queue.catalog) {
+            queue.retarget = Some((
+                request.model.clone().or_else(|| self.default_model.clone()),
+                request.effort,
+            ));
+        }
         let stdin = self.process.stdin();
         if lines.iter().all(|line| stdin.write_line(line)) {
             return true;
