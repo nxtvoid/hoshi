@@ -289,6 +289,12 @@ const OPEN_TOOL_CALLS: &str = "
       AND coalesce(json_extract(content_json, '$.interrupted'), 0) = 0
     ORDER BY ordinal";
 
+const OPEN_COMPACTIONS: &str = "
+    SELECT thread_id, id FROM thread_items
+    WHERE json_extract(content_json, '$.kind') = 'compaction'
+      AND json_extract(content_json, '$.status') = 'running'
+    ORDER BY ordinal";
+
 const THREAD_ITEM: &str = "
     SELECT id, thread_id, created_at, content_json
     FROM thread_items WHERE thread_id = ?1 AND id = ?2";
@@ -1039,6 +1045,15 @@ impl Store {
             .conn
             .prepare(ANSWERED_TASKS)?
             .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Compactions still marked running in the projection, oldest first, as `(thread_id, item_id)`.
+    pub fn open_compactions(&self) -> Result<Vec<(String, String)>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached(OPEN_COMPACTIONS)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?)
     }
 

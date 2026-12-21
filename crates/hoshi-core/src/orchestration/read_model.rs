@@ -14,8 +14,8 @@ pub struct ReadModel {
     pub(super) retries: BTreeMap<String, TurnRetry>,
     /// The MCP servers each thread already told of failing to start, since the app started.
     pub(super) mcp_failures: BTreeMap<String, BTreeSet<String>>,
-    /// The compaction each thread's running turn shows as running, by thread.
-    pub(super) compacting: BTreeMap<String, String>,
+    /// The compactions each thread's running turn shows as running, by thread.
+    pub(super) compacting: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ReadModel {
@@ -45,6 +45,19 @@ impl ReadModel {
             retries: BTreeMap::new(),
             mcp_failures: BTreeMap::new(),
             compacting: BTreeMap::new(),
+        }
+    }
+
+    /// Restores compactions that were still running when the app closed, so closing their
+    /// cut turns marks them failed rather than leaving them running forever.
+    pub fn restore_compacting(&mut self, open: impl IntoIterator<Item = (String, String)>) {
+        for (thread_id, item_id) in open {
+            if self.threads.contains_key(&thread_id) {
+                self.compacting
+                    .entry(thread_id)
+                    .or_default()
+                    .insert(item_id);
+            }
         }
     }
 
@@ -373,10 +386,17 @@ impl ReadModel {
                         ..
                     } => {
                         self.compacting
-                            .insert(item.thread_id.clone(), item.id.clone());
+                            .entry(item.thread_id.clone())
+                            .or_default()
+                            .insert(item.id.clone());
                     }
                     ItemContent::Compaction { .. } => {
-                        self.compacting.remove(&item.thread_id);
+                        if let Some(ids) = self.compacting.get_mut(&item.thread_id) {
+                            ids.remove(&item.id);
+                            if ids.is_empty() {
+                                self.compacting.remove(&item.thread_id);
+                            }
+                        }
                     }
                     _ => {}
                 }

@@ -21,8 +21,6 @@ pub fn context_percent(usage: &ContextUsage) -> Option<f32> {
     Some((usage.used_tokens as f32 / max as f32 * 100.).min(100.))
 }
 
-pub use hoshi_core::is_compact_command;
-
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -68,8 +66,9 @@ impl Composer {
     }
 
     /// Whether `text`, sent now, goes after compacting the thread.
-    pub(super) fn compacts_first(&self, text: &str, cx: &App) -> bool {
-        self.compaction(cx).is_some_and(|due| due.compact) && !is_compact_command(text)
+    pub(super) fn compacts_first(&self, text: &str, has_attachments: bool, cx: &App) -> bool {
+        self.compaction(cx).is_some_and(|due| due.compact)
+            && !hoshi_core::is_compact_message(text, has_attachments)
     }
 
     fn toggle_kept_history(&mut self, cx: &mut Context<Self>) {
@@ -298,8 +297,9 @@ pub fn arc(
 
 #[cfg(test)]
 mod tests {
-    use super::{context_percent, is_compact_command};
+    use super::context_percent;
     use hoshi_core::ContextUsage;
+    use hoshi_core::is_compact_command;
 
     fn usage(
         used_tokens: u64,

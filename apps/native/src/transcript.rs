@@ -789,7 +789,7 @@ fn sent_for_the_user(item: &ThreadItem) -> bool {
             attachments,
             task_result: None,
             ..
-        } => attachments.is_empty() && crate::compaction::is_compact_command(text),
+        } => hoshi_core::is_compact_message(text, !attachments.is_empty()),
         _ => false,
     }
 }

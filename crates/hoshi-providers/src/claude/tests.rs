@@ -144,7 +144,7 @@ fn a_compaction_reports_its_start_its_sizes_and_its_failure() {
 
     assert_eq!(
         parser.parse_line(&started.to_string()),
-        [ProviderOutput::CompactionStarted]
+        [ProviderOutput::CompactionStarted { id: None }]
     );
     let usage = parser.parse_line(&cached.to_string());
     assert!(matches!(
@@ -158,6 +158,7 @@ fn a_compaction_reports_its_start_its_sizes_and_its_failure() {
         parser.parse_line(&boundary.to_string()),
         [
             ProviderOutput::CompactionFinished {
+                id: None,
                 before_tokens: Some(45_831),
                 after_tokens: Some(6_534),
             },
@@ -172,6 +173,7 @@ fn a_compaction_reports_its_start_its_sizes_and_its_failure() {
     assert_eq!(
         parser.parse_line(&failed.to_string()),
         [ProviderOutput::CompactionFailed {
+            id: None,
             error: "Not enough messages to compact.".into()
         }]
     );

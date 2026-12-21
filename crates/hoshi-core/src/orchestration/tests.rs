@@ -80,6 +80,7 @@ fn compact_shows_its_compaction_at_once_and_ends_it_with_the_turn() {
         &mut model,
         "c1",
         ProviderOutput::CompactionFinished {
+            id: None,
             before_tokens: Some(150_000),
             after_tokens: Some(12_000),
         },
@@ -140,6 +141,7 @@ fn compact_shows_its_compaction_at_once_and_ends_it_with_the_turn() {
         &mut model,
         "c3",
         ProviderOutput::CompactionFinished {
+            id: None,
             before_tokens: None,
             after_tokens: None,
         },
@@ -184,6 +186,7 @@ fn compact_shows_its_compaction_at_once_and_ends_it_with_the_turn() {
         &mut model,
         "c5",
         ProviderOutput::CompactionFailed {
+            id: None,
             error: "  too long  ".into(),
         },
     );
@@ -208,6 +211,65 @@ fn compact_shows_its_compaction_at_once_and_ends_it_with_the_turn() {
             outcome: TurnOutcome::Completed,
         },
     );
+
+    run(&mut model, send("m2", "work")).unwrap();
+    let first_done = record(
+        &mut model,
+        "m2",
+        ProviderOutput::CompactionFinished {
+            id: Some("cmp-1".into()),
+            before_tokens: None,
+            after_tokens: None,
+        },
+    );
+    let second_started = record(
+        &mut model,
+        "m2",
+        ProviderOutput::CompactionStarted {
+            id: Some("cmp-2".into()),
+        },
+    );
+    let ended = record(
+        &mut model,
+        "m2",
+        ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        },
+    );
+    let item_id = |events: &[Event]| -> Option<String> {
+        events.iter().find_map(|event| match event {
+            Event::ItemAdded {
+                item:
+                    ThreadItem {
+                        id,
+                        content: ItemContent::Compaction { .. },
+                        ..
+                    },
+            } => Some(id.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(item_id(&first_done).as_deref(), Some("m2:compaction:cmp-1"));
+    assert_eq!(
+        item_id(&second_started).as_deref(),
+        Some("m2:compaction:cmp-2")
+    );
+    assert_eq!(item_id(&ended).as_deref(), Some("m2:compaction:cmp-2"));
+    assert_eq!(compaction_status(&ended), Some(CompactionStatus::Failed));
+
+    let late = record_between_turn_compaction(
+        &model,
+        "t",
+        "m2",
+        ProviderOutput::CompactionFinished {
+            id: Some("cmp-2".into()),
+            before_tokens: None,
+            after_tokens: None,
+        },
+        NOW,
+    );
+    assert_eq!(item_id(&late).as_deref(), Some("m2:compaction:cmp-2"));
+    assert_eq!(compaction_status(&late), Some(CompactionStatus::Done));
 
     let with_attachment = run(
         &mut model,

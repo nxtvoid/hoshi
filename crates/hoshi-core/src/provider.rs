@@ -118,15 +118,19 @@ pub enum ProviderOutput {
         run: u32,
     },
     /// The agent began compacting its conversation into a summary, as `/compact` asks.
-    CompactionStarted,
+    CompactionStarted {
+        id: Option<String>,
+    },
     /// The conversation was compacted; `before_tokens` and `after_tokens` are set when the
     /// provider reports them.
     CompactionFinished {
+        id: Option<String>,
         before_tokens: Option<u64>,
         after_tokens: Option<u64>,
     },
     /// Compacting failed; `error` is the provider's own message.
     CompactionFailed {
+        id: Option<String>,
         error: String,
     },
     /// The provider's session does not offer context compaction.

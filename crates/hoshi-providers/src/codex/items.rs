@@ -263,7 +263,7 @@ impl Translator {
             "imageView" => self.start(id, "Read".into(), json!({ "file_path": item["path"] })),
             "contextCompaction" => {
                 self.compacting = Some(self.used_tokens.unwrap_or_default());
-                vec![ProviderOutput::CompactionStarted]
+                vec![ProviderOutput::CompactionStarted { id: None }]
             }
             _ => Vec::new(),
         }
@@ -379,6 +379,7 @@ impl Translator {
             "contextCompaction" => {
                 let before = self.compacting.take().unwrap_or_default();
                 vec![ProviderOutput::CompactionFinished {
+                    id: None,
                     before_tokens: Some(before),
                     after_tokens: Some(self.used_tokens.unwrap_or(before)),
                 }]
@@ -1077,9 +1078,11 @@ fn within(call: &str, outputs: Vec<ProviderOutput>) -> Vec<ProviderOutput> {
             !matches!(
                 output,
                 ProviderOutput::ContextUsage(_)
+                    | ProviderOutput::ContextUsageCleared
                     | ProviderOutput::TaskList { .. }
-                    | ProviderOutput::CompactionStarted
+                    | ProviderOutput::CompactionStarted { .. }
                     | ProviderOutput::CompactionFinished { .. }
+                    | ProviderOutput::CompactionFailed { .. }
             )
         })
         .map(|output| ProviderOutput::Subagent {

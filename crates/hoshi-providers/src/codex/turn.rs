@@ -653,7 +653,8 @@ impl Turn {
         };
         *lock(&self.access) = request.access_mode;
         lock(&self.session_approvals).begin(&thread_id, request.access_mode);
-        let compact = request.prompt.trim() == COMPACT_COMMAND && request.attachments.is_empty();
+        let compact =
+            hoshi_core::is_compact_message(&request.prompt, !request.attachments.is_empty());
         let skills = skill_paths(connection, request);
         let prompt = match &request.handoff {
             Some(handoff) => {

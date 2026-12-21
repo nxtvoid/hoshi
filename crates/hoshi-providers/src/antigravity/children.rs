@@ -761,6 +761,9 @@ fn within(call: &str, outputs: Vec<ProviderOutput>) -> Vec<ProviderOutput> {
                 ProviderOutput::ContextUsage(_)
                     | ProviderOutput::ContextUsageCleared
                     | ProviderOutput::TaskList { .. }
+                    | ProviderOutput::CompactionStarted { .. }
+                    | ProviderOutput::CompactionFinished { .. }
+                    | ProviderOutput::CompactionFailed { .. }
             )
         })
         .map(|output| ProviderOutput::Subagent {

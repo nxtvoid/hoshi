@@ -682,7 +682,7 @@ impl Composer {
             .filter_map(|attachment| attachment.saved.clone())
             .chain(self.mentioned(cx))
             .collect();
-        let compact_first = self.compacts_first(&raw, cx);
+        let compact_first = self.compacts_first(&raw, !attachments.is_empty(), cx);
         let workspace = self.workspace.read(cx);
         let sending = match workspace.open_thread_id(cx) {
             Some(thread_id) => {

@@ -142,7 +142,7 @@ impl State {
             | ProviderOutput::Subagent { .. }
             | ProviderOutput::RequestOpened { .. }
             | ProviderOutput::TaskList { .. }
-            | ProviderOutput::CompactionStarted
+            | ProviderOutput::CompactionStarted { .. }
             | ProviderOutput::TurnCompleted { .. } => {
                 turn.answered = true;
                 None
@@ -606,6 +606,10 @@ impl State {
         if !active {
             return;
         }
+        self.clear_context_usage_for(thread_id);
+    }
+
+    pub(crate) fn clear_context_usage_for(&mut self, thread_id: &str) {
         self.context_usages.remove(thread_id);
         if let Err(error) = self.store.delete_context_usage(thread_id) {
             eprintln!("hoshi: failed to clear a context usage: {error}");

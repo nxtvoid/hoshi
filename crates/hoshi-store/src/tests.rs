@@ -1997,3 +1997,68 @@ fn upgrades_a_version_one_database() {
     assert_eq!(thread.session_id, None);
     assert_eq!(thread.model, None);
 }
+
+#[test]
+fn open_compactions_context_usage_deletion_and_legacy_compaction_json() {
+    let (mut store, mut model) = store_with_thread();
+    let usage = hoshi_core::ThreadContextUsage {
+        thread_id: "t".into(),
+        usage: hoshi_core::ContextUsage {
+            used_tokens: 42_000,
+            max_tokens: Some(1_000_000),
+            cache_ttl_secs: None,
+            cache_expires_at: None,
+        },
+    };
+    store.save_context_usage(&usage).unwrap();
+    assert_eq!(store.snapshot().unwrap().context_usages, [usage]);
+    store.delete_context_usage("t").unwrap();
+    assert!(store.snapshot().unwrap().context_usages.is_empty());
+
+    let events = decide(
+        &model,
+        Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: "c1".into(),
+            text: "/compact".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::User,
+        },
+        NOW,
+    )
+    .unwrap();
+    commit(&mut store, &mut model, events);
+    assert_eq!(
+        store.open_compactions().unwrap(),
+        [("t".into(), "c1:compaction".into())]
+    );
+
+    let done = record_output(
+        &model,
+        "t",
+        "c1",
+        ProviderOutput::CompactionFinished {
+            id: None,
+            before_tokens: None,
+            after_tokens: None,
+        },
+        NOW,
+    );
+    commit(&mut store, &mut model, done);
+    assert!(store.open_compactions().unwrap().is_empty());
+
+    let legacy: ItemContent = serde_json::from_str(
+        r#"{"kind":"compaction","status":"failed","beforeTokens":null,"afterTokens":null,"error":"old"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        legacy,
+        ItemContent::Compaction {
+            status: hoshi_core::CompactionStatus::Failed,
+            before_tokens: None,
+            after_tokens: None,
+            error: Some("old".into()),
+            unsupported: false,
+        }
+    );
+}

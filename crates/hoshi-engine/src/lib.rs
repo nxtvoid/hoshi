@@ -80,9 +80,10 @@ use hoshi_core::{
     SlashCommand, Snapshot, StreamDelta, StreamKind, SubagentEffort, TerminalAttach,
     ThreadBackgroundTasks, ThreadContextUsage, ThreadItem, ThreadPullRequest,
     ThreadPullRequestDetail, ThreadStatus, ThreadTitleSettings, ThreadWorkspace, TurnFailure,
-    TurnOutcome, UsageLimits, WorkspaceEntry, answers_message, close_stale_turn, decide,
-    record_branch, record_conversation_cursor, record_output, record_title, record_turn_changes,
-    record_worktree, record_worktree_left, retry_settled, start_queued_turn, turn_failed,
+    TurnOutcome, UsageLimits, WorkspaceEntry, answers_message, close_stale_compactions,
+    close_stale_turn, decide, record_branch, record_conversation_cursor, record_output,
+    record_title, record_turn_changes, record_worktree, record_worktree_left, retry_settled,
+    start_queued_turn, turn_failed,
 };
 use hoshi_core::{
     CodexAccount, DEFAULT_PROVIDER, ProviderAccountStatus, ProviderSignIn, ProviderSignInFailure,
@@ -815,6 +816,10 @@ impl Engine {
             None
         });
         state.merged_worktrees.restore(merged_cleanup);
+        match state.store.open_compactions() {
+            Ok(open) => state.model.restore_compacting(open),
+            Err(error) => eprintln!("hoshi: failed to read open compactions: {error}"),
+        }
         let stale: Vec<_> = state
             .model
             .threads()
@@ -826,6 +831,13 @@ impl Engine {
             if let Err(error) = state.commit(&events, &now) {
                 eprintln!("hoshi: failed to close a turn the app's close cut short: {error}");
             }
+        }
+        let orphan_now = now();
+        let orphan_compactions = close_stale_compactions(&state.model, &orphan_now);
+        if !orphan_compactions.is_empty()
+            && let Err(error) = state.commit(&orphan_compactions, &orphan_now)
+        {
+            eprintln!("hoshi: failed to close orphaned compactions: {error}");
         }
         // A task the close cut short answers once the user has it finish.
         state.delegations = state.pending_delegations();
@@ -1722,7 +1734,7 @@ fn start_turn(
         state.receive(thread_id, turn_id, turn_failed(failure));
         return;
     }
-    let prompt = state.carry_cut_work(thread_id, turn_id, prompt);
+    let prompt = state.carry_cut_work(thread_id, turn_id, prompt, !attachments.is_empty());
     let Some(runs_on) = runs_on.or_else(|| state.model.thread(thread_id).map(RunsOn::of)) else {
         return;
     };
@@ -1805,7 +1817,7 @@ fn start_turn(
     };
     let delivers_inline = request.handoff.is_some() && !adapter.injects_context();
     let compacting =
-        hoshi_core::is_compact_command(&request.prompt) && request.attachments.is_empty();
+        hoshi_core::is_compact_message(&request.prompt, !request.attachments.is_empty());
     let resumed = request
         .resume_session_id
         .as_deref()

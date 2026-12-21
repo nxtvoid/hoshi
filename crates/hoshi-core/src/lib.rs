@@ -37,19 +37,19 @@ pub use handoff::{
 };
 pub use idle_compaction::{
     IDLE_COMPACTION_LEAD_MS, compaction_before_expiry, compaction_threshold, compacts_on_return,
-    is_compact_command, worth_compacting,
+    is_compact_command, is_compact_message, worth_compacting,
 };
 pub use model::{DEFAULT_PROVIDER, ModelInfo, ProviderModels, default_provider};
 pub use orchestration::{
     Command, CommandError, Event, EventEnvelope, HeldMessage, MessageSender, ProjectBranch,
     QueueEntry, ReadModel, Snapshot, StreamDelta, StreamKind, TaskPreview, ThreadHeldMessage,
-    ThreadQueue, answer_task, answers_message, cancel_task, close_stale_turn, consume_handoffs,
-    decide, drop_queued_messages, edit_queued_message, fork_without_native, may_continue_alone,
-    record_branch, record_conversation_cursor, record_delegation, record_output,
-    record_pull_request_watch, record_title, record_turn_changes, record_worktree,
-    record_worktree_left, reopen_task, restore_session, retry_settled, send_pull_request_update,
-    send_task_result, start_queued_turn, start_resumed_turn, start_woken_turn, subagent_thread_id,
-    task_preview, turn_failed,
+    ThreadQueue, answer_task, answers_message, cancel_task, close_stale_compactions,
+    close_stale_turn, consume_handoffs, decide, drop_queued_messages, edit_queued_message,
+    fork_without_native, may_continue_alone, record_between_turn_compaction, record_branch,
+    record_conversation_cursor, record_delegation, record_output, record_pull_request_watch,
+    record_title, record_turn_changes, record_worktree, record_worktree_left, reopen_task,
+    restore_session, retry_settled, send_pull_request_update, send_task_result, start_queued_turn,
+    start_resumed_turn, start_woken_turn, subagent_thread_id, task_preview, turn_failed,
 };
 pub use project::{
     EffectiveSetting, FolderListing, Project, ProjectSettings, RemoteRepository, SettingSource,

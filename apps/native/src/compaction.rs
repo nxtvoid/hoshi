@@ -10,8 +10,6 @@ use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::Colors;
 use std::time::Duration;
 
-pub use hoshi_core::is_compact_command;
-
 pub fn compaction_label(
     status: CompactionStatus,
     before_tokens: Option<u64>,
@@ -85,8 +83,9 @@ pub fn compaction_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{compaction_label, is_compact_command};
+    use super::compaction_label;
     use hoshi_core::CompactionStatus;
+    use hoshi_core::is_compact_command;
 
     #[test]
     fn only_a_bare_compact_command_is_one() {

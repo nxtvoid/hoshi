@@ -36,6 +36,7 @@ use hoshi_core::{
 };
 use profile::{Access, Profile};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,6 +84,10 @@ pub struct AntigravityAdapter {
     /// `None` until asked; then the executable it was read from, and `None` for a CLI that
     /// can't be run.
     version: Mutex<Option<(Option<Executable>, Option<Version>)>>,
+    /// Sessions that need inline instructions on their next non-compacting prompt (fresh
+    /// sessions that started with `/compact`, or sessions that compacted), preserved across
+    /// process restarts.
+    sessions_needing_instructions: Arc<Mutex<HashSet<String>>>,
 }
 
 /// An executable as it is on disk: replaced, it is another.
@@ -134,6 +139,7 @@ impl AntigravityAdapter {
             models: Mutex::default(),
             probing: Mutex::default(),
             version: Mutex::default(),
+            sessions_needing_instructions: Arc::default(),
         }
     }
 
@@ -472,7 +478,13 @@ impl ProviderAdapter for AntigravityAdapter {
             .map(|(server, program)| crate::mcp_bridge::stdio_server(program, server))
             .into_iter()
             .collect();
-        let turn = Arc::new(Turn::new(sink, &request, mcp_servers, self.profile.clone()));
+        let turn = Arc::new(Turn::new(
+            sink,
+            &request,
+            mcp_servers,
+            self.profile.clone(),
+            self.sessions_needing_instructions.clone(),
+        ));
         let (reader, ended) = (turn.clone(), turn.clone());
         let connection = agent.connect(
             move |incoming| reader.receive(incoming),
@@ -524,6 +536,7 @@ fn initialize_params() -> Value {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
             "elicitation": { "form": {} },
+            "session": { "compaction": {} },
         },
         "clientInfo": { "name": "hoshi", "version": env!("CARGO_PKG_VERSION") },
     })
@@ -886,6 +899,7 @@ mod tests {
             &request,
             Vec::new(),
             Profile::new(dir),
+            Arc::default(),
         ));
 
         drop(AntigravityTurn {

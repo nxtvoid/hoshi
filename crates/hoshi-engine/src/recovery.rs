@@ -3,9 +3,7 @@
 //! itself after a restart cut its turn short or once its usage limit reset, or waits for the
 //! user after they stopped it.
 
-use crate::{
-    COMPACT_COMMAND, Notification, QueuedMessage, State, delegation, now, start_turn, unix_millis,
-};
+use crate::{Notification, QueuedMessage, State, delegation, now, start_turn, unix_millis};
 use hoshi_core::{
     BackgroundTask, CommandError, EffectiveSetting, Event, HeldMessage, ItemContent, MessageSender,
     ProjectSettings, QueueEntry, Resumption, ThreadQueue, ToolDetail, TurnFailure, TurnOutcome,
@@ -517,7 +515,8 @@ impl State {
             self.store.thread_item(thread_id, turn_id),
             Ok(Some(item)) if matches!(
                 &item.content,
-                ItemContent::UserMessage { text, .. } if text.trim() == COMPACT_COMMAND
+                ItemContent::UserMessage { text, attachments, .. }
+                    if hoshi_core::is_compact_message(text, !attachments.is_empty())
             )
         )
     }
@@ -587,8 +586,9 @@ impl State {
         thread_id: &str,
         turn_id: &str,
         prompt: String,
+        has_attachments: bool,
     ) -> String {
-        if prompt.trim() == COMPACT_COMMAND {
+        if hoshi_core::is_compact_message(&prompt, has_attachments) {
             return prompt;
         }
         let Some(note) = self.recovery.notes.get_mut(thread_id) else {
