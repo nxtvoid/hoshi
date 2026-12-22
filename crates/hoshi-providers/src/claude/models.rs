@@ -386,12 +386,15 @@ mod tests {
     #[test]
     fn aliases_resolve_to_full_slugs() {
         let turn = manifest().resolve(Some("opus"), None, false, false);
-        assert_eq!(turn.slug, "claude-opus-5-5");
+        assert_eq!(turn.slug, "claude-opus-5-6");
         assert_eq!(turn.effort.as_deref(), Some("medium"));
         assert_eq!(
             manifest().resolve(None, None, false, false).slug,
-            "claude-opus-5-5"
+            "claude-opus-5-6"
         );
+        let turn = manifest().resolve(Some("sonnet"), None, false, false);
+        assert_eq!(turn.slug, "claude-sonnet-5-6");
+        assert_eq!(turn.effort.as_deref(), Some("medium"));
     }
 
     #[test]
@@ -458,15 +461,26 @@ mod tests {
             .unwrap();
         assert_eq!(opus.short_name, "Opus 5.5");
         assert!(opus.fast_mode && opus.ultracode && !opus.update_required);
-        assert_eq!(all.default_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(all.default_model.as_deref(), Some("claude-opus-5-6"));
+        let newest = all
+            .models
+            .iter()
+            .find(|model| model.slug == "claude-opus-5-6")
+            .unwrap();
+        assert!(newest.update_required && !newest.fast_mode && newest.ultracode);
 
         let old = manifest().catalog(Some((2, 1, 200)), today * 86400);
         let sonnet = old
             .models
             .iter()
-            .find(|model| model.slug == "claude-sonnet-5-5")
+            .find(|model| model.slug == "claude-sonnet-5-6")
             .unwrap();
         assert!(sonnet.update_required);
+        assert!(
+            !old.models
+                .iter()
+                .any(|model| model.slug == "claude-sonnet-5-5")
+        );
         assert!(!old.models.iter().any(|model| model.slug == "claude-opus-5"));
     }
 

@@ -32,16 +32,16 @@ fn a_subagent_inherits_what_its_call_leaves_out() {
     let mut subagents = turn();
     assert_eq!(
         subagents.started(None, "toolu_1", &json!({ "model": "inherit" })),
-        subagent("claude-opus-5-5", Some(Effort::Max))
+        subagent("claude-opus-5-6", Some(Effort::Max))
     );
     assert_eq!(
         subagents.started(None, "toolu_2", &json!({ "model": "sonnet" })),
-        subagent("claude-sonnet-5-5", Some(Effort::Max))
+        subagent("claude-sonnet-5-6", Some(Effort::Max))
     );
     let nested = json!({ "effort": "medium" });
     assert_eq!(
         subagents.started(Some("toolu_2"), "toolu_3", &nested),
-        subagent("claude-sonnet-5-5", Some(Effort::Medium))
+        subagent("claude-sonnet-5-6", Some(Effort::Medium))
     );
 }
 
@@ -51,7 +51,7 @@ fn a_fork_always_runs_on_what_its_parent_runs_on() {
     let input = json!({ "subagent_type": "fork", "model": "haiku", "effort": "low" });
     assert_eq!(
         subagents.started(None, "toolu_1", &input),
-        subagent("claude-opus-5-5", Some(Effort::Max))
+        subagent("claude-opus-5-6", Some(Effort::Max))
     );
 }
 
@@ -85,7 +85,7 @@ fn its_own_messages_correct_the_model_once() {
         })
     );
     assert_eq!(
-        subagents.model_seen("toolu_1", Some("claude-opus-5-5")),
+        subagents.model_seen("toolu_1", Some("claude-opus-5-6")),
         None
     );
     assert_eq!(
@@ -100,17 +100,17 @@ fn a_nested_subagent_s_correction_goes_to_its_owner_s_transcript() {
     subagents.started(None, "toolu_1", &json!({}));
     subagents.started(Some("toolu_1"), "toolu_2", &json!({}));
     assert_eq!(
-        subagents.model_seen("toolu_1", Some("claude-opus-5-5")),
+        subagents.model_seen("toolu_1", Some("claude-opus-5-6")),
         None
     );
     assert_eq!(
-        subagents.model_seen("toolu_2", Some("claude-sonnet-5-5")),
+        subagents.model_seen("toolu_2", Some("claude-sonnet-5-6")),
         Some(ProviderOutput::Subagent {
             tool_use_id: "toolu_1".into(),
             output: Box::new(ProviderOutput::ToolCallDetail {
                 item_id: "toolu_2".into(),
                 detail: ToolDetail::Subagent {
-                    model: "claude-sonnet-5-5".into(),
+                    model: "claude-sonnet-5-6".into(),
                     effort: Some(Effort::Max),
                     resume_id: None,
                 },
@@ -139,7 +139,7 @@ fn a_resumed_call_starts_again_in_its_owner_s_transcript_with_what_it_runs_on() 
             ProviderOutput::ToolCallDetail {
                 item_id: "toolu_1".into(),
                 detail: ToolDetail::Subagent {
-                    model: "claude-opus-5-5".into(),
+                    model: "claude-opus-5-6".into(),
                     effort: Some(Effort::Max),
                     resume_id: None,
                 },
@@ -248,7 +248,7 @@ fn the_agent_is_told_to_choose_only_when_it_decides() {
     )
     .unwrap();
     assert!(
-        told.contains("Claude Opus 5.5 (claude-opus-5-5) at max effort"),
+        told.contains("Claude Opus 5.6 (claude-opus-5-6) at max effort"),
         "{told}"
     );
     assert!(told.contains("delegate_task"));
