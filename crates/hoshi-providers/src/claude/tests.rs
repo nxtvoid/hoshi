@@ -272,7 +272,7 @@ fn a_subagent_s_call_says_what_it_runs_on() {
         [(
             None,
             "toolu_2".into(),
-            runs("claude-opus-5-5", Some(Effort::Max))
+            runs("claude-opus-5-6", Some(Effort::Max))
         )]
     );
 
@@ -283,7 +283,7 @@ fn a_subagent_s_call_says_what_it_runs_on() {
         [(
             None,
             "toolu_3".into(),
-            runs("claude-opus-5-5", Some(Effort::Max))
+            runs("claude-opus-5-6", Some(Effort::Max))
         )]
     );
 }

@@ -642,7 +642,9 @@ mod tests {
             c.version_changed();
             assert!(!c.can_add(id));
             assert_eq!(
-                c.snapshot().resolve(Some("opus"), None, false, false).slug,
+                c.snapshot()
+                    .resolve(Some("claude-opus-5-5"), None, false, false)
+                    .slug,
                 id
             );
             c.invalidate();
@@ -667,7 +669,7 @@ mod tests {
     fn corrections_require_a_new_revision() {
         let mut original: Value = serde_json::from_str(MANIFEST).unwrap();
         let mut changed = original.clone();
-        changed["defaults"]["chat"] = json!("claude-sonnet-5-5");
+        changed["defaults"]["chat"] = json!("claude-sonnet-5-6");
         assert!(decode(&changed, &manifest()).is_none());
         changed["updatedAt"] = json!(manifest().updated_at + chrono::TimeDelta::seconds(1));
         let changed = decode(&changed, &manifest()).unwrap();
@@ -753,16 +755,22 @@ mod tests {
                 state.rebuild();
             }
             assert_eq!(a.list(None), b.list(None));
-            let turn = a.snapshot().resolve(Some("opus"), None, true, false);
+            let turn = a
+                .snapshot()
+                .resolve(Some("claude-opus-5-5"), None, true, false);
             assert_eq!(turn.slug, target);
             assert!(turn.fast_mode);
             assert_eq!(
-                b.snapshot().resolve(Some("opus"), None, true, false).slug,
+                b.snapshot()
+                    .resolve(Some("claude-opus-5-5"), None, true, false)
+                    .slug,
                 "claude-opus-5-5"
             );
             a.invalidate();
             assert_eq!(
-                a.snapshot().resolve(Some("opus"), None, true, false).slug,
+                a.snapshot()
+                    .resolve(Some("claude-opus-5-5"), None, true, false)
+                    .slug,
                 "claude-opus-5-5"
             );
         }
