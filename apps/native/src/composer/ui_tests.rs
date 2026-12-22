@@ -1053,6 +1053,36 @@ fn arrows_typed_elsewhere_leave_the_composer_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_partial_model_match_keeps_the_add_action_and_the_matching_row(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "custom-picker");
+    h.workspace.update(&mut h.cx, |w, cx| {
+        w.engine
+            .set_adapter(Some(Arc::new(hoshi_providers::ClaudeCodeAdapter::new(
+                Some("missing-test-cli".into()),
+                None,
+            ))));
+        w.toggle_custom_model("example-model".into(), cx);
+    });
+    h.cx.simulate_input("/mod");
+    h.cx.run_until_parked();
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    h.cx.simulate_input("example");
+    h.cx.run_until_parked();
+    h.cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(h.cx.debug_bounds("model-row-0").is_some());
+    let add = h.cx.debug_bounds("custom-model").unwrap().center();
+    h.cx.simulate_click(add, gpui_kit::Modifiers::none());
+    h.cx.run_until_parked();
+    h.workspace.read_with(&h.cx, |w, _| {
+        assert_eq!(
+            w.settings.providers.claude_code.custom_models,
+            ["example-model", "example"]
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn a_slash_command_hoshi_runs_opens_the_model_picker(cx: &mut TestAppContext) {
     let mut h = harness(cx, "slash");
     h.cx.simulate_input("/mod");

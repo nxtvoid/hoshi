@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hoshi_core::AppSettings;
 
 pub fn load(path: &Path) -> AppSettings {
-    let settings = match fs::read_to_string(path) {
+    let mut missing = false;
+    let mut settings = match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
             eprintln!(
                 "using default settings, {} is invalid: {error}",
@@ -17,11 +18,8 @@ pub fn load(path: &Path) -> AppSettings {
             AppSettings::default()
         }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let settings = AppSettings::default();
-            if let Err(error) = save(path, &settings) {
-                eprintln!("could not create {}: {error}", path.display());
-            }
-            settings
+            missing = true;
+            AppSettings::default()
         }
         Err(error) => {
             eprintln!(
@@ -31,6 +29,11 @@ pub fn load(path: &Path) -> AppSettings {
             AppSettings::default()
         }
     };
+    if let Ok(data) = fs::read(custom_path(path))
+        && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&data)
+    {
+        settings.providers.claude_code.custom_models = ids;
+    }
     with_written(|written| {
         written
             .entry(path.to_path_buf())
@@ -39,6 +42,9 @@ pub fn load(path: &Path) -> AppSettings {
                 settings: Some(settings.clone()),
             });
     });
+    if missing && let Err(error) = save(path, &settings) {
+        eprintln!("could not create {}: {error}", path.display());
+    }
     settings
 }
 
@@ -90,6 +96,14 @@ pub fn save_latest(
     next: &Snapshot,
     then: impl FnOnce(Option<&AppSettings>),
 ) -> io::Result<bool> {
+    save_applied(path, next, |previous, _| then(previous))
+}
+
+pub(crate) fn save_applied(
+    path: &Path,
+    next: &Snapshot,
+    then: impl FnOnce(Option<&AppSettings>, &AppSettings),
+) -> io::Result<bool> {
     with_written(|written| {
         if written
             .get(path)
@@ -97,7 +111,12 @@ pub fn save_latest(
         {
             return Ok(false);
         }
-        let saved = write(path, &next.settings);
+        let previous = written.get(path).and_then(|w| w.settings.as_ref());
+        let ids = &next.settings.providers.claude_code.custom_models;
+        let changed = previous.map_or(!ids.is_empty(), |s| {
+            s.providers.claude_code.custom_models != *ids
+        });
+        let saved = write(path, serde_json::to_string_pretty(&next.settings));
         if let Err(error) = saved {
             written
                 .entry(path.to_path_buf())
@@ -108,23 +127,52 @@ pub fn save_latest(
                 .order = next.order;
             return Err(error);
         }
+        let mut applied = next.settings.clone();
+        let custom_result = if changed {
+            write(&custom_path(path), serde_json::to_string_pretty(ids))
+        } else {
+            Ok(())
+        };
+        if custom_result.is_err() {
+            applied.providers.claude_code.custom_models = previous
+                .map(|s| s.providers.claude_code.custom_models.clone())
+                .unwrap_or_default();
+        }
         let before = written.insert(
             path.to_path_buf(),
             Written {
                 order: next.order,
-                settings: Some(next.settings.clone()),
+                settings: Some(applied.clone()),
             },
         );
-        then(before.as_ref().and_then(|before| before.settings.as_ref()));
+        then(
+            before.as_ref().and_then(|before| before.settings.as_ref()),
+            &applied,
+        );
+        custom_result?;
         Ok(true)
     })
 }
 
-fn write(path: &Path, settings: &AppSettings) -> io::Result<()> {
+fn custom_path(path: &Path) -> PathBuf {
+    path.with_extension("claude-models.json")
+}
+
+pub fn saved_custom_models(path: &Path) -> Vec<String> {
+    with_written(|written| {
+        written
+            .get(path)
+            .and_then(|w| w.settings.as_ref())
+            .map(|s| s.providers.claude_code.custom_models.clone())
+            .unwrap_or_default()
+    })
+}
+
+fn write(path: &Path, json: serde_json::Result<String>) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_string_pretty(settings).map_err(io::Error::other)?;
+    let json = json.map_err(io::Error::other)?;
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, json)?;
     fs::rename(&temp, path)
@@ -221,6 +269,19 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_last_custom_model_survives_a_recreated_settings_file() {
+        let path = settings_file("sidecar-only");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(custom_path(&path), r#"["example"]"#).unwrap();
+        let mut settings = load(&path);
+        assert!(path.exists());
+        assert_eq!(settings.providers.claude_code.custom_models, ["example"]);
+        settings.providers.claude_code.custom_models.clear();
+        save(&path, &settings).unwrap();
+        assert!(load(&path).providers.claude_code.custom_models.is_empty());
+    }
+
+    #[test]
     fn partial_json_fills_missing_fields_with_defaults() {
         let path = settings_file("partial");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -259,6 +320,45 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_custom_write_still_applies_the_main_settings() {
+        let path = settings_file("partial-save");
+        let mut settings = load(&path);
+        settings.plan_mode_enabled = true;
+        settings
+            .providers
+            .claude_code
+            .custom_models
+            .push("example".into());
+        fs::create_dir(custom_path(&path).with_extension("json.tmp")).unwrap();
+        let mut applied = None;
+        assert!(
+            save_applied(&path, &Snapshot::of(&settings), |_, s| applied =
+                Some(s.clone()))
+            .is_err()
+        );
+        let applied = applied.unwrap();
+        assert!(applied.plan_mode_enabled);
+        assert!(applied.providers.claude_code.custom_models.is_empty());
+        assert_eq!(load(&path), applied);
+    }
+
+    #[test]
+    fn custom_models_survive_an_older_settings_writer() {
+        let path = settings_file("custom-rollback");
+        let mut settings = load(&path);
+        settings.providers.claude_code.custom_models = vec!["Example".into(), "example".into()];
+        save(&path, &settings).unwrap();
+        fs::write(&path, "{}").unwrap();
+        assert_eq!(
+            load(&path).providers.claude_code.custom_models,
+            ["Example", "example"]
+        );
+        settings.providers.claude_code.custom_models.clear();
+        save(&path, &settings).unwrap();
+        assert!(load(&path).providers.claude_code.custom_models.is_empty());
+    }
+
+    #[test]
     fn saved_settings_round_trip() {
         let path = settings_file("round-trip");
         let settings = AppSettings {
@@ -267,6 +367,7 @@ mod tests {
                     added: true,
                     enabled: false,
                     binary_path: Some("C:\\tools\\claude.exe".into()),
+                    custom_models: vec!["example-model".into()],
                     subagent_effort: SubagentEffort::Thread,
                 },
                 copilot: CopilotSettings {

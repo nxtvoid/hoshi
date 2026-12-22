@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 fn turn() -> Subagents {
-    Subagents::for_turn(Some("opus"), Some(Effort::Max))
+    Subagents::for_turn(manifest(), Some("opus"), Some(Effort::Max))
 }
 
 fn subagent(model: &str, effort: Option<Effort>) -> Option<ToolDetail> {
@@ -211,6 +211,7 @@ fn without_a_turn_model_nothing_is_known() {
 #[test]
 fn the_subagent_instructions_match_their_budget() {
     let told = instructions(
+        &manifest(),
         SubagentEffort::AgentDecides,
         Some("opus"),
         Some(Effort::Medium),
@@ -230,6 +231,7 @@ fn the_subagent_instructions_match_their_budget() {
 fn the_agent_is_told_to_choose_only_when_it_decides() {
     assert_eq!(
         instructions(
+            &manifest(),
             SubagentEffort::Thread,
             Some("opus"),
             Some(Effort::Max),
@@ -238,6 +240,7 @@ fn the_agent_is_told_to_choose_only_when_it_decides() {
         None
     );
     let told = instructions(
+        &manifest(),
         SubagentEffort::AgentDecides,
         Some("opus"),
         Some(Effort::Max),
@@ -249,11 +252,17 @@ fn the_agent_is_told_to_choose_only_when_it_decides() {
         "{told}"
     );
     assert!(told.contains("delegate_task"));
-    let alone = instructions(SubagentEffort::AgentDecides, None, None, false).unwrap();
+    let alone = instructions(&manifest(), SubagentEffort::AgentDecides, None, None, false).unwrap();
     assert!(alone.contains("at medium effort"), "{alone}");
     assert!(!alone.contains("delegate_task"));
-    let no_levels =
-        instructions(SubagentEffort::AgentDecides, Some("haiku-4.5"), None, false).unwrap();
+    let no_levels = instructions(
+        &manifest(),
+        SubagentEffort::AgentDecides,
+        Some("haiku-4.5"),
+        None,
+        false,
+    )
+    .unwrap();
     assert!(
         no_levels.contains("Claude Haiku 4.5 (claude-haiku-4-5),"),
         "{no_levels}"

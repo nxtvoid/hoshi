@@ -395,41 +395,32 @@ impl SettingsView {
 
     /// Changes the settings, saves them and hands the engine what changed.
     fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut AppSettings)) {
-        let (engine, path, previous, next) = self.workspace.update(cx, |workspace, cx| {
-            let previous = workspace.settings.clone();
-            change(&mut workspace.settings);
-            cx.notify();
-            (
-                workspace.engine.clone(),
-                workspace.settings_path.clone(),
-                previous,
-                hoshi_app::settings::Snapshot::of(&workspace.settings),
-            )
-        });
-        if previous == next.settings {
+        let Some((engine, language, providers_changed, saving)) =
+            self.workspace.update(cx, |workspace, cx| {
+                let previous = workspace.settings.clone();
+                change(&mut workspace.settings);
+                if previous == workspace.settings {
+                    return None;
+                }
+                Some((
+                    workspace.engine.clone(),
+                    workspace.settings.general.language,
+                    previous.providers != workspace.settings.providers,
+                    workspace.persist_settings(previous, cx),
+                ))
+            })
+        else {
             return;
-        }
-        locale::show(next.settings.general.language, cx);
-        let providers_changed = previous.providers != next.settings.providers;
+        };
+        locale::show(language, cx);
         let workspace = self.workspace.downgrade();
         cx.spawn(async move |this, cx| {
-            if let Some(path) = path {
-                let applying = engine.clone();
-                let saved = cx
-                    .background_spawn(async move {
-                        hoshi_app::apply_settings(&applying, &path, &previous, &next)
-                    })
-                    .await;
-                if let Err(error) = &saved {
-                    eprintln!("hoshi: could not save settings: {error}");
-                }
-                if !matches!(saved, Ok(false)) {
-                    this.update(cx, |this, cx| {
-                        this.save_failed = saved.is_err();
-                        cx.notify();
-                    })
-                    .ok();
-                }
+            if let Some(success) = saving.await {
+                this.update(cx, |this, cx| {
+                    this.save_failed = !success;
+                    cx.notify();
+                })
+                .ok();
             }
             if providers_changed {
                 let models = cx
@@ -437,7 +428,7 @@ impl SettingsView {
                     .await;
                 workspace
                     .update(cx, |workspace, cx| {
-                        workspace.models = models;
+                        workspace.set_models(models, cx);
                         cx.notify();
                     })
                     .ok();

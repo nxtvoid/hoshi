@@ -183,33 +183,25 @@ impl Onboarding {
             return;
         };
         self.rechecking.insert(provider);
-        let (engine, path, previous, next) = self.workspace.update(cx, |workspace, cx| {
+        let (engine, saving) = self.workspace.update(cx, |workspace, cx| {
             let previous = workspace.settings.clone();
             let (added, enabled) = (known.switches_mut)(&mut workspace.settings.providers);
             (*added, *enabled) = (true, true);
-            cx.notify();
             (
                 workspace.engine.clone(),
-                workspace.settings_path.clone(),
-                previous,
-                hoshi_app::settings::Snapshot::of(&workspace.settings),
+                workspace.persist_settings(previous, cx),
             )
         });
         cx.spawn(async move |this, cx| {
+            saving.await;
             let (status, models) = cx
-                .background_spawn(async move {
-                    if let Some(path) = path
-                        && let Err(error) =
-                            hoshi_app::apply_settings(&engine, &path, &previous, &next)
-                    {
-                        eprintln!("hoshi: could not save settings: {error}");
-                    }
-                    (engine.check_providers(), engine.provider_models())
-                })
+                .background_spawn(
+                    async move { (engine.check_providers(), engine.provider_models()) },
+                )
                 .await;
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| {
-                    workspace.models = models;
+                    workspace.set_models(models, cx);
                     workspace.set_providers(status);
                     cx.notify();
                 });

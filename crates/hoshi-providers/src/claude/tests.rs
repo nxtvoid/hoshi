@@ -4,6 +4,32 @@ use crate::agent_processes::tests::noting;
 use hoshi_core::{SubagentEffort, ToolDetail};
 
 #[test]
+fn version_probes_are_exclusive_but_leave_the_picker_readable() {
+    let adapter = ClaudeCodeAdapter::new(None, None);
+    adapter.probe_version(|| Some((2, 1, 200)));
+    let before = adapter.offline_models();
+    adapter.probe_version(|| {
+        assert!(matches!(
+            adapter.version_probe.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        assert_eq!(adapter.offline_models(), before);
+        Some((2, 1, 321))
+    });
+    assert_ne!(adapter.offline_models(), before);
+}
+
+#[test]
+fn a_failed_version_refresh_keeps_the_previous_gates() {
+    let adapter = ClaudeCodeAdapter::new(Some("missing-test-cli".into()), None);
+    *adapter.version.lock().unwrap() = Some((2, 1, 200));
+    adapter.forget_version();
+    let before = adapter.offline_models().unwrap();
+    assert!(before.models.iter().any(|m| m.update_required));
+    assert_eq!(before, adapter.models());
+}
+
+#[test]
 fn the_offline_catalog_is_the_manifest_without_asking_the_cli() {
     let adapter = ClaudeCodeAdapter::new(Some("no-such-claude-binary".into()), None);
 
@@ -336,14 +362,17 @@ fn a_parser_without_a_turn_model_tells_nothing_of_subagents() {
 #[test]
 fn the_agent_is_told_how_to_choose_its_subagents_only_when_it_decides() {
     let thread = request("/repo", "hi");
-    assert_eq!(system_prompt(&thread, None, ToolSearch::Deferred), None);
+    assert_eq!(
+        system_prompt(&manifest(), &thread, None, ToolSearch::Deferred),
+        None
+    );
     let decides = TurnRequest {
         effort: Some(Effort::High),
         instructions: Some("hoshi's own".into()),
         subagent_effort: SubagentEffort::AgentDecides,
         ..request("/repo", "hi")
     };
-    let told = system_prompt(&decides, None, ToolSearch::Deferred).unwrap();
+    let told = system_prompt(&manifest(), &decides, None, ToolSearch::Deferred).unwrap();
     assert!(told.starts_with("hoshi's own\n"), "{told}");
     assert!(
         told.contains("Claude Opus 5.5 (claude-opus-5-5) at high effort"),
@@ -351,7 +380,7 @@ fn the_agent_is_told_how_to_choose_its_subagents_only_when_it_decides() {
     );
     assert!(!told.contains("delegate_task"));
     let launch = Launch {
-        model: turn_model(&decides, None),
+        model: turn_model(&manifest(), &decides, None),
         instructions: Some(told),
         ..launch("/repo")
     };
@@ -792,7 +821,7 @@ fn the_next_message_runs_in_the_process_left_running() {
 fn launch(cwd: &str) -> Launch {
     Launch {
         cwd: cwd.into(),
-        model: turn_model(&request(cwd, ""), None),
+        model: turn_model(&manifest(), &request(cwd, ""), None),
         instructions: None,
         tool_search: ToolSearch::Deferred,
         mcp: None,
@@ -995,6 +1024,7 @@ fn a_stop_that_comes_once_the_turn_completed_leaves_the_kept_process_alone() {
     let mut parser = ClaudeParser::new(None);
     feed(&mut parser, &[run_result()]);
     let turn = ClaudeTurn {
+        catalog: Default::default(),
         process: LiveProcess::default(),
         requests: Requests::default(),
         grants: Grants::default(),
@@ -1970,6 +2000,34 @@ fn what_a_local_command_printed_is_the_turn_s_reply() {
 }
 
 #[test]
+fn continuing_adopts_the_catalog_only_after_a_compatible_request() {
+    let turn = ClaudeTurn {
+        catalog: Default::default(),
+        process: LiveProcess::default(),
+        requests: Requests::default(),
+        grants: Grants::default(),
+        live_output: LiveOutput::default(),
+        queue: Queue::default(),
+        launch: launch("/repo"),
+        default_model: None,
+        resuming: false,
+    };
+    turn.queue.state().turn_open = false;
+    turn.requests.set_session("s1");
+    let before = turn.queue.state().catalog.clone();
+    turn.catalog.set_custom(&["custom".into()]);
+    assert!(!turn.continue_with(&request("/other", "test")));
+    assert!(Arc::ptr_eq(&before, &turn.queue.state().catalog));
+    assert!(turn.queue.state().retarget.is_none());
+    let _ = turn.continue_with(&request("/repo", "test"));
+    assert!(Arc::ptr_eq(
+        &turn.catalog.snapshot(),
+        &turn.queue.state().catalog
+    ));
+    assert!(turn.queue.state().retarget.is_some());
+}
+
+#[test]
 fn a_turn_on_another_model_or_effort_switches_the_process_in_place() {
     let launch = launch("/repo");
     let mut queue = QueueState {
@@ -1999,7 +2057,7 @@ fn a_turn_on_another_model_or_effort_switches_the_process_in_place() {
         ]
     );
     assert_eq!(lines.len(), 3);
-    assert_eq!(queue.model, Some(turn_model(&haiku, None)));
+    assert_eq!(queue.model, Some(turn_model(&manifest(), &haiku, None)));
 
     queue.turn_open = false;
     let again = next_turn(&launch, None, Some("s1"), &mut queue, &haiku).unwrap();
@@ -2260,6 +2318,7 @@ fn connecting_hoshi_s_server_is_a_step_of_starting_up_once_the_cli_runs() {
     assert_eq!(steps(&[registered, init], false), [None]);
 
     let turn = |resuming| ClaudeTurn {
+        catalog: Default::default(),
         process: LiveProcess::default(),
         requests: Requests::default(),
         grants: Grants::default(),
@@ -2403,10 +2462,13 @@ fn with_tool_search_off_the_instructions_don_t_say_to_load_tools() {
         ..request("/repo", "hi")
     };
     assert_eq!(
-        system_prompt(&thread, None, ToolSearch::Off).as_deref(),
+        system_prompt(&manifest(), &thread, None, ToolSearch::Off).as_deref(),
         Some("hoshi has tools. More.")
     );
-    assert_eq!(system_prompt(&thread, None, ToolSearch::Auto), Some(own));
+    assert_eq!(
+        system_prompt(&manifest(), &thread, None, ToolSearch::Auto),
+        Some(own)
+    );
 }
 
 #[test]

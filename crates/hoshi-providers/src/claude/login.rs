@@ -62,6 +62,15 @@ pub(crate) fn access_token(config_dir: &Path) -> Result<Option<String>, ()> {
     Ok(credentials.and_then(|credentials| non_empty(&credentials["claudeAiOauth"]["accessToken"])))
 }
 
+pub(super) fn account_identity() -> Option<(String, Option<String>)> {
+    let config = account_config().ok()??;
+    let account = &config["oauthAccount"];
+    Some((
+        non_empty(&account["accountUuid"])?,
+        non_empty(&account["organizationUuid"]),
+    ))
+}
+
 pub(crate) fn organization_id() -> Result<Option<String>, ()> {
     let config = account_config()?;
     Ok(config.and_then(|config| non_empty(&config["oauthAccount"]["organizationUuid"])))

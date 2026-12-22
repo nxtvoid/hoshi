@@ -51,23 +51,11 @@ fn now() -> String {
 
 /// Saves the setup as done, finished or skipped.
 pub fn complete(workspace: &Entity<Workspace>, cx: &mut App) {
-    let (engine, path, previous, next) = workspace.update(cx, |workspace, cx| {
+    workspace.update(cx, |workspace, cx| {
         let previous = workspace.settings.clone();
         workspace.settings.onboarding_completed_at = Some(now());
-        cx.notify();
-        (
-            workspace.engine.clone(),
-            workspace.settings_path.clone(),
-            previous,
-            hoshi_app::settings::Snapshot::of(&workspace.settings),
-        )
+        workspace.persist_settings(previous, cx).detach();
     });
-    if let Some(path) = path {
-        cx.background_spawn(
-            async move { hoshi_app::apply_settings(&engine, &path, &previous, &next) },
-        )
-        .detach_and_log_err(cx);
-    }
 }
 
 /// Lets settings open the setup again, and opens it at startup when it is due, or when

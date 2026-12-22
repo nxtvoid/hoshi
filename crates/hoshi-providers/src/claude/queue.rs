@@ -3,6 +3,7 @@ use super::*;
 /// The process's turn, the messages sent to it, and the background commands it may wait for.
 #[derive(Debug)]
 pub(super) struct QueueState {
+    pub(super) catalog: Arc<Manifest>,
     /// Sent, but not yet taken in by the agent, by message id.
     pub(super) waiting: HashSet<String>,
     /// The agent started answering what the turn began with. A message it read at once
@@ -86,6 +87,7 @@ impl QueueState {
 impl Default for QueueState {
     fn default() -> Self {
         Self {
+            catalog: manifest(),
             waiting: HashSet::new(),
             answering: false,
             closing: false,
@@ -186,7 +188,7 @@ pub(super) fn next_turn(
             .cwd
             .as_deref()
             .is_some_and(|cwd| same_folder(&request.cwd, cwd));
-    let model = turn_model(request, default_model);
+    let model = turn_model(&queue.catalog, request, default_model);
     let switch = model_switch(queue.model.as_ref().unwrap_or(&launch.model), &model);
     let misfit = if !here {
         Some(Misfit::Folder)
@@ -196,7 +198,9 @@ pub(super) fn next_turn(
         Some(Misfit::ConversationPoint)
     } else if queue.model_unsure || switch.is_none() {
         Some(Misfit::Model)
-    } else if system_prompt(request, default_model, launch.tool_search) != launch.instructions {
+    } else if system_prompt(&queue.catalog, request, default_model, launch.tool_search)
+        != launch.instructions
+    {
         Some(Misfit::Instructions)
     } else if request.mcp != launch.mcp {
         Some(Misfit::Mcp)

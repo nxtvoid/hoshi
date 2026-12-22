@@ -1,7 +1,11 @@
 use super::*;
 
-pub(super) fn turn_model(request: &TurnRequest, default_model: Option<&str>) -> TurnModel {
-    manifest().resolve(
+pub(super) fn turn_model(
+    catalog: &Manifest,
+    request: &TurnRequest,
+    default_model: Option<&str>,
+) -> TurnModel {
+    catalog.resolve(
         request.model.as_deref().or(default_model),
         request.effort,
         request.fast_mode,
@@ -12,6 +16,7 @@ pub(super) fn turn_model(request: &TurnRequest, default_model: Option<&str>) -> 
 /// What the turn adds to the agent's system prompt: hoshi's instructions, then how to choose
 /// the model and effort of subagents.
 pub(super) fn system_prompt(
+    catalog: &Manifest,
     request: &TurnRequest,
     default_model: Option<&str>,
     tool_search: ToolSearch,
@@ -21,6 +26,7 @@ pub(super) fn system_prompt(
         _ => own.clone(),
     });
     let subagents = subagents::instructions(
+        catalog,
         request.subagent_effort,
         request.model.as_deref().or(default_model),
         request.effort,
@@ -92,6 +98,7 @@ pub(super) const BOOT_REQUEST_ID: &str = "hoshi-boot";
 pub(super) const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) struct ClaudeTurn {
+    pub(super) catalog: Arc<models::Catalog>,
     pub(super) process: LiveProcess,
     pub(super) requests: Requests,
     pub(super) grants: Grants,
@@ -216,6 +223,7 @@ impl RunningTurn for ClaudeTurn {
         let session = self.requests.session();
         let mut queue = self.queue.state();
         let request = request.clone().with_inline_handoff();
+        let previous = std::mem::replace(&mut queue.catalog, self.catalog.snapshot());
         let woke = queue.woke;
         let lines = match next_turn(
             &self.launch,
@@ -226,12 +234,19 @@ impl RunningTurn for ClaudeTurn {
         ) {
             Ok(lines) => lines,
             Err(misfit) => {
+                queue.catalog = previous;
                 eprintln!(
                     "hoshi: the kept Claude Code process can't take the next turn: {misfit:?}"
                 );
                 return false;
             }
         };
+        if !Arc::ptr_eq(&previous, &queue.catalog) {
+            queue.retarget = Some((
+                request.model.clone().or_else(|| self.default_model.clone()),
+                request.effort,
+            ));
+        }
         let stdin = self.process.stdin();
         if lines.iter().all(|line| stdin.write_line(line)) {
             return true;

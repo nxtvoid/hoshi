@@ -40,9 +40,14 @@ fn pull_request_schema() -> Value {
     })
 }
 
-pub(crate) fn write_commit(binary: &Path, request: &CommitMessageRequest) -> Option<CommitMessage> {
+pub(crate) fn write_commit(
+    catalog: &super::Manifest,
+    binary: &Path,
+    request: &CommitMessageRequest,
+) -> Option<CommitMessage> {
     let schema = commit_schema(request.wants_branch);
     parse_commit(&run_quick(
+        catalog,
         binary,
         MODEL,
         &schema,
@@ -52,10 +57,12 @@ pub(crate) fn write_commit(binary: &Path, request: &CommitMessageRequest) -> Opt
 }
 
 pub(crate) fn write_pull_request(
+    catalog: &super::Manifest,
     binary: &Path,
     request: &PullRequestTextRequest,
 ) -> Option<PullRequestText> {
     parse_pull_request(&run_quick(
+        catalog,
         binary,
         MODEL,
         &pull_request_schema(),

@@ -247,6 +247,7 @@ impl Engine {
             let result = sign_in.wait(&cancel);
             if result.is_ok() {
                 adapter.forget_version();
+                adapter.invalidate_models();
             }
             let account = codex.map(|codex| codex_account(codex.home.as_deref()));
             let Some(state) = state.upgrade() else {
@@ -324,6 +325,7 @@ impl Engine {
         };
         adapter.sign_out()?;
         adapter.forget_version();
+        adapter.invalidate_models();
         let mut state = lock(&self.state);
         let current = state
             .adapter_for(provider)
@@ -458,6 +460,25 @@ impl Engine {
         Ok(commands.map(|commands| commands.as_ref().clone()))
     }
 
+    pub fn refresh_model_picker(&self, picker: bool) {
+        let adapters = lock(&self.state).settled_adapters();
+        for adapter in adapters {
+            adapter.refresh_catalog(picker);
+        }
+    }
+
+    pub fn live_catalogs(&self) -> Vec<ProviderModels> {
+        let adapters = lock(&self.state).adapters.clone();
+        adapters
+            .into_iter()
+            .filter_map(|adapter| {
+                let mut catalog = adapter.live_catalog()?;
+                catalog.compacts_idle_threads = adapter.compacts_idle_threads();
+                Some(catalog)
+            })
+            .collect()
+    }
+
     /// The default provider's models. Can run the provider's CLI.
     pub fn models(&self) -> Option<ProviderModels> {
         let adapter = lock(&self.state).adapter.clone()?;
@@ -517,7 +538,9 @@ impl Engine {
             .iter()
             .filter_map(|adapter| {
                 let kept = provider_cache::read(&cache_dir, adapter.provider());
-                let catalog = provider_cache::hydrate(adapter.offline_models(), kept)?;
+                let catalog = adapter
+                    .live_catalog()
+                    .or_else(|| provider_cache::hydrate(adapter.offline_models(), kept))?;
                 Some(ProviderModels {
                     compacts_idle_threads: adapter.compacts_idle_threads(),
                     ..catalog

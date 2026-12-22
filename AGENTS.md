@@ -19,7 +19,7 @@
 
 ## Data
 
-Everything hoshi writes lives in one folder, its home: `~/.hoshi`, or `~/.hoshi-dev` for debug builds (`bun run dev`) so they never touch the installed app's data. `HOSHI_HOME` overrides both. It holds `settings.json`, `state.sqlite`, `worktrees/`, `chats/`, `attachments/`, `agent-processes/` (the agent processes each run started, so the next start ends what a crashed run left) and `caches/` (what the provider CLIs last listed, shown at start before they answer).
+Everything hoshi writes lives in one folder, its home: `~/.hoshi`, or `~/.hoshi-dev` for debug builds (`bun run dev`) so they never touch the installed app's data. `HOSHI_HOME` overrides both. It holds `settings.json`, `settings.claude-models.json` (custom Claude IDs), `state.sqlite`, `worktrees/`, `chats/`, `attachments/`, `agent-processes/` (the agent processes each run started, so the next start ends what a crashed run left) and `caches/` (provider listings for startup, including `claude-reported.json`, and the validated remote catalog in `claude-manifest.json`).
 
 ## Commands
 

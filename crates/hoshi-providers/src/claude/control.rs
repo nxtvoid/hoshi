@@ -33,6 +33,28 @@ pub(crate) fn ask_within(
     request: Value,
     timeout: Duration,
 ) -> Option<Value> {
+    ask_command(stream_command(binary, cwd), request_id, request, timeout)
+}
+
+pub(super) fn machine_init(binary: &Path, id: &'static str) -> Option<Value> {
+    let mut command = stream_command(binary, &std::env::temp_dir());
+    command
+        .args([
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+            "--strict-mcp-config",
+        ])
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+        .env("CLAUDE_CODE_AUTO_CONNECT_IDE", "0");
+    ask_command(
+        command,
+        id,
+        json!({"subtype":"initialize"}),
+        Duration::from_secs(25),
+    )
+}
+
+fn stream_command(binary: &Path, cwd: &Path) -> Command {
     let mut command = Command::new(binary);
     crate::updater::with_search_path(&mut command);
     command
@@ -40,7 +62,7 @@ pub(crate) fn ask_within(
         .args(["-p", "--input-format", "stream-json"])
         .args(["--output-format", "stream-json", "--verbose"])
         .arg("--no-session-persistence");
-    ask_command(command, request_id, request, timeout)
+    command
 }
 
 fn ask_command(
