@@ -73,6 +73,8 @@ pub struct ClaudeCodeAdapter {
 }
 
 impl ClaudeCodeAdapter {
+    pub const ID: &'static str = models::PROVIDER;
+
     pub fn new(binary_path: Option<String>, model: Option<String>) -> Self {
         Self {
             binary_path,
@@ -109,7 +111,7 @@ impl ClaudeCodeAdapter {
         if let Some(version) = self.read_version() {
             let mut known = self.version.lock().unwrap_or_else(|e| e.into_inner());
             if known.is_some_and(|v| v != version) {
-                self.catalog.invalidate();
+                self.catalog.version_changed();
             }
             *known = Some(version);
         }
@@ -151,8 +153,16 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         self.catalog.set_custom(models);
     }
 
+    fn sync_custom_models(&self, previous: &[String], models: &[String]) {
+        self.catalog.sync_custom(previous, models);
+    }
+
     fn can_add_custom_model(&self, id: &str) -> bool {
         self.catalog.can_add(id)
+    }
+
+    fn cli_changed(&self) {
+        self.catalog.version_changed();
     }
 
     fn invalidate_models(&self) {

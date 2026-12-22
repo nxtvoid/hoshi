@@ -388,7 +388,7 @@ impl Workspace {
     }
 
     fn apply_live_catalog(&mut self) {
-        if let Some(catalog) = self.engine.live_catalog() {
+        for catalog in self.engine.live_catalogs() {
             if let Some(old) = self
                 .models
                 .iter_mut()
@@ -423,7 +423,7 @@ impl Workspace {
         !id.is_empty()
             && self
                 .engine
-                .adapter_of(hoshi_core::DEFAULT_PROVIDER)
+                .adapter_of(hoshi_providers::ClaudeCodeAdapter::ID)
                 .is_some_and(|a| a.can_add_custom_model(id))
     }
 
@@ -437,7 +437,10 @@ impl Workspace {
         } else {
             return;
         }
-        if let Some(adapter) = self.engine.adapter_of(hoshi_core::DEFAULT_PROVIDER) {
+        if let Some(adapter) = self
+            .engine
+            .adapter_of(hoshi_providers::ClaudeCodeAdapter::ID)
+        {
             adapter.set_custom_models(custom);
             self.apply_live_catalog();
         }
@@ -1028,14 +1031,24 @@ impl Workspace {
                         )
                     })
                     .await;
+                if matches!(result, Ok(true)) {
+                    this.update(cx, |this, cx| {
+                        if this.settings.providers.claude_code.custom_models == attempted {
+                            this.apply_live_catalog();
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
                 if let Err((error, saved)) = result {
                     eprintln!("hoshi: could not save settings: {error}");
                     this.update(cx, |this, cx| {
                         let custom = &mut this.settings.providers.claude_code.custom_models;
                         if *custom == attempted && *custom != saved {
                             *custom = saved;
-                            if let Some(adapter) =
-                                this.engine.adapter_of(hoshi_core::DEFAULT_PROVIDER)
+                            if let Some(adapter) = this
+                                .engine
+                                .adapter_of(hoshi_providers::ClaudeCodeAdapter::ID)
                             {
                                 adapter.set_custom_models(custom);
                                 this.apply_live_catalog();

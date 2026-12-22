@@ -460,22 +460,23 @@ impl Engine {
         Ok(commands.map(|commands| commands.as_ref().clone()))
     }
 
-    pub fn refresh_model_picker(&self, picker: bool) -> bool {
-        let Some(adapter) = lock(&self.state)
-            .settled_adapters()
-            .into_iter()
-            .find(|a| a.provider() == DEFAULT_PROVIDER)
-        else {
-            return false;
-        };
-        adapter.refresh_catalog(picker) && lock(&self.state).is_current_adapter(&adapter)
+    pub fn refresh_model_picker(&self, picker: bool) {
+        let adapters = lock(&self.state).settled_adapters();
+        for adapter in adapters {
+            adapter.refresh_catalog(picker);
+        }
     }
 
-    pub fn live_catalog(&self) -> Option<ProviderModels> {
-        let adapter = self.adapter_of(DEFAULT_PROVIDER)?;
-        let mut catalog = adapter.live_catalog()?;
-        catalog.compacts_idle_threads = adapter.compacts_idle_threads();
-        Some(catalog)
+    pub fn live_catalogs(&self) -> Vec<ProviderModels> {
+        let adapters = lock(&self.state).adapters.clone();
+        adapters
+            .into_iter()
+            .filter_map(|adapter| {
+                let mut catalog = adapter.live_catalog()?;
+                catalog.compacts_idle_threads = adapter.compacts_idle_threads();
+                Some(catalog)
+            })
+            .collect()
     }
 
     /// The default provider's models. Can run the provider's CLI.

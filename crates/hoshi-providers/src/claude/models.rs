@@ -15,7 +15,7 @@ const MANIFEST: &str = include_str!("claude-models.json");
 const NEW_FOR_DAYS: i64 = 7;
 pub(crate) const PROVIDER: &str = "claudeCode";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Manifest {
     #[serde(skip)]
@@ -31,12 +31,12 @@ pub(crate) struct Manifest {
     profiles: HashMap<String, Profile>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Defaults {
     chat: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ManifestModel {
     slug: String,
@@ -58,20 +58,20 @@ enum Status {
     Legacy,
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ModelAdapter {
     claude_code: Option<VersionRange>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct VersionRange {
     min_version: Option<String>,
     max_version_exclusive: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Profile {
     capabilities: Capabilities,
@@ -79,20 +79,20 @@ struct Profile {
     adapter: ProfileAdapter,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Capabilities {
     option_descriptors: Vec<Descriptor>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Descriptor {
     id: String,
     #[serde(default)]
     options: Vec<DescriptorOption>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct DescriptorOption {
     id: String,
@@ -100,13 +100,13 @@ struct DescriptorOption {
     is_default: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ProfileAdapter {
     claude_code: Option<ClaudeProfile>,
 }
 
-#[derive(Clone, Debug, Deserialize, Default)]
+#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeProfile {
     /// Effort values Claude Code knows under another name; `null` sends none.
@@ -214,7 +214,7 @@ impl Manifest {
     }
 
     /// Fills in the defaults and drops what the model doesn't support. A model
-    /// the manifest doesn't know passes through unchanged.
+    /// without a profile keeps its ID and only the effort levels the CLI reported.
     pub(crate) fn resolve(
         &self,
         model: Option<&str>,
@@ -224,21 +224,12 @@ impl Manifest {
     ) -> TurnModel {
         let id = model.unwrap_or(&self.defaults.chat);
         let Some(entry) = self.find(id) else {
-            if let Some(extra) = self.extras.iter().find(|m| m.slug == id) {
-                return TurnModel {
-                    slug: id.into(),
-                    effort: effort
-                        .filter(|e| extra.efforts.contains(e))
-                        .map(|e| e.as_str().into()),
-                    fast_mode: false,
-                    ultracode: false,
-                };
-            }
+            let (_, effort) = self.run(Some(id), effort);
             return TurnModel {
                 slug: id.to_owned(),
-                effort: effort.map(|effort| effort.as_str().to_owned()),
-                fast_mode,
-                ultracode,
+                effort: effort.map(|e| e.as_str().to_owned()),
+                fast_mode: false,
+                ultracode: false,
             };
         };
         let traits = self.traits(entry);
@@ -264,7 +255,7 @@ impl Manifest {
 
     /// The model `model` names, `None` for the default one, and the effort it runs at when
     /// asked for `effort`: one it doesn't support gives way to its default. A model the
-    /// manifest doesn't know passes through unchanged.
+    /// manifest does not list keeps only effort levels reported by the CLI.
     pub(crate) fn run(
         &self,
         model: Option<&str>,
@@ -276,7 +267,7 @@ impl Manifest {
                 self.extras
                     .iter()
                     .find(|m| m.slug == id)
-                    .is_none_or(|m| m.efforts.contains(e))
+                    .is_some_and(|m| m.efforts.contains(e))
             });
             return (id.to_owned(), effort);
         };
@@ -443,11 +434,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_models_pass_through() {
+    fn unknown_ids_keep_their_spelling_without_unverified_options() {
         let turn = manifest().resolve(Some("claude-custom"), Some(Effort::Low), true, false);
         assert_eq!(turn.slug, "claude-custom");
-        assert_eq!(turn.effort.as_deref(), Some("low"));
-        assert!(turn.fast_mode);
+        assert_eq!(turn.effort, None);
+        assert!(!turn.fast_mode);
     }
 
     #[test]

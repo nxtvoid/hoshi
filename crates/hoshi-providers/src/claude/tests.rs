@@ -1984,6 +1984,34 @@ fn what_a_local_command_printed_is_the_turn_s_reply() {
 }
 
 #[test]
+fn continuing_adopts_the_catalog_only_after_a_compatible_request() {
+    let turn = ClaudeTurn {
+        catalog: Default::default(),
+        process: LiveProcess::default(),
+        requests: Requests::default(),
+        grants: Grants::default(),
+        live_output: LiveOutput::default(),
+        queue: Queue::default(),
+        launch: launch("/repo"),
+        default_model: None,
+        resuming: false,
+    };
+    turn.queue.state().turn_open = false;
+    turn.requests.set_session("s1");
+    let before = turn.queue.state().catalog.clone();
+    turn.catalog.set_custom(&["custom".into()]);
+    assert!(!turn.continue_with(&request("/other", "test")));
+    assert!(Arc::ptr_eq(&before, &turn.queue.state().catalog));
+    assert!(turn.queue.state().retarget.is_none());
+    let _ = turn.continue_with(&request("/repo", "test"));
+    assert!(Arc::ptr_eq(
+        &turn.catalog.snapshot(),
+        &turn.queue.state().catalog
+    ));
+    assert!(turn.queue.state().retarget.is_some());
+}
+
+#[test]
 fn a_turn_on_another_model_or_effort_switches_the_process_in_place() {
     let launch = launch("/repo");
     let mut queue = QueueState {

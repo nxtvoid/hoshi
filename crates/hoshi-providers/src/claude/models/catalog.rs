@@ -47,12 +47,19 @@ impl State {
 struct Times {
     fetched: Option<i64>,
     attempted: Option<i64>,
+    rejected: Option<i64>,
     probed: Option<i64>,
     probe_attempted: Option<i64>,
     generation: u64,
 }
 
 impl Times {
+    fn fetch_due(&self, now: i64, ttl: i64) -> bool {
+        due(self.fetched, now, ttl)
+            && due(self.attempted, now, SHORT)
+            && due(self.rejected, now, HOUR)
+    }
+
     fn probe_due(&self, now: i64, ttl: i64) -> bool {
         due(self.probed, now, ttl) && due(self.probe_attempted, now, SHORT)
     }
@@ -138,10 +145,7 @@ impl Manifest {
 
     fn accepts_custom(&self, id: &str) -> bool {
         let k = key(id);
-        valid_id(id)
-            && k != "default"
-            && self.find(canonical(&k)).is_none()
-            && !self.reported_ids.contains(&k)
+        valid_id(id) && k != "default" && self.find(&k).is_none() && !self.reported_ids.contains(&k)
     }
 
     fn merge(&mut self, reported: &[Value], custom: &[String]) {
@@ -166,7 +170,12 @@ impl Manifest {
             let family = matches!(alias.as_str(), "sonnet" | "opus" | "haiku" | "fable");
             if let Some(model) = self.find(canonical(&resolved)) {
                 let slug = model.slug.clone();
-                if canonical(&resolved) != resolved && (family || alias == resolved) {
+                if !value.ends_with("[1m]")
+                    && !target.ends_with("[1m]")
+                    && canonical(&resolved) != resolved
+                    && (family || alias == resolved)
+                {
+                    seen.insert(resolved.clone());
                     self.routes.insert(slug, target.to_owned());
                 }
                 continue;
@@ -232,7 +241,14 @@ fn extra(id: &str, name: &str) -> ModelInfo {
 
 fn decode(value: &Value, current: &Manifest) -> Option<Manifest> {
     let next: Manifest = serde_json::from_value(value.clone()).ok()?;
-    (next.valid() && next.updated_at >= current.updated_at).then_some(next)
+    let newer = next.updated_at > current.updated_at;
+    let unchanged = next.updated_at == current.updated_at
+        && next.defaults == current.defaults
+        && next.models == current.models
+        && next.profiles == current.profiles;
+    let latest = Utc::now() + chrono::TimeDelta::days(1);
+    (next.valid() && (newer || unchanged) && (next.updated_at <= latest || unchanged))
+        .then_some(next)
 }
 
 fn store(path: &Path, now: i64, value: Value) {
@@ -246,6 +262,10 @@ fn store(path: &Path, now: i64, value: Value) {
         return;
     }
     let cache = json!({"fetchedAt":now,"manifest":value});
+    write_cache(path, cache);
+}
+
+fn write_cache(path: &Path, cache: Value) {
     let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -278,12 +298,54 @@ impl Catalog {
             state.active = Arc::new(m);
             times.fetched = cache["fetchedAt"].as_i64();
         }
+        if let Ok(bytes) = fs::read(path.with_file_name("claude-reported.json"))
+            && let Ok(mut cache) = serde_json::from_slice::<Value>(&bytes)
+            && !due(cache["fetchedAt"].as_i64(), Utc::now().timestamp(), HOUR)
+            && let Value::Array(rows) = cache["models"].take()
+        {
+            state.reported = rows;
+        }
         state.rebuild();
         Self {
             path: Some(path),
             state: RwLock::new(state),
             refresh: Mutex::new(times),
         }
+    }
+
+    fn cache_reported(&self) {
+        let Some(path) = &self.path else { return };
+        static WRITER: Mutex<()> = Mutex::new(());
+        let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let path = path.with_file_name("claude-reported.json");
+        let mut rows = self
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .reported
+            .clone();
+        if rows.is_empty() {
+            let _ = fs::remove_file(path);
+            return;
+        }
+        for row in &mut rows {
+            if let Some(fields) = row.as_object_mut() {
+                fields.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "value"
+                            | "resolvedModel"
+                            | "displayName"
+                            | "supportsEffort"
+                            | "supportedEffortLevels"
+                    )
+                });
+            }
+        }
+        write_cache(
+            &path,
+            json!({"fetchedAt":Utc::now().timestamp(),"models":rows}),
+        );
     }
 
     pub(in crate::claude) fn snapshot(&self) -> Arc<Manifest> {
@@ -300,11 +362,28 @@ impl Catalog {
         state.rebuild();
     }
 
+    pub(in crate::claude) fn sync_custom(&self, previous: &[String], ids: &[String]) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.custom == previous {
+            state.custom = ids.to_vec();
+            state.rebuild();
+        }
+    }
+
+    pub(in crate::claude) fn version_changed(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation += 1;
+    }
+
     pub(in crate::claude) fn invalidate(&self) {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.generation += 1;
         state.reported.clear();
         state.rebuild();
+        drop(state);
+        self.cache_reported();
     }
 
     pub(in crate::claude) fn list(&self, version: Option<Version>) -> ProviderModels {
@@ -341,6 +420,8 @@ impl Catalog {
             times.generation = state.generation;
             times.probed = init.map(|_| Utc::now().timestamp());
         }
+        drop(state);
+        self.cache_reported();
     }
 
     pub(in crate::claude) fn refresh(&self, adapter: &ClaudeCodeAdapter, picker: bool) -> bool {
@@ -360,7 +441,7 @@ impl Catalog {
                 ..Times::default()
             };
         }
-        let fetch = due(times.fetched, now, ttl) && due(times.attempted, now, SHORT);
+        let fetch = times.fetch_due(now, ttl);
         let probe = times.probe_due(now, ttl);
         if !fetch && !probe {
             return false;
@@ -379,14 +460,19 @@ impl Catalog {
                         times.probed = Some(now);
                         state.reported = rows.clone();
                         state.rebuild();
+                        drop(state);
+                        self.cache_reported();
                     }
                 }
             }
             if let Some(remote) = remote {
                 times.attempted = Some(now);
-                if let Ok(Some(value)) = remote.join()
-                    && let Some(m) = decode(&value, &self.snapshot())
-                {
+                if let Ok(Some(value)) = remote.join() {
+                    let Some(m) = decode(&value, &self.snapshot()) else {
+                        times.rejected = Some(now);
+                        return;
+                    };
+                    times.rejected = None;
                     times.fetched = Some(now);
                     {
                         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -464,11 +550,63 @@ mod tests {
     }
 
     #[test]
-    fn a_correction_can_restore_previous_defaults_at_the_same_revision() {
-        let original: Value = serde_json::from_str(MANIFEST).unwrap();
+    fn explicit_backend_ids_are_preserved_until_reported() {
+        let c = Catalog::default();
+        for id in [
+            "eu.anthropic.claude-opus-5-5-20260101-v1:0",
+            "claude-opus-5-5@20260101",
+            "claude-opus-5-5-20260101",
+        ] {
+            assert!(c.can_add(id));
+            c.set_custom(&[id.into()]);
+            assert_eq!(c.snapshot().extras[0].slug, id);
+            assert_eq!(c.snapshot().resolve(Some(id), None, false, false).slug, id);
+        }
+    }
+
+    #[test]
+    fn version_changes_keep_the_standard_route_regardless_of_row_order() {
+        let id = "us.anthropic.claude-opus-5-5-v1:0";
+        let mut rows = vec![
+            json!({"value":"opus","resolvedModel":id}),
+            json!({"value":"opus[1m]","resolvedModel":format!("{id}[1m]")}),
+        ];
+        for _ in 0..2 {
+            let c = Catalog::default();
+            c.account_models(0, Some(&json!({"models":rows})));
+            c.version_changed();
+            assert!(!c.can_add(id));
+            assert_eq!(
+                c.snapshot().resolve(Some("opus"), None, false, false).slug,
+                id
+            );
+            c.invalidate();
+            assert!(c.can_add(id));
+            rows.reverse();
+        }
+    }
+
+    #[test]
+    fn rejected_manifests_have_an_hour_backoff_even_in_the_picker() {
+        let mut t = Times {
+            attempted: Some(1),
+            ..Times::default()
+        };
+        assert!(t.fetch_due(301, SHORT));
+        t.rejected = Some(1);
+        assert!(!t.fetch_due(301, SHORT));
+        assert!(t.fetch_due(3601, SHORT));
+    }
+
+    #[test]
+    fn corrections_require_a_new_revision() {
+        let mut original: Value = serde_json::from_str(MANIFEST).unwrap();
         let mut changed = original.clone();
         changed["defaults"]["chat"] = json!("claude-sonnet-5-5");
+        assert!(decode(&changed, &manifest()).is_none());
+        changed["updatedAt"] = json!(manifest().updated_at + chrono::TimeDelta::seconds(1));
         let changed = decode(&changed, &manifest()).unwrap();
+        original["updatedAt"] = json!(changed.updated_at + chrono::TimeDelta::seconds(1));
         let corrected = decode(&original, &changed).unwrap();
         assert_ne!(
             changed.resolve(None, None, false, false),
@@ -486,7 +624,9 @@ mod tests {
         let path = home.join("caches/claude-manifest.json");
         let old: Value = serde_json::from_str(MANIFEST).unwrap();
         let mut new = old.clone();
-        new["updatedAt"] = json!("2099-01-01T00:00:00Z");
+        new["updatedAt"] = json!(Utc::now() + chrono::TimeDelta::days(2));
+        assert!(decode(&new, &manifest()).is_none());
+        new["updatedAt"] = json!(manifest().updated_at + chrono::TimeDelta::seconds(1));
         store(&path, 42, new);
         store(&path, 43, old);
         assert_eq!(
@@ -557,6 +697,24 @@ mod tests {
                 "claude-opus-5-5"
             );
         }
+    }
+
+    #[test]
+    fn startup_restores_only_reported_models_until_sign_out() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let c = Catalog::load(&home, &["custom".into()]);
+        c.account_models(0,Some(&json!({"models":[{"value":"gateway/test","displayName":"Example","unrelated":"omit"}]})));
+        let restored = Catalog::load(&home, &[]);
+        assert_eq!(restored.snapshot().extras.len(), 1);
+        assert_eq!(restored.snapshot().extras[0].name, "Example");
+        assert!(
+            !fs::read_to_string(home.join("caches/claude-reported.json"))
+                .unwrap()
+                .contains("unrelated")
+        );
+        restored.invalidate();
+        assert!(Catalog::load(&home, &[]).snapshot().extras.is_empty());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

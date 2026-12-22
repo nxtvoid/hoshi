@@ -95,6 +95,14 @@ pub fn save_latest(
     next: &Snapshot,
     then: impl FnOnce(Option<&AppSettings>),
 ) -> io::Result<bool> {
+    save_applied(path, next, |previous, _| then(previous))
+}
+
+pub(crate) fn save_applied(
+    path: &Path,
+    next: &Snapshot,
+    then: impl FnOnce(Option<&AppSettings>, &AppSettings),
+) -> io::Result<bool> {
     with_written(|written| {
         if written
             .get(path)
@@ -107,12 +115,7 @@ pub fn save_latest(
         let changed = previous.map_or(!ids.is_empty(), |s| {
             s.providers.claude_code.custom_models != *ids
         });
-        let saved = write(path, serde_json::to_string_pretty(&next.settings)).and_then(|()| {
-            if changed {
-                write(&custom_path(path), serde_json::to_string_pretty(ids))?;
-            }
-            Ok(())
-        });
+        let saved = write(path, serde_json::to_string_pretty(&next.settings));
         if let Err(error) = saved {
             written
                 .entry(path.to_path_buf())
@@ -123,14 +126,29 @@ pub fn save_latest(
                 .order = next.order;
             return Err(error);
         }
+        let mut applied = next.settings.clone();
+        let custom_result = if changed {
+            write(&custom_path(path), serde_json::to_string_pretty(ids))
+        } else {
+            Ok(())
+        };
+        if custom_result.is_err() {
+            applied.providers.claude_code.custom_models = previous
+                .map(|s| s.providers.claude_code.custom_models.clone())
+                .unwrap_or_default();
+        }
         let before = written.insert(
             path.to_path_buf(),
             Written {
                 order: next.order,
-                settings: Some(next.settings.clone()),
+                settings: Some(applied.clone()),
             },
         );
-        then(before.as_ref().and_then(|before| before.settings.as_ref()));
+        then(
+            before.as_ref().and_then(|before| before.settings.as_ref()),
+            &applied,
+        );
+        custom_result?;
         Ok(true)
     })
 }
@@ -285,6 +303,29 @@ mod tests {
         fs::write(&path, "{ not json").unwrap();
 
         assert_eq!(load(&path), AppSettings::default());
+    }
+
+    #[test]
+    fn a_failed_custom_write_still_applies_the_main_settings() {
+        let path = settings_file("partial-save");
+        let mut settings = load(&path);
+        settings.plan_mode_enabled = true;
+        settings
+            .providers
+            .claude_code
+            .custom_models
+            .push("example".into());
+        fs::create_dir(custom_path(&path).with_extension("json.tmp")).unwrap();
+        let mut applied = None;
+        assert!(
+            save_applied(&path, &Snapshot::of(&settings), |_, s| applied =
+                Some(s.clone()))
+            .is_err()
+        );
+        let applied = applied.unwrap();
+        assert!(applied.plan_mode_enabled);
+        assert!(applied.providers.claude_code.custom_models.is_empty());
+        assert_eq!(load(&path), applied);
     }
 
     #[test]

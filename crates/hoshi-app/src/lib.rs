@@ -45,8 +45,7 @@ pub fn apply_settings(
     next: &settings::Snapshot,
 ) -> std::io::Result<bool> {
     let home = path.parent().unwrap_or(Path::new(""));
-    settings::save_latest(path, next, |written| {
-        let settings = &next.settings;
+    settings::save_applied(path, next, |written, settings| {
         let (before, after) = (&written.unwrap_or(previous).providers, &settings.providers);
         if !unchanged(before, after, DEFAULT_PROVIDER)
             || before.copilot != after.copilot
@@ -59,6 +58,14 @@ pub fn apply_settings(
                     .flatten()
             };
             engine.set_adapters(adapters_with(settings, home, &kept));
+        }
+        if before.claude_code.custom_models != after.claude_code.custom_models
+            && let Some(adapter) = engine.adapter_of(DEFAULT_PROVIDER)
+        {
+            adapter.sync_custom_models(
+                &before.claude_code.custom_models,
+                &after.claude_code.custom_models,
+            );
         }
         configure(engine, settings, home);
         if before.antigravity != after.antigravity {
@@ -257,6 +264,22 @@ mod tests {
             &claude
         ));
 
+        let replaced = engine.adapter_of(DEFAULT_PROVIDER).unwrap();
+        let mut custom = next.clone();
+        custom.providers.claude_code.custom_models = vec!["example".into()];
+        apply_settings(&engine, &path, &next, &settings::Snapshot::of(&custom)).unwrap();
+        assert!(Arc::ptr_eq(
+            &replaced,
+            &engine.adapter_of(DEFAULT_PROVIDER).unwrap()
+        ));
+        assert!(
+            replaced
+                .offline_models()
+                .unwrap()
+                .models
+                .iter()
+                .any(|m| m.slug == "example")
+        );
         let mut last = next.clone();
         last.providers.codex.home = Some("/work/.codex".into());
         apply_settings(&engine, &path, &next, &settings::Snapshot::of(&last)).unwrap();

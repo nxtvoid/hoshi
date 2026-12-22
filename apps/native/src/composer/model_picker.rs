@@ -22,6 +22,12 @@ pub(crate) enum ModelTab {
     Provider(String),
 }
 
+impl ModelTab {
+    fn is_claude(&self) -> bool {
+        matches!(self,Self::Provider(p) if p == hoshi_providers::ClaudeCodeAdapter::ID)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ModelRow {
     pub provider: String,
@@ -523,7 +529,7 @@ impl PickerList {
         let action = (if searching {
             *can_add || remove
         } else {
-            matches!(tab, ModelTab::Provider(p) if p == hoshi_core::DEFAULT_PROVIDER)
+            tab.is_claude()
         })
         .then(|| {
             if id.is_empty() {
@@ -641,7 +647,7 @@ fn rows_height(catalogs: &[ProviderModels], favorites: &[FavoriteModel]) -> Pixe
             };
             let has_legacy =
                 shown.hidden_legacy > 0 || shown.rows.iter().any(|row| row.model.listed_later());
-            let custom=if matches!(tab,ModelTab::Provider(ref p) if p==hoshi_core::DEFAULT_PROVIDER){TOGGLE}else{0.};
+            let custom = if tab.is_claude() { TOGGLE } else { 0. };
             PADDING + HEADING + rows + custom + if has_legacy { TOGGLE } else { 0. }
         })
         .fold(0., f32::max);

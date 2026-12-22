@@ -241,9 +241,13 @@ pub trait ProviderAdapter: Send + Sync {
 
     fn set_custom_models(&self, _models: &[String]) {}
 
+    fn sync_custom_models(&self, _previous: &[String], _models: &[String]) {}
+
     fn can_add_custom_model(&self, _id: &str) -> bool {
         false
     }
+
+    fn cli_changed(&self) {}
 
     fn invalidate_models(&self) {}
 
