@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hoshi_core::AppSettings;
 
 pub fn load(path: &Path) -> AppSettings {
+    let mut missing = false;
     let mut settings = match fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
             eprintln!(
@@ -17,11 +18,8 @@ pub fn load(path: &Path) -> AppSettings {
             AppSettings::default()
         }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let settings = AppSettings::default();
-            if let Err(error) = save(path, &settings) {
-                eprintln!("could not create {}: {error}", path.display());
-            }
-            settings
+            missing = true;
+            AppSettings::default()
         }
         Err(error) => {
             eprintln!(
@@ -44,6 +42,9 @@ pub fn load(path: &Path) -> AppSettings {
                 settings: Some(settings.clone()),
             });
     });
+    if missing && let Err(error) = save(path, &settings) {
+        eprintln!("could not create {}: {error}", path.display());
+    }
     settings
 }
 
@@ -265,6 +266,19 @@ mod tests {
             SubagentEffort::AgentDecides
         );
         assert!(path.exists());
+    }
+
+    #[test]
+    fn removing_the_last_custom_model_survives_a_recreated_settings_file() {
+        let path = settings_file("sidecar-only");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(custom_path(&path), r#"["example"]"#).unwrap();
+        let mut settings = load(&path);
+        assert!(path.exists());
+        assert_eq!(settings.providers.claude_code.custom_models, ["example"]);
+        settings.providers.claude_code.custom_models.clear();
+        save(&path, &settings).unwrap();
+        assert!(load(&path).providers.claude_code.custom_models.is_empty());
     }
 
     #[test]

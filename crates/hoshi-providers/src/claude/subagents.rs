@@ -319,15 +319,15 @@ pub(crate) fn instructions(
         return None;
     }
     let (slug, effort) = catalog.run(model, effort);
-    let name = catalog.name(&slug).unwrap_or(&slug);
+    let model = super::models::instruction_model(&slug)?;
     let tools = if delegates {
         "each Agent call and delegate_task"
     } else {
         "each Agent call"
     };
     let yours = match effort {
-        Some(effort) => format!("{name} ({slug}) at {} effort", effort.as_str()),
-        None => format!("{name} ({slug})"),
+        Some(effort) => format!("{model} at {} effort", effort.as_str()),
+        None => model,
     };
     Some(format!(
         "Subagents and delegated tasks: you run on {yours}, their ceiling. These instructions ask you to set `model` and `effort` on {tools} by the work:\n\

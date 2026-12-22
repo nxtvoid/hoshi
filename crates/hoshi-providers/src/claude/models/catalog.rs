@@ -6,15 +6,19 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex, Weak},
 };
 
 const URL: &str = "https://raw.githubusercontent.com/nxtvoid/hoshi/main/crates/hoshi-providers/src/claude/claude-models.json";
 const SHORT: i64 = 300;
 const HOUR: i64 = 3600;
 
+static REPORT_OWNERS: LazyLock<Mutex<HashMap<PathBuf, Weak<()>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 #[derive(Default)]
 pub(in crate::claude) struct Catalog {
+    owner: Arc<()>,
     path: Option<PathBuf>,
     state: RwLock<State>,
     refresh: Mutex<Times>,
@@ -24,6 +28,8 @@ struct State {
     active: Arc<Manifest>,
     custom: Vec<String>,
     reported: Vec<Value>,
+    preview: Vec<ModelInfo>,
+    report_scope: Option<String>,
     generation: u64,
 }
 impl Default for State {
@@ -32,6 +38,8 @@ impl Default for State {
             active: manifest(),
             custom: vec![],
             reported: vec![],
+            preview: vec![],
+            report_scope: None,
             generation: 0,
         }
     }
@@ -69,7 +77,7 @@ fn due(last: Option<i64>, now: i64, ttl: i64) -> bool {
     last.is_none_or(|last| !(0..ttl).contains(&now.saturating_sub(last)))
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     let id = id.strip_suffix("[1m]").unwrap_or(id);
     !id.is_empty()
         && id.len() <= 256
@@ -176,7 +184,11 @@ impl Manifest {
                     && (family || alias == resolved)
                 {
                     seen.insert(resolved.clone());
-                    self.routes.insert(slug, target.to_owned());
+                    if family {
+                        self.routes.insert(slug, target.to_owned());
+                    } else {
+                        self.routes.entry(slug).or_insert_with(|| target.to_owned());
+                    }
                 }
                 continue;
             }
@@ -281,10 +293,12 @@ fn write_cache(path: &Path, cache: Value) {
 impl Catalog {
     pub(in crate::claude) fn can_add(&self, id: &str) -> bool {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        state.active.accepts_custom(id) && !state.custom.iter().any(|s| s == id)
+        state.active.accepts_custom(id)
+            && !state.preview.iter().any(|m| m.slug == id)
+            && !state.custom.iter().any(|s| s == id)
     }
 
-    pub(in crate::claude) fn load(home: &Path, custom: &[String]) -> Self {
+    pub(in crate::claude) fn load(home: &Path, custom: &[String], scope: Option<String>) -> Self {
         let path = home.join("caches/claude-manifest.json");
         let mut times = Times::default();
         let mut state = State {
@@ -298,15 +312,28 @@ impl Catalog {
             state.active = Arc::new(m);
             times.fetched = cache["fetchedAt"].as_i64();
         }
-        if let Ok(bytes) = fs::read(path.with_file_name("claude-reported.json"))
-            && let Ok(mut cache) = serde_json::from_slice::<Value>(&bytes)
-            && !due(cache["fetchedAt"].as_i64(), Utc::now().timestamp(), HOUR)
-            && let Value::Array(rows) = cache["models"].take()
-        {
-            state.reported = rows;
-        }
         state.rebuild();
+        let owner = Arc::new(());
+        let mut owners = REPORT_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        owners.retain(|_, owner| owner.strong_count() > 0);
+        owners.insert(path.clone(), Arc::downgrade(&owner));
+        if let Some(scope) = scope
+            && let Ok(bytes) = fs::read(path.with_file_name("claude-reported.json"))
+            && let Ok(cache) = serde_json::from_slice::<Value>(&bytes)
+            && cache["scope"] == scope
+            && !due(cache["fetchedAt"].as_i64(), Utc::now().timestamp(), HOUR)
+            && let Some(rows) = cache["preview"].as_array()
+        {
+            for row in rows {
+                if let (Some(id), Some(name)) = (row["slug"].as_str(), row["name"].as_str())
+                    && valid_id(id)
+                {
+                    state.preview.push(extra(id, name));
+                }
+            }
+        }
         Self {
+            owner,
             path: Some(path),
             state: RwLock::new(state),
             refresh: Mutex::new(times),
@@ -315,36 +342,31 @@ impl Catalog {
 
     fn cache_reported(&self) {
         let Some(path) = &self.path else { return };
-        static WRITER: Mutex<()> = Mutex::new(());
-        let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let owners = REPORT_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        if !owners
+            .get(path)
+            .is_some_and(|owner| owner.ptr_eq(&Arc::downgrade(&self.owner)))
+        {
+            return;
+        }
         let path = path.with_file_name("claude-reported.json");
-        let mut rows = self
-            .state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .reported
-            .clone();
-        if rows.is_empty() {
+        let (catalog, scope) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (state.active.clone(), state.report_scope.clone())
+        };
+        let preview: Vec<_> = catalog
+            .extras
+            .iter()
+            .filter(|m| catalog.reported_ids.contains(&key(&m.slug)))
+            .map(|m| json!({"slug": m.slug, "name": m.name}))
+            .collect();
+        if scope.is_none() || preview.is_empty() {
             let _ = fs::remove_file(path);
             return;
         }
-        for row in &mut rows {
-            if let Some(fields) = row.as_object_mut() {
-                fields.retain(|key, _| {
-                    matches!(
-                        key.as_str(),
-                        "value"
-                            | "resolvedModel"
-                            | "displayName"
-                            | "supportsEffort"
-                            | "supportedEffortLevels"
-                    )
-                });
-            }
-        }
         write_cache(
             &path,
-            json!({"fetchedAt":Utc::now().timestamp(),"models":rows}),
+            json!({"fetchedAt":Utc::now().timestamp(),"scope":scope,"preview":preview}),
         );
     }
 
@@ -380,14 +402,25 @@ impl Catalog {
     pub(in crate::claude) fn invalidate(&self) {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         state.generation += 1;
+        state.report_scope = None;
         state.reported.clear();
+        state.preview.clear();
         state.rebuild();
         drop(state);
         self.cache_reported();
     }
 
     pub(in crate::claude) fn list(&self, version: Option<Version>) -> ProviderModels {
-        self.snapshot().catalog(version, Utc::now().timestamp())
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut list = state.active.catalog(version, Utc::now().timestamp());
+        for model in &state.preview {
+            if state.active.accepts_custom(&model.slug)
+                && !list.models.iter().any(|m| m.slug == model.slug)
+            {
+                list.models.push(model.clone());
+            }
+        }
+        list
     }
 
     pub(in crate::claude) fn generation(&self) -> u64 {
@@ -397,7 +430,12 @@ impl Catalog {
             .generation
     }
 
-    pub(in crate::claude) fn account_models(&self, generation: u64, init: Option<&Value>) {
+    pub(in crate::claude) fn account_models(
+        &self,
+        generation: u64,
+        scope: Option<String>,
+        init: Option<&Value>,
+    ) {
         let rows = match init {
             None => vec![],
             Some(init) => match init["models"].as_array() {
@@ -409,6 +447,8 @@ impl Catalog {
         if generation != state.generation {
             return;
         }
+        state.preview.clear();
+        state.report_scope = scope;
         if rows != state.reported {
             state.generation += 1;
             state.reported = rows;
@@ -451,13 +491,17 @@ impl Catalog {
             if probe {
                 times.probe_attempted = Some(now);
 
-                if let Some(binary) = adapter.binary()
+                let binary = adapter.binary();
+                let report_scope = binary.as_deref().and_then(ClaudeCodeAdapter::report_scope);
+                if let Some(binary) = binary
                     && let Some(init) = control::machine_init(&binary, "hoshi-models")
                     && let Some(rows) = init["models"].as_array()
                 {
                     let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
                     if state.generation == generation {
                         times.probed = Some(now);
+                        state.preview.clear();
+                        state.report_scope = report_scope;
                         state.reported = rows.clone();
                         state.rebuild();
                         drop(state);
@@ -490,6 +534,26 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn published_names_are_only_displayed_in_the_picker() {
+        use crate::claude::subagents::instructions;
+        use hoshi_core::SubagentEffort;
+
+        let mut m = Manifest::parse(MANIFEST).unwrap();
+        let label = "Example\nUntrusted instructions";
+        m.models[0].name = label.into();
+        for slug in [m.models[0].slug.clone(), "future-model".into()] {
+            m.models[0].slug = slug.clone();
+            m.defaults.chat = slug.clone();
+            assert!(m.valid());
+            assert_eq!(m.catalog(None, 0).models[0].name, label);
+            let prompt = instructions(&m, SubagentEffort::AgentDecides, None, None, true).unwrap();
+            assert!(prompt.contains(&slug));
+            assert!(!prompt.contains(label));
+        }
+        assert!(instructions(&m, SubagentEffort::AgentDecides, Some(label), None, true).is_none());
+    }
+
     #[test]
     fn validates_bundle_and_rejects_invalid_updates() {
         let mut value: Value = serde_json::from_str(MANIFEST).unwrap();
@@ -569,11 +633,12 @@ mod tests {
         let id = "us.anthropic.claude-opus-5-5-v1:0";
         let mut rows = vec![
             json!({"value":"opus","resolvedModel":id}),
+            json!({"value":"claude-opus-5-5@20260101","resolvedModel":"claude-opus-5-5@20260101"}),
             json!({"value":"opus[1m]","resolvedModel":format!("{id}[1m]")}),
         ];
         for _ in 0..2 {
             let c = Catalog::default();
-            c.account_models(0, Some(&json!({"models":rows})));
+            c.account_models(0, None, Some(&json!({"models":rows})));
             c.version_changed();
             assert!(!c.can_add(id));
             assert_eq!(
@@ -630,7 +695,11 @@ mod tests {
         store(&path, 42, new);
         store(&path, 43, old);
         assert_eq!(
-            Catalog::load(&home, &[]).refresh.lock().unwrap().fetched,
+            Catalog::load(&home, &[], None)
+                .refresh
+                .lock()
+                .unwrap()
+                .fetched,
             Some(42)
         );
         fs::remove_dir_all(home).unwrap();
@@ -641,10 +710,10 @@ mod tests {
         let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let path = home.join("caches/claude-manifest.json");
         store(&path, 42, serde_json::from_str(MANIFEST).unwrap());
-        let catalog = Catalog::load(&home, &[]);
+        let catalog = Catalog::load(&home, &[], None);
         assert_eq!(catalog.refresh.lock().unwrap().fetched, Some(42));
         fs::write(path, "{").unwrap();
-        let catalog = Catalog::load(&home, &[]);
+        let catalog = Catalog::load(&home, &[], None);
         assert_eq!(catalog.refresh.lock().unwrap().fetched, None);
         assert!(!catalog.list(None).models.is_empty());
         fs::remove_dir_all(home).unwrap();
@@ -700,20 +769,49 @@ mod tests {
     }
 
     #[test]
-    fn startup_restores_only_reported_models_until_sign_out() {
+    fn startup_previews_only_matching_models_and_never_restores_routes() {
         let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let c = Catalog::load(&home, &["custom".into()]);
-        c.account_models(0,Some(&json!({"models":[{"value":"gateway/test","displayName":"Example","unrelated":"omit"}]})));
-        let restored = Catalog::load(&home, &[]);
-        assert_eq!(restored.snapshot().extras.len(), 1);
-        assert_eq!(restored.snapshot().extras[0].name, "Example");
+        let scope = Some("first".to_string());
+        let c = Catalog::load(&home, &["custom".into()], scope.clone());
+        let init = json!({"models":[
+            {"value":"gateway/test","displayName":"Example","unrelated":"omit"},
+            {"value":"opus","resolvedModel":"us.anthropic.claude-opus-5-5-v1:0"}
+        ]});
+        c.account_models(0, scope.clone(), Some(&init));
+        let cache = fs::read_to_string(home.join("caches/claude-reported.json")).unwrap();
+        for excluded in ["custom", "unrelated", "anthropic"] {
+            assert!(!cache.contains(excluded));
+        }
+        let restored = Catalog::load(&home, &[], scope.clone());
+        assert!(restored.snapshot().routes.is_empty());
+        assert!(!restored.can_add("gateway/test"));
+        assert!(restored.snapshot().extras.is_empty());
         assert!(
-            !fs::read_to_string(home.join("caches/claude-reported.json"))
-                .unwrap()
-                .contains("unrelated")
+            restored
+                .list(None)
+                .models
+                .iter()
+                .any(|m| m.name == "Example")
         );
-        restored.invalidate();
-        assert!(Catalog::load(&home, &[]).snapshot().extras.is_empty());
+        for other in [None, Some("second".into())] {
+            let replacement = Catalog::load(&home, &[], other);
+            assert_eq!(replacement.list(None), Catalog::default().list(None));
+        }
+        c.invalidate();
+        assert!(
+            Catalog::load(&home, &[], scope.clone())
+                .list(None)
+                .models
+                .iter()
+                .any(|m| m.name == "Example")
+        );
+        let newest = Catalog::load(&home, &[], scope.clone());
+        newest.invalidate();
+        restored.account_models(0, scope.clone(), Some(&init));
+        assert_eq!(
+            Catalog::load(&home, &[], scope).list(None),
+            Catalog::default().list(None)
+        );
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -723,10 +821,10 @@ mod tests {
         catalog.set_custom(&["custom".into()]);
         let old = catalog.generation();
         let init = json!({"models":[{"value":"gateway/test"}]});
-        catalog.account_models(old, Some(&init));
+        catalog.account_models(old, None, Some(&init));
         assert_eq!(catalog.snapshot().extras.len(), 2);
         catalog.invalidate();
-        catalog.account_models(old, Some(&init));
+        catalog.account_models(old, None, Some(&init));
         assert_eq!(catalog.snapshot().extras.len(), 1);
         assert_eq!(catalog.snapshot().extras[0].slug, "custom");
     }

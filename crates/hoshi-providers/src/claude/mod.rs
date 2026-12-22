@@ -67,6 +67,7 @@ pub struct ClaudeCodeAdapter {
     model: Option<String>,
     /// Last successfully read CLI version.
     version: Mutex<Option<Version>>,
+    version_probe: Mutex<()>,
     stale: std::sync::atomic::AtomicBool,
     catalog: Arc<models::Catalog>,
     grants: Grants,
@@ -80,6 +81,7 @@ impl ClaudeCodeAdapter {
             binary_path,
             model,
             version: Mutex::default(),
+            version_probe: Mutex::default(),
             stale: true.into(),
             catalog: Arc::default(),
             grants: Grants::default(),
@@ -87,7 +89,11 @@ impl ClaudeCodeAdapter {
     }
 
     pub fn with_catalog(mut self, home: &Path, custom: &[String]) -> Self {
-        self.catalog = Arc::new(models::Catalog::load(home, custom));
+        self.catalog = Arc::new(models::Catalog::load(
+            home,
+            custom,
+            self.binary().as_deref().and_then(Self::report_scope),
+        ));
         self
     }
 
@@ -100,6 +106,15 @@ impl ClaudeCodeAdapter {
         )
     }
 
+    fn report_scope(binary: &Path) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let account = login::account_identity()?;
+        let endpoint = std::env::var("ANTHROPIC_BASE_URL").ok();
+        let scope = serde_json::to_vec(&(binary, account, endpoint)).ok()?;
+        Some(format!("{:x}", Sha256::digest(scope)))
+    }
+
     fn version(&self) -> Option<Version> {
         if self.stale.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.refresh_version();
@@ -108,7 +123,12 @@ impl ClaudeCodeAdapter {
     }
 
     fn refresh_version(&self) {
-        if let Some(version) = self.read_version() {
+        self.probe_version(|| self.read_version());
+    }
+
+    fn probe_version(&self, read: impl FnOnce() -> Option<Version>) {
+        let _probe = self.version_probe.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(version) = read() {
             let mut known = self.version.lock().unwrap_or_else(|e| e.into_inner());
             if known.is_some_and(|v| v != version) {
                 self.catalog.version_changed();
@@ -217,10 +237,13 @@ impl ProviderAdapter for ClaudeCodeAdapter {
 
     fn account_status(&self) -> ProviderAccountStatus {
         let generation = self.catalog.generation();
-        let (status, init) = account::probe(self.binary().as_deref());
+        let binary = self.binary();
+        let scope = binary.as_deref().and_then(Self::report_scope);
+        let (status, init) = account::probe(binary.as_deref());
         if status != ProviderAccountStatus::Unknown {
             self.catalog.account_models(
                 generation,
+                scope,
                 init.as_ref()
                     .filter(|_| status == ProviderAccountStatus::Ready),
             );

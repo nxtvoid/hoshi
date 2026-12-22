@@ -4,6 +4,22 @@ use crate::agent_processes::tests::noting;
 use hoshi_core::{SubagentEffort, ToolDetail};
 
 #[test]
+fn version_probes_are_exclusive_but_leave_the_picker_readable() {
+    let adapter = ClaudeCodeAdapter::new(None, None);
+    adapter.probe_version(|| Some((2, 1, 200)));
+    let before = adapter.offline_models();
+    adapter.probe_version(|| {
+        assert!(matches!(
+            adapter.version_probe.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        assert_eq!(adapter.offline_models(), before);
+        Some((2, 1, 321))
+    });
+    assert_ne!(adapter.offline_models(), before);
+}
+
+#[test]
 fn a_failed_version_refresh_keeps_the_previous_gates() {
     let adapter = ClaudeCodeAdapter::new(Some("missing-test-cli".into()), None);
     *adapter.version.lock().unwrap() = Some((2, 1, 200));

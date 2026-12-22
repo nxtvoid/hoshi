@@ -140,6 +140,17 @@ pub(crate) fn manifest() -> Arc<Manifest> {
         .clone()
 }
 
+pub(super) fn instruction_model(slug: &str) -> Option<String> {
+    if !catalog::valid_id(slug) {
+        return None;
+    }
+    let bundle = manifest();
+    Some(match bundle.models.iter().find(|m| m.slug == slug) {
+        Some(model) => format!("{} ({slug})", model.name),
+        None => slug.to_owned(),
+    })
+}
+
 impl Manifest {
     fn parse(text: &str) -> serde_json::Result<Self> {
         serde_json::from_str(text)
@@ -276,11 +287,6 @@ impl Manifest {
             .filter(|effort| traits.efforts.contains(effort))
             .or(traits.default_effort);
         (entry.slug.clone(), effort)
-    }
-
-    /// The full name of the model `id` names, such as "Claude Opus 5.5".
-    pub(crate) fn name(&self, id: &str) -> Option<&str> {
-        self.find(id).map(|model| model.name.as_str())
     }
 
     /// `version` is the installed Claude Code; when unknown, every model is offered.

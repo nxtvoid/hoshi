@@ -131,6 +131,7 @@ pub struct Workspace {
     pub settings: AppSettings,
     /// Where `settings` is saved; `None` keeps changes in memory.
     pub settings_path: Option<PathBuf>,
+    settings_revision: u64,
     /// Each enabled provider's models, the default provider first: as known without running
     /// a CLI until the CLIs list them.
     pub models: Vec<ProviderModels>,
@@ -343,6 +344,7 @@ impl Workspace {
             model,
             settings: AppSettings::default(),
             settings_path: None,
+            settings_revision: 0,
             models,
             open: None,
             recent: Vec::new(),
@@ -1014,54 +1016,65 @@ impl Workspace {
 
     /// Saves the settings and hands the engine what changed.
     fn save_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.settings_path.clone() {
-            let snapshot = hoshi_app::settings::Snapshot::of(&self.settings);
-            let (engine, previous) = (self.engine.clone(), self.settings.clone());
-            cx.spawn(async move |this, cx| {
-                let attempted = snapshot
-                    .settings
-                    .providers
-                    .claude_code
-                    .custom_models
-                    .clone();
-                let result = cx
-                    .background_spawn(async move {
-                        hoshi_app::apply_settings(&engine, &path, &previous, &snapshot).map_err(
-                            |error| (error, hoshi_app::settings::saved_custom_models(&path)),
-                        )
-                    })
-                    .await;
-                if matches!(result, Ok(true)) {
-                    this.update(cx, |this, cx| {
-                        if this.settings.providers.claude_code.custom_models == attempted {
-                            this.apply_live_catalog();
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-                if let Err((error, saved)) = result {
-                    eprintln!("hoshi: could not save settings: {error}");
-                    this.update(cx, |this, cx| {
-                        let custom = &mut this.settings.providers.claude_code.custom_models;
-                        if *custom == attempted && *custom != saved {
-                            *custom = saved;
-                            if let Some(adapter) = this
-                                .engine
-                                .adapter_of(hoshi_providers::ClaudeCodeAdapter::ID)
-                            {
-                                adapter.set_custom_models(custom);
-                                this.apply_live_catalog();
-                            }
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
-        }
+        self.persist_settings(self.settings.clone(), cx).detach();
+    }
+
+    /// Returns whether the current save succeeded, or None for a superseded or in-memory change.
+    pub(crate) fn persist_settings(
+        &mut self,
+        previous: AppSettings,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<bool>> {
         cx.notify();
+        let Some(path) = self.settings_path.clone() else {
+            return Task::ready(None);
+        };
+        self.settings_revision += 1;
+        let revision = self.settings_revision;
+        let snapshot = hoshi_app::settings::Snapshot::of(&self.settings);
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    hoshi_app::apply_settings(&engine, &path, &previous, &snapshot).map_err(
+                        |error| {
+                            eprintln!("hoshi: could not save settings: {error}");
+                            hoshi_app::settings::saved_custom_models(&path)
+                        },
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| this.finish_save(revision, result, cx))
+                .ok()
+                .flatten()
+        })
+    }
+
+    fn finish_save(
+        &mut self,
+        revision: u64,
+        result: Result<bool, Vec<String>>,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        if self.settings_revision != revision || matches!(result, Ok(false)) {
+            return None;
+        }
+        let success = result.is_ok();
+        if let Err(saved) = result {
+            let custom = &mut self.settings.providers.claude_code.custom_models;
+            if *custom != saved {
+                *custom = saved;
+                if let Some(adapter) = self
+                    .engine
+                    .adapter_of(hoshi_providers::ClaudeCodeAdapter::ID)
+                {
+                    adapter.set_custom_models(custom);
+                }
+            }
+        }
+        self.apply_live_catalog();
+        cx.notify();
+        Some(success)
     }
 
     /// Reads who the user is signed in as on each forge, again.
@@ -1536,6 +1549,33 @@ mod recent_tests {
                 .unwrap();
         }
         cx.update(|cx| cx.new(|cx| Workspace::new(engine, notifications, cx)))
+    }
+
+    #[gpui_kit::test]
+    fn a_late_save_failure_cannot_undo_the_same_ids_saved_again(cx: &mut TestAppContext) {
+        let workspace = workspace(cx, 0);
+        let path = std::env::temp_dir()
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("settings.json");
+        let old = workspace.update(cx, |w, cx| {
+            w.settings_path = Some(path.clone());
+            w.settings
+                .providers
+                .claude_code
+                .custom_models
+                .push("example".into());
+            w.save_settings(cx);
+            let old = w.settings_revision;
+            w.settings.usage_limits_in_details = !w.settings.usage_limits_in_details;
+            w.save_settings(cx);
+            old
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |w, cx| {
+            assert_eq!(hoshi_app::settings::saved_custom_models(&path), ["example"]);
+            assert_eq!(w.finish_save(old, Err(vec![]), cx), None);
+            assert_eq!(w.settings.providers.claude_code.custom_models, ["example"]);
+        });
     }
 
     #[gpui_kit::test]
