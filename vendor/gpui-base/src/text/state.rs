@@ -44,6 +44,9 @@ const MAX_COALESCED_UPDATES_PER_PARSE: usize = 64;
 // Preserve exact first-layout height for small documents while bounding the
 // amount of source parsed synchronously on the UI thread.
 const MAX_SYNC_FULL_REPLACE_BYTES: usize = 4 * 1024;
+/// The first text of a view an element makes parses synchronously up to this length: until it is
+/// parsed the view has no height, which moves everything below it.
+const MAX_SYNC_FIRST_PARSE_BYTES: usize = 256 * 1024;
 // Repaint a streamed fade at about 30 fps, not at the display refresh rate.
 const STREAM_FADE_TICK: Duration = Duration::from_millis(33);
 
@@ -182,16 +185,51 @@ pub struct TextViewState {
 impl TextViewState {
     /// Create a Markdown TextViewState.
     pub fn markdown(text: &str, cx: &mut Context<Self>) -> Self {
-        Self::new(TextViewFormat::Markdown, text, cx)
+        Self::new(
+            TextViewFormat::Markdown,
+            text,
+            Arc::default(),
+            MAX_SYNC_FULL_REPLACE_BYTES,
+            cx,
+        )
     }
 
     /// Create a HTML TextViewState.
     pub fn html(text: &str, cx: &mut Context<Self>) -> Self {
-        Self::new(TextViewFormat::Html, text, cx)
+        Self::new(
+            TextViewFormat::Html,
+            text,
+            Arc::default(),
+            MAX_SYNC_FULL_REPLACE_BYTES,
+            cx,
+        )
+    }
+
+    /// The state of a `TextView` element without one, parsed before its first layout with the
+    /// extensions the element has.
+    pub(super) fn for_element(
+        format: TextViewFormat,
+        text: &str,
+        markdown_extensions: Arc<MarkdownExtensions>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new(
+            format,
+            text,
+            markdown_extensions,
+            MAX_SYNC_FIRST_PARSE_BYTES,
+            cx,
+        )
     }
 
     /// Create a new TextViewState.
-    fn new(format: TextViewFormat, text: &str, cx: &mut Context<Self>) -> Self {
+    fn new(
+        format: TextViewFormat,
+        text: &str,
+        markdown_extensions: Arc<MarkdownExtensions>,
+        max_sync_bytes: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let selection_adapter = TextViewSelectionAdapter::new(cx.entity().downgrade(), cx);
 
@@ -250,7 +288,7 @@ impl TextViewState {
             link_tooltip_target: None,
             task_toggle_handler: None,
             image_source: None,
-            markdown_extensions: Arc::default(),
+            markdown_extensions,
             is_selecting: false,
             preserve_inline_selection: false,
             auto_scroll: AutoScroll::default(),
@@ -275,7 +313,7 @@ impl TextViewState {
             _parse_task,
             _receive_task,
         };
-        this.increment_update(&text, false, cx);
+        this.update_text(text, false, max_sync_bytes, cx);
         this
     }
 
@@ -534,6 +572,16 @@ impl TextViewState {
     }
 
     fn increment_update(&mut self, text: &str, append: bool, cx: &mut Context<Self>) {
+        self.update_text(text, append, MAX_SYNC_FULL_REPLACE_BYTES, cx);
+    }
+
+    fn update_text(
+        &mut self,
+        text: &str,
+        append: bool,
+        max_sync_bytes: usize,
+        cx: &mut Context<Self>,
+    ) {
         self.revision += 1;
         if !append {
             self.full_update_revision = self.revision;
@@ -543,7 +591,7 @@ impl TextViewState {
             self.selection_adapter.clear_copy_projections(cx);
             self.parsed_content.document.clear_selection();
         }
-        let parse_synchronously = !append && text.len() <= MAX_SYNC_FULL_REPLACE_BYTES;
+        let parse_synchronously = !append && text.len() <= max_sync_bytes;
         let update_options = UpdateOptions {
             revision: self.revision,
             append,

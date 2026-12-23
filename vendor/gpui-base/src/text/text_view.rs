@@ -736,16 +736,18 @@ impl Element for TextView {
         } else {
             let default_format = self.format.unwrap_or(TextViewFormat::Markdown);
             let default_text = self.text.clone().unwrap_or_default();
+            let extensions = self.markdown_extensions.clone();
 
             let state = window.use_keyed_state(
                 SharedString::from(format!("{}/state", self.id)),
                 cx,
                 move |_, cx| {
-                    if default_format == TextViewFormat::Markdown {
-                        TextViewState::markdown(default_text.as_str(), cx)
-                    } else {
-                        TextViewState::html(default_text.as_str(), cx)
-                    }
+                    TextViewState::for_element(
+                        default_format,
+                        default_text.as_str(),
+                        extensions,
+                        cx,
+                    )
                 },
             );
             self.state = Some(state.clone());

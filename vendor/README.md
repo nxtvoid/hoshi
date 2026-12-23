@@ -3,7 +3,7 @@
 ## gpui-base 0.9.1
 
 From crates.io (Apache-2.0, https://github.com/longbridge/gpui-kit), patched in through
-`[patch.crates-io]` in the root `Cargo.toml`. Four changes.
+`[patch.crates-io]` in the root `Cargo.toml`. Five changes.
 
 ### Textarea decorations
 
@@ -71,6 +71,17 @@ so scrolling past it cost several times a frame's budget.
   `max_lines`, reveals a line or fades streamed text in.
 - `src/text/state.rs`: `block_ix_at` finds a block from the heights for such a view too, so a
   selection whose blocks were never painted still copies them whole, as in a scrollable view.
+
+### A first layout with its height
+
+A view parsed text over 4 KB in the background, so a long answer took no room in its first frame
+and grew to thousands of pixels in the next. The transcript's list drops a row's view as it
+leaves the screen, so that happened each time one came back, and moved what was being read.
+
+- `src/text/state.rs`: `TextViewState::for_element` parses the first text of a view that the
+  element makes at once, up to `MAX_SYNC_FIRST_PARSE_BYTES`, with the element's extensions, which
+  otherwise had it parsed twice. Later texts keep the 4 KB limit.
+- `src/text/text_view.rs`: the element makes its state with it.
 
 Drop this copy and the patch once an upstream release offers the same.
 
