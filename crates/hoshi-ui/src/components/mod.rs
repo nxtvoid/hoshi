@@ -20,6 +20,7 @@ mod placement;
 mod popover;
 mod resize_handle;
 mod rich_editor;
+mod row_scroller;
 mod section_label;
 mod select;
 mod selection_release;
@@ -69,6 +70,7 @@ pub use rich_editor::{
     code_language_label, fence_language, file_path_icon, from_markdown, search_code_languages,
     shortcut, to_markdown,
 };
+pub use row_scroller::{Carried, RowScroller, RowScrollerState};
 pub use section_label::SectionLabel;
 pub use select::{Select, SelectOption};
 pub use selection_release::{PressSelectsNothing, selection_area, selection_release};

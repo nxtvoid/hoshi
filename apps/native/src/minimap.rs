@@ -180,7 +180,7 @@ pub fn row_probe(painted: &PaintedRows, index: usize) -> impl IntoElement + use<
 impl TranscriptView {
     fn jump(&mut self, row: usize, cx: &mut Context<Self>) {
         self.scroller()
-            .update(cx, |scroller, cx| scroller.scroll_to_item(row, cx));
+            .update(cx, |scroller, cx| scroller.scroll_to_row(row, cx));
     }
 
     /// The map beside the rows, while there are enough messages and room for it.
@@ -228,7 +228,7 @@ impl TranscriptView {
         let scroller = self.scroller().read(cx);
         let at_end = !scroller.is_scrolled_up();
         let shown = state.shown.unwrap_or_else(|| {
-            let top_row = scroller.logical_scroll_top().item_ix;
+            let top_row = scroller.top().item_ix;
             (top_row, top_row)
         });
         let reading = current(&marks, shown);

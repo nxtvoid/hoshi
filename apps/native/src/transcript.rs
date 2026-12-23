@@ -8,8 +8,6 @@ use crate::tool_calls::{is_agent, is_delegation, is_html_render, is_request, is_
 use crate::turn_changes::{answers_with_changes, with_card};
 use crate::turn_status;
 use crate::work::{self, WorkContext};
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::*;
 use hoshi_core::{
@@ -79,10 +77,22 @@ impl Row {
     }
 }
 
+/// The rows as the list holds them, with what tells where each went once others replace them.
+struct Listed {
+    rows: Rc<Vec<Row>>,
+    first_item: Option<String>,
+    streams: Vec<String>,
+}
+
 pub struct TranscriptView {
     thread: Entity<ThreadState>,
-    scroller: Entity<MessageScrollerState>,
+    scroller: Entity<RowScrollerState>,
     rows: Rc<Vec<Row>>,
+    /// The rows the list still holds when they are not `rows`. It takes those as it is drawn:
+    /// taken before, the wheel would turn over rows without a height.
+    listed: Option<Listed>,
+    /// The item each text being written belongs to, by its place in the thread's.
+    streams: Vec<String>,
     approvals: Rc<HashMap<String, CallApproval>>,
     turn_changes: Rc<HashMap<String, usize>>,
     /// The rows, runs and folds the user opened, by item id, `group_key` or fold key.
@@ -149,15 +159,11 @@ impl TranscriptView {
         ));
         let mut forkable = crate::fork::Forkable::default();
         forkable.refresh(thread.read(cx), working, cx);
-        let scroller = cx.new(|cx| MessageScrollerState::new(rows.len(), cx));
+        let scroller = cx.new(|_| RowScrollerState::new(rows.len()));
+        let streams = stream_ids(thread.read(cx));
         let observe_thread = cx.observe(&thread, |this, _, cx| this.rebuild(cx));
-        let observe_scroll = cx.observe(&scroller, |this, scroller, cx| {
-            let scroller = scroller.read(cx);
-            if scroller.is_scrolled_up()
-                && scroller.logical_scroll_top().item_ix < LOAD_OLDER_WITHIN
-            {
-                this.thread.update(cx, |thread, cx| thread.load_older(cx));
-            }
+        let observe_scroll = cx.observe(&scroller, |this, _, cx| {
+            this.load_older_near_the_top(cx);
             cx.notify();
         });
         let observe_room = cx.observe_global::<hoshi_ui::LaneRoom>(|_, cx| cx.notify());
@@ -175,6 +181,8 @@ impl TranscriptView {
             thread,
             scroller,
             rows,
+            listed: None,
+            streams,
             approvals,
             turn_changes,
             open: Rc::default(),
@@ -203,7 +211,14 @@ impl TranscriptView {
         }
     }
 
-    pub(crate) fn scroller(&self) -> &Entity<MessageScrollerState> {
+    fn load_older_near_the_top(&mut self, cx: &mut Context<Self>) {
+        let scroller = self.scroller.read(cx);
+        if scroller.is_scrolled_up() && scroller.top().item_ix < LOAD_OLDER_WITHIN {
+            self.thread.update(cx, |thread, cx| thread.load_older(cx));
+        }
+    }
+
+    pub(crate) fn scroller(&self) -> &Entity<RowScrollerState> {
         &self.scroller
     }
 
@@ -370,8 +385,10 @@ impl TranscriptView {
     }
 
     /// Opens or closes a row, a run or a fold, by item id, `group_key` or fold key. A call that
-    /// its page left part of is read whole as it opens.
+    /// its page left part of is read whole as it opens. What was opened stays in view, even at
+    /// the end of the transcript.
     pub fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.scroller.read(cx).stay();
         let open = Rc::make_mut(&mut self.open);
         if !open.remove(id) {
             open.insert(id.to_owned());
@@ -398,43 +415,87 @@ impl TranscriptView {
         let turn_changes = Rc::new(answers_with_changes(&thread.items));
         let first = thread.items.first().map(|item| item.id.clone());
         let pages = crate::html_page::pages_to_read(thread);
-        let prepended = self
-            .first_item
-            .as_ref()
-            .filter(|old| Some(*old) != first.as_ref())
-            .and_then(|old| thread.items.iter().position(|item| &item.id == old));
-        let (before, after) = (self.rows.len(), next.len());
-        let (changed, count) = changed_rows(&self.rows, &next, prepended.unwrap_or(0));
-        if before == 0 {
-            self.minimap.shown = None;
-        } else if prepended.is_some() {
-            self.minimap.rows_spliced(changed.clone(), count);
-        }
-        self.scroller.update(cx, |scroller, cx| {
-            if before == 0 {
-                scroller.reset(after, cx);
-                return;
-            }
-            if !changed.is_empty() || count > 0 {
-                scroller.splice(changed, count, cx);
-            }
-            if prepended.is_none() && after > 0 {
-                scroller.remeasure_items(after.saturating_sub(2)..after, cx);
-            }
+        let streams = stream_ids(thread);
+        let rows = std::mem::replace(&mut self.rows, Rc::new(next));
+        let first_item = std::mem::replace(&mut self.first_item, first);
+        let streams = std::mem::replace(&mut self.streams, streams);
+        self.listed.get_or_insert(Listed {
+            rows,
+            first_item,
+            streams,
         });
         self.thread.update(cx, |thread, cx| {
             for id in &pages {
                 thread.read_whole(id, cx);
             }
         });
-        if !next.contains(&Row::Pending) {
+        if !self.rows.contains(&Row::Pending) {
             self.work_stop = None;
         }
-        self.first_item = first;
-        self.rows = Rc::new(next);
         self.approvals = approvals;
         self.turn_changes = turn_changes;
         cx.notify();
+    }
+
+    /// Hands the list the rows that replaced those it holds, what is on screen staying in place.
+    fn list_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(old) = self.listed.take() else {
+            return;
+        };
+        let new = self.rows.clone();
+        if old.rows.is_empty() {
+            self.minimap.shown = None;
+            self.scroller
+                .update(cx, |scroller, _| scroller.reset(new.len()));
+            return;
+        }
+        let thread = self.thread.read(cx);
+        let prepended = old
+            .first_item
+            .as_ref()
+            .filter(|first| Some(*first) != self.first_item.as_ref())
+            .and_then(|first| thread.items.iter().position(|item| &item.id == first));
+        let shift = prepended.unwrap_or(0);
+        let (mut changed, mut count) = changed_rows(&old.rows, &new, shift);
+        if prepended.is_some() {
+            self.minimap.rows_spliced(changed.clone(), count);
+        }
+        let within = changed.start..changed.start + count;
+        let carried = |index| carried(&old, index, &new, within.clone(), shift, thread);
+        let mut grown = changed.start..changed.start;
+        while !changed.is_empty()
+            && count > 0
+            && carried(changed.start)
+                == Some(Carried {
+                    row: changed.start,
+                    starts_with: changed.start,
+                })
+        {
+            changed.start += 1;
+            count -= 1;
+            grown.end += 1;
+        }
+        // Read before the list changes, which borrows the app.
+        let places: HashMap<usize, Carried> = self
+            .scroller
+            .read(cx)
+            .drawn_rows()
+            .into_iter()
+            .filter(|index| changed.contains(index))
+            .filter_map(|index| Some((index, carried(index)?)))
+            .collect();
+        self.scroller.update(cx, |scroller, _| {
+            scroller.remeasure(grown);
+            if !changed.is_empty() || count > 0 {
+                scroller.replace(changed, count, |index| places.get(&index).copied());
+            }
+            if prepended.is_none() {
+                scroller.remeasure(new.len().saturating_sub(2)..new.len());
+            }
+        });
+        if prepended.is_some() {
+            self.load_older_near_the_top(cx);
+        }
     }
 
     /// Scrolls to the row that shows `item_id`, opening the fold, the run and the call it is in,
@@ -450,8 +511,9 @@ impl TranscriptView {
         Rc::make_mut(&mut self.open).extend(keys);
         self.thread
             .update(cx, |thread, cx| thread.read_whole(item_id, cx));
+        self.list_rows(cx);
         self.scroller
-            .update(cx, |scroller, cx| scroller.scroll_to_item(row, cx));
+            .update(cx, |scroller, cx| scroller.scroll_to_row(row, cx));
         cx.notify();
     }
 }
@@ -501,6 +563,86 @@ fn holds(row: &Row, index: usize) -> bool {
         | Row::Pending
         | Row::ForkedFrom(_)
         | Row::ForkedInto(_) => false,
+    }
+}
+
+fn stream_ids(thread: &ThreadState) -> Vec<String> {
+    thread
+        .streaming
+        .iter()
+        .map(|streaming| streaming.item_id.clone())
+        .collect()
+}
+
+/// The text a row being written shows: its stream and where in the text it starts.
+fn streamed(row: &Row) -> Option<(usize, usize)> {
+    match row {
+        Row::Streaming(stream) => Some((*stream, 0)),
+        Row::ReplyBlock { stream, text, .. } => Some((*stream, text.start)),
+        _ => None,
+    }
+}
+
+/// Where the row at `index` of `old` goes on among the rows `within` of `new`: the one with its
+/// items, or that shows the text it was writing. A row that went into a fold is gone.
+fn carried(
+    old: &Listed,
+    index: usize,
+    new: &[Row],
+    within: Range<usize>,
+    shift: usize,
+    thread: &ThreadState,
+) -> Option<Carried> {
+    let row = old.rows.get(index)?;
+    let place = |found: &dyn Fn(&Row) -> bool| {
+        let at = new[within.clone()].iter().position(found)?;
+        Some(within.start + at)
+    };
+    let here = |row| Carried {
+        row,
+        starts_with: index,
+    };
+    if let Some((stream, start)) = streamed(row) {
+        let id = old.streams.get(stream)?;
+        let starts_at = |from: usize| {
+            old.rows
+                .iter()
+                .position(|row| streamed(row) == Some((stream, from)))
+        };
+        let writing = within.clone().rev().find_map(|at| {
+            let (stream, from) = streamed(&new[at])?;
+            let same = thread.streaming.get(stream)?.item_id == *id;
+            (same && from <= start).then_some((at, from))
+        });
+        if let Some((row, from)) = writing {
+            return Some(Carried {
+                row,
+                starts_with: starts_at(from).unwrap_or(index),
+            });
+        }
+        let item = thread.items.iter().position(|item| item.id == *id)?;
+        let row = place(&|row| !matches!(row, Row::Fold(_)) && holds(row, item))?;
+        return Some(Carried {
+            row,
+            starts_with: starts_at(0).unwrap_or(index),
+        });
+    }
+    match row.shifted(shift) {
+        Row::Item(item) => place(&|row| !matches!(row, Row::Fold(_)) && holds(row, item)).map(here),
+        Row::Work(items) | Row::Agents(items) => {
+            place(&|row| matches!(row, Row::Work(_) | Row::Agents(_)) && holds(row, items[0]))
+                .map(here)
+        }
+        Row::Fold(fold) => place(&|row| {
+            matches!(row, Row::Fold(new) if new.start == fold.start
+                || new.rows.iter().any(|row| fold.rows.contains(row)))
+        })
+        .map(here),
+        row => place(&|new| match (new, &row) {
+            (Row::Status(_), Row::Status(_)) => true,
+            (new, row) => new == row,
+        })
+        .map(here),
     }
 }
 
@@ -840,6 +982,7 @@ fn is_work(item: &ThreadItem) -> bool {
 
 impl Render for TranscriptView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.list_rows(cx);
         let colors = cx.hoshi().clone();
         let thread = self.thread.clone();
         let rows = self.rows.clone();
@@ -887,87 +1030,84 @@ impl Render for TranscriptView {
                     .child("…")
             })
             .when(!loading, |this| {
-                this.child(
-                    MessageScroller::new(
-                        "transcript",
-                        self.scroller.clone(),
-                        move |index, _, cx| {
-                            let read_only = rows
-                                .get(index)
-                                .is_some_and(|row| crate::fork::inherited_row(row, inherited));
-                            let ctx = WorkContext {
-                                thread: thread.read(cx),
-                                approvals: &approvals,
-                                open: &open,
-                                view: &view,
-                                colors: &colors,
-                                turn_changes: &turn_changes,
-                                working,
-                                read_only,
-                                forkable: &forkable,
-                                live_tasks: live_tasks.as_deref(),
-                            };
-                            let row = match rows.get(index) {
-                                Some(Row::Status(since)) => div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(ROW_GAP)
-                                    .child(turn_status::status_row(
-                                        since
-                                            .and_then(|since| ctx.thread.items.get(since))
-                                            .map(|item| item.created_at.as_str()),
-                                        stopping,
-                                        retry.as_ref(),
-                                        ctx.colors,
-                                    ))
-                                    .into_any_element(),
-                                Some(Row::Thinking) => match startup.as_ref() {
-                                    Some((phase, provider)) => {
-                                        turn_status::startup_row(*phase, provider, ctx.colors)
-                                    }
-                                    None => turn_status::thinking_row(ctx.colors),
-                                },
-                                Some(Row::Background) => match &background {
-                                    Some(background) => turn_status::background_rows(
-                                        background,
-                                        ctx.thread.engine.clone(),
-                                        ctx.colors,
-                                    ),
-                                    None => div().into_any_element(),
-                                },
-                                Some(Row::Pending) => crate::pending_work::pending_row(
-                                    ctx.thread,
-                                    background.as_ref(),
-                                    work_stopping,
-                                    view.clone(),
+                this.child(RowScroller::new(
+                    "transcript",
+                    self.scroller.clone(),
+                    fade,
+                    m::scroll_to_end(),
+                    move |index, _, cx| {
+                        let read_only = rows
+                            .get(index)
+                            .is_some_and(|row| crate::fork::inherited_row(row, inherited));
+                        let ctx = WorkContext {
+                            thread: thread.read(cx),
+                            approvals: &approvals,
+                            open: &open,
+                            view: &view,
+                            colors: &colors,
+                            turn_changes: &turn_changes,
+                            working,
+                            read_only,
+                            forkable: &forkable,
+                            live_tasks: live_tasks.as_deref(),
+                        };
+                        let row = match rows.get(index) {
+                            Some(Row::Status(since)) => div()
+                                .flex()
+                                .flex_col()
+                                .gap(ROW_GAP)
+                                .child(turn_status::status_row(
+                                    since
+                                        .and_then(|since| ctx.thread.items.get(since))
+                                        .map(|item| item.created_at.as_str()),
+                                    stopping,
+                                    retry.as_ref(),
                                     ctx.colors,
-                                    cx,
-                                ),
-                                Some(row @ (Row::ForkedFrom(_) | Row::ForkedInto(_))) => {
-                                    crate::fork::divider(row, &fork_marks, ctx.colors)
+                                ))
+                                .into_any_element(),
+                            Some(Row::Thinking) => match startup.as_ref() {
+                                Some((phase, provider)) => {
+                                    turn_status::startup_row(*phase, provider, ctx.colors)
                                 }
-                                Some(row) => render_row(row, live_work == Some(index), &ctx, cx),
+                                None => turn_status::thinking_row(ctx.colors),
+                            },
+                            Some(Row::Background) => match &background {
+                                Some(background) => turn_status::background_rows(
+                                    background,
+                                    ctx.thread.engine.clone(),
+                                    ctx.colors,
+                                ),
                                 None => div().into_any_element(),
-                            };
-                            div()
-                                .relative()
-                                .when(read_only, |row| row.opacity(0.6))
-                                .child(Lane::new().child(row))
-                                .child(crate::minimap::row_probe(&painted, index))
-                        },
-                    )
-                    .with_row_style(StyleRefinement::default().pb(ROW_GAP))
-                    .with_bottom_fade(fade)
-                    .with_jump_button_label(m::scroll_to_end())
-                    .with_jump_button_renderer(|button| {
-                        button
-                            .icon(gpui_kit::component::IconName::ChevronDown)
-                            .label(m::scroll_to_end())
-                            .xsmall()
-                            .shadow_sm()
-                    })
-                    .size_full(),
-                )
+                            },
+                            Some(Row::Pending) => crate::pending_work::pending_row(
+                                ctx.thread,
+                                background.as_ref(),
+                                work_stopping,
+                                view.clone(),
+                                ctx.colors,
+                                cx,
+                            ),
+                            Some(row @ (Row::ForkedFrom(_) | Row::ForkedInto(_))) => {
+                                crate::fork::divider(row, &fork_marks, ctx.colors)
+                            }
+                            Some(row) => render_row(row, live_work == Some(index), &ctx, cx),
+                            None => div().into_any_element(),
+                        };
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .pb(ROW_GAP)
+                            .child(
+                                div()
+                                    .relative()
+                                    .when(read_only, |row| row.opacity(0.6))
+                                    .child(Lane::new().child(row))
+                                    .child(crate::minimap::row_probe(&painted, index)),
+                            )
+                            .into_any_element()
+                    },
+                ))
                 .children(minimap)
                 .child(crate::delegations::report_shown_trays())
             })
@@ -1363,10 +1503,9 @@ fn markdown(id: &str, text: &str, colors: &Colors) -> TextView {
 /// A block of a reply being written. One that more blocks follow is spaced from the next as
 /// blocks are inside the whole reply, in place of the gap between rows.
 fn reply_block(item_id: &str, start: usize, text: &str, more: bool, colors: &Colors) -> AnyElement {
-    let id = match start {
-        0 => item_id.to_owned(),
-        start => format!("{item_id}@{start}"),
-    };
+    // Never the item's own id, which the whole reply takes: that would grow from its first
+    // block's height.
+    let id = format!("{item_id}@{start}");
     div()
         .text_sm()
         .text_color(colors.foreground)

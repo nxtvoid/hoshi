@@ -491,10 +491,11 @@ fn perf_window_scrolling_long_replies() {
         let mean = frames.iter().sum::<Duration>() / frames.len() as u32;
         frames.sort();
         eprintln!(
-            "scrolling 3 replies of {} bytes: frames={} mean={mean:?} p90={:?}",
+            "scrolling 3 replies of {} bytes: frames={} mean={mean:?} p90={:?} max={:?}",
             answer_text(0, 150).len(),
             frames.len(),
-            frames[frames.len() * 9 / 10]
+            frames[frames.len() * 9 / 10],
+            frames[frames.len() - 1]
         );
     });
 }

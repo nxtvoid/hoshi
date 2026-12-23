@@ -194,7 +194,7 @@ fn an_older_page_goes_above_without_moving_the_view(cx: &mut TestAppContext) {
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
-    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).item_count());
+    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).row_count());
     assert_eq!(rows, 200);
     let start = text_of(&mut cx, "answer-m197");
     drag(&mut cx, start, point(px(760.), px(390.)));
@@ -474,7 +474,7 @@ fn answered_turn() -> Vec<ThreadItem> {
 #[gpui_kit::test]
 fn an_answered_turn_folds_its_work_and_opens_on_toggle(cx: &mut TestAppContext) {
     let (mut cx, _, view) = open_with(cx, answered_turn());
-    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).item_count());
+    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).row_count());
     assert_eq!(rows, 3);
     assert!(cx.debug_bounds("fold-row-fold:u1").is_some());
     assert!(cx.debug_bounds("disclosure-work:g1").is_none());
@@ -650,7 +650,7 @@ fn a_turn_still_at_work_stays_open_until_it_ends(cx: &mut TestAppContext) {
     redraw(&mut cx);
     assert!(cx.debug_bounds("fold-row-fold:u1").is_none());
     assert!(cx.debug_bounds("disclosure-work:g1").is_some());
-    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).item_count());
+    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).row_count());
     assert_eq!(rows, 5, "the turn's status and its thinking join its rows");
 
     view.update(&mut cx, |view, cx| view.set_working(false, cx));
@@ -666,7 +666,7 @@ fn an_older_page_that_starts_a_turn_folds_it_with_the_rows_below(cx: &mut TestAp
         cx,
         [&turn[2..], &[user("u2", "2026-11-12T10:05:00Z")]].concat(),
     );
-    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).item_count());
+    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).row_count());
     assert_eq!(rows, 3);
 
     thread.update(&mut cx, |thread, cx| {
@@ -677,7 +677,7 @@ fn an_older_page_that_starts_a_turn_folds_it_with_the_rows_below(cx: &mut TestAp
     });
     redraw(&mut cx);
 
-    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).item_count());
+    let rows = view.read_with(&cx, |view, cx| view.scroller.read(cx).row_count());
     assert_eq!(rows, 4);
     assert!(cx.debug_bounds("fold-row-fold:u1").is_some());
 }
@@ -822,7 +822,7 @@ fn question(id: &str, created_at: &str, text: String) -> ThreadItem {
 
 fn scroll_top(cx: &mut VisualTestContext, view: &Entity<TranscriptView>) -> (usize, Pixels) {
     view.read_with(cx, |view, cx| {
-        let top = view.scroller.read(cx).logical_scroll_top();
+        let top = view.scroller.read(cx).top();
         (top.item_ix, top.offset_in_item)
     })
 }
@@ -1002,4 +1002,262 @@ fn the_agent_thinks_while_nothing_of_its_own_is_live() {
         vec![started, agent("c1", true), agent("c2", false)],
         true
     ));
+}
+
+fn wheel(cx: &mut VisualTestContext, delta: f32) {
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: point(px(400.), px(200.)),
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(delta))),
+        ..Default::default()
+    });
+}
+
+/// The numbers of the paragraphs on screen, each with where it is drawn.
+fn paragraphs_shown(cx: &mut VisualTestContext) -> Vec<(String, Pixels)> {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        gpui_kit::base::test_support::begin_frame(window);
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    cx.update(|window, _| gpui_kit::base::test_support::texts(window))
+        .into_iter()
+        .filter(|text| text.visible() && text.text().contains("Paragraph "))
+        .map(|text| (text.text().to_string(), text.bounds().top()))
+        .collect()
+}
+
+/// Turns the wheel by `delta` `steps` times and fails when what stays on screen moves by
+/// anything else.
+fn scroll_evenly(cx: &mut VisualTestContext, delta: f32, steps: usize) {
+    let mut before = paragraphs_shown(cx);
+    for step in 0..steps {
+        wheel(cx, delta);
+        let after = paragraphs_shown(cx);
+        let moved: Vec<Pixels> = before
+            .iter()
+            .filter_map(|(text, top)| {
+                let (_, now) = after.iter().find(|(shown, _)| shown == text)?;
+                Some(*now - *top)
+            })
+            .collect();
+        assert!(
+            !moved.is_empty() && moved.iter().all(|by| (*by - px(delta)).abs() <= px(1.)),
+            "step {step} by {delta}: moved {moved:?}\nbefore {before:?}\nafter {after:?}"
+        );
+        before = after;
+    }
+}
+
+fn document(id: &str, paragraphs: usize) -> ThreadItem {
+    let text = (0..paragraphs)
+        .map(|index| {
+            format!("Paragraph {id}-{index} goes on for a while, so that the whole answer is long.")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    ThreadItem {
+        content: ItemContent::AssistantMessage { text },
+        ..answer(id, "2026-11-12T10:00:00Z")
+    }
+}
+
+#[gpui_kit::test]
+fn scrolling_through_long_answers_moves_them_by_the_wheel(cx: &mut TestAppContext) {
+    let (mut cx, _, _) = open_with(
+        cx,
+        (0..4)
+            .map(|index| document(&format!("d{index}"), 120))
+            .collect(),
+    );
+    scroll_evenly(&mut cx, 90., 130);
+    scroll_evenly(&mut cx, -90., 60);
+}
+
+fn write_reply(cx: &mut VisualTestContext, thread: &Entity<ThreadState>, text: &str) {
+    thread.update(cx, |thread, cx| {
+        thread.streaming.clear();
+        thread.streaming.push(crate::state::Streaming {
+            item_id: "a1".into(),
+            kind: hoshi_core::StreamKind::Text,
+            text: text.into(),
+        });
+        cx.notify();
+    });
+}
+
+/// Fails when a paragraph on screen both before and after moved; there must be one.
+fn assert_still(before: &[(String, Pixels)], after: &[(String, Pixels)], when: &str) {
+    let moved: Vec<Pixels> = before
+        .iter()
+        .filter_map(|(text, top)| {
+            let (_, now) = after.iter().find(|(shown, _)| shown == text)?;
+            Some(*now - *top)
+        })
+        .collect();
+    assert!(
+        !moved.is_empty() && moved.iter().all(|by| by.abs() <= px(1.)),
+        "{when}: moved {moved:?}\nbefore {before:?}\nafter {after:?}"
+    );
+}
+
+fn paragraphs(range: std::ops::Range<usize>, between: &str) -> String {
+    range
+        .map(|index| format!("Paragraph {index} of the reply."))
+        .collect::<Vec<_>>()
+        .join(between)
+}
+
+#[gpui_kit::test]
+fn a_long_block_being_written_stays_where_it_is_read(cx: &mut TestAppContext) {
+    let (mut cx, thread, view) = open_with(cx, vec![user("u1", "2026-11-12T10:00:00Z")]);
+    view.update(&mut cx, |view, cx| view.set_working(true, cx));
+    let written = |lines| format!("Then a list:\n- {}", paragraphs(0..lines, "\n- "));
+    write_reply(&mut cx, &thread, &format!("Intro.\n\n{}", written(80)));
+    redraw(&mut cx);
+    wheel(&mut cx, 500.);
+    let before = paragraphs_shown(&mut cx);
+    for lines in 81..90 {
+        write_reply(&mut cx, &thread, &format!("Intro.\n\n{}", written(lines)));
+        let after = paragraphs_shown(&mut cx);
+        assert_still(&before, &after, &format!("at {lines} lines"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_reply_that_ends_stays_where_it_is_read(cx: &mut TestAppContext) {
+    let reply = paragraphs(0..160, "\n\n");
+    let (mut cx, thread, view) = open_with(cx, vec![user("u1", "2026-11-12T10:00:00Z")]);
+    view.update(&mut cx, |view, cx| view.set_working(true, cx));
+    for written in 1..=16 {
+        write_reply(&mut cx, &thread, &paragraphs(0..written * 10, "\n\n"));
+        redraw(&mut cx);
+    }
+    wheel(&mut cx, 390.);
+    wheel(&mut cx, 390.);
+    let before = paragraphs_shown(&mut cx);
+    thread.update(&mut cx, |thread, cx| {
+        thread.streaming.clear();
+        let mut item = answer("a1", "2026-11-12T10:01:00Z");
+        item.content = ItemContent::AssistantMessage { text: reply };
+        thread.items.push(item);
+        cx.notify();
+    });
+    let after = paragraphs_shown(&mut cx);
+    assert_still(&before, &after, "once the reply ended");
+    view.update(&mut cx, |view, cx| view.set_working(false, cx));
+    let after = paragraphs_shown(&mut cx);
+    assert_still(&before, &after, "once the turn ended");
+}
+
+#[gpui_kit::test]
+fn work_that_folds_above_leaves_the_answer_where_it_is_read(cx: &mut TestAppContext) {
+    let mut items = vec![user("u1", "2026-11-12T10:00:00Z")];
+    for index in 0..30 {
+        items.push(call(
+            &format!("c{index}"),
+            "Bash",
+            r#"{"command":"ls"}"#,
+            None,
+        ));
+        items.push(ThreadItem {
+            id: format!("n{index}"),
+            ..answer("n", "2026-11-12T10:00:30Z")
+        });
+    }
+    items.push(document("d0", 60));
+    let (mut cx, _, view) = open_with(cx, items);
+    view.update(&mut cx, |view, cx| view.set_working(true, cx));
+    redraw(&mut cx);
+    let mut before = paragraphs_shown(&mut cx);
+    for _ in 0..200 {
+        if before
+            .first()
+            .is_some_and(|(text, top)| text.contains("d0-0 ") && *top > px(60.))
+        {
+            break;
+        }
+        wheel(&mut cx, 30.);
+        before = paragraphs_shown(&mut cx);
+    }
+    assert!(
+        before[0].0.contains("d0-0 ") && before[0].1 > px(60.),
+        "the end of the work shows above the answer: {before:?}"
+    );
+    view.update(&mut cx, |view, cx| view.set_working(false, cx));
+    let after = paragraphs_shown(&mut cx);
+    assert_still(&before, &after, "once the work folded");
+}
+
+#[gpui_kit::test]
+fn a_fast_wheel_after_a_jump_skips_no_rows(cx: &mut TestAppContext) {
+    let (mut cx, _, view) = open_items(cx, 0..300);
+    view.update(&mut cx, |view, cx| view.reveal("m5", cx));
+    redraw(&mut cx);
+    let start = scroll_top(&mut cx, &view).0;
+    wheel(&mut cx, -1_500.);
+    redraw(&mut cx);
+    let (row, _) = scroll_top(&mut cx, &view);
+    assert!(
+        (start + 5..start + 80).contains(&row),
+        "from row {start} to row {row}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_run_opened_at_the_end_grows_down_from_where_it_is(cx: &mut TestAppContext) {
+    let mut items: Vec<ThreadItem> = (0..30).map(message).collect();
+    items.push(user("u1", "2026-11-12T10:00:00Z"));
+    for index in 0..40 {
+        items.push(call(
+            &format!("c{index}"),
+            "Bash",
+            r#"{"command":"ls"}"#,
+            None,
+        ));
+    }
+    let (mut cx, _, view) = open_with(cx, items);
+    view.update(&mut cx, |view, cx| view.set_working(true, cx));
+    redraw(&mut cx);
+    let top = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("disclosure-work:c0")
+            .expect("the run shows")
+            .top()
+    };
+    let before = top(&mut cx);
+    click(&mut cx, "disclosure-work:c0");
+    assert_eq!(top(&mut cx), before);
+}
+
+#[gpui_kit::test]
+fn a_long_question_folds_as_it_comes_into_view_without_moving_the_rest(cx: &mut TestAppContext) {
+    let (mut cx, _, _) = open_with(
+        cx,
+        vec![
+            document("d0", 60),
+            question(
+                "u1",
+                "2026-11-12T10:01:00Z",
+                "A long question.\n\n".repeat(40),
+            ),
+            document("d1", 20),
+        ],
+    );
+    let folded = |cx: &mut VisualTestContext| cx.debug_bounds("collapse-u1").map(|at| at.bottom());
+    scroll_evenly(&mut cx, 40., 13);
+    let mut before = folded(&mut cx);
+    let mut compared = 0;
+    for step in 0..30 {
+        wheel(&mut cx, 20.);
+        for _ in 0..2 {
+            paragraphs_shown(&mut cx);
+        }
+        let after = folded(&mut cx);
+        if let (Some(before), Some(after)) = (before, after) {
+            assert_eq!(after - before, px(20.), "step {step}");
+            compared += 1;
+        }
+        before = after;
+    }
+    assert!(compared > 0, "the folded question comes into view");
 }
