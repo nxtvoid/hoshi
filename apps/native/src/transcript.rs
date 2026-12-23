@@ -476,8 +476,12 @@ impl TranscriptView {
             grown.end += 1;
         }
         // Read before the list changes, which borrows the app.
-        let places: HashMap<usize, Carried> = changed
-            .clone()
+        let places: HashMap<usize, Carried> = self
+            .scroller
+            .read(cx)
+            .drawn_rows()
+            .into_iter()
+            .filter(|index| changed.contains(index))
             .filter_map(|index| Some((index, carried(index)?)))
             .collect();
         self.scroller.update(cx, |scroller, _| {

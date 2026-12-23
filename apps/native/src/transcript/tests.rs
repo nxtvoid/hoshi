@@ -1246,6 +1246,7 @@ fn a_long_question_folds_as_it_comes_into_view_without_moving_the_rest(cx: &mut 
     let folded = |cx: &mut VisualTestContext| cx.debug_bounds("collapse-u1").map(|at| at.bottom());
     scroll_evenly(&mut cx, 40., 13);
     let mut before = folded(&mut cx);
+    let mut compared = 0;
     for step in 0..30 {
         wheel(&mut cx, 20.);
         for _ in 0..2 {
@@ -1254,7 +1255,9 @@ fn a_long_question_folds_as_it_comes_into_view_without_moving_the_rest(cx: &mut 
         let after = folded(&mut cx);
         if let (Some(before), Some(after)) = (before, after) {
             assert_eq!(after - before, px(20.), "step {step}");
+            compared += 1;
         }
         before = after;
     }
+    assert!(compared > 0, "the folded question comes into view");
 }

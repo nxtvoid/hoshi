@@ -95,9 +95,7 @@ impl RowScrollerState {
 
     /// Whether the reader left the end.
     pub fn is_scrolled_up(&self) -> bool {
-        self.list.max_offset_for_scrollbar().y > px(0.)
-            && !self.list.is_following_tail()
-            && !self.list.is_scrolled_to_end().unwrap_or(false)
+        is_scrolled_up(&self.list)
     }
 
     pub fn is_following_end(&self) -> bool {
@@ -107,6 +105,12 @@ impl RowScrollerState {
     /// The row at the top of the viewport and how far into it the list is scrolled.
     pub fn top(&self) -> ListOffset {
         self.list.logical_scroll_top()
+    }
+
+    /// The rows on screen, the only ones [`Self::replace`] asks where they go on.
+    pub fn drawn_rows(&self) -> Vec<usize> {
+        let drawn = self.drawn.borrow();
+        drawn.rows.iter().map(|row| row.index).collect()
     }
 
     /// Starts over with `count` rows, at the end.
@@ -257,6 +261,18 @@ impl RowScrollerState {
 
 fn offset(list: &ListState) -> Pixels {
     -list.scroll_px_offset_for_scrollbar().y
+}
+
+fn is_scrolled_up(list: &ListState) -> bool {
+    list.max_offset_for_scrollbar().y > px(0.)
+        && !list.is_following_tail()
+        && !list.is_scrolled_to_end().unwrap_or(false)
+}
+
+/// Whether the reader left the end, and the row at the top when it does not follow it.
+fn position(list: &ListState) -> (bool, Option<usize>) {
+    let top = (!list.is_following_tail()).then(|| list.logical_scroll_top().item_ix);
+    (is_scrolled_up(list), top)
 }
 
 fn guess_heights(list: &ListState, drawn: &mut Drawn) {
@@ -486,6 +502,7 @@ impl Element for HeldList {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        let rendered = position(&self.list);
         let mut last = std::mem::take(&mut *self.drawn.borrow_mut());
         self.walk(&mut last, bounds, window, cx);
         let moved = offset(&self.list) - last.offset;
@@ -510,7 +527,9 @@ impl Element for HeldList {
         drawn.offset = offset(&self.list);
         drawn.top = self.list.logical_scroll_top();
         drawn.following = self.list.is_following_tail();
-        if self.list.is_scrollbar_dragging() && moved.abs() > SETTLED {
+        if (self.list.is_scrollbar_dragging() && moved.abs() > SETTLED)
+            || position(&self.list) != rendered
+        {
             let scroller = self.scroller.clone();
             cx.defer(move |cx| {
                 scroller.update(cx, |_, cx| cx.notify()).ok();
@@ -860,6 +879,32 @@ mod tests {
         }
         assert!(state.read_with(&cx, |state, _| state.is_following_end()));
         assert_eq!(top_of(&mut cx, "row-39"), VIEWPORT - px(908.));
+    }
+
+    #[gpui_kit::test]
+    fn observers_hear_where_a_long_turn_of_the_wheel_ended(cx: &mut TestAppContext) {
+        // Shorter than unmeasured rows count for, it goes past more of them, and taller, it does
+        // not reach the end it seemed to.
+        for (height, start, delta) in [(20., 150, 1_950.), (900., 33, -3_000.)] {
+            let rows = (0..if height < 100. { 200 } else { 40 })
+                .map(|name| (name, height))
+                .collect();
+            let (mut cx, state, _) = open(cx, rows);
+            cx.update(|_, cx| state.update(cx, |state, cx| state.scroll_to_row(start, cx)));
+            draw(&mut cx);
+            let position = |state: &RowScrollerState| (state.is_scrolled_up(), state.top().item_ix);
+            let heard = Rc::new(RefCell::new(None));
+            let _observer = cx.update(|_, cx| {
+                let heard = heard.clone();
+                cx.observe(&state, move |state, cx| {
+                    *heard.borrow_mut() = Some(position(state.read(cx)));
+                })
+            });
+            wheel(&mut cx, delta);
+            let ended = state.read_with(&cx, |state, _| position(state));
+            assert!(ended.0, "away from the end, at row {}", ended.1);
+            assert_eq!(*heard.borrow(), Some(ended), "rows {height} tall");
+        }
     }
 
     #[gpui_kit::test]
