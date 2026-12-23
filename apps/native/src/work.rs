@@ -21,6 +21,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 const OUTPUT_MAX_LINES: usize = 400;
 const OUTPUT_MAX_CHARS: usize = 40_000;
 const LIVE_OUTPUT_LINES: usize = 40;
+/// The height of a line of `text_sm` at GPUI's default line height.
+const TEXT_SM_LINE: Rems = rems(0.875 * std::f32::consts::GOLDEN_RATIO);
 
 /// What a row needs to draw the work it holds.
 pub struct WorkContext<'a> {
@@ -110,6 +112,14 @@ fn label(text: impl Into<SharedString>, running: bool, colors: &Colors) -> AnyEl
     }
 }
 
+fn dot(colors: &Colors) -> Div {
+    div()
+        .flex_none()
+        .size(px(4.))
+        .rounded_full()
+        .bg(colors.muted_foreground.opacity(0.6))
+}
+
 /// What a call acted on, after a dot that sets it apart from the call's name.
 pub fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
     let shown = text
@@ -123,15 +133,7 @@ pub fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
         .flex()
         .items_center()
         .gap_2()
-        .when(!text.trim().is_empty(), |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .size(px(4.))
-                    .rounded_full()
-                    .bg(colors.muted_foreground.opacity(0.6)),
-            )
-        })
+        .when(!text.trim().is_empty(), |row| row.child(dot(colors)))
         .child(
             div()
                 .min_w_0()
@@ -194,8 +196,22 @@ pub fn work_group(entries: &[&ThreadItem], live: bool, ctx: &WorkContext, cx: &A
                     .py_0p5()
                     .text_sm()
                     .text_color(colors.muted_foreground)
-                    .child(icon(IconName::Brain, None))
-                    .child(div().min_w_0().line_clamp(4).child(thought)),
+                    .child(
+                        div()
+                            .debug_selector(|| "live-thought-icon".into())
+                            .flex_none()
+                            .h(TEXT_SM_LINE)
+                            .flex()
+                            .items_center()
+                            .child(icon(IconName::Brain, None)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "live-thought-text".into())
+                            .min_w_0()
+                            .line_clamp(4)
+                            .child(thought),
+                    ),
             )
         })
         .child(
@@ -362,19 +378,18 @@ pub fn entry(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
 pub fn reasoning(id: &str, text: &str, streaming: bool, ctx: &WorkContext) -> AnyElement {
     let open = ctx.open.contains(id);
     let colors = ctx.colors;
+    let preview = reasoning_preview(text, streaming);
     Disclosure::new(SharedString::from(id.to_owned()))
         .open(open)
         .on_toggle(ctx.toggle(id))
         .child(icon(IconName::Brain, None))
         .when(streaming, |row| {
             row.child(label(crate::m::reasoning_thinking(), true, colors))
+                .when(!preview.is_empty(), |row| {
+                    row.child(dot(colors).debug_selector(|| "reasoning-dot".into()))
+                })
         })
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(reasoning_preview(text, streaming)),
-        )
+        .child(div().min_w_0().truncate().child(preview))
         .when(open, |row| {
             row.body(
                 div()

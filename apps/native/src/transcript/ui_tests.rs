@@ -165,6 +165,55 @@ fn revealing_a_call_opens_its_run_and_the_call(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_running_thought_s_icon_is_level_with_its_first_line(cx: &mut TestAppContext) {
+    let mut bounds = |thought: &str| {
+        let items = vec![
+            user("u1", "Run the checks", None),
+            item(
+                "r1",
+                ItemContent::Reasoning {
+                    text: thought.into(),
+                },
+            ),
+            call("c1", "Bash", r#"{"command":"ls"}"#, None),
+        ];
+        let (mut cx, _) = open(cx, items, true);
+        (
+            cx.debug_bounds("live-thought-icon")
+                .expect("the icon shows"),
+            cx.debug_bounds("live-thought-text")
+                .expect("the thought shows"),
+        )
+    };
+    let (icon, line) = bounds("Checking the build");
+    let (long_icon, lines) = bounds(&"Checking the build ".repeat(20));
+    let off = (icon.center().y - line.center().y).abs();
+    assert!(off <= px(0.5), "{icon:?} {line:?}");
+    assert!(lines.size.height > line.size.height);
+    assert_eq!(long_icon, icon);
+}
+
+#[gpui_kit::test]
+fn a_dot_parts_thinking_from_what_it_thinks(cx: &mut TestAppContext) {
+    let (mut cx, view) = open(cx, vec![user("u1", "Run the checks", None)], true);
+    for (text, dotted) in [("", false), ("Checking the build", true)] {
+        view.update(&mut cx, |view, cx| {
+            view.thread.update(cx, |thread, cx| {
+                thread.streaming = vec![crate::state::Streaming {
+                    item_id: "r1".into(),
+                    kind: hoshi_core::StreamKind::Reasoning,
+                    text: text.into(),
+                }];
+                cx.notify();
+            });
+        });
+        redraw(&mut cx);
+        assert!(shows(&mut cx, "disclosure-r1"));
+        assert_eq!(shows(&mut cx, "reasoning-dot"), dotted);
+    }
+}
+
+#[gpui_kit::test]
 fn a_long_command_opens_in_a_block_that_scrolls(cx: &mut TestAppContext) {
     let body: Vec<String> = (0..80).map(|line| format!("print({line})")).collect();
     let input = serde_json::json!({
