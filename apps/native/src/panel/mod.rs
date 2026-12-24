@@ -2,6 +2,7 @@ mod browser;
 mod changes;
 mod diff_surface;
 mod file_surface;
+mod markdown_surface;
 mod pdf_surface;
 mod persist;
 mod pull_request;
@@ -19,6 +20,7 @@ use gpui_kit::component::Selectable as _;
 use gpui_kit::*;
 use hoshi_ui::assets::file_icon;
 use hoshi_ui::prelude::*;
+use markdown_surface::MarkdownSurface;
 use pdf_surface::PdfSurface;
 use pull_request::PullRequestSurface;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +38,9 @@ pub const MAX_WIDTH: f32 = 760.;
 
 /// A drag or a burst of changes writes `panel.json` once.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// How often the markdown file in view is checked for changes.
+const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 
 /// Draws and ends the panel's terminal surfaces; the panel offers terminals once one is set.
 pub trait TerminalHost: 'static {
@@ -60,6 +65,7 @@ enum SurfaceView {
     Browser(Entity<BrowserSurface>),
     File(Entity<FileSurface>),
     Pdf(Entity<PdfSurface>),
+    Markdown(Entity<MarkdownSurface>),
 }
 
 /// The thread's side panel on the right: tabs of open surfaces (changes, pull request,
@@ -74,6 +80,8 @@ pub struct RightPanel {
     /// The views of the shown thread's surfaces, by surface id.
     views: HashMap<String, SurfaceView>,
     views_for: Option<String>,
+    /// The markdown surface in view and the task that reads its file again as it changes.
+    following: Option<(String, Task<()>)>,
     width: f32,
     /// The panel takes the chat's place.
     maximized: bool,
@@ -159,6 +167,10 @@ impl RightPanel {
         let observe = cx.observe(&workspace, |this, _, cx| {
             this.forget_deleted(cx);
             this.apply_dev_surface(cx);
+            // The window doesn't draw the panel without a thread, so render can't stop this.
+            if this.views_for != this.workspace.read(cx).open_thread_id(cx) {
+                this.following = None;
+            }
             cx.notify();
         });
         let home = workspace
@@ -176,6 +188,7 @@ impl RightPanel {
             threads: saved.threads,
             views: HashMap::new(),
             views_for: None,
+            following: None,
             width: saved.width,
             maximized: saved.maximized,
             add_menu_open: false,
@@ -329,6 +342,7 @@ impl RightPanel {
         match panel.active_id.as_ref().and_then(|id| self.views.get(id)) {
             Some(SurfaceView::File(view)) => view.update(cx, |view, cx| view.refresh(cx)),
             Some(SurfaceView::Pdf(view)) => view.update(cx, |view, cx| view.refresh(cx)),
+            Some(SurfaceView::Markdown(view)) => view.update(cx, |view, cx| view.refresh(cx)),
             _ => {}
         }
         self.set_open(thread_id, true, cx);
@@ -427,6 +441,7 @@ impl RightPanel {
                 SurfaceView::Browser(view) => view.clone().into_any_element(),
                 SurfaceView::File(view) => view.clone().into_any_element(),
                 SurfaceView::Pdf(view) => view.clone().into_any_element(),
+                SurfaceView::Markdown(view) => view.clone().into_any_element(),
             };
         }
         let workspace = self.workspace.clone();
@@ -465,6 +480,10 @@ impl RightPanel {
                 let (path, home) = (path.clone(), self.home.clone());
                 SurfaceView::Pdf(cx.new(|cx| PdfSurface::new(path, home, window, cx)))
             }
+            SurfaceState::File { path } if hoshi_engine::markdown_file::is_markdown(path) => {
+                let path = path.clone();
+                SurfaceView::Markdown(cx.new(|cx| MarkdownSurface::new(path, cx)))
+            }
             SurfaceState::File { path } => {
                 let path = path.clone();
                 SurfaceView::File(cx.new(|cx| FileSurface::new(path, cx)))
@@ -479,6 +498,31 @@ impl RightPanel {
         };
         self.views.insert(surface.id.clone(), view);
         self.surface_view(thread_id, surface, window, cx)
+    }
+
+    /// Follows the file of the markdown surface in view, and stops following any other.
+    fn follow(&mut self, shown: Option<&str>, cx: &mut Context<Self>) {
+        let view = shown.and_then(|id| match self.views.get(id) {
+            Some(SurfaceView::Markdown(view)) => Some((id, view.downgrade())),
+            _ => None,
+        });
+        let Some((id, view)) = view else {
+            self.following = None;
+            return;
+        };
+        if self
+            .following
+            .as_ref()
+            .is_some_and(|(followed, _)| followed == id)
+        {
+            return;
+        }
+        let task = cx.spawn(async move |_, cx| {
+            while view.update(cx, |view, cx| view.refresh(cx)).is_ok() {
+                cx.background_executor().timer(FOLLOW_EVERY).await;
+            }
+        });
+        self.following = Some((id.to_owned(), task));
     }
 
     fn tab(
@@ -703,8 +747,10 @@ impl Render for RightPanel {
         if self.views_for != thread_id {
             self.views.clear();
             self.views_for.clone_from(&thread_id);
+            self.following = None;
         }
         let Some(thread_id) = thread_id.filter(|id| self.is_open(id)) else {
+            self.following = None;
             return div().id("right-panel").into_any_element();
         };
         if std::mem::take(&mut self.focus_requested) {
@@ -724,6 +770,7 @@ impl Render for RightPanel {
             Some(surface) => self.surface_view(&thread_id, surface, window, cx),
             None => self.launcher(&thread_id, &colors, cx).into_any_element(),
         };
+        self.follow(panel.active_id.as_deref(), cx);
         let maximized = self.maximized;
         let close_thread = thread_id.clone();
         let weak = cx.weak_entity();

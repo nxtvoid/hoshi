@@ -22,11 +22,13 @@ struct Shell {
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let maximized = self.panel.read(cx).is_maximized("t");
+        let workspace = self.panel.read(cx).workspace.clone();
+        let thread_open = workspace.read(cx).open_thread_id(cx).is_some();
         div()
             .size_full()
             .flex()
             .when(!maximized, |this| this.child(div().flex_1()))
-            .child(self.panel.clone())
+            .when(thread_open, |this| this.child(self.panel.clone()))
     }
 }
 
@@ -1513,4 +1515,256 @@ fn a_switch_asked_twice_in_a_row_reaches_the_forge_once_and_holds_nothing_back(
         4,
         "a refused switch can be asked again"
     );
+}
+
+fn markdown_view(h: &Harness) -> Entity<super::markdown_surface::MarkdownSurface> {
+    h.panel.read_with(&h.cx, |panel, _| {
+        panel
+            .views
+            .values()
+            .find_map(|view| match view {
+                SurfaceView::Markdown(view) => Some(view.clone()),
+                _ => None,
+            })
+            .expect("a markdown view")
+    })
+}
+
+fn wait_for_markdown(h: &mut Harness, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        redraw(&mut h.cx);
+        let shown = markdown_view(h).read_with(&h.cx, |view, _| view.text());
+        if shown.as_deref() == Some(text) {
+            redraw(&mut h.cx);
+            return;
+        }
+        assert!(Instant::now() < deadline, "the document never showed");
+        h.cx.executor().advance_clock(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn steps(count: usize) -> String {
+    (0..count)
+        .map(|n| format!("## Step {n}\n\nWhat step {n} does.\n\n"))
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_markdown_file_follows_its_changes_and_keeps_its_place(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "markdown", 0);
+    let path = h.dir.join("project").join("plan.md");
+    let text = steps(200);
+    std::fs::write(&path, &text).unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    wait_for_markdown(&mut h, &text);
+    assert!(h.cx.debug_bounds("markdown-document").is_some());
+
+    let scroll = markdown_view(&h).read_with(&h.cx, |view, _| view.scroll().clone());
+    assert!(scroll.max_offset().y > px(1000.));
+    scroll.set_offset(point(px(0.), px(-900.)));
+    redraw(&mut h.cx);
+
+    let longer = steps(220);
+    std::fs::write(&path, &longer).unwrap();
+    wait_for_markdown(&mut h, &longer);
+    assert_eq!(scroll.offset().y, px(-900.));
+
+    std::fs::remove_file(&path).unwrap();
+    for _ in 0..3 {
+        h.cx.executor().advance_clock(Duration::from_secs(1));
+        redraw(&mut h.cx);
+    }
+    let kept = markdown_view(&h).read_with(&h.cx, |view, _| view.text());
+    assert_eq!(kept.as_deref(), Some(longer.as_str()));
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    redraw(&mut h.cx);
+    let kept = markdown_view(&h).read_with(&h.cx, |view, _| view.text());
+    assert_eq!(kept.as_deref(), Some(longer.as_str()));
+
+    std::fs::write(&path, &text).unwrap();
+    wait_for_markdown(&mut h, &text);
+}
+
+#[gpui_kit::test]
+fn a_markdown_file_keeps_its_place_behind_its_source_and_other_tabs(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "markdown-place", 0);
+    let path = h.dir.join("project").join("plan.md");
+    let text = steps(200);
+    std::fs::write(&path, &text).unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    wait_for_markdown(&mut h, &text);
+    let scroll = markdown_view(&h).read_with(&h.cx, |view, _| view.scroll().clone());
+    scroll.set_offset(point(px(0.), px(-900.)));
+    redraw(&mut h.cx);
+
+    click(&mut h, "markdown-view-source");
+    redraw(&mut h.cx);
+    click(&mut h, "markdown-view-document");
+    redraw(&mut h.cx);
+    assert_eq!(scroll.offset().y, px(-900.));
+
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Diff, cx)
+    });
+    redraw(&mut h.cx);
+    assert!(
+        h.panel
+            .read_with(&h.cx, |panel, _| panel.following.is_none())
+    );
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    redraw(&mut h.cx);
+    assert_eq!(scroll.offset().y, px(-900.));
+}
+
+#[gpui_kit::test]
+fn a_markdown_file_is_no_longer_followed_once_its_thread_leaves(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "markdown-left", 0);
+    let path = h.dir.join("project").join("plan.md");
+    std::fs::write(&path, "# Plan\n").unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    wait_for_markdown(&mut h, "# Plan\n");
+    let followed = |h: &Harness| {
+        h.panel
+            .read_with(&h.cx, |panel, _| panel.following.is_some())
+    };
+    assert!(followed(&h));
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.start_draft(Some("p".into()), cx)
+    });
+    redraw(&mut h.cx);
+    assert!(!followed(&h));
+
+    h.workspace
+        .update(&mut h.cx, |workspace, cx| workspace.open_thread("t", cx));
+    redraw(&mut h.cx);
+    assert!(followed(&h));
+}
+
+#[gpui_kit::test]
+fn a_file_link_opens_in_the_panel_unless_ctrl_is_held(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "markdown-link", 0);
+    let engine = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.engine.clone());
+    let (workspace, panel, home) = (h.workspace.clone(), h.panel.clone(), h.dir.join("home"));
+    h.cx.update(|_, cx| {
+        crate::markdown::init(engine, home, cx);
+        crate::markdown::attach(&workspace, &panel, cx);
+    });
+    let path = h.dir.join("project").join("plan.md");
+    // The linked file doesn't exist, so opening it outside starts no editor.
+    let text = "[gone.md](./gone.md)\n";
+    std::fs::write(&path, text).unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    wait_for_markdown(&mut h, text);
+
+    let link = h.cx.debug_bounds("file-link").expect("the link").center();
+    let control = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    h.cx.simulate_click(link, control);
+    redraw(&mut h.cx);
+    assert_eq!(kinds(&h), [SurfaceKind::File]);
+    let opened = |h: &mut Harness| {
+        h.cx.update(|_, cx| {
+            cx.default_global::<crate::markdown::OpenedOutside>()
+                .0
+                .clone()
+        })
+    };
+    let outside = opened(&mut h);
+    assert_eq!(outside.len(), 1);
+    assert_eq!(
+        Path::new(&outside[0]),
+        h.dir.join("project").join("gone.md")
+    );
+
+    h.cx.simulate_click(link, Modifiers::default());
+    redraw(&mut h.cx);
+    assert_eq!(kinds(&h), [SurfaceKind::File, SurfaceKind::File]);
+    assert_eq!(opened(&mut h), outside);
+}
+
+#[gpui_kit::test]
+fn the_source_of_a_markdown_file_shows_what_was_read_last(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "markdown-source", 0);
+    let path = h.dir.join("project").join("notes.md");
+    std::fs::write(&path, "# Notes\n").unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    wait_for_markdown(&mut h, "# Notes\n");
+
+    click(&mut h, "markdown-view-source");
+    redraw(&mut h.cx);
+    let source = |h: &Harness| markdown_view(h).read_with(&h.cx, |view, cx| view.source_text(cx));
+    assert!(h.cx.debug_bounds("markdown-source").is_some());
+    assert_eq!(source(&h).as_deref(), Some("# Notes\n"));
+
+    std::fs::write(&path, "# Notes\n\nOne more line\n").unwrap();
+    wait_for_markdown(&mut h, "# Notes\n\nOne more line\n");
+    assert_eq!(source(&h).as_deref(), Some("# Notes\n\nOne more line\n"));
+}
+
+#[gpui_kit::test]
+fn a_markdown_file_too_large_to_draw_shows_its_source(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "markdown-large", 0);
+    let path = h.dir.join("project").join("log.md");
+    let text = steps(10_000);
+    std::fs::write(&path, &text).unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    wait_for_markdown(&mut h, &text);
+    assert!(h.cx.debug_bounds("markdown-source").is_some());
+    assert!(h.cx.debug_bounds("markdown-view-document").is_none());
+    let language =
+        |h: &Harness| markdown_view(h).read_with(&h.cx, |view, cx| view.source_language(cx));
+    assert_eq!(language(&h).as_deref(), Some("text"));
+
+    std::fs::write(&path, "# Short\n").unwrap();
+    wait_for_markdown(&mut h, "# Short\n");
+    assert!(h.cx.debug_bounds("markdown-document").is_some());
+    click(&mut h, "markdown-view-source");
+    redraw(&mut h.cx);
+    assert_eq!(language(&h).as_deref(), Some("markdown"));
+
+    std::fs::write(&path, &text).unwrap();
+    wait_for_markdown(&mut h, &text);
+    assert_eq!(language(&h).as_deref(), Some("text"));
+}
+
+#[gpui_kit::test]
+fn a_markdown_file_that_could_not_be_read_shows_once_it_can(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "markdown-locked", 0);
+    let path = h.dir.join("project").join("plan.md");
+    // A folder has a stamp but can't be read, as a file another program locks.
+    std::fs::create_dir(&path).unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    redraw(&mut h.cx);
+    assert!(
+        markdown_view(&h)
+            .read_with(&h.cx, |view, _| view.text())
+            .is_none()
+    );
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "# Plan\n").unwrap();
+    wait_for_markdown(&mut h, "# Plan\n");
 }

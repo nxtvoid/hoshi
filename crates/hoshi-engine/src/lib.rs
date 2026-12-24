@@ -17,6 +17,7 @@ mod git_actions;
 mod handoffs;
 mod html_pages;
 mod keep_awake;
+pub mod markdown_file;
 mod mcp;
 mod merged_worktrees;
 use delegation::Delegation;

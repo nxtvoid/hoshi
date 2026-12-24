@@ -1,7 +1,7 @@
 //! A link to a file on this machine whose text names the file, drawn as a chip: the file's
 //! icon and name, its full path and size on hover, and a click that opens it.
 
-use super::{local_path, open_local};
+use super::{asks_outside, local_path, open_file, path_from, percent_decoded};
 use crate::composer::format_size;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::text::{InlineElement, InlineRenderContext, MarkdownNode};
@@ -12,6 +12,7 @@ use hoshi_ui::prelude::{
     ActiveTheme as _, PressSelectsNothing as _, Tooltip, WithTooltip as _, code_language_icon,
 };
 use markdown::mdast::Node;
+use std::sync::Arc;
 
 const TAG: &str = "hoshi-file-link";
 
@@ -47,7 +48,9 @@ fn basename(path: &str) -> &str {
 
 /// The line and column after a path, as `:12` or `:12:4`.
 fn position(url: &str, path: &str) -> Option<(u32, Option<u32>)> {
+    let url = percent_decoded(url);
     let tail = url.get(url.rfind(basename(path))? + basename(path).len()..)?;
+    let tail = tail.split(['#', '?']).next()?;
     let mut numbers = tail.strip_prefix(':')?.split(':').map(str::parse::<u32>);
     let line = numbers.next()?.ok().filter(|line| *line > 0)?;
     let column = numbers
@@ -71,13 +74,14 @@ fn names_file(label: &str, path: &str) -> bool {
     label.is_empty() || path == label || path.ends_with(&format!("/{label}"))
 }
 
-/// The chip a link stands for: a link to a local file that its text names.
-pub fn file_link(link: &markdown::mdast::Link) -> Option<FileLink> {
+/// The chip a link stands for: a link to a local file that its text names, relative to `folder`
+/// when there is one.
+pub fn file_link(link: &markdown::mdast::Link, folder: Option<&str>) -> Option<FileLink> {
     let node = Node::Link(link.clone());
     if has_image(&node) {
         return None;
     }
-    let path = local_path(&link.url)?;
+    let path = path_from(&link.url, folder)?;
     let text = plain_text(&node);
     if text != link.url && !names_file(&text, &path) {
         return None;
@@ -119,7 +123,11 @@ fn at(url: &str, path: String) -> FileLink {
 }
 
 /// Turns links to local files into chips.
-pub struct FileLinks;
+#[derive(Default)]
+pub struct FileLinks {
+    /// The folder relative links start from.
+    pub folder: Option<Arc<str>>,
+}
 
 impl MarkdownPlugin for FileLinks {
     fn name(&self) -> &str {
@@ -133,7 +141,7 @@ impl MarkdownPlugin for FileLinks {
     ) -> Option<MarkdownNode> {
         let (file, source) = match node {
             markdown_ast::Node::Link(link) => (
-                file_link(link)?,
+                file_link(link, self.folder.as_deref())?,
                 format!("[{}]({})", plain_text(node), link.url),
             ),
             markdown_ast::Node::InlineCode(code) => {
@@ -206,7 +214,8 @@ fn chip(
                 .child(file.label.clone()),
         )
         .press_selects_nothing()
-        .on_click(move |_, _, cx| open_local(path.clone(), cx))
+        .debug_selector(|| "file-link".into())
+        .on_click(move |event, _, cx| open_file(path.clone(), asks_outside(event), cx))
         .with_tooltip(
             Tooltip::element(move |_, _| {
                 let size = std::fs::metadata(super::without_line(&target))
@@ -234,7 +243,7 @@ mod tests {
             node.children()?.iter().find_map(find)
         }
         let tree = markdown::to_mdast(text, &markdown::ParseOptions::gfm()).ok()?;
-        file_link(find(&tree)?)
+        file_link(find(&tree)?, Some("/home/dev/shop/docs"))
     }
 
     #[test]
@@ -255,6 +264,16 @@ mod tests {
                 .as_ref(),
             "a.md"
         );
+    }
+
+    #[test]
+    fn a_relative_link_named_after_its_file_becomes_a_chip() {
+        let chip = first_link("[schema.sql](../db/schema.sql:7)").unwrap();
+        assert_eq!(chip.path, "/home/dev/shop/db/schema.sql");
+        assert_eq!(chip.label.as_ref(), "schema.sql · L7");
+        let chip = first_link("[my file.sql](./my%20file.sql:7#top)").unwrap();
+        assert_eq!(chip.label.as_ref(), "my file.sql · L7");
+        assert_eq!(first_link("[the schema](../db/schema.sql)"), None);
     }
 
     #[test]

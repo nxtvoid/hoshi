@@ -4,6 +4,7 @@
 //! card with its language and a copy button.
 
 pub mod blocks;
+mod document;
 mod file_links;
 mod images;
 mod links;
@@ -21,7 +22,8 @@ use crate::panel::{RightPanel, SurfaceKind};
 use crate::state::Workspace;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::text::{
-    MarkdownExtensions, MarkdownNode, SelectionFormat, TextView, TextViewStyle, markdown_ast,
+    MarkdownExtensions, MarkdownNode, SelectionFormat, TextView, TextViewState, TextViewStyle,
+    markdown_ast,
 };
 use gpui_kit::*;
 use hoshi_core::{Editor, LinkTarget};
@@ -34,7 +36,8 @@ use hoshi_ui::prelude::{
 pub use plain::plain_text;
 pub use pull_request::hover_card;
 use pull_request::{LinkHovered, is_pull_request_url};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -135,6 +138,52 @@ pub fn answer_markdown(
         .selection_format(SelectionFormat::SourceAcrossStyles)
 }
 
+/// A markdown file ready to draw, prepared off the UI thread.
+#[derive(Clone)]
+pub struct Document {
+    text: SharedString,
+    labeled: Arc<HashSet<String>>,
+    folder: Arc<str>,
+}
+
+impl Document {
+    pub fn text(&self) -> &SharedString {
+        &self.text
+    }
+
+    /// The document `text` is, whose relative links and images start from `folder`.
+    pub fn new(text: &str, folder: &str) -> Self {
+        let prepared = links::prepare_document(&document::fenced_front_matter(text));
+        Self {
+            text: SharedString::from(prepared.text.to_string()),
+            labeled: prepared.labeled,
+            folder: folder.into(),
+        }
+    }
+}
+
+/// A markdown file as its panel shows it, `state` holding its text: only the blocks in view are
+/// built.
+pub fn document_markdown(
+    state: &Entity<TextViewState>,
+    document: &Document,
+    colors: &Colors,
+) -> TextView {
+    let style = Drawn {
+        mentions: Vec::new(),
+        lazy: true,
+        models_in_code: false,
+        folder: Some(document.folder.clone()),
+    };
+    prepared_view(
+        TextView::new(state),
+        document.labeled.clone(),
+        colors,
+        style,
+    )
+    .selection_format(SelectionFormat::SourceAcrossStyles)
+}
+
 /// The window's selected text as the clipboard gets it: markdown where it takes in several
 /// styles, without what hoshi added to draw it.
 pub fn selected_text(window: &mut Window, cx: &mut App) -> String {
@@ -185,11 +234,46 @@ fn view(
     lazy: bool,
     models_in_code: bool,
 ) -> TextView {
+    let prepared = links::prepare(text);
+    let text = SharedString::from(prepared.text.to_string());
+    let style = Drawn {
+        mentions,
+        lazy,
+        models_in_code,
+        folder: None,
+    };
+    let view = TextView::markdown(id, text);
+    prepared_view(view, prepared.labeled, colors, style)
+}
+
+/// How a [`prepared_view`] draws its text.
+struct Drawn {
+    mentions: Vec<mentions::Mention>,
+    lazy: bool,
+    models_in_code: bool,
+    /// The folder relative links and images start from.
+    folder: Option<Arc<str>>,
+}
+
+fn prepared_view(
+    view: TextView,
+    labeled: Arc<HashSet<String>>,
+    colors: &Colors,
+    style: Drawn,
+) -> TextView {
+    let Drawn {
+        mentions,
+        lazy,
+        models_in_code,
+        folder,
+    } = style;
     let mut extensions = MarkdownExtensions::default()
         .lazy_blocks(lazy)
         .block_parser(fenced_code)
         .block_renderer(CODE_BLOCK, render_code_block)
-        .plugin(file_links::FileLinks);
+        .plugin(file_links::FileLinks {
+            folder: folder.clone(),
+        });
     if !mentions.is_empty() {
         extensions = extensions.plugin(mentions::Mentions(Arc::new(mentions)));
     }
@@ -197,14 +281,18 @@ fn view(
         let (plugin, revision) = model_code::plugin();
         extensions = extensions.plugin(plugin).parser_revision(revision);
     }
-    let prepared = links::prepare(text);
-    let labeled = prepared.labeled.clone();
     let link = colors.link;
-    TextView::markdown(id, SharedString::from(prepared.text.to_string()))
-        .selectable(true)
+    let images_from = folder.clone();
+    view.selectable(true)
         .image_source(move |uri| {
-            sites::resolve(uri, link)
-                .or_else(|| local_path(uri).map(|path| ImageSource::from(PathBuf::from(path))))
+            images_from
+                .is_none()
+                .then(|| sites::resolve(uri, link))
+                .flatten()
+                .or_else(|| {
+                    path_from(uri, images_from.as_deref())
+                        .map(|path| ImageSource::from(PathBuf::from(path)))
+                })
                 .unwrap_or_else(|| ImageSource::from(uri.clone()))
         })
         .style(TextViewStyle {
@@ -215,9 +303,8 @@ fn view(
             },
             ..Default::default()
         })
-        .on_link_click(|href, event, _, cx| {
-            let modifiers = event.modifiers();
-            open_link(href, modifiers.control || modifiers.platform, cx)
+        .on_link_click(move |href, event, _, cx| {
+            open_link(href, folder.as_deref(), asks_outside(event), cx)
         })
         .link_tooltip(move |href, _, cx| {
             if is_pull_request_url(href) {
@@ -265,7 +352,8 @@ fn render_code_block(node: &MarkdownNode, _: &mut Window, cx: &mut App) -> AnyEl
     } else {
         code_language_label(&block.language).into()
     };
-    let fence = format!("```{}\n{}\n```", block.language, block.code);
+    let ticks = document::fence(&block.code);
+    let fence = format!("{ticks}{}\n{}\n{ticks}", block.language, block.code);
     let mut code_style = StyleRefinement::default()
         .bg(transparent_black())
         .border_0()
@@ -415,6 +503,12 @@ pub(super) fn clear_of_cursor(tip: impl IntoElement, cx: &App) -> Div {
         .child(tip)
 }
 
+/// Whether a click on a link asks for it outside hoshi, with Ctrl or Cmd held.
+fn asks_outside(event: &ClickEvent) -> bool {
+    let modifiers = event.modifiers();
+    modifiers.control || modifiers.platform
+}
+
 /// Opens a web link in hoshi's browser, beside the shown thread, when the settings say so and
 /// Ctrl isn't held; in the default browser otherwise.
 pub fn open_web_link(href: &str, external: bool, cx: &mut App) {
@@ -449,20 +543,26 @@ pub fn open_in_panel(address: &str, cx: &mut App) -> bool {
     true
 }
 
-fn open_link(href: &str, external: bool, cx: &mut App) {
+fn open_link(href: &str, folder: Option<&str>, external: bool, cx: &mut App) {
     if href.starts_with('#') {
         return;
     }
-    let Some(path) = local_path(href) else {
-        open_web_link(href, external, cx);
+    let Some(path) = path_from(href, folder) else {
+        if folder.is_none() || document::opens_on_the_web(href) {
+            open_web_link(href, external, cx);
+        }
         return;
     };
     open_file(path, external, cx);
 }
 
-/// Whether a file opens beside the shown thread: a table or PDF, unless asked to open outside.
+/// Whether a file opens beside the shown thread: a table, PDF or markdown document, unless
+/// asked to open outside.
 fn opens_beside(path: &str, external: bool) -> bool {
-    !external && (hoshi_engine::table::is_table(path) || hoshi_engine::pdf::is_pdf(path))
+    !external
+        && (hoshi_engine::table::is_table(path)
+            || hoshi_engine::pdf::is_pdf(path)
+            || hoshi_engine::markdown_file::is_markdown(path))
 }
 
 fn open_file(path: String, external: bool, cx: &mut App) {
@@ -475,14 +575,25 @@ fn open_file(path: String, external: bool, cx: &mut App) {
     open_outside(path, cx);
 }
 
-/// Opens a file on this machine: a table or PDF beside the shown thread, code in the editor of
-/// "Open in", the rest in its app.
+/// Opens a file on this machine: a table, PDF or markdown document beside the shown thread, code
+/// in the editor of "Open in", the rest in its app.
 pub fn open_local(path: String, cx: &mut App) {
     open_file(path, false, cx);
 }
 
-/// Opens a file outside hoshi: code in the editor of "Open in", the rest in its app.
+/// The files [`open_outside`] was asked for.
+#[cfg(test)]
+#[derive(Default)]
+pub struct OpenedOutside(pub Vec<String>);
+
+#[cfg(test)]
+impl Global for OpenedOutside {}
+
+/// Opens a file outside hoshi: code in the editor of "Open in", the rest in its app. A program
+/// or script shows in its folder when no editor is installed, as its app would run it.
 pub fn open_outside(path: String, cx: &mut App) {
+    #[cfg(test)]
+    cx.default_global::<OpenedOutside>().0.push(path.clone());
     let Some(links) = cx.try_global::<Links>() else {
         return;
     };
@@ -492,6 +603,12 @@ pub fn open_outside(path: String, cx: &mut App) {
         let editor = opens_in_editor(&path)
             .then(|| code_editor(&engine.editors(), prefs::load(&home).preferred_editor))
             .flatten();
+        let path = match Path::new(&path).parent() {
+            Some(folder) if editor.is_none() && runs_when_opened(&path) => {
+                folder.to_string_lossy().into_owned()
+            }
+            _ => path,
+        };
         if let Err(error) = engine.open_local_file(&path, editor) {
             eprintln!("hoshi: could not open {path}: {error:?}");
         }
@@ -522,6 +639,17 @@ fn opens_in_editor(path: &str) -> bool {
         .rsplit_once('.')
         .map(|(_, extension)| extension.to_lowercase());
     !extension.is_some_and(|extension| MEDIA.contains(&extension.as_str()))
+}
+
+/// Files the system runs instead of showing them.
+fn runs_when_opened(path: &str) -> bool {
+    const PROGRAMS: &[&str] = &[
+        "exe", "com", "scr", "pif", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+        "hta", "msi", "msp", "cpl", "lnk", "url", "reg", "jar", "app", "command", "tool", "pkg",
+        "sh", "run", "desktop", "appimage", "py", "pyw", "pyz", "pyc", "rb", "pl",
+    ];
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| PROGRAMS.contains(&extension.to_lowercase().as_str()))
 }
 
 fn percent_decoded(text: &str) -> String {
@@ -593,6 +721,11 @@ pub fn local_path(url: &str) -> Option<String> {
     Some(without_line(&path).to_owned())
 }
 
+/// [`local_path`], or the file a relative link names from `folder`, when there is one.
+fn path_from(url: &str, folder: Option<&str>) -> Option<String> {
+    local_path(url).or_else(|| document::relative_path(url, folder?))
+}
+
 fn without_line(path: &str) -> &str {
     let mut end = path;
     for _ in 0..2 {
@@ -612,15 +745,20 @@ fn without_line(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{local_path, opens_beside, opens_in_editor};
+    use super::{local_path, opens_beside, opens_in_editor, runs_when_opened};
 
     #[test]
-    fn tables_and_pdfs_open_beside_the_thread_unless_asked_to_open_outside() {
+    fn tables_pdfs_and_markdown_open_beside_the_thread_unless_asked_to_open_outside() {
         assert!(opens_beside("C:/dev/shop/report.XLSX", false));
         assert!(opens_beside("/home/dev/shop/invoice.pdf", false));
         assert!(!opens_beside("/home/dev/shop/invoice.pdf", true));
+        assert!(opens_beside("/home/dev/shop/plan.md", false));
+        assert!(!opens_beside("/home/dev/shop/plan.md", true));
         assert!(!opens_beside("/home/dev/shop/main.rs", false));
         assert!(!opens_in_editor("C:/dev/shop/report.xlsx"));
+        assert!(runs_when_opened("C:/dev/shop/build.BAT"));
+        assert!(runs_when_opened("C:/dev/shop/seed.pyw"));
+        assert!(!runs_when_opened("C:/dev/shop/notes.txt"));
     }
 
     #[test]
@@ -698,7 +836,7 @@ mod emphasis_tests {
         let prepared = super::links::prepare(text);
         let extensions = MarkdownExtensions::default()
             .block_parser(super::fenced_code)
-            .plugin(super::file_links::FileLinks);
+            .plugin(super::file_links::FileLinks::default());
         let blocks = parse_markdown(&prepared.text, Arc::new(extensions)).unwrap();
         let mut runs = Vec::new();
         for block in blocks {
@@ -758,7 +896,7 @@ mod parse_tests {
     fn blocks(text: &str) -> Vec<BlockNode> {
         let extensions = MarkdownExtensions::default()
             .block_parser(super::fenced_code)
-            .plugin(super::file_links::FileLinks);
+            .plugin(super::file_links::FileLinks::default());
         parse_markdown(text, Arc::new(extensions)).expect("the text parses")
     }
 
