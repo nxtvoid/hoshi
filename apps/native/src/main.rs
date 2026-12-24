@@ -701,11 +701,34 @@ impl HoshiWindow {
     }
 }
 
+impl HoshiWindow {
+    /// What the sidebar and the panel leave the chat.
+    fn chat_width(&self, window: &Window, cx: &App) -> Pixels {
+        let sidebar = if self.sidebar_open {
+            self.sidebar.read(cx).width()
+        } else {
+            0.
+        };
+        let panel = self.panel.read(cx);
+        let panel_shown = self.transcript.is_some()
+            && self
+                .workspace
+                .read(cx)
+                .open_thread_id(cx)
+                .is_some_and(|id| panel.is_open(&id));
+        let panel = if panel_shown { panel.width() } else { 0. };
+        window.viewport_size().width - px(sidebar + panel)
+    }
+}
+
 impl Render for HoshiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(page) = self.onboarding_page(cx) {
             return page;
         }
+        let chat_width = self.chat_width(window, cx);
+        self.details
+            .update(cx, |details, _| details.expect_width(chat_width));
         let room = self
             .mini
             .read(cx)

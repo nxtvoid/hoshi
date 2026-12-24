@@ -270,7 +270,6 @@ impl RightPanel {
         self.maximized && self.is_open(thread_id)
     }
 
-    #[cfg(test)]
     pub fn width(&self) -> f32 {
         self.width
     }

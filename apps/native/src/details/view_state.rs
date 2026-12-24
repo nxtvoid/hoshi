@@ -48,6 +48,20 @@ impl ThreadDetails {
         }
     }
 
+    /// Tells how wide the chat is about to be drawn, so the card and the header agree from the
+    /// first frame. What it measures once drawn still corrects it.
+    pub fn expect_width(&mut self, width: Pixels) {
+        if self.expected_width == Some(width) {
+            return;
+        }
+        self.expected_width = Some(width);
+        let inline = width >= px(INLINE_MIN_WIDTH);
+        if self.inline != inline {
+            self.inline = inline;
+            self.popover_open = false;
+        }
+    }
+
     /// Whether the card floats over the chat, rather than waiting in its popover.
     pub fn shows_card(&self, cx: &App) -> bool {
         self.inline && self.is_open(cx) && self.subject(cx).is_some()

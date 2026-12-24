@@ -608,6 +608,42 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn coming_back_from_a_new_thread_never_draws_the_card_where_it_does_not_fit(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut cx, shown) = open_thread(cx);
+        let cx = &mut cx;
+        cx.simulate_resize(size(px(1920.), px(1000.)));
+        add_pull_request(cx, &shown);
+        let (workspace, panel, details) = cx.read(|cx| {
+            let shown = shown.read(cx);
+            (
+                shown.workspace.clone(),
+                shown.panel.clone(),
+                shown.details.clone(),
+            )
+        });
+        panel.update(cx, |panel, cx| {
+            panel.set_width(760., cx);
+            panel.open_surface("t", crate::panel::SurfaceKind::PullRequest, cx)
+        });
+        redraw(cx);
+        assert!(cx.debug_bounds("header-pull-request").is_some());
+
+        for _ in 0..2 {
+            workspace.update(cx, |workspace, cx| {
+                workspace.start_draft(Some("p".into()), cx)
+            });
+            redraw(cx);
+            assert!(cx.read(|cx| details.read(cx).is_inline()));
+            workspace.update(cx, |workspace, cx| workspace.open_thread("t", cx));
+            redraw(cx);
+            assert!(cx.debug_bounds("header-pull-request").is_some());
+        }
+        assert_eq!(cx.read(|cx| details.read(cx).misdrawn), 0);
+    }
+
+    #[gpui_kit::test]
     fn the_pull_request_in_the_chip_opens_in_the_panel(cx: &mut TestAppContext) {
         let (mut cx, shown) = open_thread(cx);
         add_pull_request(&mut cx, &shown);
