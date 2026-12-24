@@ -5,6 +5,7 @@
 use markdown::mdast::{self, Node};
 use markdown::{ParseOptions, to_mdast};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 /// A destination no document has, naming the attachment a picture shows; see
 /// [`super::Jira::issue`].
@@ -112,6 +113,37 @@ fn media(node: &Value) -> String {
             format!("![{}]({ATTACHMENT_SCHEME}{target})", escape(name))
         }
         None => String::new(),
+    }
+}
+
+/// The ids of the files `document` shows without the name of one, by `is_file`.
+pub fn nameless_media(
+    document: &Value,
+    is_file: &impl Fn(&str) -> bool,
+    found: &mut HashSet<String>,
+) {
+    if matches!(kind(document), "media" | "mediaInline")
+        && let Some(id) = attr(document, "id")
+        && !attr(document, "alt").is_some_and(is_file)
+    {
+        found.insert(id.to_owned());
+    }
+    for child in children(document) {
+        nameless_media(child, is_file, found);
+    }
+}
+
+/// Writes the name of each file in `names`, by id, where `document` shows it.
+pub fn name_media(document: &mut Value, names: &HashMap<String, String>) {
+    if matches!(kind(document), "media" | "mediaInline")
+        && let Some(name) = attr(document, "id").and_then(|id| names.get(id))
+    {
+        document["attrs"]["alt"] = json!(name);
+    }
+    if let Some(children) = document["content"].as_array_mut() {
+        for child in children {
+            name_media(child, names);
+        }
     }
 }
 

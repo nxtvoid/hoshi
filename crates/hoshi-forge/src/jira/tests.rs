@@ -14,7 +14,7 @@ const ISSUE: &str = r#"{"key":"SHOP-142","fields":{
     "description":{"type":"doc","content":[
         {"type":"paragraph","content":[{"type":"text","text":"It loops."}]}]},
     "customfield_10020":[{"name":"Sprint 11","state":"closed"},{"name":"Sprint 12","state":"active"}]
-  },"transitions":[{"id":"31","name":"Finish","to":{"name":"Done","statusCategory":{"key":"done"}}}]}"#;
+  },"transitions":[{"id":"31","name":"Finish","to":{"name":"Done","statusCategory":{"key":"done"}}},{"id":"21","name":"Start","to":{"name":"Doing"}}]}"#;
 
 fn wrote(api: &FakeApi, request: &str) -> Value {
     let requests = api.requests();
@@ -117,6 +117,12 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
     assert_eq!(detail.issue.updated_at, "2026-11-07T10:00:00.000+00:00");
     assert_eq!(detail.sprint.as_deref(), Some("Sprint 12"));
     assert_eq!(detail.parent.unwrap().title, "Sessions");
+    let moves: Vec<&str> = detail
+        .moves
+        .iter()
+        .map(|each| each.to.name.as_str())
+        .collect();
+    assert_eq!(moves, ["Done"]);
     assert_eq!(detail.moves[0].to.stage, IssueStage::Done);
     assert_eq!(detail.description, "It loops.");
     let order: Vec<(&str, bool)> = detail
@@ -127,6 +133,55 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
     assert_eq!(order, [("1", false), ("2", true)]);
     assert_eq!(detail.older_comments, 3);
     assert!(detail.allowed.comment && !detail.allowed.edit && !detail.allowed.assign);
+}
+
+#[test]
+fn a_picture_without_a_name_gets_its_files() {
+    let picture =
+        r#"{"type":"mediaSingle","content":[{"type":"media","attrs":{"type":"file","id":"m-8"}}]}"#;
+    let issue = format!(
+        r#"{{"key":"SHOP-142","fields":{{"status":{{"name":"Doing"}},
+            "attachment":[{{"id":"7","filename":"a.png"}},{{"id":"8","filename":"b.png"}}],
+            "description":{{"type":"doc","content":[{picture}]}}}}}}"#
+    );
+    let comments = format!(
+        r#"{{"comments":[{{"id":"1","created":"2026-11-07T11:00:00.000+0000","body":{{"type":"doc","content":[{picture}]}}}}]}}"#
+    );
+    let api = FakeApi::start([
+        ("GET /rest/api/3/field", 200, "[]"),
+        (
+            "GET /rest/api/3/issue/SHOP-142?fields=summary,status,issuetype,priority,project,assignee,updated,reporter,labels,parent,attachment,description&expand=transitions",
+            200,
+            &issue,
+        ),
+        (
+            "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50",
+            200,
+            &comments,
+        ),
+        (
+            "GET /rest/api/3/attachment/content/7",
+            303,
+            "https://media.example/file/m-7/binary?token=x",
+        ),
+        (
+            "GET /rest/api/3/attachment/content/8",
+            303,
+            "https://media.example/file/m-8/binary?token=x",
+        ),
+    ]);
+    let jira = api.jira();
+
+    let detail = jira.issue("SHOP-142").unwrap();
+    assert_eq!(detail.description, "![b.png](jira-attachment:b.png)");
+    assert_eq!(detail.comments[0].body, detail.description);
+
+    jira.issue("SHOP-142").unwrap();
+    let asked = api.requests();
+    let asked = asked
+        .iter()
+        .filter(|(request, _)| request.contains("/attachment/content/"));
+    assert_eq!(asked.count(), 2);
 }
 
 #[test]
@@ -216,7 +271,17 @@ fn an_issue_is_created_as_the_kind_asked_or_told_which_there_are() {
         (
             "GET /rest/api/3/issue/createmeta/SHOP/issuetypes?maxResults=100",
             200,
-            r#"{"issueTypes":[{"id":"1","name":"Task"},{"id":"2","name":"Bug"},{"id":"3","name":"Sub-task","subtask":true}]}"#,
+            r#"{"issueTypes":[{"id":"9","name":"Iniciativa","untranslatedName":"Epic","hierarchyLevel":1},{"id":"4","name":"Historia","untranslatedName":"Story","hierarchyLevel":0},{"id":"1","name":"Tarea","untranslatedName":"Task","hierarchyLevel":0},{"id":"2","name":"Error","untranslatedName":"Bug","hierarchyLevel":0},{"id":"3","name":"Sub-task","subtask":true}]}"#,
+        ),
+        (
+            "GET /rest/api/3/issue/SHOP-90?fields=issuetype",
+            200,
+            r#"{"fields":{"issuetype":{"id":"1","name":"Tarea","hierarchyLevel":0}}}"#,
+        ),
+        (
+            "GET /rest/api/3/issue/SHOP-80?fields=issuetype",
+            200,
+            r#"{"fields":{"issuetype":{"id":"9","name":"Iniciativa","hierarchyLevel":1}}}"#,
         ),
         ("POST /rest/api/3/issue", 201, r#"{"key":"SHOP-143"}"#),
     ]);
@@ -236,14 +301,18 @@ fn an_issue_is_created_as_the_kind_asked_or_told_which_there_are() {
     assert_eq!(key, "SHOP-143");
     assert_eq!(url, "https://acme.atlassian.net/browse/SHOP-143");
     assert_eq!(kind(), "2");
+    create(Some("error"), None).unwrap();
+    assert_eq!(kind(), "2");
     create(None, None).unwrap();
     assert_eq!(kind(), "1");
     create(None, Some("SHOP-90")).unwrap();
     assert_eq!(kind(), "3");
-    let Err(ForgeError::Rejected(said)) = create(Some("Epic"), None) else {
+    create(None, Some("SHOP-80")).unwrap();
+    assert_eq!(kind(), "1");
+    let Err(ForgeError::Rejected(said)) = create(Some("Incident"), None) else {
         panic!("created an unknown kind");
     };
-    assert!(said.contains("Task, Bug, Sub-task"));
+    assert!(said.contains("Iniciativa, Historia, Tarea, Error, Sub-task"));
 }
 
 #[test]

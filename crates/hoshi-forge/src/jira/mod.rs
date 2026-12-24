@@ -10,7 +10,7 @@ use hoshi_core::{
     Issue, IssueAction, IssueAttachment, IssueDetail, IssuePermissions, IssuePerson, NewIssue,
     TrackerAccount,
 };
-use model::{RawComments, RawIssue, RawUser};
+use model::{RawComments, RawIssue, RawKind, RawUser};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -189,6 +189,8 @@ pub struct Jira {
     /// The site's field for sprints, which each one numbers its own way.
     sprint_field: Mutex<Option<Option<String>>>,
     projects: Mutex<Option<(Instant, Vec<String>)>>,
+    /// What texts call each attachment, by its id; see [`Self::media_id`].
+    media: Mutex<HashMap<String, String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -230,6 +232,7 @@ impl Jira {
             credentials: Mutex::new(None),
             sprint_field: Mutex::new(None),
             projects: Mutex::new(None),
+            media: Mutex::default(),
         }
     }
 
@@ -300,6 +303,46 @@ impl Jira {
         String::from_utf8(bytes).map_err(|error| ForgeError::Unexpected(error.to_string()))
     }
 
+    /// Where `path` is and what signs a request there.
+    fn address(&self, path: &str) -> Result<(String, String), ForgeError> {
+        let credentials = self.credentials()?;
+        let root = match (&self.api, &credentials.cloud_id) {
+            (Some(api), _) => api.clone(),
+            (None, Some(id)) => format!("{GATEWAY}/{id}"),
+            (None, None) => format!("https://{}", credentials.site),
+        };
+        let pair = format!("{}:{}", credentials.email, credentials.token);
+        Ok((
+            format!("{root}{path}"),
+            format!("Basic {}", BASE64.encode(pair)),
+        ))
+    }
+
+    /// What a text calls an attachment it shows. Jira only says it in the address its
+    /// content redirects to: `https://api.media.atlassian.com/file/<id>/binary`.
+    fn media_id(&self, attachment: &str) -> Option<String> {
+        if let Some(known) = lock(&self.media).get(attachment) {
+            return Some(known.clone());
+        }
+        let path = format!("/rest/api/3/attachment/content/{}", encoded(attachment));
+        let (url, authorization) = self.address(&path).ok()?;
+        let answer = self
+            .agent
+            .get(&url)
+            .header("Authorization", &authorization)
+            .config()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .call()
+            .ok()?;
+        let target = answer.headers().get("location")?.to_str().ok()?;
+        let (_, rest) = target.split_once("/file/")?;
+        let id = rest.split(['/', '?']).next()?.to_owned();
+        lock(&self.media).insert(attachment.to_owned(), id.clone());
+        Some(id)
+    }
+
     fn bytes(
         &self,
         method: Method,
@@ -307,15 +350,7 @@ impl Jira {
         body: Option<&Value>,
         limit: u64,
     ) -> Result<Vec<u8>, ForgeError> {
-        let credentials = self.credentials()?;
-        let root = match (&self.api, &credentials.cloud_id) {
-            (Some(api), _) => api.clone(),
-            (None, Some(id)) => format!("{GATEWAY}/{id}"),
-            (None, None) => format!("https://{}", credentials.site),
-        };
-        let url = format!("{root}{path}");
-        let pair = format!("{}:{}", credentials.email, credentials.token);
-        let authorization = format!("Basic {}", BASE64.encode(pair));
+        let (url, authorization) = self.address(path)?;
         let payload = body.map(Value::to_string).unwrap_or_default();
         let sent = match method {
             Method::Get => self
@@ -419,6 +454,23 @@ impl Jira {
         })
     }
 
+    /// How far above an ordinary issue `key` stands: 1 for an epic, -1 for a subtask.
+    fn level(&self, key: &str) -> Result<i32, ForgeError> {
+        #[derive(Deserialize)]
+        struct Raw {
+            fields: Fields,
+        }
+        #[derive(Deserialize)]
+        struct Fields {
+            issuetype: RawKind,
+        }
+        if !is_key(key) {
+            return Err(ForgeError::NotFound);
+        }
+        let raw: Raw = self.get(&format!("/rest/api/3/issue/{key}?fields=issuetype"))?;
+        Ok(raw.fields.issuetype.level())
+    }
+
     fn has_customer(&self, key: &str) -> Result<bool, ForgeError> {
         let raw: RawIssue = self.get(&format!("/rest/api/3/issue/{key}?fields={FIELDS}"))?;
         Ok(raw.has_customer())
@@ -439,6 +491,7 @@ impl IssueTracker for Jira {
         *lock(&self.credentials) = None;
         *lock(&self.sprint_field) = None;
         *lock(&self.projects) = None;
+        lock(&self.media).clear();
     }
 
     fn projects(&self) -> Result<Vec<String>, ForgeError> {
@@ -558,7 +611,9 @@ impl IssueTracker for Jira {
             edit: true,
             assign: true,
         });
-        Ok(raw?.detail(&site, comments?, sprint.as_deref(), allowed))
+        let (mut raw, mut comments) = (raw?, comments?);
+        raw.name_pictures(&mut comments, |id| self.media_id(id));
+        Ok(raw.detail(&site, comments, sprint.as_deref(), allowed))
     }
 
     fn people(&self, key: &str, query: &str) -> Result<Vec<IssuePerson>, ForgeError> {
@@ -625,14 +680,7 @@ impl IssueTracker for Jira {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Kinds {
-            issue_types: Vec<Kind>,
-        }
-        #[derive(Deserialize)]
-        struct Kind {
-            id: String,
-            name: String,
-            #[serde(default)]
-            subtask: bool,
+            issue_types: Vec<RawKind>,
         }
         #[derive(Deserialize)]
         struct Created {
@@ -645,13 +693,19 @@ impl IssueTracker for Jira {
             encoded(&project)
         ))?;
         let kinds = kinds.issue_types;
+        let parent = issue
+            .parent
+            .as_ref()
+            .map(|parent| parent.trim().to_uppercase());
         let kind = match &issue.kind {
-            Some(name) => kinds
-                .iter()
-                .find(|kind| kind.name.eq_ignore_ascii_case(name.trim())),
-            None => kinds
-                .iter()
-                .find(|kind| kind.subtask == issue.parent.is_some()),
+            Some(name) => RawKind::named(&kinds, name.trim()),
+            None => {
+                let level = match &parent {
+                    Some(parent) => self.level(parent)? - 1,
+                    None => 0,
+                };
+                RawKind::usual_at(&kinds, level)
+            }
         };
         let Some(kind) = kind else {
             let names: Vec<&str> = kinds.iter().map(|kind| kind.name.as_str()).collect();
@@ -668,8 +722,8 @@ impl IssueTracker for Jira {
         if !issue.description.trim().is_empty() {
             fields["description"] = adf::from_markdown(&issue.description);
         }
-        if let Some(parent) = &issue.parent {
-            fields["parent"] = json!({ "key": parent.trim().to_uppercase() });
+        if let Some(parent) = &parent {
+            fields["parent"] = json!({ "key": parent });
         }
         let body = json!({ "fields": fields });
         let text = self.request(Method::Post, "/rest/api/3/issue", Some(&body))?;

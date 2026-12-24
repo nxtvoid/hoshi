@@ -7,7 +7,7 @@ use hoshi_core::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +29,49 @@ impl RawUser {
             name: self.name(),
             id: self.account_id,
         }
+    }
+}
+
+/// A kind of issue a project has.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawKind {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    /// Its name in English, whatever language the site is in.
+    untranslated_name: Option<String>,
+    #[serde(default)]
+    subtask: bool,
+    hierarchy_level: Option<i32>,
+}
+
+impl RawKind {
+    pub fn level(&self) -> i32 {
+        self.hierarchy_level
+            .unwrap_or(if self.subtask { -1 } else { 0 })
+    }
+
+    fn is_untranslated(&self, name: &str) -> bool {
+        self.untranslated_name
+            .as_ref()
+            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+    }
+
+    /// The one called `name` on the site, or else in English.
+    pub fn named<'a>(kinds: &'a [Self], name: &str) -> Option<&'a Self> {
+        kinds
+            .iter()
+            .find(|kind| kind.name.to_lowercase() == name.to_lowercase())
+            .or_else(|| kinds.iter().find(|kind| kind.is_untranslated(name)))
+    }
+
+    /// The one to create at `level` when nobody says which: a task, or else the first.
+    pub fn usual_at(kinds: &[Self], level: i32) -> Option<&Self> {
+        let at_level = || kinds.iter().filter(|kind| kind.level() == level);
+        at_level()
+            .find(|kind| kind.is_untranslated("Task"))
+            .or_else(|| at_level().next())
     }
 }
 
@@ -171,7 +214,53 @@ fn sprint(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Attachments asked at once for what texts call them.
+const ASKED_AT_ONCE: usize = 8;
+
 impl RawIssue {
+    /// Gives the pictures of its texts the names of their files, which Jira often leaves out.
+    /// `media_id` tells what the texts call an attachment, and is only asked when one is.
+    pub fn name_pictures(
+        &mut self,
+        comments: &mut RawComments,
+        media_id: impl Fn(&str) -> Option<String> + Sync,
+    ) {
+        let Some(attachments) = &self.fields.attachment else {
+            return;
+        };
+        let is_file = |name: &str| attachments.iter().any(|each| each.filename == name);
+        let mut nameless = HashSet::new();
+        let texts = || comments.comments.iter().map(|comment| &comment.body);
+        for text in texts().chain([&self.fields.description]) {
+            adf::nameless_media(text, &is_file, &mut nameless);
+        }
+        let mut names = HashMap::new();
+        for some in attachments.chunks(ASKED_AT_ONCE) {
+            if nameless.iter().all(|id| names.contains_key(id)) {
+                break;
+            }
+            let found = std::thread::scope(|scope| {
+                let asked: Vec<_> = some
+                    .iter()
+                    .map(|each| scope.spawn(|| Some((media_id(&each.id)?, each.filename.clone()))))
+                    .collect();
+                asked
+                    .into_iter()
+                    .filter_map(|each| each.join().ok()?)
+                    .collect::<Vec<_>>()
+            });
+            names.extend(found);
+        }
+        names.retain(|id, _| nameless.contains(id));
+        if names.is_empty() {
+            return;
+        }
+        adf::name_media(&mut self.fields.description, &names);
+        for comment in &mut comments.comments {
+            adf::name_media(&mut comment.body, &names);
+        }
+    }
+
     /// A comment on it can reach the customer who opened it.
     pub fn has_customer(&self) -> bool {
         self.fields
@@ -230,6 +319,7 @@ impl RawIssue {
             .collect();
         let moves = std::mem::take(&mut self.transitions)
             .into_iter()
+            .filter(|each| each.to.name != self.fields.status.name)
             .map(|each| IssueMove {
                 id: each.id,
                 name: each.name,
