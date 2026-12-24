@@ -8,6 +8,7 @@ use hoshi_forge::IssueTracker;
 #[derive(Default)]
 struct FakeTracker {
     icons: AtomicUsize,
+    without_icons: Mutex<bool>,
     disconnected: Mutex<bool>,
     acted: Mutex<Vec<IssueAction>>,
     created: Mutex<Vec<NewIssue>>,
@@ -113,6 +114,9 @@ impl IssueTracker for FakeTracker {
     }
     fn kind_icon(&self, id: &str) -> Result<Vec<u8>, ForgeError> {
         self.icons.fetch_add(1, Ordering::SeqCst);
+        if *self.without_icons.lock().unwrap() {
+            return Err(ForgeError::NotFound);
+        }
         Ok(format!("<svg>{id}</svg>").into_bytes())
     }
 }
@@ -242,6 +246,17 @@ fn the_icon_of_an_issues_kind_is_brought_once() {
     let shown = engine.issue("SHOP-142", false).unwrap();
     assert_eq!(shown.issue.kind_icon, Some(icon));
     engine.search_issues("").unwrap();
+    assert_eq!(tracker.icons.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_icon_that_fails_is_not_asked_for_on_every_search() {
+    let (harness, tracker) = connected("issue-no-icon");
+    *tracker.without_icons.lock().unwrap() = true;
+    for _ in 0..3 {
+        let found = harness.engine.search_issues("").unwrap();
+        assert_eq!(found[0].kind_icon, None);
+    }
     assert_eq!(tracker.icons.load(Ordering::SeqCst), 1);
 }
 

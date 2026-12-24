@@ -19,6 +19,7 @@ const FRESH_FOR: Duration = Duration::from_secs(60);
 const KEPT_ISSUES: usize = 200;
 const SHOWN_PICTURE_BYTES: u64 = 10 * 1024 * 1024;
 const FILES_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const ICON_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 const FILE_NAME_CHARS: usize = 80;
 
 /// The user's Jira account, through the API token kept in the system's credential store.
@@ -27,6 +28,9 @@ pub fn default_issue_tracker() -> Arc<dyn IssueTracker> {
         JiraCredentials::decode(&secrets::read(SecretKey::Jira)?)
     }))
 }
+
+/// When the icons that couldn't be brought were last asked for, by where they go.
+type MissedIcons = Mutex<HashMap<PathBuf, Instant>>;
 
 pub(crate) struct Issues {
     pub tracker: Option<Arc<dyn IssueTracker>>,
@@ -41,6 +45,7 @@ pub(crate) struct Issues {
     files: PathBuf,
     /// Held while a picture downloads, so two reads of an issue don't both bring it.
     bringing: Arc<Mutex<()>>,
+    missed_icons: Arc<MissedIcons>,
 }
 
 impl Issues {
@@ -53,6 +58,7 @@ impl Issues {
             changes: 0,
             files,
             bringing: Arc::default(),
+            missed_icons: Arc::default(),
         }
     }
 
@@ -158,10 +164,11 @@ fn icon_file(folder: &Path, site: &str, id: &str) -> PathBuf {
 }
 
 /// Brings the pictures of the kinds of `issues` that aren't here yet; without one, an issue
-/// shows no picture.
+/// shows no picture. One that failed isn't asked for again in a while.
 fn bring_icons<'a>(
     tracker: &dyn IssueTracker,
     folder: &Path,
+    missed: &MissedIcons,
     issues: impl IntoIterator<Item = &'a Issue>,
 ) {
     let Some(site) = tracker.account().map(|account| account.site) else {
@@ -174,8 +181,15 @@ fn bring_icons<'a>(
     thread::scope(|scope| {
         for id in ids {
             let path = icon_file(folder, &site, id);
+            if crate::hold(missed)
+                .get(&path)
+                .is_some_and(|at| at.elapsed() < ICON_RETRY_AFTER)
+            {
+                continue;
+            }
             scope.spawn(move || {
-                if let Err(error) = bring_to(path, folder, || tracker.kind_icon(id)) {
+                if let Err(error) = bring_to(path.clone(), folder, || tracker.kind_icon(id)) {
+                    crate::hold(missed).insert(path, Instant::now());
                     eprintln!("hoshi: didn't bring the icon of a kind of issue: {error:?}");
                 }
             });
@@ -261,7 +275,7 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetai
     let Some(shared) = weak.upgrade() else {
         return detail;
     };
-    let (folder, tracker, notify, account, bringing) = {
+    let (folder, tracker, notify, account, bringing, missed_icons) = {
         let state = lock(&shared);
         (
             state.issues.files.clone(),
@@ -269,6 +283,7 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetai
             state.notify.clone(),
             state.issues.account,
             state.issues.bringing.clone(),
+            state.issues.missed_icons.clone(),
         )
     };
     let pictures: Vec<IssueAttachment> = detail
@@ -286,7 +301,7 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetai
     if let Some(tracker) = tracker.filter(|_| missing) {
         let weak = weak.clone();
         thread::spawn(move || {
-            bring_icons(&*tracker, &folder, [&detail.issue]);
+            bring_icons(&*tracker, &folder, &missed_icons, [&detail.issue]);
             for attachment in &pictures {
                 let _one = crate::hold(&bringing);
                 if let Err(error) = bring(&*tracker, &folder, attachment, SHOWN_PICTURE_BYTES) {
@@ -461,6 +476,7 @@ impl Engine {
         }
         state.issues.account += 1;
         state.issues.read.clear();
+        crate::hold(&state.issues.missed_icons).clear();
         (state.notify)(Notification::IssueAccount);
     }
 
@@ -495,9 +511,12 @@ impl Engine {
 
     pub fn search_issues(&self, query: &str) -> Result<Vec<Issue>, CommandError> {
         let tracker = lock(&self.state).issue_tracker().map_err(forge_error)?;
-        let folder = lock(&self.state).issue_files();
+        let (folder, missed_icons) = {
+            let state = lock(&self.state);
+            (state.issue_files(), state.issues.missed_icons.clone())
+        };
         let found = tracker.search(query).map_err(forge_error)?;
-        bring_icons(&*tracker, &folder, &found);
+        bring_icons(&*tracker, &folder, &missed_icons, &found);
         Ok(found
             .into_iter()
             .map(|issue| with_icon(issue, &folder))
