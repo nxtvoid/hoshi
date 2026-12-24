@@ -33,6 +33,7 @@ enum ItemKind {
 pub struct MenuOption {
     id: ElementId,
     label: SharedString,
+    drawn_label: Option<AnyElement>,
     icon: Option<IconName>,
     leading: Option<AnyElement>,
     description: Option<SharedString>,
@@ -55,6 +56,7 @@ impl MenuOption {
         Self {
             id: id.into(),
             label: label.into(),
+            drawn_label: None,
             icon: None,
             leading: None,
             description: None,
@@ -115,6 +117,12 @@ impl MenuOption {
     /// Drawn where the icon goes, for a mark an icon name can't give, such as a brand's.
     pub fn leading(mut self, element: impl IntoElement) -> Self {
         self.leading = Some(element.into_any_element());
+        self
+    }
+
+    /// Drawn in place of the label, which typing still finds it by.
+    pub fn draw_label(mut self, element: impl IntoElement) -> Self {
+        self.drawn_label = Some(element.into_any_element());
         self
     }
 
@@ -666,17 +674,25 @@ fn item_row_inner(
 ) -> AnyElement {
     let disabled = item.disabled;
     let described = item.description.is_some();
+    let drawn = item.drawn_label.is_some();
     let indicator = item.kind != ItemKind::Plain;
     let (id, label_id) = (item.id.clone(), item.id.clone());
     let row = div()
         .id(item.id)
         .debug_selector(move || format!("menu-item-{id}"))
         .flex()
-        .when(described, |row| row.items_start().py_1p5())
-        .when(!described, |row| row.items_center().py_1())
+        .when(described, |row| row.items_start())
+        .when(!described, |row| row.items_center())
+        .map(|row| {
+            if described || drawn {
+                row.py_1p5()
+            } else {
+                row.py_1()
+            }
+        })
         .gap_1p5()
         .rounded_md()
-        .pl_1p5()
+        .map(|row| if drawn { row.pl_2() } else { row.pl_1p5() })
         .pr(if indicator { px(8.) } else { px(6.) })
         .text_sm()
         .when(item.destructive, |row| row.text_color(colors.destructive))
@@ -724,7 +740,10 @@ fn item_row_inner(
                                 .debug_selector(move || format!("menu-label-{label_id}"))
                                 .truncate()
                                 .when(item.mono, |label| label.font_family(mono.clone()).text_xs())
-                                .child(item.label),
+                                .child(match item.drawn_label {
+                                    Some(drawn) => drawn,
+                                    None => item.label.into_any_element(),
+                                }),
                         )
                         .children(item.trailing),
                 )

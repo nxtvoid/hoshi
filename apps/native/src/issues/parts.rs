@@ -26,12 +26,29 @@ pub fn stage_color(stage: IssueStage, colors: &Colors) -> Hsla {
     }
 }
 
-pub fn status_mark(stage: IssueStage, colors: &Colors) -> Div {
+const STATUS_NAME_WIDTH: f32 = 160.;
+
+/// The status by name, on the color of where it stands.
+pub fn status_tag(status: &IssueStatus, colors: &Colors) -> Div {
+    let tint = stage_color(status.stage, colors);
     div()
-        .size_2()
+        .h_5()
+        .flex()
         .flex_none()
-        .rounded_full()
-        .bg(stage_color(stage, colors))
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .rounded_sm()
+        .bg(tint.opacity(0.15))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tint)
+        .child(
+            div()
+                .max_w(px(STATUS_NAME_WIDTH))
+                .truncate()
+                .child(status.name.clone()),
+        )
 }
 
 /// The tracker's own picture of the issue's kind; `None` until it is here.
@@ -58,22 +75,6 @@ pub fn key_and_kind(issue: &Issue) -> Div {
         })
 }
 
-const STATUS_NAME_WIDTH: f32 = 160.;
-
-fn status_label(status: &IssueStatus, colors: &Colors) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .child(status_mark(status.stage, colors))
-        .child(
-            div()
-                .max_w(px(STATUS_NAME_WIDTH))
-                .truncate()
-                .child(status.name.clone()),
-        )
-}
-
 /// The name of each move that goes where another one does too; where it goes says the rest.
 fn move_names(moves: &[IssueMove]) -> Vec<Option<String>> {
     moves
@@ -95,39 +96,28 @@ pub fn moves_menu(
     colors: &Colors,
 ) -> AnyElement {
     let status = detail.issue.status.clone();
-    let boxed = |colors: &Colors| {
-        div()
+    if detail.moves.is_empty() || changing {
+        return status_tag(&status, colors)
             .h_6()
-            .flex()
-            .items_center()
-            .gap_1()
             .px_2()
             .rounded_md()
-            .border_1()
-            .border_color(colors.border)
-            .text_xs()
-    };
-    if detail.moves.is_empty() || changing {
-        return boxed(colors)
             .when(changing, |this| this.opacity(0.6))
-            .child(status_label(&status, colors))
             .into_any_element();
     }
     let trigger = {
-        let (colors, accent) = (colors.clone(), colors.accent);
+        let colors = colors.clone();
+        let pressed = stage_color(status.stage, &colors).opacity(0.25);
         move |open: bool| {
-            boxed(&colors)
+            status_tag(&status, &colors)
+                .h_6()
+                .px_2()
+                .rounded_md()
                 .id(id)
                 .debug_selector(move || id.into())
                 .cursor_pointer()
-                .when(open, |this| this.bg(accent))
-                .hover(move |this| this.bg(accent))
-                .child(status_label(&status, &colors))
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .size_3()
-                        .text_color(colors.muted_foreground),
-                )
+                .when(open, |this| this.bg(pressed))
+                .hover(move |this| this.bg(pressed))
+                .child(Icon::new(IconName::ChevronDown).size_3())
         }
     };
     let (moves, key, issues) = (
@@ -150,7 +140,7 @@ pub fn moves_menu(
                     .map(|(index, (each, name))| {
                         let (issues, key, id) = (issues.clone(), key.clone(), each.id);
                         let option = MenuOption::new(("issue-move", index), each.to.name.clone())
-                            .leading(status_mark(each.to.stage, &colors));
+                            .draw_label(div().flex().child(status_tag(&each.to, &colors)));
                         let option = match name {
                             Some(name) => option.description(name),
                             None => option,

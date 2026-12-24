@@ -493,12 +493,10 @@ pub fn row(
                 .child(issue.title.clone())
                 .into_any_element(),
             trailing()
-                .child(crate::issues::status_mark(issue.status.stage, colors))
-                .child(div().flex_none().child(if *existing {
-                    crate::m::open_thread()
-                } else {
-                    issue.status.name.clone()
-                }))
+                .when(*existing, |this| {
+                    this.child(div().flex_none().child(crate::m::open_thread()))
+                })
+                .child(crate::issues::status_tag(&issue.status, colors))
                 .into_any_element(),
         ],
         Row::PullRequest {
