@@ -191,7 +191,9 @@
   "surface_browser": "Navegador",
   "surface_file": "Archivo",
   "file_view_table": "Tabla",
+  "file_view_document": "Vista",
   "file_view_source": "Fuente",
+  "file_source_only": "Este archivo es demasiado grande para la vista: solo se muestra la fuente",
   "file_copy_path": "Copiar ruta",
   "file_open_in_app": "Abrir en la app",
   "file_rows": [

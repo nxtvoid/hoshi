@@ -191,7 +191,9 @@
   "surface_browser": "Browser",
   "surface_file": "File",
   "file_view_table": "Table",
+  "file_view_document": "Preview",
   "file_view_source": "Source",
+  "file_source_only": "This file is too large to preview, so only its source is shown",
   "file_copy_path": "Copy path",
   "file_open_in_app": "Open in app",
   "file_rows": [

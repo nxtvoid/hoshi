@@ -168,7 +168,7 @@ fn whole_lines(bytes: &[u8]) -> usize {
 }
 
 /// The file's text, up to its last whole line within `max` bytes when it is larger.
-fn read_text(path: &Path, max: u64) -> Result<(String, bool), TableFailure> {
+pub(crate) fn read_text(path: &Path, max: u64) -> Result<(String, bool), TableFailure> {
     let unreadable = |error: std::io::Error| TableFailure::Read(error.to_string());
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();

@@ -283,6 +283,14 @@ fn with_inserts(text: &str, found: &Found) -> Prepared {
     }
 }
 
+/// [`prepare`] for a file anyone may have written: without the icons, which would ask every
+/// site it links to for one as soon as it opens, and without filling the cache.
+pub fn prepare_document(text: &str) -> Prepared {
+    let mut found = parse_from(text, Found::default(), 0).found;
+    found.icons.clear();
+    with_inserts(text, &found)
+}
+
 #[cfg(test)]
 fn parse(text: &str) -> Prepared {
     parse_from(text, Found::default(), 0).prepared
@@ -343,7 +351,7 @@ fn local_image_link(after: &str) -> Option<(String, &str)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, prepare, unprepare};
+    use super::{parse, prepare, prepare_document, unprepare};
 
     #[test]
     fn a_streamed_text_prepares_as_a_whole_parse_of_it_does() {
@@ -484,6 +492,14 @@ mod tests {
             "Archivo: `\u{2060}C:\\Users\\dev\\.hoshi\\chats\\a\\chatbot.html`, and `\u{2060}/home/dev/x.rs:3`.\n\nNot /help, `C:\\a\\b.rs` or C:/a/…/b.rs."
         );
         assert_eq!(unprepare(&prepared.text), text);
+    }
+
+    #[test]
+    fn a_document_asks_no_site_for_its_icon() {
+        let text = "See [the repo](https://bitbucket.org/a/b).";
+        let prepared = prepare_document(text);
+        assert_eq!(&*prepared.text, text);
+        assert!(prepared.labeled.contains("https://bitbucket.org/a/b"));
     }
 
     #[test]
