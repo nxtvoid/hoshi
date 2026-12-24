@@ -48,7 +48,12 @@ fn pick(
 
 fn menu(menu: PopoverMenu, this: &WeakEntity<Harness>) -> PopoverMenu {
     menu.heading("Pick")
-        .item(MenuOption::new("alpha", "Alpha").on_select(pick(this, "alpha")))
+        .item(
+            MenuOption::new("alpha", "Alpha")
+                .description("The first")
+                .leading(div().debug_selector(|| "alpha-mark".into()).size_2())
+                .on_select(pick(this, "alpha")),
+        )
         .item(
             MenuOption::new("beta", "Beta")
                 .disabled(true)
@@ -347,6 +352,16 @@ fn escape_closes_and_gives_the_keyboard_back_to_the_trigger(cx: &mut TestAppCont
         vec!["alpha"],
         "opened from the keyboard on the first"
     );
+}
+
+#[gpui_kit::test]
+fn a_mark_is_level_with_the_label_of_an_item_with_a_description(cx: &mut TestAppContext) {
+    let (mut cx, _) = open_window(cx, Setup::new(Content::PopoverMenu));
+    click(&mut cx, "trigger");
+    let mark = cx.debug_bounds("alpha-mark").unwrap();
+    let label = cx.debug_bounds("menu-label-alpha").unwrap();
+    let off = (mark.center().y - label.center().y).abs();
+    assert!(off <= px(0.5), "{off} away: {mark:?} beside {label:?}");
 }
 
 #[gpui_kit::test]

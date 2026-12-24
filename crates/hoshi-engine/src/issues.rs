@@ -9,7 +9,7 @@ use hoshi_forge::{
     ForgeError, IssueTracker, Jira, JiraCredentials, parse_issue_url, place_pictures,
 };
 use secrets::SecretKey;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
@@ -123,6 +123,14 @@ pub(crate) fn bring(
     limit: u64,
 ) -> Result<PathBuf, ForgeError> {
     let path = file_of(folder, attachment);
+    bring_to(path, folder, || tracker.attachment(&attachment.id, limit))
+}
+
+fn bring_to(
+    path: PathBuf,
+    folder: &Path,
+    read: impl FnOnce() -> Result<Vec<u8>, ForgeError>,
+) -> Result<PathBuf, ForgeError> {
     if path.is_file() {
         let _ = std::fs::File::options()
             .write(true)
@@ -130,7 +138,7 @@ pub(crate) fn bring(
             .and_then(|file| file.set_modified(SystemTime::now()));
         return Ok(path);
     }
-    let bytes = tracker.attachment(&attachment.id, limit)?;
+    let bytes = read()?;
     let failed = |error: std::io::Error| ForgeError::Unexpected(error.to_string());
     std::fs::create_dir_all(folder).map_err(failed)?;
     let partial = folder.join(format!("{}.part", crate::delegation::new_id()));
@@ -141,6 +149,53 @@ pub(crate) fn bring(
         })
         .map_err(failed)?;
     Ok(path)
+}
+
+/// Where the picture of a kind of issue goes. Its id is only known to its site.
+fn icon_file(folder: &Path, site: &str, id: &str) -> PathBuf {
+    let plain = |text: &str| text.replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "-");
+    folder.join(format!("kind-{}-{}", plain(site), plain(id)))
+}
+
+/// Brings the pictures of the kinds of `issues` that aren't here yet; without one, an issue
+/// shows no picture.
+fn bring_icons<'a>(
+    tracker: &dyn IssueTracker,
+    folder: &Path,
+    issues: impl IntoIterator<Item = &'a Issue>,
+) {
+    let Some(site) = tracker.account().map(|account| account.site) else {
+        return;
+    };
+    let ids: HashSet<&str> = issues
+        .into_iter()
+        .filter_map(|issue| issue.kind_icon.as_deref())
+        .collect();
+    thread::scope(|scope| {
+        for id in ids {
+            let path = icon_file(folder, &site, id);
+            scope.spawn(move || {
+                if let Err(error) = bring_to(path, folder, || tracker.kind_icon(id)) {
+                    eprintln!("hoshi: didn't bring the icon of a kind of issue: {error:?}");
+                }
+            });
+        }
+    });
+}
+
+/// `issue` with the picture of its kind at its file, or without one until it is there.
+fn with_icon(mut issue: Issue, folder: &Path) -> Issue {
+    let site = issue
+        .url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    issue.kind_icon = issue
+        .kind_icon
+        .map(|id| icon_file(folder, site, &id))
+        .filter(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned());
+    issue
 }
 
 /// The path as a markdown link takes it.
@@ -170,6 +225,7 @@ pub(crate) fn placed(mut detail: IssueDetail, folder: &Path) -> IssueDetail {
     for comment in &mut detail.comments {
         comment.body = place_pictures(&comment.body, &detail.attachments, at);
     }
+    detail.issue = with_icon(detail.issue, folder);
     detail
 }
 
@@ -221,14 +277,16 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetai
         .filter(|each| is_picture(each) && each.bytes <= SHOWN_PICTURE_BYTES)
         .cloned()
         .collect();
+    let shown = placed(detail.clone(), &folder);
     let missing = pictures
         .iter()
-        .any(|each| !file_of(&folder, each).is_file());
-    let shown = placed(detail.clone(), &folder);
+        .any(|each| !file_of(&folder, each).is_file())
+        || shown.issue.kind_icon.is_none() && detail.issue.kind_icon.is_some();
     notify(Notification::Issue(Box::new(shown.clone())));
     if let Some(tracker) = tracker.filter(|_| missing) {
         let weak = weak.clone();
         thread::spawn(move || {
+            bring_icons(&*tracker, &folder, [&detail.issue]);
             for attachment in &pictures {
                 let _one = crate::hold(&bringing);
                 if let Err(error) = bring(&*tracker, &folder, attachment, SHOWN_PICTURE_BYTES) {
@@ -437,7 +495,13 @@ impl Engine {
 
     pub fn search_issues(&self, query: &str) -> Result<Vec<Issue>, CommandError> {
         let tracker = lock(&self.state).issue_tracker().map_err(forge_error)?;
-        tracker.search(query).map_err(forge_error)
+        let folder = lock(&self.state).issue_files();
+        let found = tracker.search(query).map_err(forge_error)?;
+        bring_icons(&*tracker, &folder, &found);
+        Ok(found
+            .into_iter()
+            .map(|issue| with_icon(issue, &folder))
+            .collect())
     }
 
     /// The project's thread already on an issue, linked to it or on a branch named after it.

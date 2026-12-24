@@ -5,7 +5,7 @@ mod card;
 mod parts;
 
 pub use card::chip;
-pub use parts::{error_message, external_button, moves_menu, status_mark};
+pub use parts::{error_message, external_button, key_and_kind, kind_icon, moves_menu, status_mark};
 
 use crate::state::Workspace;
 use gpui_kit::*;

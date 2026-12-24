@@ -5,7 +5,7 @@ use hoshi_core::IssueStage;
 const ISSUE: &str = r#"{"key":"SHOP-142","fields":{
     "summary":"Login loops","updated":"2026-11-07T10:00:00.000+0000",
     "status":{"name":"Doing","statusCategory":{"key":"indeterminate"}},
-    "issuetype":{"name":"Bug"},"priority":{"name":"High"},
+    "issuetype":{"name":"Bug","avatarId":10303},"priority":{"name":"High"},
     "project":{"projectTypeKey":"service_desk"},
     "assignee":{"accountId":"a1","displayName":"Ana Lee"},
     "reporter":null,"labels":["web"],
@@ -115,6 +115,7 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
     );
     assert_eq!(detail.issue.status.stage, IssueStage::InProgress);
     assert_eq!(detail.issue.updated_at, "2026-11-07T10:00:00.000+00:00");
+    assert_eq!(detail.issue.kind_icon.as_deref(), Some("10303"));
     assert_eq!(detail.sprint.as_deref(), Some("Sprint 12"));
     assert_eq!(detail.parent.unwrap().title, "Sessions");
     let moves: Vec<&str> = detail

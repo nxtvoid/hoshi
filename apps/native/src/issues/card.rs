@@ -1,4 +1,4 @@
-use super::parts::{external_button, moves_menu, stage_color};
+use super::parts::{external_button, key_and_kind, kind_icon, moves_menu, stage_color};
 use super::{Issues, Shown};
 use crate::m;
 use gpui_kit::component::Icon;
@@ -27,6 +27,7 @@ pub fn chip<F: Fn(&mut Window, &mut App) + 'static>(
     let trigger = {
         let (key, border, accent) = (key.to_owned(), colors.border, colors.accent);
         let muted = colors.muted_foreground;
+        let issue = shown.detail.map(|detail| detail.issue);
         move |open: bool| {
             div()
                 .id("header-issue")
@@ -44,7 +45,13 @@ pub fn chip<F: Fn(&mut Window, &mut App) + 'static>(
                 .cursor_pointer()
                 .when(open, |this| this.bg(accent))
                 .hover(move |this| this.bg(accent))
-                .child(Icon::new(IconName::Ticket).size_3p5().text_color(muted))
+                .child(match issue.as_ref().and_then(kind_icon) {
+                    Some(icon) => icon.into_any_element(),
+                    None => Icon::new(IconName::Ticket)
+                        .size_3p5()
+                        .text_color(muted)
+                        .into_any_element(),
+                })
                 .child(key)
                 .when_some(color, |this, color| {
                     this.child(div().size_1p5().rounded_full().bg(color))
@@ -128,17 +135,13 @@ fn card(
         .chars()
         .take(PREVIEW_CHARS)
         .collect();
-    let above = match &detail.issue.kind {
-        Some(kind) => format!("{key} · {kind}"),
-        None => key.to_owned(),
-    };
     frame
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_color(muted).child(above))
+                .child(key_and_kind(&detail.issue).text_color(muted))
                 .child(external_button(
                     "issue-card-external",
                     detail.issue.url.clone(),

@@ -76,6 +76,13 @@ impl RawKind {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueKind {
+    name: String,
+    avatar_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct Named {
     name: String,
 }
@@ -153,7 +160,7 @@ pub struct RawIssue {
 struct Fields {
     summary: Option<String>,
     status: RawStatus,
-    issuetype: Option<Named>,
+    issuetype: Option<IssueKind>,
     priority: Option<Named>,
     project: Option<Project>,
     assignee: Option<RawUser>,
@@ -276,6 +283,12 @@ impl RawIssue {
             key: self.key,
             title: self.fields.summary.unwrap_or_default(),
             status: self.fields.status.status(),
+            kind_icon: self
+                .fields
+                .issuetype
+                .as_ref()
+                .and_then(|kind| kind.avatar_id)
+                .map(|id| id.to_string()),
             kind: self.fields.issuetype.map(|kind| kind.name),
             priority: self.fields.priority.map(|priority| priority.name),
             assignee: self.fields.assignee.map(|user| user.name()),

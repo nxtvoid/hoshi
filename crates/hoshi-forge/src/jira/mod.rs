@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 /// Where a token with its own scopes is taken, instead of at the site.
 const GATEWAY: &str = "https://api.atlassian.com/ex/jira";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ICON_BYTES: u64 = 256 * 1024;
 const DEFAULT_RETRY_SECS: u64 = 60;
 const PAGE: usize = 50;
 /// Pages of projects read: a site with more has them found by search only.
@@ -175,6 +176,8 @@ pub trait IssueTracker: Send + Sync {
     fn create(&self, issue: &NewIssue) -> Result<(String, String), ForgeError>;
     /// A file attached to an issue, up to `limit` bytes.
     fn attachment(&self, id: &str, limit: u64) -> Result<Vec<u8>, ForgeError>;
+    /// The picture of a kind of issue, by [`Issue::kind_icon`].
+    fn kind_icon(&self, id: &str) -> Result<Vec<u8>, ForgeError>;
 }
 
 type CredentialSource = Box<dyn Fn() -> Option<JiraCredentials> + Send + Sync>;
@@ -738,6 +741,15 @@ impl IssueTracker for Jira {
         }
         let path = format!("/rest/api/3/attachment/content/{id}?redirect=false");
         self.bytes(Method::Get, &path, None, limit)
+    }
+
+    fn kind_icon(&self, id: &str) -> Result<Vec<u8>, ForgeError> {
+        if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(ForgeError::NotFound);
+        }
+        let path =
+            format!("/rest/api/2/universal_avatar/view/type/issuetype/avatar/{id}?size=medium");
+        self.bytes(Method::Get, &path, None, MAX_ICON_BYTES)
     }
 }
 

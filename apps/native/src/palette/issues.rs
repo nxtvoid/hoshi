@@ -75,10 +75,7 @@ impl Palette {
                     format!("issue:{}", issue.key),
                     Target::Issue(Box::new(issue.clone())),
                     Row::Issue {
-                        stage: issue.status.stage,
-                        status: issue.status.name.clone(),
-                        key: issue.key.clone(),
-                        title: issue.title.clone(),
+                        issue: Box::new(issue.clone()),
                         existing: *existing,
                     },
                 )

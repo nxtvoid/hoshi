@@ -3,7 +3,7 @@
 
 use super::panel_message;
 use super::pull_request::{card, chip, section_title, skeleton};
-use crate::issues::{Issues, Shown, error_message, external_button, moves_menu};
+use crate::issues::{Issues, Shown, error_message, external_button, key_and_kind, moves_menu};
 use crate::m;
 use crate::sections::relative_time;
 use crate::state::Workspace;
@@ -298,10 +298,6 @@ impl IssueSurface {
     }
 
     fn header(&self, detail: &IssueDetail, shown: &Shown, colors: &Colors) -> impl IntoElement {
-        let above = match &detail.issue.kind {
-            Some(kind) => format!("{} · {kind}", detail.issue.key),
-            None => detail.issue.key.clone(),
-        };
         div()
             .flex_none()
             .flex()
@@ -318,7 +314,7 @@ impl IssueSurface {
                     .justify_between()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(above)
+                    .child(key_and_kind(&detail.issue))
                     .child(external_button(
                         "issue-external",
                         detail.issue.url.clone(),

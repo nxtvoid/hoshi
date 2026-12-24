@@ -31,6 +31,7 @@ fn issue(key: &str) -> Issue {
         url: format!("https://acme.atlassian.net/browse/{key}"),
         status: status("To Do", IssueStage::ToDo),
         kind: Some("Bug".into()),
+        kind_icon: Some("1".into()),
         priority: Some("High".into()),
         assignee: None,
         updated_at: "2026-11-07T10:00:00Z".into(),
@@ -112,6 +113,9 @@ impl IssueTracker for FakeTracker {
     fn attachment(&self, _: &str, _: u64) -> Result<Vec<u8>, ForgeError> {
         Err(ForgeError::NotFound)
     }
+    fn kind_icon(&self, _: &str) -> Result<Vec<u8>, ForgeError> {
+        Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#.to_vec())
+    }
 }
 
 fn wait_until(
@@ -159,6 +163,9 @@ fn the_card_sums_the_issue_up_and_the_panel_shows_and_changes_it(cx: &mut TestAp
 
     click(cx, "header-issue");
     assert!(cx.debug_bounds("issue-card").is_some());
+    wait_until(cx, "the icon of its kind shows", |cx| {
+        cx.debug_bounds("issue-kind-icon").is_some()
+    });
     click(cx, "issue-card-open");
     wait_until(cx, "the panel takes the card's place", |cx| {
         cx.debug_bounds("issue-card").is_none() && cx.debug_bounds("issue-body").is_some()

@@ -7,6 +7,7 @@ use hoshi_forge::IssueTracker;
 
 #[derive(Default)]
 struct FakeTracker {
+    icons: AtomicUsize,
     disconnected: Mutex<bool>,
     acted: Mutex<Vec<IssueAction>>,
     created: Mutex<Vec<NewIssue>>,
@@ -31,6 +32,7 @@ fn detail(key: &str) -> IssueDetail {
             url: format!("https://acme.atlassian.net/browse/{key}"),
             status: status("To Do", IssueStage::ToDo),
             kind: Some("Bug".into()),
+            kind_icon: Some("10303".into()),
             priority: None,
             assignee: None,
             updated_at: "2026-11-07T10:00:00Z".into(),
@@ -108,6 +110,10 @@ impl IssueTracker for FakeTracker {
         self.downloads.fetch_add(1, Ordering::SeqCst);
         let _held = self.download.lock().unwrap();
         Ok(b"png".to_vec())
+    }
+    fn kind_icon(&self, id: &str) -> Result<Vec<u8>, ForgeError> {
+        self.icons.fetch_add(1, Ordering::SeqCst);
+        Ok(format!("<svg>{id}</svg>").into_bytes())
     }
 }
 
@@ -223,6 +229,20 @@ fn an_issue_is_read_once_a_minute_and_its_pictures_once() {
     engine.issue("SHOP-142", true).unwrap();
     assert_eq!(tracker.reads.load(Ordering::SeqCst), 2);
     assert_eq!(tracker.downloads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_icon_of_an_issues_kind_is_brought_once() {
+    let (harness, tracker) = connected("issue-icon");
+    let engine = &harness.engine;
+
+    let found = engine.search_issues("").unwrap();
+    let icon = found[0].kind_icon.clone().unwrap();
+    assert_eq!(std::fs::read(&icon).unwrap(), b"<svg>10303</svg>");
+    let shown = engine.issue("SHOP-142", false).unwrap();
+    assert_eq!(shown.issue.kind_icon, Some(icon));
+    engine.search_issues("").unwrap();
+    assert_eq!(tracker.icons.load(Ordering::SeqCst), 1);
 }
 
 #[test]

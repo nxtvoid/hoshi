@@ -650,6 +650,10 @@ fn item_row(
     }
 }
 
+/// The height of a label's line: `text_sm` at GPUI's default line height. What stands beside
+/// the label of an item with a description is as tall, to be level with it.
+const LABEL_LINE: Rems = rems(0.875 * std::f32::consts::GOLDEN_RATIO);
+
 #[allow(clippy::too_many_arguments)]
 fn item_row_inner(
     item: MenuOption,
@@ -663,7 +667,7 @@ fn item_row_inner(
     let disabled = item.disabled;
     let described = item.description.is_some();
     let indicator = item.kind != ItemKind::Plain;
-    let id = item.id.clone();
+    let (id, label_id) = (item.id.clone(), item.id.clone());
     let row = div()
         .id(item.id)
         .debug_selector(move || format!("menu-item-{id}"))
@@ -686,13 +690,24 @@ fn item_row_inner(
         .when(disabled, |row| row.opacity(0.5))
         .when_some(item.icon, |row, icon| {
             row.child(
-                Icon::new(icon)
-                    .size_4()
+                div()
+                    .flex()
                     .flex_none()
-                    .when(described, |icon| icon.mt_0p5()),
+                    .items_center()
+                    .when(described, |slot| slot.h(LABEL_LINE))
+                    .child(Icon::new(icon).size_4().flex_none()),
             )
         })
-        .children(item.leading)
+        .when_some(item.leading, |row, leading| {
+            row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .when(described, |slot| slot.h(LABEL_LINE))
+                    .child(leading),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -706,6 +721,7 @@ fn item_row_inner(
                         .gap_1p5()
                         .child(
                             div()
+                                .debug_selector(move || format!("menu-label-{label_id}"))
                                 .truncate()
                                 .when(item.mono, |label| label.font_family(mono.clone()).text_xs())
                                 .child(item.label),
@@ -744,9 +760,11 @@ fn item_row_inner(
             row.child(
                 div()
                     .size_4()
+                    .flex()
                     .flex_none()
+                    .items_center()
                     .ml_auto()
-                    .when(described, |slot| slot.mt_0p5())
+                    .when(described, |slot| slot.h(LABEL_LINE))
                     .when(item.checked, |slot| {
                         slot.child(Icon::new(IconName::Check).size_4())
                     }),

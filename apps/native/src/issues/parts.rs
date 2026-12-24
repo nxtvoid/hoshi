@@ -2,8 +2,11 @@ use super::Issues;
 use crate::m;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
-use hoshi_core::{CommandError, IssueAction, IssueDetail, IssueStage, IssueStatus};
+use hoshi_core::{
+    CommandError, Issue, IssueAction, IssueDetail, IssueMove, IssueStage, IssueStatus,
+};
 use hoshi_ui::prelude::*;
+use std::path::PathBuf;
 
 pub fn error_message(error: &CommandError) -> String {
     match error {
@@ -31,6 +34,30 @@ pub fn status_mark(stage: IssueStage, colors: &Colors) -> Div {
         .bg(stage_color(stage, colors))
 }
 
+/// The tracker's own picture of the issue's kind; `None` until it is here.
+pub fn kind_icon(issue: &Issue) -> Option<Div> {
+    let path = PathBuf::from(issue.kind_icon.as_ref()?);
+    Some(
+        div()
+            .debug_selector(|| "issue-kind-icon".into())
+            .flex_none()
+            .child(img(path).size_4().object_fit(ObjectFit::Contain)),
+    )
+}
+
+/// The issue's key and kind, above its title.
+pub fn key_and_kind(issue: &Issue) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .children(kind_icon(issue))
+        .child(match &issue.kind {
+            Some(kind) => format!("{} · {kind}", issue.key),
+            None => issue.key.clone(),
+        })
+}
+
 fn status_label(status: &IssueStatus, colors: &Colors) -> Div {
     div()
         .flex()
@@ -38,6 +65,17 @@ fn status_label(status: &IssueStatus, colors: &Colors) -> Div {
         .gap_1p5()
         .child(status_mark(status.stage, colors))
         .child(status.name.clone())
+}
+
+/// The name of each move that goes where another one does too; where it goes says the rest.
+fn move_names(moves: &[IssueMove]) -> Vec<Option<String>> {
+    moves
+        .iter()
+        .map(|each| {
+            let alike = moves.iter().filter(|other| other.to == each.to).count();
+            (alike > 1).then(|| each.name.clone())
+        })
+        .collect()
 }
 
 /// The issue's status, opening where its workflow lets it go.
@@ -95,24 +133,29 @@ pub fn moves_menu(
         .trigger(trigger)
         .menu(move |menu, _, cx| {
             let colors = cx.hoshi().clone();
-            menu.items(moves.into_iter().enumerate().map(|(index, each)| {
-                let (issues, key, id) = (issues.clone(), key.clone(), each.id);
-                let option = MenuOption::new(("issue-move", index), each.to.name.clone())
-                    .leading(status_mark(each.to.stage, &colors));
-                // A move is worth naming only when it says more than where it goes.
-                let option = if each.name.eq_ignore_ascii_case(&each.to.name) {
-                    option
-                } else {
-                    option.description(each.name)
-                };
-                option.on_select(move |_, cx| {
-                    issues.update(cx, |issues, cx| {
-                        issues
-                            .act(&key, IssueAction::Move { id: id.clone() }, cx)
-                            .detach()
-                    })
-                })
-            }))
+            let names = move_names(&moves);
+            menu.items(
+                moves
+                    .into_iter()
+                    .zip(names)
+                    .enumerate()
+                    .map(|(index, (each, name))| {
+                        let (issues, key, id) = (issues.clone(), key.clone(), each.id);
+                        let option = MenuOption::new(("issue-move", index), each.to.name.clone())
+                            .leading(status_mark(each.to.stage, &colors));
+                        let option = match name {
+                            Some(name) => option.description(name),
+                            None => option,
+                        };
+                        option.on_select(move |_, cx| {
+                            issues.update(cx, |issues, cx| {
+                                issues
+                                    .act(&key, IssueAction::Move { id: id.clone() }, cx)
+                                    .detach()
+                            })
+                        })
+                    }),
+            )
         })
         .into_any_element()
 }
@@ -133,4 +176,30 @@ pub fn external_button(id: &'static str, url: String, colors: &Colors) -> impl I
         .child(Icon::new(IconName::ExternalLink).size_3p5())
         .on_click(move |_, _, cx| cx.open_url(&url))
         .with_tooltip(m::open_in_jira())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::move_names;
+    use hoshi_core::{IssueMove, IssueStage, IssueStatus};
+
+    #[test]
+    fn a_move_is_named_only_beside_another_that_goes_to_the_same_status() {
+        let to = |name: &str, status: &str| IssueMove {
+            id: name.into(),
+            name: name.into(),
+            to: IssueStatus {
+                name: status.into(),
+                stage: IssueStage::Done,
+            },
+        };
+        let moves = [
+            to("Start", "In Progress"),
+            to("Fixed", "Done"),
+            to("Won't fix", "Done"),
+        ];
+        let names = move_names(&moves);
+        let names: Vec<_> = names.iter().map(Option::as_deref).collect();
+        assert_eq!(names, [None, Some("Fixed"), Some("Won't fix")]);
+    }
 }

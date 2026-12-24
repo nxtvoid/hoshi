@@ -29,6 +29,9 @@ pub struct Issue {
     pub status: IssueStatus,
     /// What the project calls its kind: Bug, Task, Story.
     pub kind: Option<String>,
+    /// The picture of its kind: the tracker's id for it, then the file hoshi keeps it in.
+    #[serde(default)]
+    pub kind_icon: Option<String>,
     pub priority: Option<String>,
     pub assignee: Option<String>,
     pub updated_at: String,
