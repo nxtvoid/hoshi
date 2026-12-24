@@ -177,7 +177,10 @@ impl Engine {
     pub fn dispatch(&self, command: Command) -> Result<(), CommandError> {
         let command = match command {
             Command::ThreadCreate {
-                workspace: ThreadWorkspace::NewWorktree | ThreadWorkspace::BranchWorktree { .. },
+                workspace:
+                    ThreadWorkspace::NewWorktree
+                    | ThreadWorkspace::NamedWorktree { .. }
+                    | ThreadWorkspace::BranchWorktree { .. },
                 ..
             } => return self.create_worktree_thread(command),
             Command::MessageSend { .. } => match self.restore_before_sending(command)? {
@@ -187,6 +190,12 @@ impl Engine {
             other => other,
         };
         let mut state = lock(&self.state);
+        if let Command::MessageSend {
+            thread_id, text, ..
+        } = &command
+        {
+            state.link_issue_named_in(thread_id, text);
+        }
         let deleted: Vec<String> = state
             .threads_deleted_by(&command)
             .into_iter()

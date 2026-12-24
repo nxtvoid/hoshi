@@ -386,6 +386,7 @@
   "forge_error_unauthorized": "You're not signed in to this forge. Check Settings → Source control.",
   "forge_error_rate_limited": "The forge is limiting requests. Try again in a minute.",
   "forge_error_unreachable": "Couldn't reach the forge. Check your connection.",
+  "reviewers_named_alike": "Several reviewers are named {name}. Remove the right one on the forge's site.",
   "forge_error_unavailable": "This pull request isn't available right now.",
   "merge": "Merge",
   "merge_method_merge": "Create a merge commit",
@@ -439,6 +440,36 @@
   "resolve": "Resolve",
   "add_comment": "Add a comment",
   "write_comment": "Write a comment",
+  "comment_on_line": "Comment on this line",
+  "send_to_agent": "Send to agent",
+  "add_to_review": "Add to review",
+  "pending_comment": "Pending",
+  "send_review": "Send",
+  "write_review_summary": "Summary of the review (optional)",
+  "discard": "Discard",
+  "discard_review": "Discard review",
+  "line_to_agent": "About `{place}` in the pull request:\n\n{text}",
+  "removed_line_to_agent": "About `{place}` before the pull request (a removed line):\n\n{text}",
+  "pending_comments_count": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} pending comment",
+        "countPlural=*": "{count} pending comments"
+      }
+    }
+  ],
+  "discard_review_confirm": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Delete the pending comment without publishing it?",
+        "countPlural=*": "Delete the {count} pending comments without publishing them?"
+      }
+    }
+  ],
   "comment": "Comment",
   "thread_details": "Thread details",
   "worktree_badge": "worktree",
@@ -1144,6 +1175,14 @@
   "hoshi_tool_done_unlink_pull_request": "Unlinked a pull request",
   "hoshi_tool_live_adopt_task_branch": "Adopting a task branch",
   "hoshi_tool_done_adopt_task_branch": "Adopted a task branch",
+  "hoshi_tool_live_read_pull_request": "Reading a pull request",
+  "hoshi_tool_done_read_pull_request": "Read a pull request",
+  "hoshi_tool_live_act_on_pull_request": "Updating a pull request",
+  "hoshi_tool_done_act_on_pull_request": "Updated a pull request",
+  "hoshi_tool_live_pipeline_logs": "Reading Pipelines logs",
+  "hoshi_tool_done_pipeline_logs": "Read Pipelines logs",
+  "hoshi_tool_live_pipeline_rerun": "Running Pipelines again",
+  "hoshi_tool_done_pipeline_rerun": "Ran Pipelines again",
   "hoshi_tool_live_watch_pull_request": "Watching a pull request",
   "hoshi_tool_done_watch_pull_request": "Watching a pull request",
   "hoshi_tool_live_unwatch_pull_request": "Unwatching a pull request",
@@ -1337,6 +1376,46 @@
       "match": {
         "countPlural=one": "adopting {count} task branch",
         "countPlural=*": "adopting {count} task branches"
+      }
+    }
+  ],
+  "hoshi_summary_read_pull_request": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "read {count} pull request",
+        "countPlural=*": "read {count} pull requests"
+      }
+    }
+  ],
+  "hoshi_summary_act_on_pull_request": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "updated a pull request",
+        "countPlural=*": "updated pull requests {count} times"
+      }
+    }
+  ],
+  "hoshi_summary_pipeline_logs": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "read Pipelines logs",
+        "countPlural=*": "read Pipelines logs {count} times"
+      }
+    }
+  ],
+  "hoshi_summary_pipeline_rerun": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "ran Pipelines again",
+        "countPlural=*": "ran Pipelines again {count} times"
       }
     }
   ],
@@ -1705,7 +1784,8 @@
   "palette_close": "Close",
   "bitbucket": "Bitbucket Cloud",
   "bitbucket_description": "Pull requests of your threads' branches on bitbucket.org, read with an Atlassian API token kept in the system's credential store",
-  "bitbucket_token_help": "Create an API token with scopes for Bitbucket and give it these scopes. hoshi checks them when you connect.",
+  "bitbucket_token_help": "Create an API token for Bitbucket with these scopes; the link selects them for you. hoshi checks them when you connect.",
+  "bitbucket_pipeline_scopes": "Optional, for agents to read and run Pipelines:",
   "bitbucket_create_token": "Create an API token",
   "bitbucket_email": "Atlassian account email",
   "bitbucket_api_token": "API token",
@@ -2189,5 +2269,96 @@
   "continue_after_restart_setting_description": "Threads that were working when hoshi closed or crashed go on where they left off.",
   "resume_after_usage_limit_setting": "Resume after usage limits",
   "resume_after_usage_limit_setting_description": "Threads stopped by a usage limit go on once it resets.",
-  "inactive_after_no_pull_request_description": "Idle threads without a pull request move to Inactive after this long"
+  "inactive_after_no_pull_request_description": "Idle threads without a pull request move to Inactive after this long",
+  "surface_issue": "Issue",
+  "jira": "Jira Cloud",
+  "settings_issues": "Issues",
+  "jira_description": "The issues your threads work on, read with an Atlassian API token kept in the system's credential store",
+  "jira_token_help": "Create an API token without scopes, or one for Jira with read:jira-work, write:jira-work and read:jira-user.",
+  "jira_site": "Jira site",
+  "jira_signed_in": "{name} on {site}",
+  "jira_error_credentials": "Jira didn't accept that email and token. Check them and the token's scopes.",
+  "jira_error_site": "There is no Jira at that address. Check the site.",
+  "jira_error_unauthorized": "Jira no longer accepts your token. Connect it again in Settings → Source control.",
+  "jira_error_rate_limited": "Jira is limiting requests. Try again in a minute.",
+  "jira_error_unreachable": "Couldn't reach Jira. Check your connection.",
+  "jira_error_unavailable": "Your Jira account can't see this issue.",
+  "open_in_jira": "Open in Jira",
+  "issue_none": "This thread has no issue",
+  "issue_unassigned": "Unassigned",
+  "issue_see_all": "See everything",
+  "issue_assignee": "Assignee",
+  "issue_priority": "Priority",
+  "issue_sprint": "Sprint",
+  "issue_parent": "Parent",
+  "issue_reporter": "Reporter",
+  "issue_attachments": "Attachments",
+  "issue_comments": "Comments",
+  "issue_internal": "Internal note",
+  "issue_internal_note": "Add internal note",
+  "issue_answer_customer": "Answer the customer",
+  "issue_thread_failed": "Couldn't start the thread: {detail}",
+  "issue_start_prompt": "Work on {key}: {title}",
+  "new_thread_from_issue": "New thread from issue",
+  "palette_issues": "Open issues",
+  "palette_own_issues": "Assigned to you",
+  "palette_issue_placeholder": "Search issues by key, title or link",
+  "loading_issues": "Loading issues…",
+  "no_open_issues": "No open issues",
+  "hoshi_tool_live_search_issues": "Searching Jira",
+  "hoshi_tool_done_search_issues": "Searched Jira",
+  "hoshi_tool_live_read_issue": "Reading an issue",
+  "hoshi_tool_done_read_issue": "Read an issue",
+  "hoshi_tool_live_act_on_issue": "Updating an issue",
+  "hoshi_tool_done_act_on_issue": "Updated an issue",
+  "issue_comment_count": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} comment",
+        "countPlural=*": "{count} comments"
+      }
+    }
+  ],
+  "issue_older_comments": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} older comment in Jira",
+        "countPlural=*": "{count} older comments in Jira"
+      }
+    }
+  ],
+  "hoshi_summary_search_issues": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "searched Jira",
+        "countPlural=*": "searched Jira {count} times"
+      }
+    }
+  ],
+  "hoshi_summary_read_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "read {count} issue",
+        "countPlural=*": "read {count} issues"
+      }
+    }
+  ],
+  "hoshi_summary_act_on_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "updated an issue",
+        "countPlural=*": "updated issues {count} times"
+      }
+    }
+  ]
 }

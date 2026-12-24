@@ -4,7 +4,9 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::*;
-use hoshi_core::{CommandError, DiffFile, DiffFileStatus, DiffScope, FileDiff};
+use hoshi_core::{
+    CommandError, DiffFile, DiffFileStatus, DiffPlace, DiffScope, DiffSide, FileDiff,
+};
 use hoshi_engine::Engine;
 use hoshi_ui::assets::file_icon;
 use hoshi_ui::prelude::*;
@@ -77,11 +79,92 @@ pub enum Note {
     Truncated,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a pull request shows under a line of its diff, by its place in the detail's lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Remark {
+    Thread(usize),
+    Pending(usize),
+    /// The box a new comment is written in.
+    Editor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowKind {
     File,
     Line(usize),
+    Remark(DiffPlace, Remark),
     Note(Note),
+}
+
+type DrawRemark = Rc<dyn Fn(&DiffPlace, &Remark, &mut Window, &mut App) -> AnyElement>;
+type StartComment = Rc<dyn Fn(DiffPlace, &mut Window, &mut App)>;
+
+/// How a list shows what is said about its lines; whoever made the list draws it.
+pub struct Remarks {
+    placed: Vec<(DiffPlace, Remark)>,
+    commenting: bool,
+    draw: DrawRemark,
+    start: StartComment,
+}
+
+impl Remarks {
+    pub fn new(
+        draw: impl Fn(&DiffPlace, &Remark, &mut Window, &mut App) -> AnyElement + 'static,
+        start: impl Fn(DiffPlace, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            placed: Vec::new(),
+            commenting: false,
+            draw: Rc::new(draw),
+            start: Rc::new(start),
+        }
+    }
+}
+
+/// Where a comment on `line` goes: the new file's line, or the old one's for a removed line.
+fn place_of(path: &str, line: &DiffLine) -> Option<DiffPlace> {
+    let (line, side) = match (line.new_line, line.old_line) {
+        (Some(line), _) => (line, DiffSide::New),
+        (None, Some(line)) => (line, DiffSide::Old),
+        (None, None) => return None,
+    };
+    Some(DiffPlace {
+        path: path.to_owned(),
+        line,
+        side,
+    })
+}
+
+/// A file's lines, each followed by what is said about it; what is on a line the diff
+/// doesn't show goes after them.
+fn line_rows(path: &str, lines: &[DiffLine], placed: &[(DiffPlace, Remark)]) -> Vec<RowKind> {
+    let mut left: Vec<&(DiffPlace, Remark)> = placed
+        .iter()
+        .filter(|(place, _)| place.path == path)
+        .collect();
+    let mut rows = Vec::with_capacity(lines.len() + left.len());
+    for (index, line) in lines.iter().enumerate() {
+        rows.push(RowKind::Line(index));
+        if left.is_empty() {
+            continue;
+        }
+        left.retain(|(place, remark)| {
+            let shown = match place.side {
+                DiffSide::New => line.new_line,
+                DiffSide::Old => line.old_line,
+            };
+            let here = shown == Some(place.line);
+            if here {
+                rows.push(RowKind::Remark(place.clone(), remark.clone()));
+            }
+            !here
+        });
+    }
+    rows.extend(
+        left.into_iter()
+            .map(|(place, remark)| RowKind::Remark(place.clone(), remark.clone())),
+    );
+    rows
 }
 
 /// One row of the list: a file's header, a line of its diff, or a note under it.
@@ -96,6 +179,7 @@ pub fn build_rows(
     files: &[DiffFile],
     open: &HashSet<String>,
     diffs: &HashMap<String, FileDiffState>,
+    placed: &[(DiffPlace, Remark)],
 ) -> Vec<Row> {
     let mut rows = Vec::new();
     for file in files {
@@ -118,7 +202,7 @@ pub fn build_rows(
                 if lines.is_empty() {
                     rows.push(row(RowKind::Note(Note::Unavailable)));
                 }
-                rows.extend((0..lines.len()).map(|line| row(RowKind::Line(line))));
+                rows.extend(line_rows(&file.path, lines, placed).into_iter().map(row));
                 if *truncated {
                     rows.push(row(RowKind::Note(Note::Truncated)));
                 }
@@ -177,6 +261,7 @@ pub struct ChangedFiles {
     thumb: Option<(Rc<str>, Pixels, Pixels)>,
     /// The list's width when it last drew; the list can't be asked while it builds rows.
     viewport: Pixels,
+    remarks: Option<Remarks>,
 }
 
 /// What a sideways scrollbar thumb drags.
@@ -232,9 +317,32 @@ impl ChangedFiles {
             widths: HashMap::new(),
             thumb: None,
             viewport: px(0.),
+            remarks: None,
         };
         this.reload(cx);
         this
+    }
+
+    pub fn with_remarks(mut self, remarks: Remarks) -> Self {
+        self.remarks = Some(remarks);
+        self
+    }
+
+    /// Shows `placed` under their lines, and offers new comments when `commenting`.
+    pub fn place(
+        &mut self,
+        placed: Vec<(DiffPlace, Remark)>,
+        commenting: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remarks) = &mut self.remarks else {
+            return;
+        };
+        if remarks.placed != placed || remarks.commenting != commenting {
+            remarks.placed = placed;
+            remarks.commenting = commenting;
+            self.rebuild(cx);
+        }
     }
 
     pub fn files(&self) -> &Files {
@@ -390,6 +498,27 @@ impl ChangedFiles {
         self.rebuild(cx);
     }
 
+    /// Shows one open file with this `git diff`, as if it had been read.
+    #[cfg(test)]
+    pub fn show_diff(&mut self, path: &str, diff: &str, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.positions = HashMap::from([(path.to_owned(), 0)]);
+        self.open = HashSet::from([path.to_owned()]);
+        self.files = Files::Ready(vec![DiffFile {
+            path: path.to_owned(),
+            old_path: None,
+            status: DiffFileStatus::Modified,
+            additions: Some(1),
+            deletions: Some(1),
+        }]);
+        let ready = FileDiffState::Ready {
+            lines: Rc::new(parse_unified_diff(diff)),
+            truncated: false,
+        };
+        self.diffs = HashMap::from([(path.to_owned(), ready)]);
+        self.rebuild(cx);
+    }
+
     #[cfg(test)]
     pub fn row_count(&self) -> usize {
         self.rows.len()
@@ -402,7 +531,13 @@ impl ChangedFiles {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let rows = match &self.files {
-            Files::Ready(files) => build_rows(files, &self.open, &self.diffs),
+            Files::Ready(files) => {
+                let placed = self
+                    .remarks
+                    .as_ref()
+                    .map_or(&[][..], |remarks| &remarks.placed);
+                build_rows(files, &self.open, &self.diffs, placed)
+            }
             _ => Vec::new(),
         };
         if let Some((range, count)) = changed_rows(&self.rows, &rows) {
@@ -587,6 +722,42 @@ impl ChangedFiles {
             .into_any_element()
     }
 
+    /// The + that comments on a line, shown while the pointer is on it.
+    fn comment_button(
+        &self,
+        path: &str,
+        line: &DiffLine,
+        group: SharedString,
+        colors: &Colors,
+    ) -> Option<AnyElement> {
+        let remarks = self.remarks.as_ref().filter(|remarks| remarks.commenting)?;
+        let place = place_of(path, line)?;
+        let start = remarks.start.clone();
+        let selector = format!("comment-line-{path}:{:?}:{}", place.side, place.line);
+        Some(
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector)
+                .absolute()
+                .left(px(2.))
+                .top(px(1.))
+                .size_4()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .bg(colors.primary)
+                .text_color(colors.primary_foreground)
+                .cursor_pointer()
+                .opacity(0.)
+                .group_hover(group, |button| button.opacity(1.))
+                .child(Icon::new(IconName::Plus).size_3())
+                .on_click(move |_, window, cx| start(place.clone(), window, cx))
+                .with_tooltip(m::comment_on_line())
+                .into_any_element(),
+        )
+    }
+
     fn render_row(
         &mut self,
         index: usize,
@@ -601,7 +772,7 @@ impl ChangedFiles {
             .rows
             .get(index + 1)
             .is_none_or(|next| next.path != row.path);
-        let body = match row.kind {
+        let body = match &row.kind {
             RowKind::File => {
                 let Some(file) = self.positions.get(&*row.path).and_then(|at| files.get(*at))
                 else {
@@ -610,10 +781,16 @@ impl ChangedFiles {
                 self.file_header(index, file, &colors, cx)
             }
             RowKind::Line(line) => match self.diffs.get(&*row.path) {
-                Some(FileDiffState::Ready { lines, .. }) if line < lines.len() => {
+                Some(FileDiffState::Ready { lines, .. }) if *line < lines.len() => {
+                    let line = *line;
                     let last_line = line + 1 == lines.len();
                     let diff_line = lines[line].clone();
+                    let group = SharedString::from(format!("diff-line:{}:{line}", row.path));
+                    let comment =
+                        self.comment_button(&row.path, &diff_line, group.clone(), &colors);
                     div()
+                        .relative()
+                        .group(group)
                         .when(last_line, |row| row.pb_1())
                         .when(line == 0, |row| row.pt_0p5())
                         .child(self.line_row(
@@ -624,10 +801,21 @@ impl ChangedFiles {
                             window,
                             cx,
                         ))
+                        .children(comment)
                         .into_any_element()
                 }
                 _ => div().into_any_element(),
             },
+            RowKind::Remark(place, remark) => {
+                let Some(draw) = self.remarks.as_ref().map(|remarks| remarks.draw.clone()) else {
+                    return div().into_any_element();
+                };
+                div()
+                    .px_3()
+                    .py_2()
+                    .child(draw(place, remark, window, cx))
+                    .into_any_element()
+            }
             RowKind::Note(note) => panel_message(
                 match note {
                     Note::Failed => m::diff_load_failed(),
@@ -654,6 +842,12 @@ impl ChangedFiles {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.open.contains(&file.path);
+        let said = self.remarks.as_ref().map_or(0, |remarks| {
+            let on_file = |(place, remark): &&(DiffPlace, Remark)| {
+                place.path == file.path && *remark != Remark::Editor
+            };
+            remarks.placed.iter().filter(on_file).count()
+        });
         let (folder, name) = match file.path.rfind('/') {
             Some(slash) => file.path.split_at(slash + 1),
             None => ("", file.path.as_str()),
@@ -715,6 +909,18 @@ impl ChangedFiles {
                             .child(name.to_owned()),
                     ),
             )
+            .when(said > 0, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_color(colors.muted_foreground)
+                        .child(Icon::new(IconName::MessageSquare).size_3())
+                        .child(said.to_string()),
+                )
+            })
             .map(|row| match (file.additions, file.deletions) {
                 (None, _) => row.child(
                     div()
@@ -768,8 +974,8 @@ impl Render for ChangedFiles {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileDiffState, Note, Row, RowKind, build_rows, changed_rows, totals};
-    use hoshi_core::{DiffFile, DiffFileStatus};
+    use super::{FileDiffState, Note, Remark, Row, RowKind, build_rows, changed_rows, totals};
+    use hoshi_core::{DiffFile, DiffFileStatus, DiffPlace, DiffSide};
     use hoshi_ui::{DiffLine, DiffLineKind};
     use std::collections::{HashMap, HashSet};
     use std::rc::Rc;
@@ -799,7 +1005,9 @@ mod tests {
     }
 
     fn kinds(rows: &[Row]) -> Vec<(&str, RowKind)> {
-        rows.iter().map(|row| (&*row.path, row.kind)).collect()
+        rows.iter()
+            .map(|row| (&*row.path, row.kind.clone()))
+            .collect()
     }
 
     #[test]
@@ -820,7 +1028,7 @@ mod tests {
         );
         diffs.insert("c.bin".to_owned(), FileDiffState::Unavailable);
 
-        let rows = build_rows(&files, &open, &diffs);
+        let rows = build_rows(&files, &open, &diffs, &[]);
 
         assert_eq!(
             kinds(&rows),
@@ -832,6 +1040,45 @@ mod tests {
                 ("b.rs", RowKind::File),
                 ("c.bin", RowKind::File),
                 ("c.bin", RowKind::Note(Note::Unavailable)),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_said_shows_under_its_line_and_after_the_diff_when_the_line_is_not_in_it() {
+        let files = [file("a.rs", Some(2)), file("b.rs", Some(1))];
+        let open: HashSet<String> = ["a.rs"].map(String::from).into();
+        let ready = FileDiffState::Ready {
+            lines: lines(2),
+            truncated: false,
+        };
+        let diffs = HashMap::from([("a.rs".to_owned(), ready)]);
+        let at = |path: &str, line, side| DiffPlace {
+            path: path.into(),
+            line,
+            side,
+        };
+        let placed = [
+            (at("a.rs", 40, DiffSide::New), Remark::Thread(0)),
+            (at("a.rs", 0, DiffSide::Old), Remark::Thread(1)),
+            (at("b.rs", 0, DiffSide::New), Remark::Pending(0)),
+        ];
+
+        assert_eq!(
+            kinds(&build_rows(&files, &open, &diffs, &placed)),
+            [
+                ("a.rs", RowKind::File),
+                ("a.rs", RowKind::Line(0)),
+                (
+                    "a.rs",
+                    RowKind::Remark(placed[1].0.clone(), Remark::Thread(1))
+                ),
+                ("a.rs", RowKind::Line(1)),
+                (
+                    "a.rs",
+                    RowKind::Remark(placed[0].0.clone(), Remark::Thread(0))
+                ),
+                ("b.rs", RowKind::File),
             ]
         );
     }
@@ -857,7 +1104,7 @@ mod tests {
         );
 
         assert_eq!(
-            kinds(&build_rows(&files, &open, &diffs)),
+            kinds(&build_rows(&files, &open, &diffs, &[])),
             [
                 ("a.rs", RowKind::File),
                 ("b.rs", RowKind::File),

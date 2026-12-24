@@ -62,6 +62,7 @@ const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
 pub enum Surface {
     Diff,
     PullRequest,
+    Issue,
 }
 
 /// What the card is about: the open thread, the project a new thread will start in, or the

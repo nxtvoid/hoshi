@@ -2,7 +2,7 @@ use super::actions::{
     MergeBlocker, Votes, changes_requested_warning, checkout_command, merge_blocker,
     merge_method_label, merge_question, shows_merge, state_actions, votes,
 };
-use super::{PullRequestSurface, state_look};
+use super::{Editing, PullRequestSurface, state_look};
 use crate::m;
 use crate::sections::relative_time;
 use gpui_kit::component::ActiveTheme as _;
@@ -37,6 +37,7 @@ impl PullRequestSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let discards = action == PullRequestAction::DiscardReview;
         let generation = self.editor_generation;
         let this = cx.weak_entity();
         window.defer(cx, move |window, cx| {
@@ -53,7 +54,11 @@ impl PullRequestSurface {
                     if confirmed.await {
                         this.update_in(cx, |this, window, cx| {
                             if this.same_target(generation, cx) {
-                                this.run(action, window, cx, |_, _, _| {})
+                                this.run(action, window, cx, move |this, _, cx| {
+                                    if discards {
+                                        this.cancel(&Editing::Review, cx)
+                                    }
+                                })
                             }
                         })
                         .ok();

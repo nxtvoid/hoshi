@@ -289,6 +289,11 @@ impl PullRequestCache {
         self.files.entries.get(thread_id).map(|entry| &entry.value)
     }
 
+    /// Makes the next look at the detail read it again, as when it changed elsewhere.
+    pub fn outdate(&mut self, thread_id: &str) {
+        self.details.invalidate(thread_id);
+    }
+
     pub fn identity(&mut self, id: &str) -> std::sync::Arc<()> {
         self.identities.entry(id.into()).or_default().clone()
     }
@@ -354,6 +359,7 @@ mod tests {
             }],
             review_threads: Vec::new(),
             tasks: Vec::new(),
+            pending_comments: Vec::new(),
             merge_blockers: Vec::new(),
             timeline: Vec::new(),
         }

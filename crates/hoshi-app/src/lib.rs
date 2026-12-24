@@ -31,6 +31,7 @@ pub fn open_engine(home: &Path, notify: Notify) -> Result<Engine, StoreError> {
     engine.set_adapters(adapters_with(&settings, home, &|_| None));
     configure(&engine, &settings, home);
     engine.set_forges(hoshi_engine::default_forges());
+    engine.set_issue_tracker(hoshi_engine::default_issue_tracker());
     engine.continue_cut_threads();
     Ok(engine)
 }

@@ -177,7 +177,10 @@ const VISUALS_AND_BACKGROUND: &str = "- A visual the user asks for (chart, diagr
 - Background Bash or Monitor commands don't hold your turn. To wait for one (tests, a build, a sleep, which only runs in the background): await_background_tasks with its id, then end your turn. Never for dev servers.";
 
 /// Added after the rest of [`instructions`] for agents of threads on Bitbucket.
-pub(crate) const BITBUCKET_INSTRUCTIONS: &str = "- On Bitbucket, open pull requests with create_pull_request, signed in as the user. Never look for or use a Bitbucket token, nor call its API yourself. If it fails, tell the user what it says.";
+pub(crate) const BITBUCKET_INSTRUCTIONS: &str = "- On Bitbucket, open pull requests with create_pull_request, signed in as the user; read and answer them with pull_request_read and pull_request_act, and their Pipelines with pipeline_logs and pipeline_rerun. Never look for or use a Bitbucket token, nor call its API yourself. If it fails, tell the user what it says.";
+
+/// Added after the rest of [`instructions`] while Jira is connected.
+pub(crate) const JIRA_INSTRUCTIONS: &str = "- Jira is connected. When asked about an issue, a key such as SHOP-142 or a Jira link: jira_read, which without a key reads this thread's; jira_search to find one; jira_act to change one, only as asked. Never look for or use a Jira token, nor call its API yourself.";
 
 /// Added to the system prompt of agents that have hoshi's tools, of a thread `depth`
 /// delegations deep.
@@ -187,6 +190,7 @@ pub(crate) fn instructions(
     depth: usize,
     in_project: bool,
     bitbucket: bool,
+    jira: bool,
     browser: bool,
 ) -> String {
     let mut parts = vec![
@@ -206,6 +210,9 @@ pub(crate) fn instructions(
     parts.push(VISUALS_AND_BACKGROUND.to_owned());
     if bitbucket {
         parts.push(BITBUCKET_INSTRUCTIONS.to_owned());
+    }
+    if jira {
+        parts.push(JIRA_INSTRUCTIONS.to_owned());
     }
     if depth > 0 {
         parts.push(TASK_INSTRUCTIONS.to_owned());
@@ -360,6 +367,8 @@ impl State {
     pub(crate) fn offers_tool(&self, caller: &str, tool: &str) -> bool {
         match tool {
             crate::pull_request_tool::TOOL => self.opens_pull_requests(caller),
+            tool if crate::bitbucket_tools::is_tool(tool) => self.opens_pull_requests(caller),
+            tool if crate::jira_tools::is_tool(tool) => self.issues.account().is_some(),
             "link_pull_request"
             | "unlink_pull_request"
             | "adopt_task_branch"
@@ -481,7 +490,7 @@ impl State {
         let worktree = match (&workspace, parent.project_id.as_deref()) {
             (ThreadWorkspace::NewWorktree, Some(project)) => {
                 let plan = self
-                    .plan_worktree(&child, project, None)
+                    .plan_worktree(&child, project, &ThreadWorkspace::NewWorktree)
                     .map_err(|error| error.to_string())?;
                 let path = plan.path.to_string_lossy().into_owned();
                 let op = self
@@ -1036,13 +1045,13 @@ mod tests {
 
     #[test]
     fn the_instructions_name_only_the_tools_a_thread_has() {
-        assert!(instructions(0, true, false, true).contains("watch_pull_request"));
-        assert!(!instructions(0, false, false, true).contains("watch_pull_request"));
-        assert!(!instructions(1, true, false, true).contains("watch_pull_request"));
-        assert!(instructions(1, true, false, true).ends_with(TASK_INSTRUCTIONS));
-        assert!(instructions(0, true, false, true).contains("preview_open"));
-        assert!(!instructions(0, true, false, false).contains("preview_"));
-        assert!(instructions(0, true, false, false).contains("html_render"));
+        assert!(instructions(0, true, false, false, true).contains("watch_pull_request"));
+        assert!(!instructions(0, false, false, false, true).contains("watch_pull_request"));
+        assert!(!instructions(1, true, false, false, true).contains("watch_pull_request"));
+        assert!(instructions(1, true, false, false, true).ends_with(TASK_INSTRUCTIONS));
+        assert!(instructions(0, true, false, false, true).contains("preview_open"));
+        assert!(!instructions(0, true, false, false, false).contains("preview_"));
+        assert!(instructions(0, true, false, false, false).contains("html_render"));
     }
 
     /// A thread on Claude Code's opus at high effort, in fast mode and ultracode.

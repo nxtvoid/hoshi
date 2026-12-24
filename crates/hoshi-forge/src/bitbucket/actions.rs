@@ -1,7 +1,7 @@
 //! What each pull request change is on Bitbucket Cloud's REST API.
 
 use super::Method;
-use hoshi_core::{MergeMethod, PullRequestAction};
+use hoshi_core::{DiffSide, MergeMethod, PullRequestAction, ReviewVerdict};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -16,9 +16,18 @@ pub enum Plan {
     Merge(MergeMethod),
     /// Bitbucket replaces the whole reviewer list, so the current one is read first.
     Reviewers {
+        /// UUIDs.
         add: Vec<String>,
+        /// Logins.
         remove: Vec<String>,
     },
+    /// Bitbucket's API keeps pending comments but can't publish them, so each is posted
+    /// again and its pending copy deleted.
+    SubmitReview {
+        verdict: ReviewVerdict,
+        body: String,
+    },
+    DiscardReview,
     /// The forge has no way to do it.
     Unsupported(&'static str),
 }
@@ -41,13 +50,15 @@ pub fn plan(action: &PullRequestAction) -> Plan {
         PullRequestAction::SetDraft { .. } => {
             Plan::Unsupported("Bitbucket's API can't change a pull request's draft state")
         }
-        PullRequestAction::Edit { title, body } => request(
-            Method::Put,
-            "",
-            Some(json!({ "title": title, "description": body })),
-        ),
-        PullRequestAction::RequestReviewers { names } => Plan::Reviewers {
-            add: names.clone(),
+        PullRequestAction::Edit { title, body } => {
+            let mut edited = json!({ "title": title });
+            if let Some(body) = body {
+                edited["description"] = json!(body);
+            }
+            request(Method::Put, "", Some(edited))
+        }
+        PullRequestAction::RequestReviewers { ids } => Plan::Reviewers {
+            add: ids.clone(),
             remove: Vec::new(),
         },
         PullRequestAction::RemoveReviewers { names } => Plan::Reviewers {
@@ -70,6 +81,41 @@ pub fn plan(action: &PullRequestAction) -> Plan {
             ),
             Err(_) => Plan::Unsupported("not a Bitbucket comment"),
         },
+        PullRequestAction::DraftReply { thread_id, body } => match id(thread_id) {
+            Some(parent) => request(
+                Method::Post,
+                "/comments",
+                Some(json!({
+                    "content": { "raw": body },
+                    "parent": { "id": parent },
+                    "pending": true,
+                })),
+            ),
+            None => Plan::Unsupported("not a Bitbucket comment"),
+        },
+        PullRequestAction::CommentOnLine {
+            place,
+            body,
+            pending,
+        } => {
+            let side = match place.side {
+                DiffSide::Old => "from",
+                DiffSide::New => "to",
+            };
+            let mut comment = json!({
+                "content": { "raw": body },
+                "inline": { "path": place.path, side: place.line },
+            });
+            if *pending {
+                comment["pending"] = json!(true);
+            }
+            request(Method::Post, "/comments", Some(comment))
+        }
+        PullRequestAction::SubmitReview { verdict, body } => Plan::SubmitReview {
+            verdict: *verdict,
+            body: body.clone(),
+        },
+        PullRequestAction::DiscardReview => Plan::DiscardReview,
         PullRequestAction::SetThreadResolved {
             thread_id,
             resolved,
@@ -214,6 +260,28 @@ mod tests {
                 method: MergeMethod::Squash
             }),
             Plan::Merge(MergeMethod::Squash)
+        );
+    }
+
+    #[test]
+    fn a_new_title_leaves_the_description_alone() {
+        let edit = |body: Option<&str>| {
+            plan(&PullRequestAction::Edit {
+                title: "New".into(),
+                body: body.map(str::to_owned),
+            })
+        };
+        assert_eq!(
+            edit(None),
+            request(Method::Put, "", Some(json!({ "title": "New" })))
+        );
+        assert_eq!(
+            edit(Some("Text")),
+            request(
+                Method::Put,
+                "",
+                Some(json!({ "title": "New", "description": "Text" }))
+            )
         );
     }
 

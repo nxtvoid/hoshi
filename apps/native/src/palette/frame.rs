@@ -2,7 +2,7 @@
 //! and the key hints. Modes describe it as data; [`Palette`](super::Palette) draws it.
 
 use super::search::Action;
-use hoshi_core::{ForgeKind, PullRequest, PullRequestState};
+use hoshi_core::{ForgeKind, Issue, IssueStage, PullRequest, PullRequestState};
 use hoshi_ui::assets::brand;
 use hoshi_ui::prelude::*;
 
@@ -26,6 +26,7 @@ pub enum Target {
     /// Browses to this query.
     Browse(String),
     PullRequest(Box<PullRequest>),
+    Issue(Box<Issue>),
 }
 
 /// A way to add a project.
@@ -87,6 +88,13 @@ pub enum Row {
         number: u32,
         title: String,
         branch: String,
+        existing: bool,
+    },
+    Issue {
+        stage: IssueStage,
+        status: String,
+        key: String,
+        title: String,
         existing: bool,
     },
 }
@@ -468,6 +476,39 @@ pub fn row(
                     .into_any_element(),
             ],
         },
+        Row::Issue {
+            stage,
+            status,
+            key,
+            title,
+            existing,
+        } => vec![
+            div()
+                .size_4()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::issues::status_mark(*stage, colors))
+                .into_any_element(),
+            div()
+                .flex_none()
+                .text_color(muted)
+                .child(key.clone())
+                .into_any_element(),
+            div()
+                .min_w_0()
+                .truncate()
+                .child(title.clone())
+                .into_any_element(),
+            trailing()
+                .child(div().flex_none().child(if *existing {
+                    crate::m::open_thread()
+                } else {
+                    status.clone()
+                }))
+                .into_any_element(),
+        ],
         Row::PullRequest {
             state,
             problem,

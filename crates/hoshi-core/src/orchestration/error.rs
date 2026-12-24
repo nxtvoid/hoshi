@@ -93,6 +93,8 @@ pub enum CommandError {
     /// The forge refused the change; `detail` is its own message, shown as is.
     #[error("the forge refused: {detail}")]
     ForgeRejected { detail: String },
+    #[error("several reviewers are named {name}")]
+    ReviewersNamedAlike { name: String },
     #[error("could not reach the forge: {detail}")]
     ForgeUnreachable { detail: String },
     /// The token lacks these scopes, named as the forge names them.

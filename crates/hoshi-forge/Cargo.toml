@@ -1,6 +1,6 @@
 [package]
 name = "hoshi-forge"
-description = "Forge adapters (GitHub, Bitbucket Cloud): the pull requests of threads' branches."
+description = "Forge adapters (GitHub, Bitbucket Cloud): the pull requests of threads' branches, and Jira's issues."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 hoshi-core.workspace = true
+markdown = "1.0.0"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

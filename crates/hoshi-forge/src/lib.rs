@@ -1,18 +1,30 @@
 //! Forge adapters. Each one reads pull requests from one code host and returns them in
 //! hoshi-core's shape, so nothing above this crate knows which host it talks to.
-//! One module per forge; no forge module imports another.
+//! One module per forge; no forge module imports another. Jira's issues are read here too.
 
 mod bitbucket;
+#[cfg(test)]
+mod fake;
 mod github;
+mod jira;
 mod remote;
 
-pub use bitbucket::{Bitbucket, BitbucketAccess, BitbucketCredentials, REQUIRED_SCOPES};
+pub use bitbucket::{
+    Bitbucket, BitbucketAccess, BitbucketCredentials, PIPELINE_SCOPES, REQUIRED_SCOPES,
+    create_token_url,
+};
 pub use github::GitHub;
 use hoshi_core::{
-    DiffFile, ForgeKind, PullRequest, PullRequestAction, PullRequestDetail, PullRequestLabel,
-    RemoteRepository,
+    DiffFile, ForgeKind, PullRequest, PullRequestAction, PullRequestCheck, PullRequestDetail,
+    PullRequestLabel, RemoteRepository, ReviewerCandidate,
 };
-pub use remote::{RepositoryRef, parse_pull_request_url, parse_remote, parse_repository_name};
+pub use jira::{
+    IssueTracker, Jira, JiraCredentials, is_key as is_issue_key, parse_issue_url, place_pictures,
+};
+pub use remote::{
+    RepositoryRef, parse_pull_request_url, parse_remote, parse_repository_name,
+    parse_repository_page,
+};
 
 /// A file a pull request changes, with its patch when the forge sends one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +32,26 @@ pub struct PullRequestFile {
     pub file: DiffFile,
     /// Hunks only, without file headers. `None` for binaries and very large diffs.
     pub patch: Option<String>,
+}
+
+/// What ran behind a check: the steps that failed, or the last one when none did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckLogs {
+    /// In the forge's words.
+    pub result: Option<String>,
+    pub steps: Vec<StepLog>,
+    /// Steps that failed too, whose logs were not read.
+    pub also_failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepLog {
+    pub name: String,
+    pub result: Option<String>,
+    /// The end of what it wrote.
+    pub log: Option<String>,
+    /// `log` is missing its start.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,6 +75,9 @@ pub enum ForgeError {
     /// The forge understood the request and refused it, with its reason.
     #[error("refused: {0}")]
     Rejected(String),
+    /// Several reviewers go by this name, so it doesn't tell which to remove.
+    #[error("several reviewers are named {0}")]
+    SameName(String),
     #[error("network error: {0}")]
     Network(String),
     #[error("unexpected response: {0}")]
@@ -127,7 +162,27 @@ pub trait Forge: Send + Sync {
         &self,
         repository: &RepositoryRef,
         query: &str,
-    ) -> Result<Vec<String>, ForgeError>;
+    ) -> Result<Vec<ReviewerCandidate>, ForgeError>;
+
+    /// The end of the logs behind `check`, `lines` in all.
+    fn check_logs(
+        &self,
+        _repository: &RepositoryRef,
+        _check: &PullRequestCheck,
+        _lines: usize,
+    ) -> Result<CheckLogs, ForgeError> {
+        Err(ForgeError::Rejected("hoshi reads no logs here".into()))
+    }
+
+    /// Runs what is behind `check` again, if it ran on the commit `head`; the new run's page.
+    fn rerun_check(
+        &self,
+        _repository: &RepositoryRef,
+        _check: &PullRequestCheck,
+        _head: &str,
+    ) -> Result<String, ForgeError> {
+        Err(ForgeError::Rejected("hoshi runs no checks here".into()))
+    }
 
     /// Every label the repository defines.
     fn labels(&self, repository: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError>;

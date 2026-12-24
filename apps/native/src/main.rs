@@ -19,6 +19,7 @@ mod fork;
 mod format;
 mod home;
 mod html_page;
+mod issues;
 mod locale;
 mod look;
 mod markdown;
@@ -138,6 +139,9 @@ impl HoshiWindow {
         let panel = cx.new(|cx| RightPanel::new(workspace.clone(), window, cx));
         markdown::attach(&workspace, &panel, cx);
         terminal::PanelTerminals::register(&workspace, &panel, cx);
+        issues::follow(&workspace, cx);
+        let issues = workspace.read(cx).issues.clone();
+        cx.observe(&issues, |_, _, cx| cx.notify()).detach();
         let setup_bar =
             cx.new(|cx| terminal::WorktreeSetupBar::new(workspace.clone(), &terminal, cx));
         let snooze_status = cx.new(|cx| snooze::SnoozeLine::status(workspace.clone(), cx));
@@ -514,6 +518,7 @@ impl HoshiWindow {
         let kind = match surface {
             details::Surface::Diff => panel::SurfaceKind::Diff,
             details::Surface::PullRequest => panel::SurfaceKind::PullRequest,
+            details::Surface::Issue => panel::SurfaceKind::Issue,
         };
         self.panel
             .update(cx, |panel, cx| panel.open_surface(thread_id, kind, cx));

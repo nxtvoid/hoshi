@@ -7,6 +7,7 @@ mod diff;
 mod fonts;
 mod handoff;
 mod idle_compaction;
+mod issue;
 mod model;
 mod orchestration;
 mod project;
@@ -39,6 +40,11 @@ pub use idle_compaction::{
     IDLE_COMPACTION_LEAD_MS, compaction_before_expiry, compaction_threshold, compacts_on_return,
     is_compact_command, is_compact_message, worth_compacting,
 };
+pub use issue::{
+    Issue, IssueAction, IssueAttachment, IssueComment, IssueDetail, IssueMove, IssueParent,
+    IssuePermissions, IssuePerson, IssueStage, IssueStatus, NewIssue, TrackerAccount, issue_branch,
+    issue_key_in,
+};
 pub use model::{DEFAULT_PROVIDER, ModelInfo, ProviderModels, default_provider};
 pub use orchestration::{
     Command, CommandError, Event, EventEnvelope, HeldMessage, MessageSender, ProjectBranch,
@@ -65,10 +71,11 @@ pub use provider_update::{
     UpdateStep,
 };
 pub use pull_request::{
-    ChecksState, ForgeAccount, ForgeKind, MergeBlocker, MergeMethod, Mergeability, PullRequest,
-    PullRequestAction, PullRequestCheck, PullRequestDetail, PullRequestLabel, PullRequestState,
-    PullRequestSupport, PullRequestTask, PullRequestUpdate, PullRequestWatch, ReviewAction,
-    ReviewApproval, ReviewAsk, ReviewComment, ReviewState, ReviewThread, ReviewTurn, Reviewer,
+    ChecksState, DiffPlace, DiffSide, ForgeAccount, ForgeKind, MergeBlocker, MergeMethod,
+    Mergeability, PendingComment, PullRequest, PullRequestAction, PullRequestCheck,
+    PullRequestDetail, PullRequestLabel, PullRequestState, PullRequestSupport, PullRequestTask,
+    PullRequestUpdate, PullRequestWatch, ReviewAction, ReviewApproval, ReviewAsk, ReviewComment,
+    ReviewState, ReviewThread, ReviewTurn, ReviewVerdict, Reviewer, ReviewerCandidate,
     ThreadPullRequest, ThreadPullRequestDetail, TimelineItem,
 };
 pub use request::{ApprovalDecision, Question, QuestionOption, RequestResponse, RequestStatus};

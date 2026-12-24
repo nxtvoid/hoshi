@@ -13,6 +13,20 @@ pub const REQUIRED_SCOPES: [&str; 5] = [
     "read:workspace:bitbucket",
 ];
 
+/// What agents need to read and run Pipelines. A token without them does everything else.
+pub const PIPELINE_SCOPES: [&str; 2] = ["read:pipeline:bitbucket", "write:pipeline:bitbucket"];
+
+/// Atlassian's page to create an API token, with hoshi's scopes chosen.
+pub fn create_token_url() -> String {
+    let scopes: Vec<&str> = REQUIRED_SCOPES.into_iter().chain(PIPELINE_SCOPES).collect();
+    format!(
+        "https://id.atlassian.com/manage-profile/security/api-tokens?autofillToken=&appId=bitbucket&selectedScopes={}&expiryDays={TOKEN_DAYS}",
+        super::encode(&serde_json::json!(scopes).to_string())
+    )
+}
+
+/// The longest Atlassian lets an API token last.
+const TOKEN_DAYS: u32 = 365;
 const SUFFIX: &str = ":bitbucket";
 
 /// A scope in the API token's form, `read:pullrequest:bitbucket`, followed by what it also
@@ -35,6 +49,8 @@ fn canonical(scope: &str) -> Vec<String> {
         "repository" => new(&["read:repository"]),
         "repository:write" => new(&["write:repository", "read:repository"]),
         "repository:admin" => new(&["admin:repository", "read:repository"]),
+        "pipeline" => new(&["read:pipeline"]),
+        "pipeline:write" | "pipeline:variable" => new(&["write:pipeline", "read:pipeline"]),
         "pullrequest" => new(&["read:pullrequest", "read:repository"]),
         "pullrequest:write" => new(&[
             "write:pullrequest",
@@ -134,6 +150,13 @@ mod tests {
 
         assert_eq!(from_header("email something-else"), None);
         assert_eq!(from_header(""), None);
+    }
+
+    #[test]
+    fn the_token_page_opens_with_every_scope_chosen() {
+        let url = create_token_url();
+        assert!(url.contains("appId=bitbucket&selectedScopes=%5B%22read%3Auser%3Abitbucket%22"));
+        assert!(url.contains("write%3Apipeline%3Abitbucket%22%5D&"), "{url}");
     }
 
     #[test]

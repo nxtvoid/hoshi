@@ -63,6 +63,7 @@ fn surface_value(surface: &Surface) -> Value {
             value
         }
         SurfaceState::PullRequest => json!({ "id": surface.id, "kind": "pullRequest" }),
+        SurfaceState::Issue => json!({ "id": surface.id, "kind": "issue" }),
         SurfaceState::Terminal => json!({ "id": surface.id, "kind": "terminal" }),
         SurfaceState::Browser => json!({ "id": surface.id, "kind": "browser" }),
         SurfaceState::File { path } => json!({ "id": surface.id, "kind": "file", "path": path }),
@@ -86,6 +87,7 @@ fn parse_surface(value: &Value) -> Option<Surface> {
             focus_path: text("focusPath"),
         },
         "pullRequest" => SurfaceState::PullRequest,
+        "issue" => SurfaceState::Issue,
         "terminal" => SurfaceState::Terminal,
         "browser" => SurfaceState::Browser,
         "file" => SurfaceState::File {

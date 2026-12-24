@@ -1,0 +1,469 @@
+//! The issues threads work on, read from the tracker the user connected.
+
+use crate::{Engine, Notification, State, forge_error, internal, lock, secrets};
+use hoshi_core::{
+    CommandError, Issue, IssueAction, IssueAttachment, IssueDetail, IssuePerson, TrackerAccount,
+    issue_key_in,
+};
+use hoshi_forge::{
+    ForgeError, IssueTracker, Jira, JiraCredentials, parse_issue_url, place_pictures,
+};
+use secrets::SecretKey;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+const FRESH_FOR: Duration = Duration::from_secs(60);
+const KEPT_ISSUES: usize = 200;
+const SHOWN_PICTURE_BYTES: u64 = 10 * 1024 * 1024;
+const FILES_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const FILE_NAME_CHARS: usize = 80;
+
+/// The user's Jira account, through the API token kept in the system's credential store.
+pub fn default_issue_tracker() -> Arc<dyn IssueTracker> {
+    Arc::new(Jira::new(|| {
+        JiraCredentials::decode(&secrets::read(SecretKey::Jira)?)
+    }))
+}
+
+pub(crate) struct Issues {
+    pub tracker: Option<Arc<dyn IssueTracker>>,
+    /// The issue each thread was started on or told about, by thread id.
+    pub links: HashMap<String, String>,
+    /// As last read, by key.
+    read: HashMap<String, (Instant, IssueDetail)>,
+    /// Counts the changes of account, so an answer for the previous one is let go.
+    account: u64,
+    /// Counts the changes made from here, so a read they overtook is made again.
+    changes: u64,
+    files: PathBuf,
+    /// Held while a picture downloads, so two reads of an issue don't both bring it.
+    bringing: Arc<Mutex<()>>,
+}
+
+impl Issues {
+    pub fn new(links: HashMap<String, String>, files: PathBuf) -> Self {
+        Self {
+            tracker: None,
+            links,
+            read: HashMap::new(),
+            account: 0,
+            changes: 0,
+            files,
+            bringing: Arc::default(),
+        }
+    }
+
+    pub fn account(&self) -> Option<TrackerAccount> {
+        self.tracker.as_ref()?.account()
+    }
+
+    fn keep(&mut self, detail: IssueDetail) {
+        if self.read.len() >= KEPT_ISSUES {
+            self.read.retain(|_, (at, _)| at.elapsed() < FRESH_FOR);
+        }
+        self.read
+            .insert(detail.issue.key.clone(), (Instant::now(), detail));
+    }
+}
+
+/// Where an attachment goes, whether it is there yet or not.
+pub(crate) fn file_of(folder: &Path, attachment: &IssueAttachment) -> PathBuf {
+    let plain = |text: &str| -> Vec<char> {
+        text.chars()
+            .map(|c| match c {
+                c if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') => c,
+                _ => '-',
+            })
+            .collect()
+    };
+    let id: String = plain(&attachment.id).into_iter().collect();
+    let name = plain(&attachment.name);
+    // The end has the extension.
+    let name: String = name[name.len().saturating_sub(FILE_NAME_CHARS)..]
+        .iter()
+        .collect();
+    folder.join(format!("{id}-{}", name.trim_end_matches('.')))
+}
+
+fn is_picture(attachment: &IssueAttachment) -> bool {
+    matches!(
+        attachment.mime_type.as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+    )
+}
+
+/// Drops the files [`bring`] wasn't asked for in a month.
+pub(crate) fn sweep(folder: &Path) {
+    let old = |entry: &std::fs::DirEntry| {
+        entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|at| {
+                SystemTime::now()
+                    .duration_since(at)
+                    .is_ok_and(|age| age > FILES_KEPT_FOR)
+            })
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten().filter(old) {
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+/// The attachment's file, brought here unless it already is, and kept for another month.
+pub(crate) fn bring(
+    tracker: &dyn IssueTracker,
+    folder: &Path,
+    attachment: &IssueAttachment,
+    limit: u64,
+) -> Result<PathBuf, ForgeError> {
+    let path = file_of(folder, attachment);
+    if path.is_file() {
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()));
+        return Ok(path);
+    }
+    let bytes = tracker.attachment(&attachment.id, limit)?;
+    let failed = |error: std::io::Error| ForgeError::Unexpected(error.to_string());
+    std::fs::create_dir_all(folder).map_err(failed)?;
+    let partial = folder.join(format!("{}.part", crate::delegation::new_id()));
+    std::fs::write(&partial, bytes).map_err(failed)?;
+    std::fs::rename(&partial, &path)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&partial);
+        })
+        .map_err(failed)?;
+    Ok(path)
+}
+
+/// The path as a markdown link takes it.
+fn link_to(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let mut link = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'\\' if cfg!(windows) => link.push('/'),
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b':' | b'-' | b'_' | b'.' => {
+                link.push(char::from(byte))
+            }
+            byte => link.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    link
+}
+
+/// `detail` with its pictures pointing at the files brought so far.
+pub(crate) fn placed(mut detail: IssueDetail, folder: &Path) -> IssueDetail {
+    let at = |attachment: &IssueAttachment| {
+        let path = Some(file_of(folder, attachment))
+            .filter(|path| is_picture(attachment) && path.is_file())?;
+        Some(link_to(&path))
+    };
+    detail.description = place_pictures(&detail.description, &detail.attachments, at);
+    for comment in &mut detail.comments {
+        comment.body = place_pictures(&comment.body, &detail.attachments, at);
+    }
+    detail
+}
+
+/// Reads an issue, or gives it as last read when that is recent and `fresh` isn't asked.
+pub(crate) fn read(
+    shared: &Mutex<State>,
+    key: &str,
+    fresh: bool,
+) -> Result<IssueDetail, ForgeError> {
+    loop {
+        let (tracker, asked_at) = {
+            let state = lock(shared);
+            if !fresh
+                && let Some((at, detail)) = state.issues.read.get(key)
+                && at.elapsed() < FRESH_FOR
+            {
+                return Ok(detail.clone());
+            }
+            let issues = &state.issues;
+            (state.issue_tracker()?, (issues.account, issues.changes))
+        };
+        let detail = tracker.issue(key)?;
+        let mut state = lock(shared);
+        if (state.issues.account, state.issues.changes) == asked_at {
+            state.issues.keep(detail.clone());
+            return Ok(detail);
+        }
+    }
+}
+
+/// Tells the UI what an issue is now, and again once its pictures are here.
+pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetail {
+    let Some(shared) = weak.upgrade() else {
+        return detail;
+    };
+    let (folder, tracker, notify, account, bringing) = {
+        let state = lock(&shared);
+        (
+            state.issues.files.clone(),
+            state.issues.tracker.clone(),
+            state.notify.clone(),
+            state.issues.account,
+            state.issues.bringing.clone(),
+        )
+    };
+    let pictures: Vec<IssueAttachment> = detail
+        .attachments
+        .iter()
+        .filter(|each| is_picture(each) && each.bytes <= SHOWN_PICTURE_BYTES)
+        .cloned()
+        .collect();
+    let missing = pictures
+        .iter()
+        .any(|each| !file_of(&folder, each).is_file());
+    let shown = placed(detail.clone(), &folder);
+    notify(Notification::Issue(Box::new(shown.clone())));
+    if let Some(tracker) = tracker.filter(|_| missing) {
+        let weak = weak.clone();
+        thread::spawn(move || {
+            for attachment in &pictures {
+                let _one = crate::hold(&bringing);
+                if let Err(error) = bring(&*tracker, &folder, attachment, SHOWN_PICTURE_BYTES) {
+                    eprintln!("hoshi: didn't bring an issue's picture: {error:?}");
+                }
+            }
+            sweep(&folder);
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            // The issue may have changed meanwhile, and what is told last is what shows.
+            let state = lock(&shared);
+            if state.issues.account == account {
+                let latest = state.issues.read.get(&detail.issue.key);
+                let latest = latest.map_or(detail, |(_, latest)| latest.clone());
+                (state.notify)(Notification::Issue(Box::new(placed(latest, &folder))));
+            }
+        });
+    }
+    shown
+}
+
+/// Changes an issue and reads it again.
+pub(crate) fn act(
+    shared: &Mutex<State>,
+    key: &str,
+    action: &IssueAction,
+) -> Result<IssueDetail, ForgeError> {
+    let tracker = lock(shared).issue_tracker()?;
+    let done = tracker.act(key, action);
+    lock(shared).issues.changes += 1;
+    done?;
+    read(shared, key, true)
+}
+
+/// The issue a thread works on: the one it was started on or told about, else the one its
+/// branch names, else the one its pull request's title does.
+pub(crate) fn of_thread(
+    shared: &Mutex<State>,
+    thread_id: &str,
+) -> Result<Option<String>, ForgeError> {
+    let (tracker, names) = {
+        let state = lock(shared);
+        if state.issues.account().is_none() {
+            return Ok(None);
+        }
+        if let Some(key) = state.issues.links.get(thread_id) {
+            return Ok(Some(key.clone()));
+        }
+        let branch = state
+            .model
+            .thread(thread_id)
+            .and_then(|thread| thread.branch.clone());
+        let title = state
+            .pull_requests
+            .get(thread_id)
+            .map(|pull_request| pull_request.title.clone());
+        (state.issue_tracker()?, [branch, title])
+    };
+    // Most branches name no issue, and then the tracker needn't be asked.
+    let numbered = |name: &&String| {
+        name.as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b'-' && pair[1].is_ascii_digit())
+    };
+    let names: Vec<&String> = names.iter().flatten().filter(numbered).collect();
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let projects = tracker.projects()?;
+    Ok(names
+        .into_iter()
+        .find_map(|name| issue_key_in(name, &projects)))
+}
+
+impl State {
+    pub(crate) fn issue_tracker(&self) -> Result<Arc<dyn IssueTracker>, ForgeError> {
+        self.issues.tracker.clone().ok_or(ForgeError::Unauthorized)
+    }
+
+    pub(crate) fn issue_files(&self) -> PathBuf {
+        self.issues.files.clone()
+    }
+
+    pub(crate) fn link_issue(
+        &mut self,
+        thread_id: &str,
+        key: Option<&str>,
+    ) -> Result<(), CommandError> {
+        if self.model.thread(thread_id).is_none() {
+            return Err(CommandError::ThreadNotFound {
+                thread_id: thread_id.to_owned(),
+            });
+        }
+        self.store.link_issue(thread_id, key).map_err(internal)?;
+        match key {
+            Some(key) => self.issues.links.insert(thread_id.into(), key.into()),
+            None => self.issues.links.remove(thread_id),
+        };
+        (self.notify)(Notification::ThreadIssue(thread_id.to_owned()));
+        Ok(())
+    }
+
+    /// Takes the issue whose page a message links to as its thread's, when it has none.
+    pub(crate) fn link_issue_named_in(&self, thread_id: &str, text: &str) {
+        let Some((host, key)) = text
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"'))
+            .find_map(parse_issue_url)
+        else {
+            return;
+        };
+        if self.issues.links.contains_key(thread_id)
+            || self
+                .issues
+                .account()
+                .is_none_or(|account| account.site != host)
+        {
+            return;
+        }
+        let weak = self.this.clone();
+        let thread_id = thread_id.to_owned();
+        thread::spawn(move || {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            if of_thread(&shared, &thread_id) == Ok(None)
+                && let Err(error) = lock(&shared).link_issue(&thread_id, Some(&key))
+            {
+                eprintln!("hoshi: didn't link {key} to its thread: {error:?}");
+            }
+        });
+    }
+}
+
+impl Engine {
+    pub fn set_issue_tracker(&self, tracker: Arc<dyn IssueTracker>) {
+        lock(&self.state).issues.tracker = Some(tracker);
+    }
+
+    /// The account issues are read with; `None` when none is connected.
+    pub fn issue_account(&self) -> Option<TrackerAccount> {
+        let tracker = lock(&self.state).issues.tracker.clone()?;
+        tracker.account()
+    }
+
+    /// Checks the token with the site, then keeps it in the system's credential store.
+    pub fn connect_jira(
+        &self,
+        site: &str,
+        email: &str,
+        token: &str,
+    ) -> Result<TrackerAccount, CommandError> {
+        let credentials =
+            JiraCredentials::new(site, email, token).ok_or(CommandError::ForgeUnavailable)?;
+        let credentials = Jira::connect(credentials).map_err(forge_error)?;
+        secrets::write(SecretKey::Jira, &credentials.encode())
+            .map_err(|detail| CommandError::Internal { detail })?;
+        self.issue_account_changed();
+        Ok(credentials.account())
+    }
+
+    pub fn disconnect_jira(&self) -> Result<(), CommandError> {
+        secrets::delete(SecretKey::Jira).map_err(|detail| CommandError::Internal { detail })?;
+        self.issue_account_changed();
+        Ok(())
+    }
+
+    fn issue_account_changed(&self) {
+        let mut state = lock(&self.state);
+        if let Some(tracker) = &state.issues.tracker {
+            tracker.forget_credentials();
+        }
+        state.issues.account += 1;
+        state.issues.read.clear();
+        (state.notify)(Notification::IssueAccount);
+    }
+
+    /// The key of the issue a thread works on. Can ask the tracker.
+    pub fn thread_issue(&self, thread_id: &str) -> Result<Option<String>, CommandError> {
+        of_thread(&self.state, thread_id).map_err(forge_error)
+    }
+
+    /// Asks the tracker unless the issue was read in the last minute. Its pictures arrive
+    /// later, as a [`Notification::Issue`].
+    pub fn issue(&self, key: &str, fresh: bool) -> Result<IssueDetail, CommandError> {
+        read(&self.state, key, fresh)
+            .map(|detail| show(&Arc::downgrade(&self.state), detail))
+            .map_err(forge_error)
+    }
+
+    /// Changes an issue and gives it as it is after.
+    pub fn act_on_issue(
+        &self,
+        key: &str,
+        action: &IssueAction,
+    ) -> Result<IssueDetail, CommandError> {
+        act(&self.state, key, action)
+            .map(|detail| show(&Arc::downgrade(&self.state), detail))
+            .map_err(forge_error)
+    }
+
+    pub fn issue_people(&self, key: &str, query: &str) -> Result<Vec<IssuePerson>, CommandError> {
+        let tracker = lock(&self.state).issue_tracker().map_err(forge_error)?;
+        tracker.people(key, query).map_err(forge_error)
+    }
+
+    pub fn search_issues(&self, query: &str) -> Result<Vec<Issue>, CommandError> {
+        let tracker = lock(&self.state).issue_tracker().map_err(forge_error)?;
+        tracker.search(query).map_err(forge_error)
+    }
+
+    /// The project's thread already on an issue, linked to it or on a branch named after it.
+    pub fn thread_on_issue(&self, project_id: &str, key: &str) -> Option<String> {
+        let project = [key.split_once('-')?.0.to_owned()];
+        let state = lock(&self.state);
+        state
+            .model
+            .threads()
+            .find(|thread| {
+                thread.project_id.as_deref() == Some(project_id)
+                    && !thread.archived
+                    && thread.parent_thread_id.is_none()
+                    && match state.issues.links.get(&thread.id) {
+                        Some(linked) => linked == key,
+                        None => thread
+                            .branch
+                            .as_deref()
+                            .and_then(|branch| issue_key_in(branch, &project))
+                            .is_some_and(|named| named == key),
+                    }
+            })
+            .map(|thread| thread.id.clone())
+    }
+
+    pub fn link_issue(&self, thread_id: &str, key: Option<&str>) -> Result<(), CommandError> {
+        lock(&self.state).link_issue(thread_id, key)
+    }
+}

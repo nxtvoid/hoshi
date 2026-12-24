@@ -13,13 +13,13 @@
 - `crates/hoshi-engine` - Runtime that wires core, store and providers: persists events, runs effects.
 - `crates/hoshi-store` - SQLite persistence for events and projections, in `state.sqlite` under hoshi's home. Each append writes events and projection rows in one transaction.
 - `crates/hoshi-providers` - One adapter per agent CLI behind a common trait: Claude Code, Codex and Copilot.
-- `crates/hoshi-forge` - Forge adapters (GitHub, Bitbucket Cloud) for the pull requests of threads' branches.
+- `crates/hoshi-forge` - Forge adapters (GitHub, Bitbucket Cloud) for the pull requests of threads' branches, and the Jira Cloud adapter for their issues.
 - `vendor/gpui-base`, `vendor/markdown` - `gpui-base` and `markdown` with patches; see `vendor/README.md`.
 - `scripts` - Release helpers run with Bun (`bump.ts`, `release-notes.ts`).
 
 ## Data
 
-Everything hoshi writes lives in one folder, its home: `~/.hoshi`, or `~/.hoshi-dev` for debug builds (`bun run dev`) so they never touch the installed app's data. `HOSHI_HOME` overrides both. It holds `settings.json`, `settings.claude-models.json` (custom Claude IDs), `state.sqlite`, `worktrees/`, `chats/`, `attachments/`, `agent-processes/` (the agent processes each run started, so the next start ends what a crashed run left) and `caches/` (provider listings for startup, including `claude-reported.json`, and the validated remote catalog in `claude-manifest.json`).
+Everything hoshi writes lives in one folder, its home: `~/.hoshi`, or `~/.hoshi-dev` for debug builds (`bun run dev`) so they never touch the installed app's data. `HOSHI_HOME` overrides both. It holds `settings.json`, `settings.claude-models.json` (custom Claude IDs), `state.sqlite`, `worktrees/`, `chats/`, `attachments/`, `agent-processes/` (the agent processes each run started, so the next start ends what a crashed run left) and `caches/` (files attached to issues in `issues/`, provider listings for startup, including `claude-reported.json`, and the validated remote catalog in `claude-manifest.json`).
 
 ## Commands
 

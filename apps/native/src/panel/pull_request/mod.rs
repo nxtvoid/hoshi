@@ -1,10 +1,11 @@
 mod actions;
 mod header;
 mod pickers;
+mod review;
 mod summary;
 mod timeline;
 
-use super::changes::{ChangedFiles, Files, Source, totals};
+use super::changes::{ChangedFiles, Files, Remarks, Source, totals};
 use super::panel_message;
 use crate::m;
 use crate::state::Workspace;
@@ -15,7 +16,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 use hoshi_core::{
-    ChecksState, PullRequest, PullRequestAction, PullRequestCheck, PullRequestDetail,
+    ChecksState, DiffPlace, PullRequest, PullRequestAction, PullRequestCheck, PullRequestDetail,
     PullRequestState, PullRequestTask, ReviewState, ReviewThread, TimelineItem,
 };
 use hoshi_ui::prelude::*;
@@ -55,6 +56,10 @@ pub enum Editing {
     Task,
     /// The signed-in account's comment of that id, rewritten.
     EditComment(String),
+    /// A new comment on a line of the diff.
+    Line(DiffPlace),
+    /// What a review says as a whole.
+    Review,
 }
 
 impl Editing {
@@ -66,6 +71,8 @@ impl Editing {
             Self::Comment => "comment".into(),
             Self::Task => "task".into(),
             Self::EditComment(id) => format!("edit-comment-{id}"),
+            Self::Line(place) => format!("line-{}:{:?}:{}", place.path, place.side, place.line),
+            Self::Review => "review".into(),
         }
     }
 }
@@ -352,6 +359,8 @@ pub struct PullRequestSurface {
     comment: Option<TextBox>,
     task: Option<TextBox>,
     edits: HashMap<String, TextBox>,
+    lines: HashMap<DiffPlace, TextBox>,
+    review: Option<TextBox>,
     reviewers: ReviewerPicker,
     labels: LabelPicker,
     copied: Option<Task<()>>,
@@ -395,7 +404,7 @@ impl PullRequestSurface {
                             this.save(editing, window, cx);
                             true
                         }
-                        (false, Editing::Comment) => false,
+                        (false, Editing::Comment | Editing::Review) => false,
                         (false, _) if this.pending => true,
                         (false, _) => {
                             this.cancel(&editing, cx);
@@ -434,6 +443,8 @@ impl PullRequestSurface {
             comment: None,
             task: None,
             edits: HashMap::new(),
+            lines: HashMap::new(),
+            review: None,
             reviewers,
             labels,
             copied: None,
@@ -470,6 +481,11 @@ impl PullRequestSurface {
     }
 
     #[cfg(test)]
+    pub fn changed_files(&self) -> Option<Entity<ChangedFiles>> {
+        self.code.clone()
+    }
+
+    #[cfg(test)]
     pub fn code_id(&self) -> Option<EntityId> {
         self.code.as_ref().map(|code| code.entity_id())
     }
@@ -483,6 +499,8 @@ impl PullRequestSurface {
             Editing::Comment => self.comment.is_some(),
             Editing::Task => self.task.is_some(),
             Editing::EditComment(id) => self.edits.contains_key(id),
+            Editing::Line(place) => self.lines.contains_key(place),
+            Editing::Review => self.review.is_some(),
         }
     }
 
@@ -552,6 +570,8 @@ impl PullRequestSurface {
             self.comment = None;
             self.task = None;
             self.edits.clear();
+            self.lines.clear();
+            self.review = None;
             self.reviewers = ReviewerPicker::new(window, cx);
             self.labels = LabelPicker::new(window, cx);
             self.pending = false;
@@ -559,10 +579,12 @@ impl PullRequestSurface {
             self.error = None;
             self.copied = None;
         } else if version == self.version {
+            self.place_remarks(cx);
             cx.notify();
             return;
         }
         self.version = version;
+        self.place_remarks(cx);
         cx.notify();
         if self.version.is_none() {
             return;
@@ -616,10 +638,26 @@ impl PullRequestSurface {
         if tab == Tab::Code && self.code.is_none() {
             let engine = self.workspace.read(cx).engine.clone();
             let thread_id = self.thread_id.clone();
-            let code =
-                cx.new(|cx| ChangedFiles::new(engine, thread_id, Source::PullRequest, None, cx));
+            let (drawing, starting) = (cx.weak_entity(), cx.weak_entity());
+            let remarks = Remarks::new(
+                move |place, remark, _, cx| {
+                    drawing
+                        .update(cx, |this, cx| this.remark(place, remark, cx))
+                        .unwrap_or_else(|_| div().into_any_element())
+                },
+                move |place, window, cx| {
+                    starting
+                        .update(cx, |this, cx| this.start_line(place, window, cx))
+                        .ok();
+                },
+            );
+            let code = cx.new(|cx| {
+                ChangedFiles::new(engine, thread_id, Source::PullRequest, None, cx)
+                    .with_remarks(remarks)
+            });
             cx.observe(&code, |_, _, cx| cx.notify()).detach();
             self.code = Some(code);
+            self.place_remarks(cx);
         }
         cx.notify();
     }
@@ -724,6 +762,8 @@ impl PullRequestSurface {
             Editing::Comment => self.comment.as_ref(),
             Editing::Task => self.task.as_ref(),
             Editing::EditComment(id) => self.edits.get(id),
+            Editing::Line(place) => self.lines.get(place),
+            Editing::Review => self.review.as_ref(),
         }
         .map(|text_box| &text_box.state)
     }
@@ -753,6 +793,16 @@ impl PullRequestSurface {
                 self.edits
                     .iter()
                     .map(|(id, text_box)| (Editing::EditComment(id.clone()), text_box)),
+            )
+            .chain(
+                self.lines
+                    .iter()
+                    .map(|(place, text_box)| (Editing::Line(place.clone()), text_box)),
+            )
+            .chain(
+                self.review
+                    .iter()
+                    .map(|text_box| (Editing::Review, text_box)),
             );
         boxes
             .find(|(_, text_box)| text_box.state.focus_handle(cx).is_focused(window))
@@ -840,6 +890,11 @@ impl PullRequestSurface {
             Editing::EditComment(id) => {
                 self.edits.remove(id);
             }
+            Editing::Line(place) => {
+                self.lines.remove(place);
+                self.place_remarks(cx);
+            }
+            Editing::Review => self.review = None,
         }
         cx.notify();
     }
@@ -851,10 +906,26 @@ impl PullRequestSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if editing == Editing::Review {
+            self.submit_review(hoshi_core::ReviewVerdict::Comment, window, cx);
+            return;
+        }
+        let drafts = !self.comments_at_once(cx);
+        self.send_text(editing, drafts, window, cx);
+    }
+
+    /// [`save`](Self::save), keeping a reply or a comment on a line pending when `drafts`.
+    pub(in crate::panel) fn send_text(
+        &mut self,
+        editing: Editing,
+        drafts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending {
             return;
         }
-        let (Some(pull_request), Some(detail)) = (self.pull_request(cx), self.detail(cx)) else {
+        let (Some(pull_request), Some(_)) = (self.pull_request(cx), self.detail(cx)) else {
             return;
         };
         if self.editor_url.as_ref() != Some(&pull_request.url) {
@@ -871,7 +942,7 @@ impl PullRequestSurface {
             }
             let action = PullRequestAction::Edit {
                 title: next,
-                body: detail.body,
+                body: None,
             };
             self.run(action, window, cx, move |this, _, cx| {
                 if this.title.as_ref().map(|(shown, _)| shown) == Some(&title) {
@@ -890,7 +961,16 @@ impl PullRequestSurface {
         let action = match &editing {
             Editing::Body => PullRequestAction::Edit {
                 title: pull_request.title,
-                body: text,
+                body: Some(text),
+            },
+            Editing::Reply(id) if drafts => PullRequestAction::DraftReply {
+                thread_id: id.clone(),
+                body: markdown_sent(&text),
+            },
+            Editing::Line(place) => PullRequestAction::CommentOnLine {
+                place: place.clone(),
+                body: markdown_sent(&text),
+                pending: drafts,
             },
             Editing::Reply(id) => PullRequestAction::ReplyToThread {
                 thread_id: id.clone(),
@@ -907,7 +987,7 @@ impl PullRequestSurface {
                 comment_id: id.clone(),
                 body: markdown_sent(&text),
             },
-            Editing::Title => return,
+            Editing::Title | Editing::Review => return,
         };
         self.run(action, window, cx, move |this, window, cx| {
             if this.text_box(&editing) != Some(&state) {
@@ -922,6 +1002,17 @@ impl PullRequestSurface {
     }
 
     fn address_comments(&mut self, prompt: String, cx: &mut Context<Self>) {
+        self.tell_agent(prompt, hoshi_core::MessageAuthor::Hoshi, cx, |_, _| {});
+    }
+
+    /// Sends `text` to the thread; `done` runs once it took it.
+    fn tell_agent(
+        &mut self,
+        text: String,
+        author: hoshi_core::MessageAuthor,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
         if self.sending {
             return;
         }
@@ -931,19 +1022,20 @@ impl PullRequestSurface {
         let send = hoshi_core::Command::MessageSend {
             thread_id: self.thread_id.clone(),
             message_id: uuid::Uuid::new_v4().to_string(),
-            text: prompt,
+            text,
             attachments: Vec::new(),
-            author: hoshi_core::MessageAuthor::Hoshi,
+            author,
         };
         cx.spawn(async move |this, cx| {
             let sent = cx
                 .background_spawn(async move { engine.dispatch(send) })
                 .await;
-            if let Err(error) = sent {
-                eprintln!("hoshi: could not address the comments: {error}");
-            }
             this.update(cx, |this, cx| {
                 this.sending = false;
+                match sent {
+                    Ok(_) => done(this, cx),
+                    Err(error) => eprintln!("hoshi: could not message the agent: {error}"),
+                }
                 cx.notify();
             })
             .ok();
@@ -977,36 +1069,22 @@ impl PullRequestSurface {
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(state) = self.text_box(&editing).cloned() else {
-            return div().into_any_element();
-        };
-        let pending = self.pending;
-        state.update(cx, |state, cx| state.set_disabled(pending, cx));
-        let state = &state;
-        let empty = state.read(cx).value().trim().is_empty();
         let key = editing.key();
+        let empty = self.is_blank(&editing, cx);
         let cancel_editing = editing.clone();
+        let drafts = matches!(editing, Editing::Reply(_)) && self.can_comment(cx);
+        let at_once = !drafts || self.comments_at_once(cx);
+        let drafted = editing.clone();
+        let boxed = self.boxed(&editing, colors, cx);
         div()
             .flex()
             .flex_col()
             .gap_1p5()
-            .child(
-                div()
-                    .debug_selector({
-                        let key = key.clone();
-                        move || format!("pr-editor-{key}")
-                    })
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(colors.input)
-                    .px_2p5()
-                    .py_1p5()
-                    .text_xs()
-                    .child(text_area(state).appearance(false).xsmall()),
-            )
+            .child(boxed)
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .gap_1p5()
                     .when(cancels, |row| {
@@ -1021,16 +1099,46 @@ impl PullRequestSurface {
                                 })),
                         )
                     })
-                    .child(
-                        Button::new(SharedString::from(format!("{key}-save")))
-                            .label(save_label)
-                            .size(ButtonSize::Xs)
-                            .disabled(self.pending || empty)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.save(editing.clone(), window, cx)
-                            })),
-                    ),
+                    .when(drafts, |row| {
+                        row.child(self.draft_button(drafted, at_once, empty, cx))
+                    })
+                    .when(at_once, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("{key}-save")))
+                                .label(save_label)
+                                .size(ButtonSize::Xs)
+                                .disabled(self.pending || empty)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save(editing.clone(), window, cx)
+                                })),
+                        )
+                    }),
             )
+            .into_any_element()
+    }
+
+    fn is_blank(&self, editing: &Editing, cx: &App) -> bool {
+        self.text_box(editing)
+            .is_none_or(|state| state.read(cx).value().trim().is_empty())
+    }
+
+    /// An open text box in its border, without buttons.
+    fn boxed(&self, editing: &Editing, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.text_box(editing).cloned() else {
+            return div().into_any_element();
+        };
+        let pending = self.pending;
+        state.update(cx, |state, cx| state.set_disabled(pending, cx));
+        let key = editing.key();
+        div()
+            .debug_selector(move || format!("pr-editor-{key}"))
+            .rounded_lg()
+            .border_1()
+            .border_color(colors.input)
+            .px_2p5()
+            .py_1p5()
+            .text_xs()
+            .child(text_area(&state).appearance(false).xsmall())
             .into_any_element()
     }
 
@@ -1142,7 +1250,7 @@ impl PullRequestSurface {
     }
 }
 
-fn chip(colors: &Colors) -> Div {
+pub(super) fn chip(colors: &Colors) -> Div {
     div()
         .h_6()
         .flex()
@@ -1154,7 +1262,7 @@ fn chip(colors: &Colors) -> Div {
         .border_color(colors.border)
 }
 
-fn section_title(text: String, colors: &Colors) -> Div {
+pub(super) fn section_title(text: String, colors: &Colors) -> Div {
     div()
         .text_size(rems(0.6875))
         .font_weight(FontWeight::SEMIBOLD)
@@ -1166,7 +1274,7 @@ fn markdown(id: &str, text: &str, colors: &Colors) -> TextView {
     crate::markdown::markdown(SharedString::from(id.to_owned()), text.to_owned(), colors)
 }
 
-fn card(colors: &Colors) -> Div {
+pub(super) fn card(colors: &Colors) -> Div {
     div()
         .rounded_lg()
         .border_1()
@@ -1248,7 +1356,7 @@ fn checks(checks: &[PullRequestCheck], colors: &Colors) -> AnyElement {
 }
 
 /// Stands in for the detail on the first open, before anything is cached.
-fn skeleton(colors: &Colors) -> Div {
+pub(super) fn skeleton(colors: &Colors) -> Div {
     let bar = |width: DefiniteLength| div().h_3().w(width).rounded_sm().bg(colors.muted);
     div()
         .flex()
@@ -1292,6 +1400,17 @@ impl Render for PullRequestSurface {
         if commenting && self.tab == Tab::Timeline && self.comment.is_none() {
             self.comment = Some(self.new_text_box("", Some(m::write_comment), (3, 8), window, cx));
         }
+        let pending_comments = detail
+            .as_ref()
+            .map_or(0, |detail| detail.pending_comments.len());
+        if pending_comments > 0 && self.review.is_none() {
+            self.review =
+                Some(self.new_text_box("", Some(m::write_review_summary), (1, 6), window, cx));
+        }
+        let review_bar = detail
+            .as_ref()
+            .filter(|_| commenting && pending_comments > 0)
+            .map(|detail| self.review_bar(&pull_request, detail, &colors, cx));
         let body = match (&detail, self.tab) {
             (None, _) => div()
                 .child(if matches!(read, Some(None)) {
@@ -1327,6 +1446,7 @@ impl Render for PullRequestSurface {
             } else {
                 body
             })
+            .children(review_bar)
             .into_any_element()
     }
 }
@@ -1410,6 +1530,7 @@ mod tests {
             id: "1".into(),
             path: Some("src/a.rs".into()),
             line: Some(12),
+            side: hoshi_core::DiffSide::New,
             resolved: false,
             comments: vec![
                 comment(Some("ana"), " Rename this\nplease "),
@@ -1420,6 +1541,7 @@ mod tests {
             id: "2".into(),
             path: Some("b.rs".into()),
             line: None,
+            side: hoshi_core::DiffSide::New,
             resolved: false,
             comments: vec![comment(Some("bo"), "Why?")],
         };
@@ -1431,6 +1553,7 @@ mod tests {
             id: "3".into(),
             path: None,
             line: None,
+            side: hoshi_core::DiffSide::New,
             resolved: false,
             comments: vec![comment(Some("cy"), "Add a changelog entry")],
         };
@@ -1463,6 +1586,7 @@ for login",
             id: "1".into(),
             path: None,
             line: None,
+            side: hoshi_core::DiffSide::New,
             resolved: false,
             comments: vec![ReviewComment {
                 id: "1".into(),

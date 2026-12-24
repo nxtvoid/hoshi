@@ -6,16 +6,6 @@ use gpui_kit::*;
 use hoshi_core::{CommandError, ForgeAccount, ForgeKind};
 use hoshi_ui::prelude::*;
 
-const BITBUCKET_TOKENS_URL: &str = "https://id.atlassian.com/manage-profile/security/api-tokens";
-
-const BITBUCKET_SCOPES: [&str; 5] = [
-    "read:user:bitbucket",
-    "read:repository:bitbucket",
-    "read:pullrequest:bitbucket",
-    "write:pullrequest:bitbucket",
-    "read:workspace:bitbucket",
-];
-
 fn forge_error_message(error: &CommandError) -> String {
     match error {
         CommandError::ForgeUnauthorized => m::forge_error_unauthorized(),
@@ -112,6 +102,7 @@ impl SettingsView {
                 )
                 .child(bitbucket)
                 .into_any_element(),
+            self.jira(cx),
         ]
     }
 
@@ -122,6 +113,23 @@ impl SettingsView {
         let mono = cx.theme().mono_font_family.clone();
         let label = |text: String| div().text_xs().font_weight(FontWeight::MEDIUM).child(text);
         let foreground = colors.foreground;
+        let chips = |scopes: &[&'static str]| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(scopes.iter().map(|scope| {
+                    div()
+                        .px_1p5()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .bg(colors.muted)
+                        .text_color(colors.muted_foreground)
+                        .text_size(rems(0.6875))
+                        .font_family(mono.clone())
+                        .child(*scope)
+                }))
+        };
         div()
             .mt_3()
             .flex()
@@ -146,27 +154,18 @@ impl SettingsView {
                             .text_color(foreground)
                             .underline()
                             .cursor_pointer()
-                            .on_click(|_, _, cx| cx.open_url(BITBUCKET_TOKENS_URL))
+                            .on_click(|_, _, cx| cx.open_url(&hoshi_engine::bitbucket_token_url()))
                             .child(m::bitbucket_create_token()),
                     ),
             )
+            .child(chips(&hoshi_engine::BITBUCKET_SCOPES))
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(BITBUCKET_SCOPES.map(|scope| {
-                        div()
-                            .px_1p5()
-                            .py(px(2.))
-                            .rounded_sm()
-                            .bg(colors.muted)
-                            .text_color(colors.muted_foreground)
-                            .text_size(rems(0.6875))
-                            .font_family(mono.clone())
-                            .child(scope)
-                    })),
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(m::bitbucket_pipeline_scopes()),
             )
+            .child(chips(&hoshi_engine::BITBUCKET_PIPELINE_SCOPES))
             .child(
                 div()
                     .flex()

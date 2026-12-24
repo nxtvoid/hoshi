@@ -3644,6 +3644,7 @@ version = "1.5.6"
 dependencies = [
  "base64 0.23.1",
  "hoshi-core",
+ "markdown",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

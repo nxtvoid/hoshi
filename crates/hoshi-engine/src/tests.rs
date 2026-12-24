@@ -1253,7 +1253,7 @@ fn a_turn_runs_in_the_project_root_and_the_next_one_resumes_its_session() {
         resume_at: None,
         model: Some("haiku".into()),
         attachments: Vec::new(),
-        instructions: Some(delegation::instructions(0, true, false, true)),
+        instructions: Some(delegation::instructions(0, true, false, false, true)),
         subagent_effort: SubagentEffort::AgentDecides,
     };
     assert_eq!(
@@ -5202,6 +5202,7 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
         }],
         review_threads: Vec::new(),
         tasks: Vec::new(),
+        pending_comments: Vec::new(),
         merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
@@ -5323,6 +5324,7 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
         checks: Vec::new(),
         review_threads: Vec::new(),
         tasks: Vec::new(),
+        pending_comments: Vec::new(),
         merge_blockers: Vec::new(),
         timeline: vec![hoshi_core::TimelineItem::Comment {
             id: String::new(),
@@ -5407,6 +5409,7 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
         }],
         review_threads: Vec::new(),
         tasks: Vec::new(),
+        pending_comments: Vec::new(),
         merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
@@ -5638,6 +5641,9 @@ fn a_git_action_commits_on_a_new_branch_and_pushes_it() {
 #[derive(Default)]
 struct FakeBitbucket {
     opened: Mutex<Vec<hoshi_forge::NewPullRequest>>,
+    /// The detail of every opened pull request, when they have one.
+    detail: Mutex<Option<PullRequestDetail>>,
+    acted: Mutex<Vec<PullRequestAction>>,
 }
 
 impl FakeBitbucket {
@@ -5649,7 +5655,7 @@ impl FakeBitbucket {
             url: "https://bitbucket.org/acme/shop/pull-requests/12".into(),
             author: Some("ana".into()),
             head_branch: opened.head.clone(),
-            head_sha: None,
+            head_sha: Some("1234567890ab".into()),
             base_branch: opened.base.clone(),
             state: hoshi_core::PullRequestState::Open,
             checks: None,
@@ -5685,8 +5691,14 @@ impl Forge for FakeBitbucket {
             .find(|opened| opened.head == branch)
             .map(Self::pull_request))
     }
-    fn pull_request(&self, _: &RepositoryRef, _: u32) -> Result<PullRequest, ForgeError> {
-        Err(ForgeError::NotFound)
+    fn pull_request(&self, _: &RepositoryRef, number: u32) -> Result<PullRequest, ForgeError> {
+        self.opened
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Self::pull_request)
+            .find(|pull_request| pull_request.number == number)
+            .ok_or(ForgeError::NotFound)
     }
     fn search_pull_requests(
         &self,
@@ -5700,7 +5712,8 @@ impl Forge for FakeBitbucket {
         _: &RepositoryRef,
         _: u32,
     ) -> Result<PullRequestDetail, ForgeError> {
-        Err(ForgeError::NotFound)
+        let detail = self.detail.lock().unwrap().clone();
+        detail.ok_or(ForgeError::NotFound)
     }
     fn pull_request_files(
         &self,
@@ -5714,9 +5727,10 @@ impl Forge for FakeBitbucket {
         _: &RepositoryRef,
         _: u32,
         _: &str,
-        _: &PullRequestAction,
+        action: &PullRequestAction,
     ) -> Result<(), ForgeError> {
-        Err(ForgeError::NotFound)
+        self.acted.lock().unwrap().push(action.clone());
+        Ok(())
     }
     fn create_pull_request(
         &self,
@@ -5726,7 +5740,11 @@ impl Forge for FakeBitbucket {
         self.opened.lock().unwrap().push(pull_request.clone());
         Ok(Self::pull_request(pull_request))
     }
-    fn reviewer_candidates(&self, _: &RepositoryRef, _: &str) -> Result<Vec<String>, ForgeError> {
+    fn reviewer_candidates(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<hoshi_core::ReviewerCandidate>, ForgeError> {
         Ok(Vec::new())
     }
     fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
@@ -5853,6 +5871,145 @@ fn an_agent_on_bitbucket_pushes_its_branch_and_opens_its_pull_request() {
         "{again}"
     );
     let _ = std::fs::remove_dir_all(&origin);
+}
+
+#[test]
+fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissions() {
+    let repo = git::tests::temp_repository("engine-pr-act");
+    let harness = Harness::new(
+        "pr-act",
+        repo,
+        Store::open_in_memory().unwrap(),
+        completed_turn(),
+    );
+    git_in(
+        &harness.root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://bitbucket.org/acme/shop.git",
+        ],
+    );
+    git_in(&harness.root, &["switch", "-c", "fix/login"]);
+    let forge = Arc::new(FakeBitbucket::default());
+    harness.engine.set_forges(vec![forge.clone()]);
+    let state = Arc::downgrade(&harness.engine.state);
+    let call = |tool: &str, arguments: serde_json::Value| {
+        bitbucket_tools::call(&state, "t", tool, &arguments)
+    };
+    let read = |arguments: serde_json::Value| call("pull_request_read", arguments);
+    assert!(
+        read(serde_json::json!({}))
+            .unwrap_err()
+            .contains("fix/login has no pull request")
+    );
+    forge
+        .opened
+        .lock()
+        .unwrap()
+        .push(hoshi_forge::NewPullRequest {
+            head: "fix/login".into(),
+            base: "main".into(),
+            title: "Fix the login".into(),
+            body: String::new(),
+            draft: false,
+        });
+    let thread = |id: &str, resolved: bool| hoshi_core::ReviewThread {
+        id: id.into(),
+        path: Some("src/login.rs".into()),
+        line: Some(4),
+        side: hoshi_core::DiffSide::New,
+        resolved,
+        comments: vec![hoshi_core::ReviewComment {
+            id: id.into(),
+            author: Some("bo".into()),
+            body: "x".repeat(300),
+            created_at: "2026-11-09T12:00:00Z".into(),
+            url: String::new(),
+            source: String::new(),
+            mentions: Vec::new(),
+        }],
+    };
+    *forge.detail.lock().unwrap() = Some(PullRequestDetail {
+        supports: hoshi_core::PullRequestSupport::github(),
+        forge_id: "12".into(),
+        repository: "acme/shop".into(),
+        mergeability: hoshi_core::Mergeability::Mergeable,
+        merge_methods: vec![hoshi_core::MergeMethod::Squash],
+        can_edit: true,
+        body: "Done.".into(),
+        changed_files: 1,
+        reviewers: Vec::new(),
+        voters: Vec::new(),
+        labels: Vec::new(),
+        checks: Vec::new(),
+        review_threads: vec![thread("8", true), thread("9", false)],
+        tasks: Vec::new(),
+        pending_comments: Vec::new(),
+        merge_blockers: Vec::new(),
+        timeline: Vec::new(),
+    });
+
+    let shown = read(serde_json::json!({})).unwrap();
+    assert_eq!(shown["number"], 12);
+    assert_eq!(shown["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["threads"][0]["id"], "9");
+    assert_eq!(
+        shown["threads"][0]["comments"][0]["body"]
+            .as_str()
+            .map(str::len),
+        Some(300)
+    );
+    assert_eq!(shown["resolvedThreads"], 1);
+
+    let act = |arguments: serde_json::Value| call("pull_request_act", arguments);
+    act(serde_json::json!({ "action": "resolve", "id": "9" })).unwrap();
+    let set_access = |access_mode, plan_mode| {
+        harness
+            .engine
+            .dispatch(Command::ThreadAccessSet {
+                thread_id: "t".into(),
+                access_mode,
+                plan_mode,
+            })
+            .unwrap();
+    };
+    set_access(hoshi_core::AccessMode::FullAccess, true);
+    assert!(
+        act(serde_json::json!({ "action": "comment", "body": "Hi" }))
+            .unwrap_err()
+            .contains("planning")
+    );
+    let rerun = || call("pipeline_rerun", serde_json::json!({})).unwrap_err();
+    assert!(rerun().contains("planning"));
+    set_access(hoshi_core::AccessMode::AcceptEdits, false);
+    assert!(rerun().contains("leave that to the user"));
+    let merge = serde_json::json!({ "action": "merge", "head": "1234567890abcdef" });
+    assert!(
+        act(merge.clone())
+            .unwrap_err()
+            .contains("leave that to the user")
+    );
+    set_access(hoshi_core::AccessMode::FullAccess, false);
+    assert!(
+        act(serde_json::json!({ "action": "merge", "head": "7654321" }))
+            .unwrap_err()
+            .contains("the head is now")
+    );
+    act(merge).unwrap();
+    assert_eq!(
+        *forge.acted.lock().unwrap(),
+        [
+            PullRequestAction::SetThreadResolved {
+                thread_id: "9".into(),
+                resolved: true
+            },
+            PullRequestAction::Merge {
+                method: hoshi_core::MergeMethod::Squash
+            },
+        ]
+    );
 }
 
 #[test]
@@ -6234,7 +6391,7 @@ fn the_sweep_removes_merged_worktrees_and_keeps_their_branches() {
         &harness,
         "s1234567-rest",
         hoshi_core::PullRequestState::Merged,
-        Some(head),
+        Some(head[..12].to_owned()),
     );
     let head = commit_in(&open, "b.txt");
     set_pull_request(
@@ -7604,6 +7761,7 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
         }],
         review_threads: Vec::new(),
         tasks: Vec::new(),
+        pending_comments: Vec::new(),
         merge_blockers: Vec::new(),
         timeline: Vec::new(),
     };
@@ -9035,6 +9193,7 @@ fn a_kept_file_holding_another_provider_s_models_is_ignored() {
 }
 
 mod agent_threads;
+mod issues;
 mod merged_branch;
 
 /// A forge that holds each change until the test answers it, and makes the ones it takes.
@@ -9119,7 +9278,11 @@ impl Forge for HeldForge {
     ) -> Result<PullRequest, ForgeError> {
         Err(ForgeError::NotFound)
     }
-    fn reviewer_candidates(&self, _: &RepositoryRef, _: &str) -> Result<Vec<String>, ForgeError> {
+    fn reviewer_candidates(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<hoshi_core::ReviewerCandidate>, ForgeError> {
         Ok(Vec::new())
     }
     fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
@@ -9153,6 +9316,7 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
                 id: "r1".into(),
                 path: None,
                 line: None,
+                side: hoshi_core::DiffSide::New,
                 resolved: false,
                 comments: vec![hoshi_core::ReviewComment {
                     id: "c1".into(),
@@ -9165,6 +9329,7 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
                 }],
             }],
             tasks: Vec::new(),
+            pending_comments: Vec::new(),
             merge_blockers: Vec::new(),
             timeline: Vec::new(),
         }),

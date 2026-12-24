@@ -69,9 +69,16 @@ fn action_icon(action: ToolAction, colors: &Colors) -> AnyElement {
             HoshiTool::OpenPullRequest
             | HoshiTool::LinkPullRequest
             | HoshiTool::UnlinkPullRequest
+            | HoshiTool::ReadPullRequest
+            | HoshiTool::ActOnPullRequest
+            | HoshiTool::PipelineLogs
+            | HoshiTool::PipelineRerun
             | HoshiTool::WatchPullRequest
             | HoshiTool::UnwatchPullRequest,
         ) => IconName::GitPullRequest,
+        ToolAction::Hoshi(
+            HoshiTool::SearchIssues | HoshiTool::ReadIssue | HoshiTool::ActOnIssue,
+        ) => IconName::Ticket,
         ToolAction::Hoshi(_) => {
             return svg()
                 .path(brand::MARK)

@@ -533,6 +533,7 @@ impl Palette {
         let host_folders = self.clones_into_host_folders(cx);
         match source {
             CloneSource::Url => {
+                let input = Engine::clone_url_of_page(&input).unwrap_or(input);
                 let folder = path::repository_folder_name(&input);
                 if folder.is_empty() || !input.contains(['/', ':']) {
                     self.add.error = Some(m::error_git_url_invalid());

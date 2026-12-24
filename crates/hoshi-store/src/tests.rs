@@ -473,6 +473,7 @@ fn a_cached_detail_survives_a_restart_and_goes_with_its_thread() {
             checks: Vec::new(),
             review_threads: Vec::new(),
             tasks: Vec::new(),
+            pending_comments: Vec::new(),
             merge_blockers: Vec::new(),
             timeline: Vec::new(),
         },
@@ -1726,6 +1727,8 @@ fn deleting_a_thread_forgets_its_events_and_the_sequence_keeps_growing() {
             NOW,
         )
         .unwrap();
+    store.link_issue("t", Some("SHOP-1")).unwrap();
+    store.link_issue("u", Some("SHOP-2")).unwrap();
     let before = store.snapshot().unwrap().sequence;
 
     let deleted = store
@@ -1740,6 +1743,10 @@ fn deleting_a_thread_forgets_its_events_and_the_sequence_keeps_growing() {
     assert_eq!(deleted, [before + 1]);
     assert_eq!(store.snapshot().unwrap().sequence, before + 1);
     assert_eq!(event_threads(&store), ["u", "u", "t"]);
+    assert_eq!(
+        store.issue_links().unwrap(),
+        [("u".to_owned(), "SHOP-2".to_owned())]
+    );
     let next = store.append(&[answer("u", "c")], NOW).unwrap();
     assert_eq!(next, [before + 2]);
 

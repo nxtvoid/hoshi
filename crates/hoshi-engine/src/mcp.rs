@@ -31,6 +31,8 @@ fn conditional(tool: &str) -> bool {
             | "unwatch_pull_request"
             | crate::worktree_handoff::TOOL
     ) || tool.starts_with("preview_")
+        || crate::bitbucket_tools::is_tool(tool)
+        || crate::jira_tools::is_tool(tool)
 }
 
 pub(crate) struct McpServer {
@@ -199,10 +201,7 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
 }
 
 fn tools_for(caller: &str, offered: &ToolFilter) -> Vec<Value> {
-    let Value::Array(tools) = tools() else {
-        return Vec::new();
-    };
-    tools
+    tools()
         .into_iter()
         .filter(|tool| {
             let name = tool["name"].as_str().unwrap_or_default();
@@ -211,7 +210,7 @@ fn tools_for(caller: &str, offered: &ToolFilter) -> Vec<Value> {
         .collect()
 }
 
-fn tools() -> Value {
+fn tools() -> Vec<Value> {
     let page_path = json!({ "type": "string", "description": "An absolute path to an .html file; threads with full access only." });
     let page_html = json!({ "type": "string", "description": format!("The page's HTML, up to {} bytes.", html_pages::MAX_HTML_BYTES) });
     let task_id = json!({
@@ -244,7 +243,7 @@ fn tools() -> Value {
         },
         "required": ["threads"],
     });
-    json!([
+    let common = json!([
         {
             "name": "delegate_task",
             "description": "Start a child agent in a thread of its own, for background work; it sees only `task`. isolation \"worktree\" gives it its own checkout and branch. For help within this turn, use your Agent tool.",
@@ -635,7 +634,13 @@ fn tools() -> Value {
                 "required": ["title", "height"],
             },
         },
-    ])
+    ]);
+    let Value::Array(mut tools) = common else {
+        return Vec::new();
+    };
+    tools.extend(crate::bitbucket_tools::definitions());
+    tools.extend(crate::jira_tools::definitions());
+    tools
 }
 
 #[cfg(test)]
@@ -676,9 +681,7 @@ mod tests {
     fn the_agent_context_matches_its_budget() {
         let budget: Value =
             serde_json::from_str(include_str!("../../../agent-context-budget.json")).unwrap();
-        let Value::Array(tools) = tools() else {
-            panic!("no tools");
-        };
+        let tools = tools();
         let always: Vec<&Value> = tools
             .iter()
             .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] == true)
@@ -702,7 +705,7 @@ mod tests {
             .into_iter()
             .flat_map(|in_project| {
                 (0..=crate::delegation::MAX_DEPTH).map(move |depth| {
-                    crate::delegation::instructions(depth, in_project, true, true).len()
+                    crate::delegation::instructions(depth, in_project, true, true, true).len()
                 })
             })
             .max()
@@ -747,7 +750,7 @@ mod tests {
         assert!(!on_github.iter().any(|name| name == "create_pull_request"));
         assert_eq!(on_github.len() + 1, names(&everything).len());
         let nothing_conditional = names(&|_, _| false);
-        assert_eq!(nothing_conditional.len() + 17, names(&everything).len());
+        assert_eq!(nothing_conditional.len() + 24, names(&everything).len());
         assert!(
             !nothing_conditional
                 .iter()
@@ -792,7 +795,14 @@ mod tests {
                 "preview_status",
                 "preview_close",
                 "html_preview",
-                "html_render"
+                "html_render",
+                "pull_request_read",
+                "pull_request_act",
+                "pipeline_logs",
+                "pipeline_rerun",
+                "jira_search",
+                "jira_read",
+                "jira_act"
             ]
         );
 

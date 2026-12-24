@@ -266,6 +266,12 @@ const MIGRATIONS: &[&str] = &[
       AND (last_visited_at IS NULL OR julianday(last_visited_at) < julianday(last_turn_ended_at));
     ",
     CREATE_PULL_REQUEST_LINKS,
+    r"
+    CREATE TABLE IF NOT EXISTS issue_links (
+        thread_id TEXT PRIMARY KEY,
+        issue_key TEXT NOT NULL
+    );
+    ",
 ];
 
 const CREATE_PULL_REQUEST_LINKS: &str = "CREATE TABLE IF NOT EXISTS pull_request_links (
@@ -827,6 +833,29 @@ impl Store {
         Ok(())
     }
 
+    /// The issue each thread was started on or told about, by thread id. Gone with its thread.
+    pub fn issue_links(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_id, issue_key FROM issue_links")?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn link_issue(&self, thread_id: &str, key: Option<&str>) -> Result<(), StoreError> {
+        match key {
+            Some(key) => self.conn.execute(
+                "INSERT OR REPLACE INTO issue_links (thread_id, issue_key) VALUES (?1, ?2)",
+                [thread_id, key],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM issue_links WHERE thread_id = ?1", [thread_id])?,
+        };
+        Ok(())
+    }
+
     pub fn pull_request_links(&self) -> Result<Vec<(String, u32)>, StoreError> {
         let mut stmt = self
             .conn
@@ -1232,6 +1261,11 @@ fn forget_thread(tx: &Transaction, thread_id: &str, sequence: i64) -> Result<(),
     execute(
         tx,
         "DELETE FROM pull_request_links WHERE thread_id = ?1",
+        [thread_id],
+    )?;
+    execute(
+        tx,
+        "DELETE FROM issue_links WHERE thread_id = ?1",
         [thread_id],
     )?;
     execute(tx, DELETE_THREAD_ITEMS, [thread_id])?;

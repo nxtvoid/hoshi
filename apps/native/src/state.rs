@@ -182,6 +182,7 @@ pub struct Workspace {
     /// What the last sweep of merged worktrees did.
     pub merged_cleanup: Option<hoshi_engine::MergedCleanup>,
     pub browsers: Entity<crate::browser::Browsers>,
+    pub issues: Entity<crate::issues::Issues>,
     /// Unsent composer drafts by [`crate::drafts::key`].
     pub drafts: HashMap<String, crate::drafts::Draft>,
     /// The thread id each new thread's place will create, by [`crate::drafts::key`].
@@ -257,6 +258,7 @@ impl Workspace {
             .map(|run| (run.thread_id.clone(), run))
             .collect();
         let browsers = cx.new(|cx| crate::browser::Browsers::new(engine.clone(), cx));
+        let issues = cx.new(|cx| crate::issues::Issues::new(engine.clone(), cx));
         cx.spawn(async move |this, cx| {
             this.update(cx, |this, cx| this.reload_logins(cx)).ok();
         })
@@ -370,6 +372,7 @@ impl Workspace {
             project_branches,
             merged_cleanup,
             browsers,
+            issues,
             drafts: HashMap::new(),
             draft_threads: HashMap::new(),
             sending_drafts: HashMap::new(),
@@ -628,6 +631,15 @@ impl Workspace {
                 }
                 cx.notify();
             }
+            Notification::Issue(detail) => self
+                .issues
+                .update(cx, |issues, cx| issues.receive(*detail, cx)),
+            Notification::ThreadIssue(thread_id) => self
+                .issues
+                .update(cx, |issues, cx| issues.thread_changed(&thread_id, cx)),
+            Notification::IssueAccount => self
+                .issues
+                .update(cx, |issues, cx| issues.reload_account(cx)),
             Notification::Servers(update) => {
                 self.servers.insert(update.thread_id, update.servers);
                 cx.notify();

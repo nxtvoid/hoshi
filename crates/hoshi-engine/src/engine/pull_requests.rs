@@ -28,22 +28,7 @@ impl Engine {
         &self,
         thread_id: &str,
     ) -> Option<(String, PullRequestDetail)> {
-        let mut state = lock(&self.state);
-        let pr = state.pull_requests.get(thread_id)?;
-        let url = pr.url.clone();
-        let version = Version::of(pr);
-        let (detail, read) = state
-            .pull_request_cache
-            .detail(thread_id, &version, Instant::now());
-        if read {
-            read_detail(
-                state.this.clone(),
-                thread_id.to_owned(),
-                version,
-                state.pull_request_cache.identity(thread_id),
-            );
-        }
-        detail.map(|detail| (url, detail))
+        lock(&self.state).pull_request_detail(thread_id)
     }
 
     /// The pull request a web link points to. `None` when the link is not a pull request
@@ -217,7 +202,7 @@ impl Engine {
         &self,
         thread_id: &str,
         query: &str,
-    ) -> Result<Vec<String>, CommandError> {
+    ) -> Result<Vec<hoshi_core::ReviewerCandidate>, CommandError> {
         let (forge, repository, _) = self
             .pull_request_target(thread_id)
             .ok_or(CommandError::ForgeUnavailable)?;

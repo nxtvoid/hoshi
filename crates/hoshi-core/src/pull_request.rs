@@ -300,8 +300,55 @@ pub struct ReviewThread {
     pub path: Option<String>,
     /// `None` when the line is no longer in the diff.
     pub line: Option<u32>,
+    /// The file `line` counts in.
+    #[serde(default)]
+    pub side: DiffSide,
     pub resolved: bool,
     pub comments: Vec<ReviewComment>,
+}
+
+/// Which file of a diff a line number counts in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffSide {
+    Old,
+    #[default]
+    New,
+}
+
+/// A line of a pull request's diff.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffPlace {
+    pub path: String,
+    pub line: u32,
+    pub side: DiffSide,
+}
+
+/// A comment of the viewer's review only they see until they submit it. The forge keeps it,
+/// so one written on its page is here too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingComment {
+    /// Empty until read back from the forge.
+    pub id: String,
+    /// The thread it replies to, if any.
+    pub thread_id: Option<String>,
+    /// `None` for one on the whole pull request.
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub side: DiffSide,
+    /// Markdown.
+    pub body: String,
+}
+
+/// What a review says as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReviewVerdict {
+    Comment,
+    Approve,
+    RequestChanges,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +368,15 @@ pub struct Reviewer {
     /// A user's login or a team's name.
     pub name: String,
     pub state: ReviewState,
+}
+
+/// An account that can be asked to review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewerCandidate {
+    /// What the forge tells it apart by, as two accounts can share a login on Bitbucket.
+    pub id: String,
+    pub login: String,
+    pub name: Option<String>,
 }
 
 /// Something to do before merging, kept apart from comments; only Bitbucket has them.
@@ -460,10 +516,12 @@ pub enum PullRequestAction {
     },
     Edit {
         title: String,
-        body: String,
+        /// `None` leaves the description as it is.
+        body: Option<String>,
     },
+    /// By [`ReviewerCandidate::id`].
     RequestReviewers {
-        names: Vec<String>,
+        ids: Vec<String>,
     },
     RemoveReviewers {
         names: Vec<String>,
@@ -481,6 +539,25 @@ pub enum PullRequestAction {
         thread_id: String,
         body: String,
     },
+    /// Comments on a line of the diff: at once, or once the review is submitted when
+    /// `pending`.
+    CommentOnLine {
+        place: DiffPlace,
+        body: String,
+        pending: bool,
+    },
+    /// Replies to a thread once the review is submitted.
+    DraftReply {
+        thread_id: String,
+        body: String,
+    },
+    /// Publishes the pending comments, then `body` when it says something, with the vote.
+    SubmitReview {
+        verdict: ReviewVerdict,
+        body: String,
+    },
+    /// Deletes the pending comments.
+    DiscardReview,
     SetThreadResolved {
         thread_id: String,
         resolved: bool,
@@ -541,6 +618,9 @@ pub struct PullRequestDetail {
     pub labels: Vec<PullRequestLabel>,
     pub checks: Vec<PullRequestCheck>,
     pub review_threads: Vec<ReviewThread>,
+    /// The viewer's review so far, oldest first.
+    #[serde(default)]
+    pub pending_comments: Vec<PendingComment>,
     pub timeline: Vec<TimelineItem>,
     #[serde(default)]
     pub tasks: Vec<PullRequestTask>,
@@ -576,7 +656,11 @@ impl PullRequestDetail {
     pub fn expect(&mut self, action: &PullRequestAction, viewer: Option<&str>, now: &str) {
         let before = self.reasons();
         match action {
-            PullRequestAction::Edit { body, .. } => self.body = body.clone(),
+            PullRequestAction::Edit { body, .. } => {
+                if let Some(body) = body {
+                    self.body = body.clone();
+                }
+            }
             PullRequestAction::RemoveReviewers { names } => self.reviewers.retain(|reviewer| {
                 !names
                     .iter()
@@ -613,6 +697,11 @@ impl PullRequestDetail {
                 }
             }
             PullRequestAction::EditComment { comment_id, body } => {
+                for comment in &mut self.pending_comments {
+                    if !comment.id.is_empty() && comment.id == *comment_id {
+                        comment.body = body.clone();
+                    }
+                }
                 for thread in &mut self.review_threads {
                     for comment in &mut thread.comments {
                         if !comment.id.is_empty() && comment.id == *comment_id {
@@ -637,7 +726,70 @@ impl PullRequestDetail {
                     }
                 }
             }
+            PullRequestAction::CommentOnLine {
+                place,
+                body,
+                pending: true,
+            } => self.draft(PendingComment {
+                id: String::new(),
+                thread_id: None,
+                path: Some(place.path.clone()),
+                line: Some(place.line),
+                side: place.side,
+                body: body.clone(),
+            }),
+            PullRequestAction::CommentOnLine {
+                place,
+                body,
+                pending: false,
+            } => {
+                let posted = self.review_threads.iter().any(|thread| {
+                    thread.path.as_ref() == Some(&place.path)
+                        && thread.line == Some(place.line)
+                        && thread.comments.first().is_some_and(|comment| {
+                            comment.body.trim() == body.trim()
+                                && same_person(comment.author.as_deref(), viewer)
+                        })
+                });
+                if !posted {
+                    self.review_threads.push(ReviewThread {
+                        id: String::new(),
+                        path: Some(place.path.clone()),
+                        line: Some(place.line),
+                        side: place.side,
+                        resolved: false,
+                        comments: vec![ReviewComment {
+                            id: String::new(),
+                            author: viewer.map(str::to_owned),
+                            body: body.clone(),
+                            created_at: now.to_owned(),
+                            url: String::new(),
+                            source: String::new(),
+                            mentions: Vec::new(),
+                        }],
+                    });
+                }
+            }
+            PullRequestAction::DraftReply { thread_id, body } => {
+                let thread = self
+                    .thread(thread_id)
+                    .map(|thread| (thread.path.clone(), thread.line, thread.side));
+                let (path, line, side) = thread.unwrap_or_default();
+                self.draft(PendingComment {
+                    id: String::new(),
+                    thread_id: Some(thread_id.clone()),
+                    path,
+                    line,
+                    side,
+                    body: body.clone(),
+                })
+            }
+            PullRequestAction::SubmitReview { .. } | PullRequestAction::DiscardReview => {
+                self.pending_comments.clear()
+            }
             PullRequestAction::DeleteComment { comment_id } => {
+                self.pending_comments
+                    .retain(|comment| comment.id.is_empty() || comment.id != *comment_id);
                 for thread in &mut self.review_threads {
                     thread
                         .comments
@@ -713,6 +865,17 @@ impl PullRequestDetail {
             changes_requested: self
                 .votes()
                 .any(|vote| vote.state == ReviewState::ChangesRequested),
+        }
+    }
+
+    fn draft(&mut self, comment: PendingComment) {
+        let known = self.pending_comments.iter().any(|each| {
+            each.body.trim() == comment.body.trim()
+                && each.thread_id == comment.thread_id
+                && (&each.path, each.line) == (&comment.path, comment.line)
+        });
+        if !known {
+            self.pending_comments.push(comment);
         }
     }
 
@@ -795,6 +958,9 @@ pub struct PullRequestSupport {
     /// Approving and asking for changes, and taking either back.
     #[serde(default)]
     pub votes: bool,
+    /// Commenting at once while a review has pending comments.
+    #[serde(default)]
+    pub comments_beside_review: bool,
 }
 
 impl PullRequestSupport {
@@ -807,6 +973,7 @@ impl PullRequestSupport {
             tasks: false,
             edit_comments: false,
             votes: false,
+            comments_beside_review: false,
         }
     }
 }
@@ -856,6 +1023,7 @@ mod tests {
                 id: "t1".into(),
                 path: None,
                 line: None,
+                side: DiffSide::New,
                 resolved: false,
                 comments: vec![ReviewComment {
                     id: "c1".into(),
@@ -876,6 +1044,7 @@ mod tests {
                 comment_id: None,
                 created_at: "2026-11-01T00:00:00Z".into(),
             }],
+            pending_comments: Vec::new(),
             merge_blockers: Vec::new(),
         }
     }
@@ -1020,6 +1189,7 @@ mod tests {
     #[test]
     fn a_blocker_holds_while_its_reason_does() {
         let read = PullRequestDetail {
+            pending_comments: Vec::new(),
             merge_blockers: vec![MergeBlocker::OpenTasks, MergeBlocker::ChangesRequested],
             ..bare_detail()
         };
@@ -1134,7 +1304,7 @@ mod tests {
         detail.expect(
             &PullRequestAction::Edit {
                 title: "Title".into(),
-                body: "New body".into(),
+                body: Some("New body".into()),
             },
             me,
             now,

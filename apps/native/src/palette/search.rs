@@ -13,15 +13,17 @@ const PROJECT_LIMIT: usize = 5;
 pub enum Action {
     NewThread,
     NewThreadFromPullRequest,
+    NewThreadFromIssue,
     AddProject,
     Inbox,
     Settings,
     Usage,
 }
 
-pub const ACTIONS: [Action; 6] = [
+pub const ACTIONS: [Action; 7] = [
     Action::NewThread,
     Action::NewThreadFromPullRequest,
+    Action::NewThreadFromIssue,
     Action::AddProject,
     Action::Inbox,
     Action::Settings,
@@ -31,7 +33,10 @@ pub const ACTIONS: [Action; 6] = [
 impl Action {
     /// Works on the selected project, so it needs one.
     pub fn needs_project(self) -> bool {
-        matches!(self, Self::NewThread | Self::NewThreadFromPullRequest)
+        matches!(
+            self,
+            Self::NewThread | Self::NewThreadFromPullRequest | Self::NewThreadFromIssue
+        )
     }
 }
 
@@ -243,6 +248,7 @@ mod tests {
         match action {
             Action::NewThread => "New thread",
             Action::NewThreadFromPullRequest => "New thread from pull request",
+            Action::NewThreadFromIssue => "New thread from issue",
             Action::AddProject => "Add project",
             Action::Inbox => "Inbox",
             Action::Settings => "Settings",

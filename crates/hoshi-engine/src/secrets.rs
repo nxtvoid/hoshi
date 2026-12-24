@@ -10,6 +10,8 @@ const SERVICE: &str = "dev.hoshi.app";
 pub enum SecretKey {
     /// `email\ntoken` of a Bitbucket Cloud API token.
     Bitbucket,
+    /// The site, account and API token of Jira Cloud, as JSON.
+    Jira,
     /// The Gemini or Agent Platform key Antigravity signs in with.
     AntigravityApiKey,
 }
@@ -18,6 +20,7 @@ impl SecretKey {
     fn account(self) -> &'static str {
         match self {
             Self::Bitbucket => "forge:bitbucket.org",
+            Self::Jira => "tracker:jira",
             Self::AntigravityApiKey => "provider:antigravity-api-key",
         }
     }

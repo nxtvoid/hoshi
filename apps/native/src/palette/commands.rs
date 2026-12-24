@@ -13,6 +13,7 @@ pub fn action_label(action: Action) -> String {
     match action {
         Action::NewThread => m::new_thread(),
         Action::NewThreadFromPullRequest => m::new_thread_from_pull_request(),
+        Action::NewThreadFromIssue => m::new_thread_from_issue(),
         Action::AddProject => m::add_project(),
         Action::Inbox => m::inbox(),
         Action::Settings => m::settings(),
@@ -24,6 +25,7 @@ fn action_icon(action: Action) -> IconName {
     match action {
         Action::NewThread => IconName::SquarePen,
         Action::NewThreadFromPullRequest => IconName::GitPullRequest,
+        Action::NewThreadFromIssue => IconName::Ticket,
         Action::AddProject => IconName::FolderPlus,
         Action::Inbox => IconName::Inbox,
         Action::Settings => IconName::Settings,
@@ -78,6 +80,7 @@ impl Palette {
             action_label,
         );
         let has_project = self.selected_project(cx).is_some();
+        let has_tracker = workspace.issues.read(cx).account().is_some();
         let title_of = |id: &str| {
             projects
                 .iter()
@@ -137,6 +140,7 @@ impl Palette {
             .actions
             .into_iter()
             .filter(|action| has_project || !action.needs_project())
+            .filter(|action| has_tracker || *action != Action::NewThreadFromIssue)
             .map(|action| {
                 Entry::new(
                     format!("action:{action:?}"),
@@ -281,6 +285,7 @@ impl Palette {
         match action {
             Action::NewThread => self.new_thread(window, cx),
             Action::NewThreadFromPullRequest => self.set_mode(Mode::PullRequests, window, cx),
+            Action::NewThreadFromIssue => self.set_mode(Mode::Issues, window, cx),
             Action::AddProject => self.set_mode(Mode::AddProject, window, cx),
             Action::Inbox => {
                 self.show_view(View::Inbox, None, cx);

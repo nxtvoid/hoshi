@@ -80,7 +80,7 @@ pub fn nav_groups() -> [(Option<String>, &'static [Section]); 3] {
 }
 
 /// Every setting a search can find, with the section that holds it.
-fn search_items() -> [(String, Section); 35] {
+fn search_items() -> [(String, Section); 36] {
     [
         (m::language(), Section::General),
         (m::startup_view(), Section::General),
@@ -116,6 +116,7 @@ fn search_items() -> [(String, Section); 35] {
         (m::browser_zoom(), Section::Browser),
         (m::browser_color_scheme(), Section::Browser),
         (m::github(), Section::Forges),
+        (m::jira(), Section::Forges),
         (m::app_version_label(), Section::About),
     ]
 }

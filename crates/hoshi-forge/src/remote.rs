@@ -1,5 +1,19 @@
 use hoshi_core::ForgeKind;
 
+/// The sections of a repository's web pages whose links name the repository.
+const GITHUB_PAGES: [&str; 9] = [
+    "tree", "blob", "pull", "pulls", "commit", "commits", "branches", "issues", "actions",
+];
+const BITBUCKET_PAGES: [&str; 7] = [
+    "src",
+    "pull-requests",
+    "commits",
+    "branch",
+    "branches",
+    "pipelines",
+    "downloads",
+];
+
 /// A repository on a forge, as named by a git remote.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepositoryRef {
@@ -26,30 +40,58 @@ pub fn parse_remote(url: &str) -> Option<RepositoryRef> {
     if owner.is_empty() || name.is_empty() || name.contains('/') {
         return None;
     }
-    let forge = match host.as_str() {
-        "github.com" => ForgeKind::Github,
-        "bitbucket.org" => ForgeKind::Bitbucket,
+    let (forge, host) = match host.as_str() {
+        "github.com" | "ssh.github.com" => (ForgeKind::Github, "github.com"),
+        "bitbucket.org" | "ssh.bitbucket.org" | "altssh.bitbucket.org" => {
+            (ForgeKind::Bitbucket, "bitbucket.org")
+        }
         _ => return None,
     };
     Some(RepositoryRef {
         forge,
-        host,
+        host: host.to_owned(),
         owner: owner.to_owned(),
         name: name.to_owned(),
     })
 }
 
-/// A repository on `forge` named as `owner/name`, or by any URL [`parse_remote`] reads,
-/// its web page included. `None` when it names nothing there.
+/// The repository of one of its web pages, such as
+/// `https://bitbucket.org/workspace/repo/src/main/`. `None` for any other link.
+pub fn parse_repository_page(url: &str) -> Option<RepositoryRef> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let path = rest.split(['?', '#']).next()?;
+    let mut parts = path.split('/');
+    let (host, owner, name) = (parts.next()?, parts.next()?, parts.next()?);
+    let repository = parse_remote(&format!("https://{host}/{owner}/{name}"))?;
+    let Some(page) = parts.next().filter(|page| !page.is_empty()) else {
+        return Some(repository);
+    };
+    let known = match repository.forge {
+        ForgeKind::Github => GITHUB_PAGES.contains(&page),
+        ForgeKind::Bitbucket => BITBUCKET_PAGES.contains(&page) && name != "workspace",
+    };
+    known.then_some(repository)
+}
+
+/// A repository on `forge` named as `owner/name`, or by any URL [`parse_remote`] or
+/// [`parse_repository_page`] reads. `None` when it names nothing there.
 pub fn parse_repository_name(forge: ForgeKind, input: &str) -> Option<RepositoryRef> {
     let input = input.trim();
     if input.contains("://") || input.contains('@') {
-        return parse_remote(input).filter(|repository| repository.forge == forge);
+        return parse_repository_page(input)
+            .or_else(|| parse_remote(input))
+            .filter(|repository| repository.forge == forge);
     }
     let host = match forge {
         ForgeKind::Github => "github.com",
         ForgeKind::Bitbucket => "bitbucket.org",
     };
+    if input.starts_with(&format!("{host}/")) {
+        return parse_repository_page(&format!("https://{input}"));
+    }
     let path = input.strip_prefix(host).unwrap_or(input);
     parse_remote(&format!("https://{host}/{}", path.trim_matches('/')))
 }
@@ -135,6 +177,9 @@ mod tests {
             "https://nxtvoid@bitbucket.org/acme/web-app.git",
             "git@bitbucket.org:acme/web-app.git",
             "ssh://git@bitbucket.org/acme/web-app",
+            "git@ssh.bitbucket.org:acme/web-app.git",
+            "ssh://git@ssh.bitbucket.org/acme/web-app.git",
+            "ssh://git@altssh.bitbucket.org:443/acme/web-app.git",
         ] {
             assert_eq!(parse_remote(url), expected, "{url}");
         }
@@ -180,6 +225,45 @@ mod tests {
         ] {
             assert_eq!(
                 parse_repository_name(ForgeKind::Github, input),
+                None,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_repository_of_its_pages() {
+        for input in [
+            "https://bitbucket.org/acme/web-app/src/main/",
+            "https://bitbucket.org/acme/web-app/pull-requests/",
+            "https://bitbucket.org/acme/web-app/pull-requests/12/diff#comment-4",
+            "https://bitbucket.org/acme/web-app/branch/fix/login?dest=main",
+            "https://bitbucket.org/acme/web-app/pipelines",
+            "https://nxtvoid@bitbucket.org/acme/web-app.git",
+            "https://bitbucket.org/acme/web-app/",
+            "bitbucket.org/acme/web-app/src/main/README.md",
+        ] {
+            let found = parse_repository_name(ForgeKind::Bitbucket, input);
+            assert_eq!(
+                found.map(|found| (found.owner, found.name)),
+                Some(("acme".into(), "web-app".into())),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            parse_repository_name(
+                ForgeKind::Github,
+                "https://github.com/nxtvoid/hoshi/tree/main"
+            ),
+            github("nxtvoid", "hoshi")
+        );
+        for input in [
+            "https://bitbucket.org/acme/workspace/pull-requests/",
+            "https://bitbucket.org/acme/web-app/unknown/x",
+            "https://github.com/nxtvoid/hoshi/tree/main",
+        ] {
+            assert_eq!(
+                parse_repository_name(ForgeKind::Bitbucket, input),
                 None,
                 "{input}"
             );

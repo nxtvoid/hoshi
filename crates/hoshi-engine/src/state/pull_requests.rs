@@ -1,6 +1,28 @@
 use crate::*;
 
 impl State {
+    /// See [`Engine::pull_request_detail`]; also the pull request's page.
+    pub(crate) fn pull_request_detail(
+        &mut self,
+        thread_id: &str,
+    ) -> Option<(String, PullRequestDetail)> {
+        let pr = self.pull_requests.get(thread_id)?;
+        let url = pr.url.clone();
+        let version = Version::of(pr);
+        let (detail, read) = self
+            .pull_request_cache
+            .detail(thread_id, &version, Instant::now());
+        if read {
+            read_detail(
+                self.this.clone(),
+                thread_id.to_owned(),
+                version,
+                self.pull_request_cache.identity(thread_id),
+            );
+        }
+        detail.map(|detail| (url, detail))
+    }
+
     /// Tells the UI what a thread's pull request detail shows now, when there is one.
     pub(crate) fn show_pull_request_detail(
         &self,

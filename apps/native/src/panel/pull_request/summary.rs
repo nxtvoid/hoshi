@@ -8,8 +8,8 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 use hoshi_core::{
-    PullRequest, PullRequestAction, PullRequestDetail, PullRequestTask, ReviewComment, ReviewState,
-    ReviewThread, ThreadStatus,
+    PendingComment, PullRequest, PullRequestAction, PullRequestDetail, PullRequestTask,
+    ReviewState, ReviewThread, ThreadStatus,
 };
 use hoshi_ui::prelude::*;
 
@@ -135,15 +135,18 @@ impl PullRequestSurface {
         let threads: Vec<AnyElement> = unresolved
             .iter()
             .map(|thread| {
-                let own = |comment: &ReviewComment| {
-                    detail.supports.edit_comments
-                        && commenting
-                        && !comment.id.is_empty()
-                        && is_viewer(comment.author.as_deref(), viewer.as_deref())
-                };
-                self.review_thread(thread, &own, viewer.as_deref(), &people, colors, cx)
+                self.review_thread(
+                    thread,
+                    &self.pending_replies(&thread.id, detail),
+                    detail.supports.edit_comments && commenting,
+                    viewer.as_deref(),
+                    &people,
+                    colors,
+                    cx,
+                )
             })
             .collect();
+        let loose = self.loose_pending(detail, colors, cx);
         let tasks_only = prompt.as_ref().is_some_and(|prompt| prompt.tasks_only);
         let generation = self.editor_generation;
         let address_button = prompt.map(|prompt| {
@@ -251,6 +254,19 @@ impl PullRequestSurface {
                                 .children(thread_button),
                         )
                         .children(threads),
+                )
+            })
+            .when(!loose.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_title(
+                            m::pending_comments_count(loose.len()),
+                            colors,
+                        ))
+                        .children(loose),
                 )
             })
             .children(tasks)
@@ -593,15 +609,10 @@ impl PullRequestSurface {
     }
 
     /// The ⋯ on the signed-in account's own comment: edit or delete it.
-    fn comment_menu(&self, comment: &ReviewComment, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn comment_menu(&self, id: &str, body: &str, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.weak_entity();
         let generation = self.editor_generation;
-        let id = comment.id.clone();
-        let body = if comment.source.is_empty() {
-            comment.body.clone()
-        } else {
-            comment.source.clone()
-        };
+        let (id, body) = (id.to_owned(), body.to_owned());
         let pending = self.pending;
         Popover::new(SharedString::from(format!("comment-menu-{id}")))
             .align(Align::End)
@@ -655,10 +666,12 @@ impl PullRequestSurface {
 
     /// A review thread as a conversation: who said what and when, one under the other, and
     /// a box to answer under it.
-    fn review_thread(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn review_thread(
         &self,
         thread: &ReviewThread,
-        own: &dyn Fn(&ReviewComment) -> bool,
+        pending_replies: &[(usize, PendingComment)],
+        edits: bool,
         viewer: Option<&str>,
         people: &[String],
         colors: &Colors,
@@ -673,13 +686,20 @@ impl PullRequestSurface {
         let messages = thread.comments.iter().enumerate().map(|(index, comment)| {
             let editing = self.edits.contains_key(&comment.id);
             let group = SharedString::from(format!("pr-comment-{}-{index}", thread.id));
-            let menu = (own(comment) && !editing).then(|| {
+            let own =
+                edits && !comment.id.is_empty() && is_viewer(comment.author.as_deref(), viewer);
+            let source = if comment.source.is_empty() {
+                &comment.body
+            } else {
+                &comment.source
+            };
+            let menu = (own && !editing).then(|| {
                 let selector = format!("comment-actions-{}", comment.id);
                 div()
                     .debug_selector(move || selector)
                     .opacity(0.)
                     .group_hover(group.clone(), |menu| menu.opacity(1.))
-                    .child(self.comment_menu(comment, cx))
+                    .child(self.comment_menu(&comment.id, source, cx))
             });
             let author = comment.author.clone().unwrap_or_default();
             let mine = is_viewer(comment.author.as_deref(), viewer);
@@ -745,6 +765,16 @@ impl PullRequestSurface {
                 .into_any_element()
         });
         let messages: Vec<AnyElement> = messages.collect();
+        let pending_replies: Vec<AnyElement> = pending_replies
+            .iter()
+            .map(|(index, comment)| {
+                div()
+                    .px_2p5()
+                    .pb_2()
+                    .child(self.pending_comment(*index, comment, colors, cx))
+                    .into_any_element()
+            })
+            .collect();
         let footer = if self.replies.contains_key(&id) {
             self.editor(Editing::Reply(id), m::reply(), true, colors, cx)
         } else {
@@ -811,6 +841,7 @@ impl PullRequestSurface {
                     .pb_2()
                     .children(messages),
             )
+            .children(pending_replies)
             .child(
                 div()
                     .px_2p5()

@@ -2,6 +2,7 @@ mod browser;
 mod changes;
 mod diff_surface;
 mod file_surface;
+mod issue;
 mod markdown_surface;
 mod pdf_surface;
 mod persist;
@@ -20,6 +21,7 @@ use gpui_kit::component::Selectable as _;
 use gpui_kit::*;
 use hoshi_ui::assets::file_icon;
 use hoshi_ui::prelude::*;
+use issue::IssueSurface;
 use markdown_surface::MarkdownSurface;
 use pdf_surface::PdfSurface;
 use pull_request::PullRequestSurface;
@@ -62,6 +64,7 @@ enum SurfaceView {
         _events: Subscription,
     },
     PullRequest(Entity<PullRequestSurface>),
+    Issue(Entity<IssueSurface>),
     Browser(Entity<BrowserSurface>),
     File(Entity<FileSurface>),
     Pdf(Entity<PdfSurface>),
@@ -131,6 +134,7 @@ fn dev_surface() -> Option<Option<SurfaceKind>> {
     Some(match name.as_str() {
         "diff" => Some(SurfaceKind::Diff),
         "pr" => Some(SurfaceKind::PullRequest),
+        "issue" => Some(SurfaceKind::Issue),
         "browser" => Some(SurfaceKind::Browser),
         _ => None,
     })
@@ -321,6 +325,13 @@ impl RightPanel {
                 .read(cx)
                 .pull_requests
                 .contains_key(thread_id),
+            has_issue: self
+                .workspace
+                .read(cx)
+                .issues
+                .read(cx)
+                .key_of(thread_id)
+                .is_some(),
             has_terminal: self.terminal.is_some(),
         }
     }
@@ -438,6 +449,7 @@ impl RightPanel {
             return match view {
                 SurfaceView::Diff { view, .. } => view.clone().into_any_element(),
                 SurfaceView::PullRequest(view) => view.clone().into_any_element(),
+                SurfaceView::Issue(view) => view.clone().into_any_element(),
                 SurfaceView::Browser(view) => view.clone().into_any_element(),
                 SurfaceView::File(view) => view.clone().into_any_element(),
                 SurfaceView::Pdf(view) => view.clone().into_any_element(),
@@ -469,6 +481,10 @@ impl RightPanel {
                 SurfaceView::PullRequest(
                     cx.new(|cx| PullRequestSurface::new(workspace, thread, window, cx)),
                 )
+            }
+            SurfaceState::Issue => {
+                let thread = thread_id.to_owned();
+                SurfaceView::Issue(cx.new(|cx| IssueSurface::new(workspace, thread, window, cx)))
             }
             SurfaceState::Browser => {
                 let thread = thread_id.to_owned();
@@ -543,6 +559,13 @@ impl RightPanel {
                 .get(thread_id)
                 .map(|pull_request| format!("#{}", pull_request.number))
                 .unwrap_or_else(|| kind.label()),
+            SurfaceKind::Issue => self
+                .workspace
+                .read(cx)
+                .issues
+                .read(cx)
+                .key_of(thread_id)
+                .map_or_else(|| kind.label(), str::to_owned),
             SurfaceKind::File => match &surface.state {
                 SurfaceState::File { path } => file_name(path).to_owned(),
                 _ => kind.label(),

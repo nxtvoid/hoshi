@@ -446,6 +446,7 @@ fn detail() -> hoshi_core::PullRequestDetail {
             id: "r1".into(),
             path: Some("src/panel.rs".into()),
             line: Some(3),
+            side: hoshi_core::DiffSide::New,
             resolved: false,
             comments: vec![hoshi_core::ReviewComment {
                 id: "c1".into(),
@@ -458,6 +459,7 @@ fn detail() -> hoshi_core::PullRequestDetail {
             }],
         }],
         tasks: Vec::new(),
+        pending_comments: Vec::new(),
         merge_blockers: Vec::new(),
         timeline: vec![hoshi_core::TimelineItem::Commit {
             sha: "abcdef0123".into(),
@@ -798,8 +800,14 @@ impl super::pull_request::PullRequestForge for FakeForge {
         &self,
         _: &str,
         _: &str,
-    ) -> Result<Vec<String>, hoshi_core::CommandError> {
-        Ok(["nxtvoid", "ana", "bo"].map(String::from).to_vec())
+    ) -> Result<Vec<hoshi_core::ReviewerCandidate>, hoshi_core::CommandError> {
+        Ok(["nxtvoid", "ana", "bo"]
+            .map(|login| hoshi_core::ReviewerCandidate {
+                id: format!("id-{login}"),
+                login: login.into(),
+                name: None,
+            })
+            .to_vec())
     }
 
     fn labels(
@@ -959,6 +967,166 @@ fn a_reply_goes_to_its_review_thread_and_a_refusal_shows_the_forges_words(cx: &m
 }
 
 #[gpui_kit::test]
+fn a_comment_on_a_line_goes_at_once_or_waits_in_the_review(cx: &mut TestAppContext) {
+    use super::pull_request::{Editing, Tab};
+    use hoshi_core::{DiffPlace, DiffSide, PendingComment, PullRequestAction, ReviewVerdict};
+    let mut h = harness(cx, "pr-line-comment", 0);
+    let forge = Arc::new(FakeForge::default());
+    let surface = pull_request_surface(&mut h, forge.clone());
+    surface.update(&mut h.cx, |surface, cx| surface.select(Tab::Code, cx));
+    h.cx.run_until_parked();
+    let files = surface.read_with(&h.cx, |surface, _| surface.changed_files().unwrap());
+    files.update(&mut h.cx, |files, cx| {
+        let diff = "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three";
+        files.show_diff("src/panel.rs", diff, cx)
+    });
+    redraw(&mut h.cx);
+    assert_eq!(files.read_with(&h.cx, |files, _| files.row_count()), 7);
+    assert!(
+        h.cx.debug_bounds("reply-r1").is_some(),
+        "the open thread shows under its line"
+    );
+
+    click(&mut h, "comment-line-src/panel.rs:Old:2");
+    let place = DiffPlace {
+        path: "src/panel.rs".into(),
+        line: 2,
+        side: DiffSide::Old,
+    };
+    let editing = Editing::Line(place.clone());
+    assert!(surface.read_with(&h.cx, |surface, _| surface.is_editing(&editing)));
+    assert!(
+        h.cx.debug_bounds("pr-editor-line-src/panel.rs:Old:2")
+            .is_some()
+    );
+    let write = |h: &mut Harness, text: &str| {
+        surface.update_in(&mut h.cx, |surface, window, cx| {
+            surface.start_line(place.clone(), window, cx);
+            surface.type_into(&editing, text, window, cx);
+        });
+        redraw(&mut h.cx);
+    };
+    write(&mut h, "Why?");
+    h.cx.simulate_keystrokes(SUBMIT);
+    redraw(&mut h.cx);
+    assert!(!surface.read_with(&h.cx, |surface, _| surface.is_editing(&editing)));
+    write(&mut h, "Later");
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.send_text(editing.clone(), true, window, cx)
+    });
+    redraw(&mut h.cx);
+    let on_line = |body: &str, pending| PullRequestAction::CommentOnLine {
+        place: place.clone(),
+        body: body.into(),
+        pending,
+    };
+    assert_eq!(
+        actions(&forge),
+        [on_line("Why?", false), on_line("Later", true)]
+    );
+
+    assert!(h.cx.debug_bounds("review-bar").is_none());
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let detail = workspace.pull_request_details.get_mut("t").unwrap();
+        detail.as_mut().unwrap().pending_comments = vec![PendingComment {
+            id: "p1".into(),
+            thread_id: None,
+            path: Some("src/panel.rs".into()),
+            line: Some(2),
+            side: DiffSide::Old,
+            body: "Later".into(),
+        }];
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    assert!(h.cx.debug_bounds("pending-comment-0").is_some());
+    assert!(h.cx.debug_bounds("review-bar").is_some());
+
+    write(&mut h, "One more");
+    h.cx.simulate_keystrokes(SUBMIT);
+    redraw(&mut h.cx);
+    assert_eq!(
+        actions(&forge).last(),
+        Some(&on_line("One more", true)),
+        "GitHub takes no comment at once while a review waits"
+    );
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.type_into(&Editing::Review, "Never mind", window, cx);
+        surface.discard_review(1, window, cx);
+    });
+    advance(&mut h, Duration::from_millis(500));
+    press(&mut h, "enter");
+    advance(&mut h, Duration::from_secs(1));
+    assert_eq!(
+        actions(&forge).last(),
+        Some(&PullRequestAction::DiscardReview)
+    );
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.submit_review(ReviewVerdict::Comment, window, cx)
+    });
+    redraw(&mut h.cx);
+    assert_eq!(
+        actions(&forge).last(),
+        Some(&PullRequestAction::SubmitReview {
+            verdict: ReviewVerdict::Comment,
+            body: String::new(),
+        }),
+        "what was discarded isn't kept"
+    );
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.type_into(&Editing::Review, "Two things", window, cx);
+        surface.submit_review(ReviewVerdict::RequestChanges, window, cx);
+    });
+    redraw(&mut h.cx);
+    assert_eq!(
+        actions(&forge).last(),
+        Some(&PullRequestAction::SubmitReview {
+            verdict: ReviewVerdict::RequestChanges,
+            body: "Two things".into(),
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn a_thread_among_the_lines_grows_with_what_is_written_in_it(cx: &mut TestAppContext) {
+    use super::pull_request::Tab;
+    let mut h = harness(cx, "pr-line-reply", 0);
+    let surface = pull_request_surface(&mut h, Arc::new(FakeForge::default()));
+    surface.update(&mut h.cx, |surface, cx| surface.select(Tab::Code, cx));
+    h.cx.run_until_parked();
+    let files = surface.read_with(&h.cx, |surface, _| surface.changed_files().unwrap());
+    files.update(&mut h.cx, |files, cx| {
+        let diff = "@@ -1,4 +1,4 @@\n one\n-two\n+2\n three\n four";
+        files.show_diff("src/panel.rs", diff, cx)
+    });
+    redraw(&mut h.cx);
+    let next = "comment-line-src/panel.rs:New:4";
+    // Past the end of the view when it has no bounds.
+    let below = |h: &mut Harness| h.cx.debug_bounds(next).map_or(px(9999.), |b| b.top());
+    let closed = below(&mut h);
+    assert!(closed < px(9999.));
+
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_reply("r1".into(), window, cx)
+    });
+    redraw(&mut h.cx);
+    let editor = h.cx.debug_bounds("pr-editor-reply-r1").unwrap();
+    assert!(editor.bottom() <= below(&mut h), "the next line moves down");
+    h.cx.simulate_keystrokes("escape");
+    redraw(&mut h.cx);
+    assert_eq!(below(&mut h), closed);
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let detail = workspace.pull_request_details.get_mut("t").unwrap();
+        let thread = &mut detail.as_mut().unwrap().review_threads[0];
+        thread.comments[0].body = "One\n\nTwo\n\nThree\n\nFour".into();
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+    assert!(below(&mut h) > closed);
+}
+
+#[gpui_kit::test]
 fn the_title_saves_on_enter_and_comments_empty_once_sent(cx: &mut TestAppContext) {
     use super::pull_request::{Editing, Tab};
     use hoshi_core::PullRequestAction;
@@ -977,7 +1145,7 @@ fn the_title_saves_on_enter_and_comments_empty_once_sent(cx: &mut TestAppContext
         actions(&forge),
         [PullRequestAction::Edit {
             title: "Port the right panel".into(),
-            body: "Adds **the panel**.".into(),
+            body: None,
         }]
     );
     assert!(!surface.read_with(&h.cx, |surface, _| surface.is_editing(&Editing::Title)));
@@ -1050,7 +1218,7 @@ fn chips_pickers_and_the_checkout_command(cx: &mut TestAppContext) {
             },
             PullRequestAction::RemoveLabel { name: "ui".into() },
             PullRequestAction::RequestReviewers {
-                names: vec!["bo".into()]
+                ids: vec!["id-bo".into()]
             },
             PullRequestAction::AddLabels {
                 names: vec!["bug".into()]
