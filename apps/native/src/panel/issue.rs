@@ -323,17 +323,28 @@ impl IssueSurface {
             )
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(detail.issue.title.clone()),
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        div()
+                            .debug_selector(|| "issue-title".into())
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(detail.issue.title.clone()),
+                    )
+                    .child(div().flex_none().child(moves_menu(
+                        "issue-status",
+                        Align::End,
+                        detail,
+                        shown.changing,
+                        &self.issues,
+                        colors,
+                    ))),
             )
-            .child(div().flex().child(moves_menu(
-                "issue-status",
-                detail,
-                shown.changing,
-                &self.issues,
-                colors,
-            )))
     }
 
     fn error_banner(&self, error: String, cx: &mut Context<Self>) -> impl IntoElement + use<> {

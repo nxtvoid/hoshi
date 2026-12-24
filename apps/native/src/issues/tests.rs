@@ -171,6 +171,11 @@ fn the_card_sums_the_issue_up_and_the_panel_shows_and_changes_it(cx: &mut TestAp
         cx.debug_bounds("issue-card").is_none() && cx.debug_bounds("issue-body").is_some()
     });
 
+    let title = cx.debug_bounds("issue-title").unwrap();
+    let status = cx.debug_bounds("issue-status").unwrap();
+    assert!(status.left() >= title.right());
+    assert_eq!(status.center().y, title.center().y);
+
     let acted = || tracker.acted.lock().unwrap().clone();
     let send = |cx: &mut VisualTestContext, text: &'static str| {
         click(cx, "issue-comment-box");

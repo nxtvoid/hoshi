@@ -58,13 +58,20 @@ pub fn key_and_kind(issue: &Issue) -> Div {
         })
 }
 
+const STATUS_NAME_WIDTH: f32 = 160.;
+
 fn status_label(status: &IssueStatus, colors: &Colors) -> Div {
     div()
         .flex()
         .items_center()
         .gap_1p5()
         .child(status_mark(status.stage, colors))
-        .child(status.name.clone())
+        .child(
+            div()
+                .max_w(px(STATUS_NAME_WIDTH))
+                .truncate()
+                .child(status.name.clone()),
+        )
 }
 
 /// The name of each move that goes where another one does too; where it goes says the rest.
@@ -81,6 +88,7 @@ fn move_names(moves: &[IssueMove]) -> Vec<Option<String>> {
 /// The issue's status, opening where its workflow lets it go.
 pub fn moves_menu(
     id: &'static str,
+    align: Align,
     detail: &IssueDetail,
     changing: bool,
     issues: &Entity<Issues>,
@@ -128,7 +136,7 @@ pub fn moves_menu(
         issues.clone(),
     );
     Popover::new(SharedString::from(format!("{id}-menu")))
-        .align(Align::Start)
+        .align(align)
         .min_w(px(180.))
         .trigger(trigger)
         .menu(move |menu, _, cx| {

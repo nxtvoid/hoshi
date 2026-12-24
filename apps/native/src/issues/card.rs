@@ -167,6 +167,7 @@ fn card(
                 .pt_1()
                 .child(moves_menu(
                     "issue-card-status",
+                    Align::Start,
                     detail,
                     shown.changing,
                     issues,
