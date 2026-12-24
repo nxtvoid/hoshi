@@ -1580,6 +1580,11 @@ fn a_markdown_file_follows_its_changes_and_keeps_its_place(cx: &mut TestAppConte
     }
     let kept = markdown_view(&h).read_with(&h.cx, |view, _| view.text());
     assert_eq!(kept.as_deref(), Some(longer.as_str()));
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.open_file("t", &shown, cx));
+    redraw(&mut h.cx);
+    let kept = markdown_view(&h).read_with(&h.cx, |view, _| view.text());
+    assert_eq!(kept.as_deref(), Some(longer.as_str()));
 
     std::fs::write(&path, &text).unwrap();
     wait_for_markdown(&mut h, &text);
@@ -1674,10 +1679,24 @@ fn a_file_link_opens_in_the_panel_unless_ctrl_is_held(cx: &mut TestAppContext) {
     h.cx.simulate_click(link, control);
     redraw(&mut h.cx);
     assert_eq!(kinds(&h), [SurfaceKind::File]);
+    let opened = |h: &mut Harness| {
+        h.cx.update(|_, cx| {
+            cx.default_global::<crate::markdown::OpenedOutside>()
+                .0
+                .clone()
+        })
+    };
+    let outside = opened(&mut h);
+    assert_eq!(outside.len(), 1);
+    assert_eq!(
+        Path::new(&outside[0]),
+        h.dir.join("project").join("gone.md")
+    );
 
     h.cx.simulate_click(link, Modifiers::default());
     redraw(&mut h.cx);
     assert_eq!(kinds(&h), [SurfaceKind::File, SurfaceKind::File]);
+    assert_eq!(opened(&mut h), outside);
 }
 
 #[gpui_kit::test]

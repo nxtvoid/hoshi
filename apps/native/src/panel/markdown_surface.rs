@@ -86,34 +86,25 @@ impl MarkdownSurface {
             stamp: None,
             reading: None,
         };
-        this.read(false, cx);
+        this.refresh(cx);
         this
     }
 
-    /// Reads the file again when it changed since it was read, or couldn't be.
+    /// Reads the file again when it changed since it was read, or couldn't be. One that is gone or
+    /// locked keeps what it showed: an editor may be about to put the new version in its place.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.read(false, cx);
-    }
-
-    /// Reads the file again when it changed. One that is gone or locked keeps what it showed: an
-    /// editor may be about to put the new version in its place.
-    pub fn follow(&mut self, cx: &mut Context<Self>) {
-        self.read(true, cx);
-    }
-
-    fn read(&mut self, following: bool, cx: &mut Context<Self>) {
         if self.reading.is_some() {
             return;
         }
         let path = self.path.clone();
         let before = self.stamp;
-        let again = !following && !matches!(self.body, Body::Ready { .. });
+        let shown = matches!(self.body, Body::Ready { .. });
         self.reading = Some(cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
                     let now = stamp(&path);
-                    let changed = now != before && !(following && now.is_none());
-                    (changed || again).then(|| (load(&path), now))
+                    let changed = now.is_some() && now != before;
+                    (changed || !shown).then(|| (load(&path), now))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -123,7 +114,7 @@ impl MarkdownSurface {
                         this.stamp = stamp;
                         this.show(body, cx);
                     }
-                    Some((Err(reason), _)) => this.failed(&reason, following, cx),
+                    Some((Err(reason), _)) => this.failed(&reason, cx),
                     None => {}
                 }
             })
@@ -153,16 +144,12 @@ impl MarkdownSurface {
         cx.notify();
     }
 
-    /// The stamp stays behind the file's, so the next look at it tries again.
-    fn failed(&mut self, reason: &str, following: bool, cx: &mut Context<Self>) {
-        let shown = matches!(self.body, Body::Ready { .. });
-        if matches!(self.body, Body::Failed) || (following && shown) {
+    fn failed(&mut self, reason: &str, cx: &mut Context<Self>) {
+        if !matches!(self.body, Body::Loading) {
             return;
         }
         eprintln!("hoshi: could not read {}: {reason}", self.path);
         self.body = Body::Failed;
-        self.stamp = None;
-        self.drawn = None;
         cx.notify();
     }
 

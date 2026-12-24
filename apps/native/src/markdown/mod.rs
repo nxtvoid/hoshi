@@ -581,9 +581,19 @@ pub fn open_local(path: String, cx: &mut App) {
     open_file(path, false, cx);
 }
 
+/// The files [`open_outside`] was asked for.
+#[cfg(test)]
+#[derive(Default)]
+pub struct OpenedOutside(pub Vec<String>);
+
+#[cfg(test)]
+impl Global for OpenedOutside {}
+
 /// Opens a file outside hoshi: code in the editor of "Open in", the rest in its app. A program
 /// or script shows in its folder when no editor is installed, as its app would run it.
 pub fn open_outside(path: String, cx: &mut App) {
+    #[cfg(test)]
+    cx.default_global::<OpenedOutside>().0.push(path.clone());
     let Some(links) = cx.try_global::<Links>() else {
         return;
     };
@@ -636,7 +646,7 @@ fn runs_when_opened(path: &str) -> bool {
     const PROGRAMS: &[&str] = &[
         "exe", "com", "scr", "pif", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
         "hta", "msi", "msp", "cpl", "lnk", "url", "reg", "jar", "app", "command", "tool", "pkg",
-        "sh", "run", "desktop", "appimage",
+        "sh", "run", "desktop", "appimage", "py", "pyw", "pyz", "pyc", "rb", "pl",
     ];
     path.rsplit_once('.')
         .is_some_and(|(_, extension)| PROGRAMS.contains(&extension.to_lowercase().as_str()))
@@ -747,6 +757,7 @@ mod tests {
         assert!(!opens_beside("/home/dev/shop/main.rs", false));
         assert!(!opens_in_editor("C:/dev/shop/report.xlsx"));
         assert!(runs_when_opened("C:/dev/shop/build.BAT"));
+        assert!(runs_when_opened("C:/dev/shop/seed.pyw"));
         assert!(!runs_when_opened("C:/dev/shop/notes.txt"));
     }
 

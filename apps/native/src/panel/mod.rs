@@ -518,7 +518,7 @@ impl RightPanel {
             return;
         }
         let task = cx.spawn(async move |_, cx| {
-            while view.update(cx, |view, cx| view.follow(cx)).is_ok() {
+            while view.update(cx, |view, cx| view.refresh(cx)).is_ok() {
                 cx.background_executor().timer(FOLLOW_EVERY).await;
             }
         });
