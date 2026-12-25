@@ -2,14 +2,14 @@
 
 use super::Method;
 use crate::{ForgeError, RepositoryRef};
-use hoshi_core::{MergeMethod, PullRequestAction};
+use hoshi_core::{MergeMethod, PullRequestAction, ReviewerCandidate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(super) const ASSIGNABLE_USERS_QUERY: &str = "
 query($owner: String!, $name: String!, $query: String!) {
   repository(owner: $owner, name: $name) {
-    assignableUsers(first: 20, query: $query) { nodes { login } }
+    assignableUsers(first: 20, query: $query) { nodes { login name } }
   }
 }";
 
@@ -25,6 +25,12 @@ const RESOLVE_THREAD: &str = "
 mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { clientMutationId } }";
 const UNRESOLVE_THREAD: &str = "
 mutation($id: ID!) { unresolveReviewThread(input: { threadId: $id }) { clientMutationId } }";
+const EDIT_REVIEW_COMMENT: &str = "
+mutation($id: ID!, $body: String!) {
+  updatePullRequestReviewComment(input: { pullRequestReviewCommentId: $id, body: $body }) { clientMutationId }
+}";
+const DELETE_REVIEW_COMMENT: &str = "
+mutation($id: ID!) { deletePullRequestReviewComment(input: { id: $id }) { clientMutationId } }";
 
 /// How one action reaches GitHub.
 #[derive(Debug, PartialEq)]
@@ -70,15 +76,21 @@ pub(super) fn plan(
             query: if *draft { CONVERT_TO_DRAFT } else { MARK_READY },
             variables: json!({ "id": forge_id }),
         },
-        PullRequestAction::Edit { title, body } => rest(
-            Method::Patch,
-            format!("{repo}/pulls/{number}"),
-            Some(json!({ "title": title, "body": body })),
-        ),
-        PullRequestAction::RequestReviewers { names } => rest(
+        PullRequestAction::Edit { title, body } => {
+            let mut edited = json!({ "title": title });
+            if let Some(body) = body {
+                edited["body"] = json!(body);
+            }
+            rest(
+                Method::Patch,
+                format!("{repo}/pulls/{number}"),
+                Some(edited),
+            )
+        }
+        PullRequestAction::RequestReviewers { ids } => rest(
             Method::Post,
             format!("{repo}/pulls/{number}/requested_reviewers"),
-            Some(json!({ "reviewers": names })),
+            Some(json!({ "reviewers": ids })),
         ),
         PullRequestAction::RemoveReviewers { names } => rest(
             Method::Delete,
@@ -120,8 +132,18 @@ pub(super) fn plan(
         | PullRequestAction::DeleteTask { .. } => {
             Call::Unsupported("GitHub pull requests have no tasks")
         }
-        PullRequestAction::EditComment { .. }
-        | PullRequestAction::DeleteComment { .. }
+        PullRequestAction::EditComment { comment_id, body } => Call::Mutation {
+            query: EDIT_REVIEW_COMMENT,
+            variables: json!({ "id": comment_id, "body": body }),
+        },
+        PullRequestAction::DeleteComment { comment_id } => Call::Mutation {
+            query: DELETE_REVIEW_COMMENT,
+            variables: json!({ "id": comment_id }),
+        },
+        PullRequestAction::CommentOnLine { .. }
+        | PullRequestAction::DraftReply { .. }
+        | PullRequestAction::SubmitReview { .. }
+        | PullRequestAction::DiscardReview { .. }
         | PullRequestAction::SetApproved { .. }
         | PullRequestAction::SetChangesRequested { .. } => {
             Call::Unsupported("hoshi can't do this on GitHub yet")
@@ -156,7 +178,7 @@ pub(super) struct AssignableData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AssignableRepository {
-    assignable_users: Nodes<Login>,
+    assignable_users: Nodes<Account>,
 }
 
 #[derive(Deserialize)]
@@ -165,18 +187,24 @@ struct Nodes<T> {
 }
 
 #[derive(Deserialize)]
-struct Login {
+struct Account {
     login: String,
+    name: Option<String>,
 }
 
-pub(super) fn logins_from(data: AssignableData) -> Vec<String> {
+pub(super) fn candidates_from(data: AssignableData) -> Vec<ReviewerCandidate> {
     data.repository
         .map(|repository| {
             repository
                 .assignable_users
                 .nodes
                 .into_iter()
-                .map(|user| user.login)
+                .map(|user| ReviewerCandidate {
+                    id: user.login.clone(),
+                    login: user.login,
+                    name: user.name.filter(|name| !name.trim().is_empty()),
+                    shares_login: false,
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -251,7 +279,7 @@ mod tests {
             "PR_1",
             &PullRequestAction::Edit {
                 title: "New".into(),
-                body: "Text".into(),
+                body: Some("Text".into()),
             },
         ));
 

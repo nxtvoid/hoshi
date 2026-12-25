@@ -143,6 +143,7 @@ impl PullRequestSync {
             ForgeError::Network(_)
             | ForgeError::Unexpected(_)
             | ForgeError::Rejected(_)
+            | ForgeError::SameName(_)
             | ForgeError::Forbidden { .. }
             | ForgeError::Conflict(_) => {
                 eprintln!("hoshi: couldn't read a pull request: {error}");

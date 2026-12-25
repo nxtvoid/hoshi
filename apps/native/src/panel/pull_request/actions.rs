@@ -2,7 +2,7 @@ use crate::m;
 use hoshi_core::{
     CommandError, ForgeKind, MergeBlocker as ForgeMergeBlocker, MergeMethod, Mergeability,
     PullRequest, PullRequestAction, PullRequestDetail, PullRequestLabel, PullRequestState,
-    ReviewState,
+    ReviewState, ReviewerCandidate,
 };
 use hoshi_engine::Engine;
 
@@ -20,7 +20,7 @@ pub trait PullRequestForge: Send + Sync + 'static {
         &self,
         thread_id: &str,
         query: &str,
-    ) -> Result<Vec<String>, CommandError>;
+    ) -> Result<Vec<ReviewerCandidate>, CommandError>;
 
     fn labels(&self, thread_id: &str) -> Result<Vec<PullRequestLabel>, CommandError>;
 }
@@ -40,7 +40,7 @@ impl PullRequestForge for Engine {
         &self,
         thread_id: &str,
         query: &str,
-    ) -> Result<Vec<String>, CommandError> {
+    ) -> Result<Vec<ReviewerCandidate>, CommandError> {
         Engine::reviewer_candidates(self, thread_id, query)
     }
 
@@ -55,6 +55,7 @@ pub fn forge_error_message(error: &CommandError) -> String {
         CommandError::ForgeUnauthorized => m::forge_error_unauthorized(),
         CommandError::ForgeRateLimited => m::forge_error_rate_limited(),
         CommandError::ForgeRejected { detail } => detail.clone(),
+        CommandError::ReviewersNamedAlike { name } => m::reviewers_named_alike(name),
         CommandError::ForgeUnreachable { .. } => m::forge_error_unreachable(),
         _ => m::forge_error_unavailable(),
     }
@@ -276,15 +277,20 @@ pub fn can_comment(pull_request: &PullRequest) -> bool {
     )
 }
 
-/// The candidates a review can be asked of: not the author, not who is asked already.
+/// The candidates a review can be asked of: not the author, not who is asked already. Those
+/// who share a login all stay, as it doesn't say which of them is meant.
 pub fn reviewer_choices(
-    candidates: &[String],
+    candidates: &[ReviewerCandidate],
     author: Option<&str>,
     current: &[&str],
-) -> Vec<String> {
+) -> Vec<ReviewerCandidate> {
     candidates
         .iter()
-        .filter(|login| Some(login.as_str()) != author && !current.contains(&login.as_str()))
+        .filter(|each| {
+            let login = each.login.as_str();
+            let taken = Some(login) == author || current.contains(&login);
+            !taken || each.shares_login
+        })
         .cloned()
         .collect()
 }
@@ -312,7 +318,7 @@ mod tests {
     use hoshi_core::{
         ChecksState, CommandError, ForgeKind, MergeMethod, Mergeability, PullRequest,
         PullRequestDetail, PullRequestLabel, PullRequestState, PullRequestSupport, ReviewState,
-        Reviewer,
+        Reviewer, ReviewerCandidate,
     };
 
     fn pull_request(state: PullRequestState) -> PullRequest {
@@ -354,6 +360,7 @@ mod tests {
             checks: Vec::new(),
             review_threads: Vec::new(),
             tasks: Vec::new(),
+            pending_comments: Vec::new(),
             merge_blockers: Vec::new(),
             timeline: Vec::new(),
         }
@@ -395,6 +402,7 @@ mod tests {
             default_reviewers: false,
         };
         let mut ruled = PullRequestDetail {
+            pending_comments: Vec::new(),
             merge_blockers: vec![approvals.clone(), ForgeMergeBlocker::Conflicts],
             ..detail()
         };
@@ -498,6 +506,7 @@ mod tests {
                 tasks: true,
                 edit_comments: true,
                 votes: true,
+                comments_beside_review: true,
             },
             ..detail()
         };
@@ -588,8 +597,22 @@ mod tests {
 
     #[test]
     fn reviewers_leave_out_the_author_and_who_is_asked() {
-        let candidates = ["me", "ana", "bo"].map(String::from);
-        assert_eq!(reviewer_choices(&candidates, Some("me"), &["bo"]), ["ana"]);
+        let account = |id: &str, login: &str| ReviewerCandidate {
+            id: id.into(),
+            login: login.into(),
+            name: None,
+            shares_login: false,
+        };
+        let choices = |candidates: &[ReviewerCandidate]| {
+            reviewer_choices(candidates, Some("me"), &["bo"])
+                .into_iter()
+                .map(|each| each.id)
+                .collect::<Vec<_>>()
+        };
+        let mut candidates = vec![account("1", "me"), account("2", "ana"), account("3", "bo")];
+        assert_eq!(choices(&candidates), ["2"]);
+        candidates[2].shares_login = true;
+        assert_eq!(choices(&candidates), ["2", "3"], "it may be the other bo");
         let labels = ["Bug", "ui", "debug"].map(|name| PullRequestLabel {
             name: name.into(),
             color: "fff000".into(),

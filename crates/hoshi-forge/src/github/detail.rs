@@ -2,9 +2,9 @@
 
 use crate::{ForgeError, PullRequestFile};
 use hoshi_core::{
-    ChecksState, DiffFile, DiffFileStatus, MergeMethod, Mergeability, PullRequestCheck,
-    PullRequestDetail, PullRequestLabel, PullRequestSupport, ReviewComment, ReviewState,
-    ReviewThread, Reviewer, TimelineItem,
+    ChecksState, DiffFile, DiffFileStatus, DiffSide, MergeMethod, Mergeability, PendingComment,
+    PullRequestCheck, PullRequestDetail, PullRequestLabel, PullRequestSupport, ReviewComment,
+    ReviewState, ReviewThread, Reviewer, TimelineItem,
 };
 use serde::Deserialize;
 
@@ -49,10 +49,13 @@ query($owner: String!, $name: String!, $number: Int!) {
           }
         }
       }
+      reviews(first: 1, states: [PENDING]) { nodes {
+        comments(first: 100) { nodes { id body path line replyTo { id } } }
+      } }
       reviewThreads(first: 100) { nodes {
-        id isResolved path line
-        comments(first: 50) { nodes { id author { login } body createdAt url } }
-        latest: comments(last: 1) { nodes { id author { login } body createdAt url } }
+        id isResolved path line diffSide
+        comments(first: 50) { nodes { id state author { login } body createdAt url } }
+        latest: comments(last: 1) { nodes { id state author { login } body createdAt url } }
       } }
     }
   }
@@ -99,7 +102,30 @@ struct ActivityRepository {
 #[serde(rename_all = "camelCase")]
 struct ActivityPullRequest {
     timeline_items: Nodes<TimelineNode>,
+    #[serde(default)]
+    reviews: Nodes<PendingReview>,
     review_threads: Nodes<ThreadNode>,
+}
+
+/// The viewer's unfinished review, whose comments a long thread's page can leave out.
+#[derive(Deserialize)]
+struct PendingReview {
+    comments: Nodes<Draft>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Draft {
+    id: String,
+    body: String,
+    path: Option<String>,
+    line: Option<u32>,
+    reply_to: Option<Answered>,
+}
+
+#[derive(Deserialize)]
+struct Answered {
+    id: String,
 }
 
 /// Puts the activity read by [`ACTIVITY_QUERY`] into the rest of the detail.
@@ -113,6 +139,7 @@ pub(super) fn with_activity(mut core: DetailData, activity: ActivityData) -> Det
         .and_then(|repository| repository.pull_request.as_mut());
     if let (Some(pull_request), Some(activity)) = (pull_request, activity) {
         pull_request.timeline_items = activity.timeline_items;
+        pull_request.pending_reviews = activity.reviews;
         pull_request.review_threads = activity.review_threads;
     }
     core
@@ -137,6 +164,8 @@ struct DetailPullRequest {
     #[serde(default)]
     timeline_items: Nodes<TimelineNode>,
     commits: Nodes<CommitNode>,
+    #[serde(default)]
+    pending_reviews: Nodes<PendingReview>,
     #[serde(default)]
     review_threads: Nodes<ThreadNode>,
 }
@@ -234,6 +263,7 @@ struct ThreadNode {
     is_resolved: bool,
     path: String,
     line: Option<u32>,
+    diff_side: Option<String>,
     comments: Nodes<CommentNode>,
     latest: Option<Nodes<CommentNode>>,
 }
@@ -243,6 +273,8 @@ struct ThreadNode {
 struct CommentNode {
     #[serde(default)]
     id: String,
+    /// `PENDING` in the viewer's unfinished review, else `SUBMITTED`.
+    state: Option<String>,
     author: Option<Author>,
     body: String,
     created_at: String,
@@ -312,6 +344,20 @@ pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeEr
                 .collect()
         })
         .unwrap_or_default();
+    let mut pending_comments = Vec::new();
+    let review_threads: Vec<ReviewThread> = pull_request
+        .review_threads
+        .nodes
+        .into_iter()
+        .filter_map(|thread| thread_from(thread, &mut pending_comments))
+        .collect();
+    for review in pull_request.pending_reviews.nodes {
+        for draft in review.comments.nodes {
+            if !pending_comments.iter().any(|known| known.id == draft.id) {
+                pending_comments.push(pending_from(draft, &review_threads));
+            }
+        }
+    }
     let mergeability = match pull_request.mergeable.as_str() {
         "MERGEABLE" => Mergeability::Mergeable,
         "CONFLICTING" => Mergeability::Conflicting,
@@ -338,13 +384,9 @@ pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeEr
             })
             .collect(),
         checks,
-        review_threads: pull_request
-            .review_threads
-            .nodes
-            .into_iter()
-            .map(thread_from)
-            .collect(),
+        review_threads,
         tasks: Vec::new(),
+        pending_comments,
         merge_blockers: Vec::new(),
         timeline: pull_request
             .timeline_items
@@ -406,7 +448,9 @@ fn check_from(context: CheckContext) -> Option<PullRequestCheck> {
     Some(PullRequestCheck { name, state, url })
 }
 
-fn thread_from(mut thread: ThreadNode) -> ReviewThread {
+/// The thread as everyone sees it, with the viewer's pending comments moved to `pending`;
+/// `None` when it has no others.
+fn thread_from(mut thread: ThreadNode, pending: &mut Vec<PendingComment>) -> Option<ReviewThread> {
     if let Some(last) = thread.latest.and_then(|mut page| page.nodes.pop())
         && thread
             .comments
@@ -416,14 +460,34 @@ fn thread_from(mut thread: ThreadNode) -> ReviewThread {
     {
         thread.comments.nodes.push(last);
     }
-    ReviewThread {
+    let side = match thread.diff_side.as_deref() {
+        Some("LEFT") => DiffSide::Old,
+        _ => DiffSide::New,
+    };
+    let (drafts, published): (Vec<CommentNode>, Vec<CommentNode>) = thread
+        .comments
+        .nodes
+        .into_iter()
+        .partition(|comment| comment.state.as_deref() == Some("PENDING"));
+    let is_new = published.is_empty() && !drafts.is_empty();
+    pending.extend(drafts.into_iter().map(|comment| PendingComment {
+        id: comment.id,
+        thread_id: (!is_new).then(|| thread.id.clone()),
+        path: Some(thread.path.clone()),
+        line: thread.line,
+        side,
+        body: comment.body,
+    }));
+    if is_new {
+        return None;
+    }
+    Some(ReviewThread {
         id: thread.id,
         path: Some(thread.path),
         line: thread.line,
+        side,
         resolved: thread.is_resolved,
-        comments: thread
-            .comments
-            .nodes
+        comments: published
             .into_iter()
             .map(|comment| ReviewComment {
                 id: comment.id,
@@ -435,6 +499,23 @@ fn thread_from(mut thread: ThreadNode) -> ReviewThread {
                 mentions: Vec::new(),
             })
             .collect(),
+    })
+}
+
+/// A pending comment that no thread's page had, in the thread it answers.
+fn pending_from(draft: Draft, threads: &[ReviewThread]) -> PendingComment {
+    let thread = draft.reply_to.and_then(|answered| {
+        threads
+            .iter()
+            .find(|thread| thread.comments.iter().any(|each| each.id == answered.id))
+    });
+    PendingComment {
+        id: draft.id,
+        thread_id: thread.map(|thread| thread.id.clone()),
+        path: draft.path,
+        line: thread.map_or(draft.line, |thread| thread.line),
+        side: thread.map(|thread| thread.side).unwrap_or_default(),
+        body: draft.body,
     }
 }
 
@@ -492,7 +573,8 @@ mod tests {
                 "comments":{"nodes":(1..=50).map(comment).collect::<Vec<_>>()},
                 "latest":{"nodes":[comment(last)]}
             });
-            let thread = thread_from(serde_json::from_value(node).unwrap());
+            let thread = thread_from(serde_json::from_value(node).unwrap(), &mut Vec::new());
+            let thread = thread.unwrap();
             assert_eq!(thread.comments.len(), last);
             assert_eq!(thread.comments.last().unwrap().id, last.to_string());
         }
@@ -526,6 +608,73 @@ mod tests {
             ]}}
         ]}
     }}}}"###;
+
+    #[test]
+    fn pending_replies_a_long_threads_page_leaves_out_are_kept() {
+        let mut core = parse_graphql::<DetailData>(RESPONSE).unwrap();
+        let mut thread = core
+            .repository
+            .as_mut()
+            .and_then(|repository| repository.pull_request.as_mut())
+            .map(|pull_request| std::mem::take(&mut pull_request.review_threads))
+            .unwrap();
+        thread.nodes[0].comments.nodes[0].id = "c1".into();
+        let activity = ActivityData {
+            repository: Some(ActivityRepository {
+                pull_request: Some(ActivityPullRequest {
+                    timeline_items: Nodes::default(),
+                    reviews: serde_json::from_value(serde_json::json!({ "nodes": [
+                        { "comments": { "nodes": [
+                            { "id": "d1", "body": "First", "path": "src/a.rs", "line": null,
+                                "replyTo": { "id": "c1" } },
+                            { "id": "d2", "body": "New", "path": "src/b.rs", "line": 3,
+                                "replyTo": null }
+                        ] } }
+                    ] }))
+                    .unwrap(),
+                    review_threads: thread,
+                }),
+            }),
+        };
+        let detail = detail_from(with_activity(core, activity)).unwrap();
+        let pending: Vec<_> = detail
+            .pending_comments
+            .iter()
+            .map(|each| (each.id.as_str(), each.thread_id.as_deref(), each.line))
+            .collect();
+        assert_eq!(
+            pending,
+            [("d1", Some("PRRT_1"), Some(12)), ("d2", None, Some(3))]
+        );
+    }
+
+    #[test]
+    fn the_viewers_pending_comments_stay_out_of_the_threads() {
+        let comment = |id: &str, state: &str| {
+            serde_json::json!({ "id": id, "state": state, "author": { "login": "ana" },
+                "body": id, "createdAt": "2026-11-07T10:00:00Z", "url": "https://example.com" })
+        };
+        let node = |comments: Vec<serde_json::Value>| {
+            let latest = comments.last().cloned();
+            serde_json::from_value::<ThreadNode>(serde_json::json!({
+                "id": "t", "isResolved": false, "path": "a.rs", "line": 4, "diffSide": "LEFT",
+                "comments": { "nodes": comments }, "latest": { "nodes": [latest] }
+            }))
+            .unwrap()
+        };
+        let mut pending = Vec::new();
+
+        let answered = vec![comment("c1", "SUBMITTED"), comment("c2", "PENDING")];
+        let thread = thread_from(node(answered), &mut pending).unwrap();
+        assert_eq!(thread.comments.len(), 1);
+        assert_eq!(thread.side, DiffSide::Old);
+        assert_eq!(pending[0].thread_id.as_deref(), Some("t"));
+
+        let started = vec![comment("c3", "PENDING")];
+        assert_eq!(thread_from(node(started), &mut pending), None);
+        assert_eq!((pending.len(), pending[1].id.as_str()), (2, "c3"));
+        assert_eq!(pending[1].thread_id, None);
+    }
 
     #[test]
     fn the_two_halves_make_the_same_detail_as_one_response() {

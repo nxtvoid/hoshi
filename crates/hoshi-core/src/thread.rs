@@ -158,7 +158,7 @@ pub enum AccessMode {
     FullAccess,
 }
 
-/// Where a new thread works. The engine turns `NewWorktree` and `BranchWorktree` into
+/// Where a new thread works. The engine turns `NewWorktree`, `NamedWorktree` and `BranchWorktree` into
 /// `Worktree` after creating it, so a thread never exists without its worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -169,6 +169,10 @@ pub enum AccessMode {
 pub enum ThreadWorkspace {
     Local,
     NewWorktree,
+    /// A new worktree on a new branch of this name, or on the local one that has it.
+    NamedWorktree {
+        branch: String,
+    },
     /// A new worktree on an existing branch, such as a pull request's head: the local one
     /// when there is one, otherwise origin's, fetched and tracked.
     BranchWorktree {

@@ -56,7 +56,7 @@ impl State {
                 .map(str::to_owned)
         };
         let mut plan = self
-            .plan_worktree(caller, &project, None)
+            .plan_worktree(caller, &project, &hoshi_core::ThreadWorkspace::NewWorktree)
             .map_err(|error| error.to_string())?;
         if let Some(branch) = text("branch") {
             plan.branch = branch;

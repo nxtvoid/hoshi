@@ -144,16 +144,12 @@ impl Engine {
         else {
             return self.dispatch(command);
         };
-        let existing = match workspace {
-            ThreadWorkspace::BranchWorktree { branch } => Some(branch),
-            _ => None,
-        };
         let (op, plan) = {
             let mut state = lock(&self.state);
             let Some(project) = project_id.as_deref() else {
                 return Err(CommandError::ChatNotLocal { thread_id });
             };
-            let plan = state.plan_worktree(&thread_id, project, existing.as_deref())?;
+            let plan = state.plan_worktree(&thread_id, project, &workspace)?;
             let path = plan.path.to_string_lossy().into_owned();
             let op = state.begin_op(&thread_id, &[&path])?;
             (op, plan)

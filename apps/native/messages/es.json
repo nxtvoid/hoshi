@@ -386,6 +386,7 @@
   "forge_error_unauthorized": "No has iniciado sesión en este servicio. Revisa Ajustes → Control de código.",
   "forge_error_rate_limited": "El servicio está limitando las solicitudes. Inténtalo de nuevo en un minuto.",
   "forge_error_unreachable": "No se pudo contactar con el servicio. Revisa tu conexión.",
+  "reviewers_named_alike": "Hay varios revisores que se llaman {name}. Quita el correcto en la web del servicio.",
   "forge_error_unavailable": "Este pull request no está disponible ahora.",
   "merge": "Fusionar",
   "merge_method_merge": "Crear un commit de fusión",
@@ -439,6 +440,37 @@
   "resolve": "Resolver",
   "add_comment": "Añadir un comentario",
   "write_comment": "Escribe un comentario",
+  "comment_on_line": "Comentar esta línea",
+  "send_to_agent": "Enviar al agente",
+  "add_to_review": "Añadir a la revisión",
+  "line_changed": "Esta línea ha cambiado. Pulsa + en otra línea para llevar allí tu comentario.",
+  "pending_comment": "Pendiente",
+  "send_review": "Enviar",
+  "write_review_summary": "Resumen de la revisión (opcional)",
+  "discard": "Descartar",
+  "discard_review": "Descartar la revisión",
+  "line_to_agent": "Sobre `{place}` en el pull request:\n\n{text}",
+  "removed_line_to_agent": "Sobre `{place}` antes del pull request (una línea eliminada):\n\n{text}",
+  "pending_comments_count": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} comentario pendiente",
+        "countPlural=*": "{count} comentarios pendientes"
+      }
+    }
+  ],
+  "discard_review_confirm": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "¿Eliminar el comentario pendiente sin publicarlo?",
+        "countPlural=*": "¿Eliminar los {count} comentarios pendientes sin publicarlos?"
+      }
+    }
+  ],
   "comment": "Comentar",
   "thread_details": "Detalles del hilo",
   "worktree_badge": "worktree",
@@ -1144,6 +1176,14 @@
   "hoshi_tool_done_unlink_pull_request": "Pull request desvinculado",
   "hoshi_tool_live_adopt_task_branch": "Adoptando una rama de tarea",
   "hoshi_tool_done_adopt_task_branch": "Rama de tarea adoptada",
+  "hoshi_tool_live_read_pull_request": "Leyendo un pull request",
+  "hoshi_tool_done_read_pull_request": "Leyó un pull request",
+  "hoshi_tool_live_act_on_pull_request": "Actualizando un pull request",
+  "hoshi_tool_done_act_on_pull_request": "Actualizó un pull request",
+  "hoshi_tool_live_pipeline_logs": "Leyendo los logs de Pipelines",
+  "hoshi_tool_done_pipeline_logs": "Leyó los logs de Pipelines",
+  "hoshi_tool_live_pipeline_rerun": "Relanzando Pipelines",
+  "hoshi_tool_done_pipeline_rerun": "Relanzó Pipelines",
   "hoshi_tool_live_watch_pull_request": "Vigilando un pull request",
   "hoshi_tool_done_watch_pull_request": "Vigila un pull request",
   "hoshi_tool_live_unwatch_pull_request": "Dejando de vigilar un pull request",
@@ -1337,6 +1377,46 @@
       "match": {
         "countPlural=one": "adopta {count} rama de tarea",
         "countPlural=*": "adopta {count} ramas de tarea"
+      }
+    }
+  ],
+  "hoshi_summary_read_pull_request": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "leyó {count} pull request",
+        "countPlural=*": "leyó {count} pull requests"
+      }
+    }
+  ],
+  "hoshi_summary_act_on_pull_request": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "actualizó un pull request",
+        "countPlural=*": "actualizó pull requests {count} veces"
+      }
+    }
+  ],
+  "hoshi_summary_pipeline_logs": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "leyó los logs de Pipelines",
+        "countPlural=*": "leyó los logs de Pipelines {count} veces"
+      }
+    }
+  ],
+  "hoshi_summary_pipeline_rerun": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "relanzó Pipelines",
+        "countPlural=*": "relanzó Pipelines {count} veces"
       }
     }
   ],
@@ -1705,7 +1785,8 @@
   "palette_close": "Cerrar",
   "bitbucket": "Bitbucket Cloud",
   "bitbucket_description": "Pull requests de las ramas de tus hilos en bitbucket.org, leídos con un token de API de Atlassian guardado en el almacén de credenciales del sistema",
-  "bitbucket_token_help": "Crea un token de API con permisos para Bitbucket y dale estos permisos. hoshi los comprueba al conectar.",
+  "bitbucket_token_help": "Crea un token de API para Bitbucket con estos permisos; el enlace los deja marcados. hoshi los comprueba al conectar.",
+  "bitbucket_pipeline_scopes": "Opcionales, para que los agentes lean y lancen Pipelines:",
   "bitbucket_create_token": "Crear un token de API",
   "bitbucket_email": "Correo de la cuenta de Atlassian",
   "bitbucket_api_token": "Token de API",
@@ -2189,5 +2270,99 @@
   "continue_after_restart_setting_description": "Los hilos que estaban trabajando cuando hoshi se cerró o falló siguen donde quedaron.",
   "resume_after_usage_limit_setting": "Reanudar tras los límites de uso",
   "resume_after_usage_limit_setting_description": "Los hilos detenidos por un límite de uso siguen cuando se restablece.",
-  "inactive_after_no_pull_request_description": "Los hilos sin actividad y sin pull request pasan a Inactivos después de este tiempo"
+  "inactive_after_no_pull_request_description": "Los hilos sin actividad y sin pull request pasan a Inactivos después de este tiempo",
+  "surface_issue": "Issue",
+  "jira": "Jira Cloud",
+  "settings_issues": "Issues",
+  "jira_description": "Los issues en los que trabajan tus hilos, leídos con un token de API de Atlassian guardado en el almacén de credenciales del sistema",
+  "jira_token_help": "Crea un token de API sin permisos marcados, o uno para Jira con read:jira-work, write:jira-work y read:jira-user.",
+  "jira_site": "Sitio de Jira",
+  "jira_signed_in": "{name} en {site}",
+  "jira_error_credentials": "Jira no aceptó ese correo y token. Revísalos, y también los permisos del token.",
+  "jira_error_site": "No hay ningún Jira en esa dirección. Revisa el sitio.",
+  "jira_error_unauthorized": "Jira ya no acepta tu token. Conéctalo de nuevo en Ajustes → Control de código.",
+  "jira_error_rate_limited": "Jira está limitando las peticiones. Prueba de nuevo en un minuto.",
+  "jira_error_unreachable": "No se pudo conectar con Jira. Revisa tu conexión.",
+  "jira_error_unavailable": "Tu cuenta de Jira no puede ver este issue.",
+  "open_in_jira": "Abrir en Jira",
+  "edit_in_jira": "Editar en Jira",
+  "issue_none": "Este hilo no tiene issue",
+  "issue_unassigned": "Sin asignar",
+  "issue_see_all": "Ver completo",
+  "issue_assignee": "Asignado a",
+  "issue_priority": "Prioridad",
+  "issue_sprint": "Sprint",
+  "issue_parent": "Principal",
+  "issue_reporter": "Informador",
+  "issue_attachments": "Adjuntos",
+  "issue_comments": "Comentarios",
+  "newest_first": "Más recientes primero",
+  "oldest_first": "Más antiguos primero",
+  "issue_internal": "Nota interna",
+  "issue_internal_note": "Añadir nota interna",
+  "issue_answer_customer": "Responder al cliente",
+  "issue_thread_failed": "No se pudo empezar el hilo: {detail}",
+  "issue_start_prompt": "Trabaja en {key}: {title}",
+  "new_thread_from_issue": "Nuevo hilo desde un issue",
+  "palette_issues": "Issues abiertos",
+  "palette_own_issues": "Asignados a ti",
+  "palette_issue_placeholder": "Busca issues por clave, título o enlace",
+  "loading_issues": "Cargando issues…",
+  "no_open_issues": "No hay issues abiertos",
+  "hoshi_tool_live_search_issues": "Buscando en Jira",
+  "hoshi_tool_done_search_issues": "Buscó en Jira",
+  "hoshi_tool_live_read_issue": "Leyendo un issue",
+  "hoshi_tool_done_read_issue": "Leyó un issue",
+  "hoshi_tool_live_act_on_issue": "Actualizando un issue",
+  "hoshi_tool_done_act_on_issue": "Actualizó un issue",
+  "issue_comment_count": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} comentario",
+        "countPlural=*": "{count} comentarios"
+      }
+    }
+  ],
+  "issue_older_comments": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{count} comentario anterior en Jira",
+        "countPlural=*": "{count} comentarios anteriores en Jira"
+      }
+    }
+  ],
+  "hoshi_summary_search_issues": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "buscó en Jira",
+        "countPlural=*": "buscó en Jira {count} veces"
+      }
+    }
+  ],
+  "hoshi_summary_read_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "leyó {count} issue",
+        "countPlural=*": "leyó {count} issues"
+      }
+    }
+  ],
+  "hoshi_summary_act_on_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "actualizó un issue",
+        "countPlural=*": "actualizó issues {count} veces"
+      }
+    }
+  ]
 }

@@ -4,6 +4,7 @@
 
 mod attachments;
 mod background;
+mod bitbucket_tools;
 mod browser;
 mod checkpoint;
 mod delegation;
@@ -16,6 +17,8 @@ mod git;
 mod git_actions;
 mod handoffs;
 mod html_pages;
+mod issues;
+mod jira_tools;
 mod keep_awake;
 pub mod markdown_file;
 mod mcp;
@@ -91,8 +94,12 @@ use hoshi_core::{
 };
 use hoshi_core::{IdleCompaction, compaction_before_expiry, snooze_pending};
 use hoshi_forge::{
-    Bitbucket, BitbucketCredentials, Forge, ForgeError, GitHub, RepositoryRef,
-    parse_pull_request_url, parse_remote, parse_repository_name,
+    Bitbucket, BitbucketCredentials, Forge, GitHub, RepositoryRef, parse_pull_request_url,
+    parse_remote, parse_repository_name, parse_repository_page,
+};
+pub use hoshi_forge::{
+    ForgeError, IssueTracker, PIPELINE_SCOPES as BITBUCKET_PIPELINE_SCOPES,
+    REQUIRED_SCOPES as BITBUCKET_SCOPES, create_token_url as bitbucket_token_url,
 };
 pub use hoshi_providers::MCP_SERVER_NAME;
 use hoshi_providers::{
@@ -101,6 +108,7 @@ use hoshi_providers::{
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
+pub use issues::default_issue_tracker;
 pub use keep_awake::SUPPORTED as KEEP_AWAKE_SUPPORTED;
 pub use merged_worktrees::{KeptReason, MergedCleanup};
 use pull_request_cache::{PullRequestCache, Version};
@@ -163,6 +171,16 @@ pub enum Notification {
     Providers(ProvidersStatus),
     /// What a sweep of merged worktrees just did.
     MergedCleanup(MergedCleanup),
+    /// An issue as just read, or once its pictures are here, and the number of the account
+    /// that read it; see [`Engine::issue_account`].
+    Issue {
+        account: u64,
+        detail: Box<hoshi_core::IssueDetail>,
+    },
+    /// The issue of this thread is another one, or none.
+    ThreadIssue(String),
+    /// Another account reads the issues, or none.
+    IssueAccount,
 }
 
 pub type Notify = Arc<dyn Fn(Notification) + Send + Sync>;
@@ -294,6 +312,7 @@ struct State {
     reused_branches: HashMap<String, u32>,
     pull_requests: PullRequestSync,
     pull_request_links: HashMap<String, u32>,
+    issues: issues::Issues,
     link_requests: HashMap<String, Arc<()>>,
     /// The files of the pull request last read for each thread, with their patches, so the
     /// UI can ask for one patch at a time.
@@ -732,6 +751,7 @@ impl Engine {
         });
         let pull_requests = PullRequestSync::new(known);
         let pull_request_links = store.pull_request_links()?.into_iter().collect();
+        let issue_links = store.issue_links()?;
         let watches = store.pull_request_watches()?.into_iter().collect();
         let context_usages = snapshot
             .context_usages
@@ -774,6 +794,7 @@ impl Engine {
             reused_branches: HashMap::new(),
             pull_requests,
             pull_request_links,
+            issues: issues::Issues::new(issue_links, data_dir.join("caches").join("issues")),
             link_requests: HashMap::new(),
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
@@ -929,6 +950,12 @@ impl Engine {
                 }
                 "link_pull_request" | "unlink_pull_request" | "watch_pull_request" => {
                     return pull_request_link::call(&weak, caller, tool, arguments);
+                }
+                tool if jira_tools::is_tool(tool) => {
+                    return jira_tools::call(&weak, caller, tool, arguments);
+                }
+                tool if bitbucket_tools::is_tool(tool) => {
+                    return bitbucket_tools::call(&weak, caller, tool, arguments);
                 }
                 "adopt_task_branch" => {
                     let task = arguments["taskId"].as_str().ok_or("expected a taskId")?;
@@ -1994,6 +2021,7 @@ fn start_turn(
             depth,
             thread.project_id.is_some(),
             bitbucket,
+            state.issues.account().is_some(),
             state.browser.agent_access,
         )
     });
@@ -2624,6 +2652,7 @@ fn forge_error(error: ForgeError) -> CommandError {
         | ForgeError::Forbidden {
             message: detail, ..
         } => CommandError::ForgeRejected { detail },
+        ForgeError::SameName(name) => CommandError::ReviewersNamedAlike { name },
         ForgeError::Network(detail) | ForgeError::Unexpected(detail) => {
             CommandError::ForgeUnreachable { detail }
         }

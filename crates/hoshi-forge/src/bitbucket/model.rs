@@ -1,11 +1,13 @@
 //! Bitbucket Cloud's JSON, and how it maps onto hoshi-core's pull request types.
 
 use hoshi_core::{
-    ChecksState, DiffFile, DiffFileStatus, ForgeKind, MergeBlocker, MergeMethod, PullRequest,
-    PullRequestCheck, PullRequestState, PullRequestTask, ReviewAction, ReviewApproval, ReviewAsk,
-    ReviewComment, ReviewState, ReviewThread, ReviewTurn, Reviewer, TimelineItem,
+    ChecksState, DiffFile, DiffFileStatus, DiffSide, ForgeKind, MergeBlocker, MergeMethod,
+    PendingComment, PullRequest, PullRequestCheck, PullRequestState, PullRequestTask, ReviewAction,
+    ReviewApproval, ReviewAsk, ReviewComment, ReviewState, ReviewThread, ReviewTurn, Reviewer,
+    ReviewerCandidate, TimelineItem,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 #[derive(Debug, Deserialize)]
@@ -29,6 +31,24 @@ impl User {
     /// App accounts have no nickname, only a display name.
     pub fn login(&self) -> Option<String> {
         self.nickname.clone().or_else(|| self.display_name.clone())
+    }
+
+    /// Whether both are the same account; nicknames are not unique.
+    fn is(&self, other: &Self) -> bool {
+        match (&self.uuid, &other.uuid) {
+            (Some(uuid), Some(other)) => uuid == other,
+            _ => self.login() == other.login(),
+        }
+    }
+
+    /// The account as someone to ask for a review; `None` without what a request needs.
+    pub fn candidate(&self) -> Option<ReviewerCandidate> {
+        Some(ReviewerCandidate {
+            id: self.uuid.clone()?,
+            login: self.login()?,
+            name: self.display_name.clone(),
+            shares_login: false,
+        })
     }
 
     /// A person's login; `None` for an app account.
@@ -417,6 +437,38 @@ pub struct Inline {
     pub path: String,
     pub from: Option<u32>,
     pub to: Option<u32>,
+    pub start_from: Option<u32>,
+    pub start_to: Option<u32>,
+}
+
+impl Inline {
+    /// The new file's line when it has one, else the old one's.
+    fn line(&self) -> Option<u32> {
+        self.to.or(self.from)
+    }
+
+    fn side(&self) -> DiffSide {
+        match (self.to, self.from) {
+            (None, Some(_)) => DiffSide::Old,
+            _ => DiffSide::New,
+        }
+    }
+
+    /// What posts another comment at the same place.
+    pub fn to_json(&self) -> Value {
+        let mut place = json!({ "path": self.path });
+        for (key, line) in [
+            ("from", self.from),
+            ("to", self.to),
+            ("start_from", self.start_from),
+            ("start_to", self.start_to),
+        ] {
+            if let Some(line) = line {
+                place[key] = json!(line);
+            }
+        }
+        place
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -494,14 +546,9 @@ fn roots(comments: &[RawComment]) -> HashMap<u64, u64> {
 }
 
 /// Comments people left on a line of code or on the whole pull request, one thread per
-/// reply chain, oldest first. Bitbucket lets either kind be resolved. A general thread only
-/// `author` wrote is a note, not a review, and an app's word on the whole pull request is a
-/// report, not a review.
-pub fn review_threads(
-    comments: &[RawComment],
-    pull_request_url: &str,
-    author: Option<&str>,
-) -> Vec<ReviewThread> {
+/// reply chain, oldest first. Bitbucket lets either kind be resolved. An app's word on the
+/// whole pull request is a report, not a review.
+pub fn review_threads(comments: &[RawComment], pull_request_url: &str) -> Vec<ReviewThread> {
     let roots = roots(comments);
     let by_id: HashMap<u64, &RawComment> = comments.iter().map(|each| (each.id, each)).collect();
     let mut order: Vec<u64> = Vec::new();
@@ -530,7 +577,8 @@ pub fn review_threads(
             ReviewThread {
                 id: root.to_string(),
                 path: inline.map(|inline| inline.path.clone()),
-                line: inline.and_then(|inline| inline.to.or(inline.from)),
+                line: inline.and_then(Inline::line),
+                side: inline.map(Inline::side).unwrap_or_default(),
                 resolved: head
                     .resolution
                     .as_ref()
@@ -541,12 +589,59 @@ pub fn review_threads(
                     .collect(),
             }
         })
-        .filter(|thread| {
-            thread.path.is_some()
-                || !thread
-                    .comments
-                    .iter()
-                    .all(|comment| is_login(comment.author.as_deref(), author))
+        .collect()
+}
+
+/// The comments of the account's unfinished review, in the order written; Bitbucket shows
+/// nobody else's.
+pub fn pending(comments: &[RawComment]) -> Vec<&RawComment> {
+    let mut pending: Vec<&RawComment> = comments
+        .iter()
+        .filter(|comment| comment.pending && !comment.deleted)
+        .collect();
+    pending.sort_by_key(|comment| comment.id);
+    pending
+}
+
+/// The comment everyone sees that `pending` was already published as, answering `parent`: the
+/// same words by the same account at the same place, written later.
+pub fn published_copy(
+    pending: &RawComment,
+    parent: Option<u64>,
+    comments: &[RawComment],
+) -> Option<u64> {
+    let author = |comment: &RawComment| comment.user.as_ref()?.uuid.clone();
+    let place = |comment: &RawComment| comment.inline.as_ref().map(Inline::to_json);
+    let writer = author(pending)?;
+    comments
+        .iter()
+        .find(|each| {
+            each.shown()
+                && author(each).as_ref() == Some(&writer)
+                && each.created_on > pending.created_on
+                && each.content.raw == pending.content.raw
+                && each.parent.as_ref().map(|parent| parent.id) == parent
+                && (parent.is_some() || place(each) == place(pending))
+        })
+        .map(|each| each.id)
+}
+
+pub fn pending_comments(comments: &[RawComment]) -> Vec<PendingComment> {
+    let roots = roots(comments);
+    let by_id: HashMap<u64, &RawComment> = comments.iter().map(|each| (each.id, each)).collect();
+    pending(comments)
+        .into_iter()
+        .map(|comment| {
+            let root = roots[&comment.id];
+            let inline = by_id[&root].inline.as_ref();
+            PendingComment {
+                id: comment.id.to_string(),
+                thread_id: (root != comment.id).then(|| root.to_string()),
+                path: inline.map(|inline| inline.path.clone()),
+                line: inline.and_then(Inline::line),
+                side: inline.map(Inline::side).unwrap_or_default(),
+                body: comment.content.named().0,
+            }
         })
         .collect()
 }
@@ -557,7 +652,7 @@ fn is_login(login: Option<&str>, other: Option<&str>) -> bool {
 
 /// Open threads whose last word isn't `author`'s.
 pub fn unresolved_threads(comments: &[RawComment], author: Option<&str>) -> u32 {
-    let threads = review_threads(comments, "", author);
+    let threads = review_threads(comments, "");
     threads
         .iter()
         .filter(|thread| !thread.resolved)
@@ -777,42 +872,38 @@ fn vote(participant: &Participant) -> Option<ReviewState> {
 
 /// Requested reviewers with their vote; who else voted is in [`voters`].
 pub fn reviewers(pull_request: &RawPullRequest) -> Vec<Reviewer> {
-    let votes: HashMap<String, ReviewState> = pull_request
-        .participants
-        .iter()
-        .filter_map(|participant| {
-            Some((
-                participant.user.as_ref().and_then(User::login)?,
-                vote(participant)?,
-            ))
-        })
-        .collect();
-    let reviewers: Vec<Reviewer> = pull_request
+    pull_request
         .reviewers
         .iter()
-        .filter_map(User::login)
-        .map(|name| Reviewer {
-            state: votes.get(&name).copied().unwrap_or(ReviewState::Requested),
-            name,
+        .filter_map(|reviewer| {
+            let state = pull_request
+                .participants
+                .iter()
+                .filter(|each| each.user.as_ref().is_some_and(|user| user.is(reviewer)))
+                .find_map(vote)
+                .unwrap_or(ReviewState::Requested);
+            Some(Reviewer {
+                name: reviewer.login()?,
+                state,
+            })
         })
-        .collect();
-    reviewers
+        .collect()
 }
 
 /// Who voted without being a reviewer, as Bitbucket lists them apart.
 pub fn voters(pull_request: &RawPullRequest) -> Vec<Reviewer> {
-    let reviewers: Vec<String> = pull_request
-        .reviewers
-        .iter()
-        .filter_map(User::login)
-        .collect();
     pull_request
         .participants
         .iter()
         .filter_map(|participant| {
-            let name = participant.user.as_ref().and_then(User::login)?;
+            let user = participant.user.as_ref()?;
+            let name = user.login()?;
             let state = vote(participant)?;
-            (participant.role.as_deref() != Some("REVIEWER") && !reviewers.contains(&name))
+            let asked = pull_request
+                .reviewers
+                .iter()
+                .any(|reviewer| reviewer.is(user));
+            (participant.role.as_deref() != Some("REVIEWER") && !asked)
                 .then_some(Reviewer { name, state })
         })
         .collect()

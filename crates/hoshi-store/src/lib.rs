@@ -266,6 +266,20 @@ const MIGRATIONS: &[&str] = &[
       AND (last_visited_at IS NULL OR julianday(last_visited_at) < julianday(last_turn_ended_at));
     ",
     CREATE_PULL_REQUEST_LINKS,
+    r"
+    CREATE TABLE IF NOT EXISTS issue_links (
+        thread_id TEXT PRIMARY KEY,
+        issue_key TEXT NOT NULL
+    );
+    ",
+    r"
+    DROP TABLE IF EXISTS issue_links;
+    CREATE TABLE IF NOT EXISTS thread_issues (
+        thread_id TEXT PRIMARY KEY,
+        site TEXT NOT NULL,
+        issue_key TEXT NOT NULL
+    );
+    ",
 ];
 
 const CREATE_PULL_REQUEST_LINKS: &str = "CREATE TABLE IF NOT EXISTS pull_request_links (
@@ -827,6 +841,37 @@ impl Store {
         Ok(())
     }
 
+    /// The issue each thread was started on or told about, by thread id: its site, as others
+    /// have the same keys, and its key. Gone with its thread.
+    pub fn issue_links(&self) -> Result<HashMap<String, (String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_id, site, issue_key FROM thread_issues")?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// `issue` is its site and its key.
+    pub fn link_issue(
+        &self,
+        thread_id: &str,
+        issue: Option<(&str, &str)>,
+    ) -> Result<(), StoreError> {
+        match issue {
+            Some((site, key)) => self.conn.execute(
+                "INSERT OR REPLACE INTO thread_issues (thread_id, site, issue_key)
+                 VALUES (?1, ?2, ?3)",
+                [thread_id, site, key],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM thread_issues WHERE thread_id = ?1",
+                [thread_id],
+            )?,
+        };
+        Ok(())
+    }
+
     pub fn pull_request_links(&self) -> Result<Vec<(String, u32)>, StoreError> {
         let mut stmt = self
             .conn
@@ -1232,6 +1277,11 @@ fn forget_thread(tx: &Transaction, thread_id: &str, sequence: i64) -> Result<(),
     execute(
         tx,
         "DELETE FROM pull_request_links WHERE thread_id = ?1",
+        [thread_id],
+    )?;
+    execute(
+        tx,
+        "DELETE FROM thread_issues WHERE thread_id = ?1",
         [thread_id],
     )?;
     execute(tx, DELETE_THREAD_ITEMS, [thread_id])?;

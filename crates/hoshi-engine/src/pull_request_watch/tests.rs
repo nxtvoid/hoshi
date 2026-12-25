@@ -50,6 +50,7 @@ fn detail(checks: Vec<PullRequestCheck>, mergeability: Mergeability) -> PullRequ
         checks,
         review_threads: Vec::new(),
         tasks: Vec::new(),
+        pending_comments: Vec::new(),
         merge_blockers: Vec::new(),
         timeline: Vec::new(),
     }
@@ -218,6 +219,7 @@ fn new_comments_by_others_wake_and_a_conflict_is_told_once() {
         id: "t".into(),
         path: Some("src/login.ts".into()),
         line: Some(3),
+        side: hoshi_core::DiffSide::New,
         resolved: false,
         comments: vec![ReviewComment {
             id: "1".into(),
@@ -233,6 +235,7 @@ fn new_comments_by_others_wake_and_a_conflict_is_told_once() {
         id: "g".into(),
         path: None,
         line: None,
+        side: hoshi_core::DiffSide::New,
         resolved: false,
         comments: vec![ReviewComment {
             id: "2".into(),

@@ -121,7 +121,11 @@ impl Forge for StubForge {
         Err(ForgeError::NotFound)
     }
 
-    fn reviewer_candidates(&self, _: &RepositoryRef, _: &str) -> Result<Vec<String>, ForgeError> {
+    fn reviewer_candidates(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<hoshi_core::ReviewerCandidate>, ForgeError> {
         Ok(Vec::new())
     }
 

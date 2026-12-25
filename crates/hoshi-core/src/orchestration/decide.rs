@@ -95,7 +95,9 @@ pub fn decide(model: &ReadModel, command: Command, now: &str) -> Result<Vec<Even
             let (worktree_path, branch) = match workspace {
                 ThreadWorkspace::Local => (None, None),
                 ThreadWorkspace::Worktree { path, branch } => (Some(path), Some(branch)),
-                ThreadWorkspace::NewWorktree | ThreadWorkspace::BranchWorktree { .. } => {
+                ThreadWorkspace::NewWorktree
+                | ThreadWorkspace::NamedWorktree { .. }
+                | ThreadWorkspace::BranchWorktree { .. } => {
                     return Err(CommandError::Internal {
                         detail: "the engine must create the worktree first".into(),
                     });

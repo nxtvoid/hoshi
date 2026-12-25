@@ -184,7 +184,9 @@ impl State {
                 project_id,
                 title,
                 workspace:
-                    workspace @ (ThreadWorkspace::NewWorktree | ThreadWorkspace::BranchWorktree { .. }),
+                    workspace @ (ThreadWorkspace::NewWorktree
+                    | ThreadWorkspace::NamedWorktree { .. }
+                    | ThreadWorkspace::BranchWorktree { .. }),
                 provider,
                 model,
                 effort,
@@ -196,11 +198,7 @@ impl State {
                 let Some(project) = project_id.as_deref() else {
                     return Err(CommandError::ChatNotLocal { thread_id });
                 };
-                let existing = match workspace {
-                    ThreadWorkspace::BranchWorktree { branch } => Some(branch),
-                    _ => None,
-                };
-                let workspace = self.create_worktree(&thread_id, project, existing.as_deref())?;
+                let workspace = self.create_worktree(&thread_id, project, &workspace)?;
                 Ok(Command::ThreadCreate {
                     thread_id,
                     project_id,
@@ -418,7 +416,10 @@ impl State {
         let creating = match &command {
             Command::ThreadCreate {
                 thread_id,
-                workspace: ThreadWorkspace::NewWorktree | ThreadWorkspace::BranchWorktree { .. },
+                workspace:
+                    ThreadWorkspace::NewWorktree
+                    | ThreadWorkspace::NamedWorktree { .. }
+                    | ThreadWorkspace::BranchWorktree { .. },
                 ..
             } => Some(thread_id.clone()),
             _ => None,

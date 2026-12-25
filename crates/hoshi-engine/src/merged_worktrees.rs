@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 const CHECK_EVERY: Duration = Duration::from_secs(30);
+/// Shorter than any hash a forge or git shortens to, so an empty or odd one matches nothing.
+const MIN_SHORT_HASH: usize = 7;
 
 #[derive(Debug, Default)]
 pub(crate) struct MergedWorktrees {
@@ -143,10 +145,16 @@ impl Candidate {
 
     pub(crate) fn matches_checkout(&self) -> bool {
         if matches!(std::path::Path::new(&self.path).try_exists(), Ok(false)) {
-            return git::branch_tip(&self.root, &self.branch).as_ref() == Some(&self.head);
+            return self.is_at_head(&self.root);
         }
         git::current_branch(&self.path).as_ref() == Some(&self.branch)
-            && git::branch_tip(&self.path, &self.branch).as_ref() == Some(&self.head)
+            && self.is_at_head(&self.path)
+    }
+
+    /// Bitbucket names a pull request's head by a short hash.
+    fn is_at_head(&self, folder: &str) -> bool {
+        self.head.len() >= MIN_SHORT_HASH
+            && git::branch_tip(folder, &self.branch).is_some_and(|tip| tip.starts_with(&self.head))
     }
 }
 

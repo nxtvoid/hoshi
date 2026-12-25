@@ -8,16 +8,18 @@ pub enum SurfaceKind {
     Terminal,
     Diff,
     PullRequest,
+    Issue,
     Browser,
     /// A file shown in hoshi, a table or a PDF; it opens from a link, not the launcher.
     File,
 }
 
 /// Launcher order.
-pub const SURFACE_KINDS: [SurfaceKind; 4] = [
+pub const SURFACE_KINDS: [SurfaceKind; 5] = [
     SurfaceKind::Terminal,
     SurfaceKind::Diff,
     SurfaceKind::PullRequest,
+    SurfaceKind::Issue,
     SurfaceKind::Browser,
 ];
 
@@ -33,6 +35,7 @@ impl SurfaceKind {
             Self::Terminal => "T",
             Self::Diff => "D",
             Self::PullRequest => "P",
+            Self::Issue => "J",
             Self::Browser => "B",
             Self::File => "",
         }
@@ -43,6 +46,7 @@ impl SurfaceKind {
             Self::Terminal => m::surface_terminal(),
             Self::Diff => m::surface_diff(),
             Self::PullRequest => m::surface_pull_request(),
+            Self::Issue => m::surface_issue(),
             Self::Browser => m::surface_browser(),
             Self::File => m::surface_file(),
         }
@@ -53,6 +57,7 @@ impl SurfaceKind {
             Self::Terminal => IconName::SquareTerminal,
             Self::Diff => IconName::FileDiff,
             Self::PullRequest => IconName::GitPullRequest,
+            Self::Issue => IconName::Ticket,
             Self::Browser => IconName::Globe,
             Self::File => IconName::File,
         }
@@ -61,6 +66,7 @@ impl SurfaceKind {
     pub fn available(self, context: SurfaceContext) -> bool {
         match self {
             Self::PullRequest => context.has_pull_request,
+            Self::Issue => context.has_issue,
             Self::Terminal => context.has_terminal,
             Self::Diff | Self::Browser | Self::File => true,
         }
@@ -71,6 +77,7 @@ impl SurfaceKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceContext {
     pub has_pull_request: bool,
+    pub has_issue: bool,
     /// A terminal host is plugged into the panel.
     pub has_terminal: bool,
 }
@@ -110,6 +117,7 @@ pub enum SurfaceState {
         focus_path: Option<String>,
     },
     PullRequest,
+    Issue,
     /// Its id is also its terminal's id.
     Terminal,
     Browser,
@@ -134,6 +142,7 @@ impl Surface {
                 focus_path: None,
             },
             SurfaceKind::PullRequest => SurfaceState::PullRequest,
+            SurfaceKind::Issue => SurfaceState::Issue,
             SurfaceKind::Terminal => SurfaceState::Terminal,
             SurfaceKind::Browser => SurfaceState::Browser,
             SurfaceKind::File => return None,
@@ -148,6 +157,7 @@ impl Surface {
         match self.state {
             SurfaceState::Diff { .. } => SurfaceKind::Diff,
             SurfaceState::PullRequest => SurfaceKind::PullRequest,
+            SurfaceState::Issue => SurfaceKind::Issue,
             SurfaceState::Terminal => SurfaceKind::Terminal,
             SurfaceState::Browser => SurfaceKind::Browser,
             SurfaceState::File { .. } => SurfaceKind::File,
@@ -432,10 +442,13 @@ mod tests {
         assert_eq!(kind_for_shortcut("t", none), None);
         let all = SurfaceContext {
             has_pull_request: true,
+            has_issue: true,
             has_terminal: true,
         };
         assert_eq!(kind_for_shortcut("p", all), Some(SurfaceKind::PullRequest));
         assert_eq!(kind_for_shortcut("t", all), Some(SurfaceKind::Terminal));
+        assert_eq!(kind_for_shortcut("j", none), None);
+        assert_eq!(kind_for_shortcut("j", all), Some(SurfaceKind::Issue));
         assert_eq!(kind_for_shortcut("x", all), None);
     }
 }

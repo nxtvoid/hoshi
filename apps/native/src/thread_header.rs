@@ -118,6 +118,7 @@ impl HoshiWindow {
             .when(!card, |this| {
                 this.children(self.git_chip(&thread, &colors, window, cx))
             })
+            .children(self.issue_chip(&thread, &colors, cx))
             .child(drag_space())
     }
 
@@ -212,6 +213,24 @@ impl HoshiWindow {
             .flex()
             .flex_col()
             .child(menu)
+    }
+
+    fn issue_chip(
+        &self,
+        thread: &Thread,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let issues = self.workspace.read(cx).issues.clone();
+        let key = issues.read(cx).key_of(&thread.id)?.to_owned();
+        let (this, thread_id) = (cx.weak_entity(), thread.id.clone());
+        let open_panel = move |_: &mut Window, cx: &mut App| {
+            this.update(cx, |this, cx| {
+                this.show_surface(&thread_id, Surface::Issue, cx)
+            })
+            .ok();
+        };
+        Some(crate::issues::chip(&issues, &key, open_panel, colors, cx))
     }
 
     /// The branch, copied on click, and the pull request, opened in the panel, as one chip.
@@ -403,7 +422,7 @@ fn segment(id: &'static str, colors: &Colors) -> Stateful<Div> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::HoshiWindow;
     use crate::sections::View;
     use crate::state::{self, Workspace};
@@ -415,7 +434,7 @@ mod tests {
     use hoshi_core::{AccessMode, Command, Event, PullRequest, ThreadWorkspace};
     use std::sync::Arc;
 
-    fn redraw(cx: &mut VisualTestContext) {
+    pub(crate) fn redraw(cx: &mut VisualTestContext) {
         cx.run_until_parked();
         for _ in 0..3 {
             cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -444,7 +463,7 @@ mod tests {
         .unwrap()
     }
 
-    fn open_thread(cx: &mut TestAppContext) -> (VisualTestContext, Entity<HoshiWindow>) {
+    pub(crate) fn open_thread(cx: &mut TestAppContext) -> (VisualTestContext, Entity<HoshiWindow>) {
         cx.executor().allow_parking();
         let dir = std::env::temp_dir().join(format!("hoshi-header-{}", uuid::Uuid::new_v4()));
         let home = dir.join("home");
@@ -586,6 +605,42 @@ mod tests {
         details.update(&mut cx, |details, cx| details.set_open(true, cx));
         redraw(&mut cx);
         assert!(cx.debug_bounds("header-pull-request").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn coming_back_from_a_new_thread_never_draws_the_card_where_it_does_not_fit(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut cx, shown) = open_thread(cx);
+        let cx = &mut cx;
+        cx.simulate_resize(size(px(1920.), px(1000.)));
+        add_pull_request(cx, &shown);
+        let (workspace, panel, details) = cx.read(|cx| {
+            let shown = shown.read(cx);
+            (
+                shown.workspace.clone(),
+                shown.panel.clone(),
+                shown.details.clone(),
+            )
+        });
+        panel.update(cx, |panel, cx| {
+            panel.set_width(760., cx);
+            panel.open_surface("t", crate::panel::SurfaceKind::PullRequest, cx)
+        });
+        redraw(cx);
+        assert!(cx.debug_bounds("header-pull-request").is_some());
+
+        for _ in 0..2 {
+            workspace.update(cx, |workspace, cx| {
+                workspace.start_draft(Some("p".into()), cx)
+            });
+            redraw(cx);
+            assert!(cx.read(|cx| details.read(cx).is_inline()));
+            workspace.update(cx, |workspace, cx| workspace.open_thread("t", cx));
+            redraw(cx);
+            assert!(cx.debug_bounds("header-pull-request").is_some());
+        }
+        assert_eq!(cx.read(|cx| details.read(cx).misdrawn), 0);
     }
 
     #[gpui_kit::test]

@@ -19,7 +19,7 @@ impl State {
     }
 }
 
-fn text<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
     arguments[key]
         .as_str()
         .map(str::trim)
@@ -163,7 +163,7 @@ fn open_pull_request(
 }
 
 /// What the agent reads of a refusal: what went wrong, and who can fix it.
-fn agent_error(error: &ForgeError, repository: &RepositoryRef) -> String {
+pub(crate) fn agent_error(error: &ForgeError, repository: &RepositoryRef) -> String {
     let name = format!("{}/{}", repository.owner, repository.name);
     match error {
         ForgeError::Unauthorized => "hoshi isn't signed in to Bitbucket, or the user's API token no longer works. Tell the user to connect Bitbucket in hoshi's Settings › Source control. Never look for, ask for or use a token yourself.".into(),
@@ -172,14 +172,15 @@ fn agent_error(error: &ForgeError, repository: &RepositoryRef) -> String {
             scopes.join(", ")
         ),
         ForgeError::Forbidden { message, .. } => format!(
-            "Bitbucket refused: the user's account may not open pull requests in {name} ({message}). Tell the user; someone who administers the repository can grant write access."
+            "Bitbucket refused: the user's account may not do this in {name} ({message}). Tell the user; someone who administers the repository can grant write access."
         ),
         ForgeError::NotFound => format!(
             "Bitbucket shows the user's account no repository {name}: tell the user to check their access to it."
         ),
         ForgeError::Conflict(message) | ForgeError::Rejected(message) => {
-            format!("Bitbucket refused the pull request: {message}")
+            format!("Bitbucket refused: {message}")
         }
+        ForgeError::SameName(name) => format!("several reviewers are named {name}"),
         ForgeError::RateLimited { retry_after_secs } => format!(
             "Bitbucket is limiting requests: try again in {retry_after_secs} seconds"
         ),

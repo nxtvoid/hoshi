@@ -6,6 +6,7 @@ pub mod appearance;
 mod browser;
 mod forges;
 mod general;
+mod jira;
 mod providers;
 mod sections;
 mod snooze_options;
@@ -41,6 +42,7 @@ pub struct SettingsView {
     title_instructions: Entity<TextareaState>,
     snooze_options: Entity<snooze_options::SnoozeOptions>,
     bitbucket: BitbucketForm,
+    jira: jira::JiraForm,
     /// `None` until read from the engine.
     accounts: Option<Vec<ForgeAccount>>,
     checking_providers: bool,
@@ -319,6 +321,7 @@ impl SettingsView {
                 _ => {}
             }),
             cx.observe(&workspace, |_, _, cx| cx.notify()),
+            cx.observe(&workspace.read(cx).issues.clone(), |_, _, cx| cx.notify()),
         ];
 
         let mut view = Self {
@@ -360,6 +363,7 @@ impl SettingsView {
             custom_search_url,
             title_instructions,
             snooze_options,
+            jira: jira::JiraForm::new(window, cx),
             bitbucket: BitbucketForm {
                 open: false,
                 email,

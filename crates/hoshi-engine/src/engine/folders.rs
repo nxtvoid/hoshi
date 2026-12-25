@@ -18,6 +18,18 @@ impl Engine {
         folders::clone(url, destination)
     }
 
+    /// The URL to clone when `url` is one of a repository's web pages rather than a git URL.
+    pub fn clone_url_of_page(url: &str) -> Option<String> {
+        if parse_remote(url).is_some() {
+            return None;
+        }
+        let repository = parse_repository_page(url)?;
+        Some(format!(
+            "https://{}/{}/{}.git",
+            repository.host, repository.owner, repository.name
+        ))
+    }
+
     /// Looks up a repository typed as `owner/name` or a link. Asks the forge.
     pub fn find_repository(
         &self,

@@ -5,7 +5,9 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
-use hoshi_core::{PullRequest, PullRequestAction, PullRequestDetail, PullRequestLabel};
+use hoshi_core::{
+    PullRequest, PullRequestAction, PullRequestDetail, PullRequestLabel, ReviewerCandidate,
+};
 use hoshi_ui::prelude::*;
 use std::time::Duration;
 
@@ -15,7 +17,7 @@ const SEARCH_DELAY: Duration = Duration::from_millis(250);
 pub struct ReviewerPicker {
     pub open: bool,
     query: Entity<InputState>,
-    candidates: Option<Vec<String>>,
+    candidates: Option<Vec<ReviewerCandidate>>,
     /// The query `candidates` answered; another one is being searched while they differ.
     answered: Option<String>,
     search: Option<Task<()>>,
@@ -191,8 +193,8 @@ impl PullRequestSurface {
         cx.notify();
     }
 
-    fn request_reviewer(&mut self, login: String, window: &mut Window, cx: &mut Context<Self>) {
-        let action = PullRequestAction::RequestReviewers { names: vec![login] };
+    fn request_reviewer(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let action = PullRequestAction::RequestReviewers { ids: vec![id] };
         self.run(action, window, cx, |this, _, cx| {
             this.set_reviewers_open(false, cx)
         });
@@ -273,12 +275,18 @@ impl PullRequestSurface {
                     .map(|(loading, text)| list_note(loading, text, &colors).into_any_element())
                     .into_iter()
                     .collect();
-                list.extend(shown.into_iter().enumerate().map(|(index, login)| {
+                list.extend(shown.into_iter().enumerate().map(|(index, account)| {
                     let this = this.clone();
-                    let chosen = login.clone();
+                    let chosen = account.id.clone();
+                    let name = account
+                        .name
+                        .filter(|name| !name.eq_ignore_ascii_case(&account.login));
                     div()
                         .id(("reviewer-candidate", index))
                         .debug_selector(move || format!("reviewer-{index}"))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .px_2()
                         .py_1p5()
                         .rounded_md()
@@ -295,7 +303,23 @@ impl PullRequestSurface {
                                 })
                         })
                         .when(pending, |row| row.opacity(0.5))
-                        .child(login)
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w_full()
+                                .truncate()
+                                .child(account.login),
+                        )
+                        .when_some(name, |row, name| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(colors.muted_foreground)
+                                    .child(name),
+                            )
+                        })
                         .into_any_element()
                 }));
                 picker_frame(&input, list, &colors)

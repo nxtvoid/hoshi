@@ -1,11 +1,13 @@
 use crate::{Forge, ForgeError, NewPullRequest, RepositoryRef};
 mod actions;
 mod detail;
+mod review;
 
 use crate::PullRequestFile;
 use hoshi_core::{
     ChecksState, ForgeKind, PullRequest, PullRequestAction, PullRequestDetail, PullRequestLabel,
     PullRequestState, RemoteRepository, ReviewAction, ReviewApproval, ReviewAsk, ReviewTurn,
+    ReviewerCandidate,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -89,6 +91,8 @@ type TokenSource = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// GitHub through its GraphQL API.
 pub struct GitHub {
+    /// The API's root, so tests can answer from a local server.
+    pub(crate) api: String,
     agent: ureq::Agent,
     token_source: TokenSource,
     token: Mutex<Option<String>>,
@@ -105,6 +109,7 @@ impl GitHub {
             .build()
             .into();
         Self {
+            api: API_URL.to_owned(),
             agent,
             token_source: Box::new(token_source),
             token: Mutex::new(None),
@@ -138,6 +143,12 @@ impl GitHub {
         parse_graphql(&text)
     }
 
+    fn mutate(&self, query: &str, variables: serde_json::Value) -> Result<(), ForgeError> {
+        let body = json!({ "query": query, "variables": variables }).to_string();
+        let text = self.request(Method::Post, "/graphql", Some(&body))?;
+        actions::check_mutation(&text)
+    }
+
     /// A REST `GET` of `path` under the API root.
     fn rest_get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, ForgeError> {
         let text = self.request(Method::Get, path, None)?;
@@ -152,7 +163,7 @@ impl GitHub {
         body: Option<&str>,
     ) -> Result<String, ForgeError> {
         let token = self.token()?;
-        let url = format!("{API_URL}{path}");
+        let url = format!("{}{path}", self.api);
         let request = match method {
             Method::Get => self.agent.get(&url).force_send_body(),
             Method::Delete => self.agent.delete(&url).force_send_body(),
@@ -367,16 +378,15 @@ impl Forge for GitHub {
         forge_id: &str,
         action: &PullRequestAction,
     ) -> Result<(), ForgeError> {
+        if let Some(done) = self.review(repository, number, forge_id, action) {
+            return done;
+        }
         match actions::plan(repository, number, forge_id, action) {
             actions::Call::Rest { method, path, body } => {
                 let body = body.map(|body| body.to_string());
                 self.request(method, &path, body.as_deref()).map(|_| ())
             }
-            actions::Call::Mutation { query, variables } => {
-                let body = json!({ "query": query, "variables": variables }).to_string();
-                let text = self.request(Method::Post, "/graphql", Some(&body))?;
-                actions::check_mutation(&text)
-            }
+            actions::Call::Mutation { query, variables } => self.mutate(query, variables),
             actions::Call::Unsupported(reason) => Err(ForgeError::Rejected(reason.to_owned())),
         }
     }
@@ -410,7 +420,7 @@ impl Forge for GitHub {
         &self,
         repository: &RepositoryRef,
         query: &str,
-    ) -> Result<Vec<String>, ForgeError> {
+    ) -> Result<Vec<ReviewerCandidate>, ForgeError> {
         let variables = json!({
             "owner": repository.owner,
             "name": repository.name,
@@ -418,7 +428,7 @@ impl Forge for GitHub {
         });
         let data: actions::AssignableData =
             self.graphql(actions::ASSIGNABLE_USERS_QUERY, variables)?;
-        Ok(actions::logins_from(data))
+        Ok(actions::candidates_from(data))
     }
 
     fn labels(&self, repository: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {

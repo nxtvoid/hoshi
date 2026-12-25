@@ -62,6 +62,7 @@ const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
 pub enum Surface {
     Diff,
     PullRequest,
+    Issue,
 }
 
 /// What the card is about: the open thread, the project a new thread will start in, or the
@@ -106,6 +107,11 @@ struct SubagentCalls {
 pub struct ThreadDetails {
     workspace: Entity<Workspace>,
     inline: bool,
+    /// The chat's width [`Self::expect_width`] was last told.
+    expected_width: Option<Pixels>,
+    /// Times the card was drawn, or left out, for a width the chat didn't have.
+    #[cfg(test)]
+    pub misdrawn: usize,
     popover_open: bool,
     editor_anchor: PopoverAnchor,
     branch_anchor: PopoverAnchor,
@@ -204,6 +210,9 @@ impl ThreadDetails {
         let mut this = Self {
             workspace,
             inline: true,
+            expected_width: None,
+            #[cfg(test)]
+            misdrawn: 0,
             editor_anchor: PopoverAnchor::new(),
             branch_anchor: PopoverAnchor::new(),
             agents_anchor: PopoverAnchor::new(),
@@ -250,7 +259,14 @@ impl Render for ThreadDetails {
                 let wide = bounds.size.width >= px(INLINE_MIN_WIDTH);
                 if wide != inline {
                     cx.defer(move |cx| {
-                        this.update(cx, |this, cx| this.set_inline(wide, cx)).ok();
+                        this.update(cx, |this, cx| {
+                            #[cfg(test)]
+                            {
+                                this.misdrawn += 1;
+                            }
+                            this.set_inline(wide, cx)
+                        })
+                        .ok();
                     });
                 }
             },

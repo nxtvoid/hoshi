@@ -19,6 +19,7 @@ mod fork;
 mod format;
 mod home;
 mod html_page;
+mod issues;
 mod locale;
 mod look;
 mod markdown;
@@ -138,6 +139,18 @@ impl HoshiWindow {
         let panel = cx.new(|cx| RightPanel::new(workspace.clone(), window, cx));
         markdown::attach(&workspace, &panel, cx);
         terminal::PanelTerminals::register(&workspace, &panel, cx);
+        issues::follow(&workspace, cx);
+        let issues = workspace.read(cx).issues.clone();
+        cx.observe(&issues, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                let workspace = this.workspace.read(cx);
+                workspace.engine.refresh_pull_requests();
+                let issues = workspace.issues.clone();
+                issues.update(cx, |issues, cx| issues.refresh_open(cx));
+            }
+        })
+        .detach();
         let setup_bar =
             cx.new(|cx| terminal::WorktreeSetupBar::new(workspace.clone(), &terminal, cx));
         let snooze_status = cx.new(|cx| snooze::SnoozeLine::status(workspace.clone(), cx));
@@ -514,6 +527,7 @@ impl HoshiWindow {
         let kind = match surface {
             details::Surface::Diff => panel::SurfaceKind::Diff,
             details::Surface::PullRequest => panel::SurfaceKind::PullRequest,
+            details::Surface::Issue => panel::SurfaceKind::Issue,
         };
         self.panel
             .update(cx, |panel, cx| panel.open_surface(thread_id, kind, cx));
@@ -696,11 +710,34 @@ impl HoshiWindow {
     }
 }
 
+impl HoshiWindow {
+    /// What the sidebar and the panel leave the chat.
+    fn chat_width(&self, window: &Window, cx: &App) -> Pixels {
+        let sidebar = if self.sidebar_open {
+            self.sidebar.read(cx).width()
+        } else {
+            0.
+        };
+        let panel = self.panel.read(cx);
+        let panel_shown = self.transcript.is_some()
+            && self
+                .workspace
+                .read(cx)
+                .open_thread_id(cx)
+                .is_some_and(|id| panel.is_open(&id));
+        let panel = if panel_shown { panel.width() } else { 0. };
+        window.viewport_size().width - px(sidebar + panel)
+    }
+}
+
 impl Render for HoshiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(page) = self.onboarding_page(cx) {
             return page;
         }
+        let chat_width = self.chat_width(window, cx);
+        self.details
+            .update(cx, |details, _| details.expect_width(chat_width));
         let room = self
             .mini
             .read(cx)

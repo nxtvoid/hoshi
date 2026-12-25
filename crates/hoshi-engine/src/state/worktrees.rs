@@ -204,14 +204,14 @@ impl State {
         git::remove_worktree(root, path).map_err(git_failed)
     }
 
-    /// A worktree for a new thread: on a new `hoshi/<id>` branch, or on `existing`.
+    /// A worktree for a new thread: on the branch `workspace` names, or a new `hoshi/<id>`.
     pub(crate) fn create_worktree(
         &self,
         thread_id: &str,
         project_id: &str,
-        existing: Option<&str>,
+        workspace: &ThreadWorkspace,
     ) -> Result<ThreadWorkspace, CommandError> {
-        self.plan_worktree(thread_id, project_id, existing)?
+        self.plan_worktree(thread_id, project_id, workspace)?
             .create()
     }
 
@@ -220,7 +220,7 @@ impl State {
         &self,
         thread_id: &str,
         project_id: &str,
-        existing: Option<&str>,
+        workspace: &ThreadWorkspace,
     ) -> Result<WorktreePlan, CommandError> {
         let project =
             self.model
@@ -233,7 +233,13 @@ impl State {
             return Err(CommandError::NotAGitRepository { path: root });
         }
         let short_id: String = thread_id.chars().take(8).collect();
-        let branch = existing.map_or_else(|| format!("hoshi/{short_id}"), str::to_owned);
+        let (branch, existing) = match workspace {
+            ThreadWorkspace::BranchWorktree { branch } => (branch.clone(), true),
+            ThreadWorkspace::NamedWorktree { branch } => {
+                (branch.clone(), git::branch_tip(&root, branch).is_some())
+            }
+            _ => (format!("hoshi/{short_id}"), false),
+        };
         let folder = format!(
             "{}-{}",
             slug(&project.title),
@@ -243,7 +249,7 @@ impl State {
             path: self.worktrees_dir.join(folder).join(&short_id),
             root,
             branch,
-            existing: existing.is_some(),
+            existing,
             base: None,
         })
     }

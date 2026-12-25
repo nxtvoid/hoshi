@@ -1,0 +1,650 @@
+//! What agents of threads on Bitbucket read and do on pull requests and their Pipelines, with
+//! the user's stored credentials, which they never see. On GitHub, agents use `gh`.
+
+use crate::pull_request_tool::{agent_error, text};
+use crate::{State, git, lock};
+use hoshi_core::{
+    AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
+    PullRequestAction, PullRequestCheck, PullRequestDetail, ReviewThread,
+};
+use hoshi_forge::{Forge, ForgeError, RepositoryRef};
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, Weak};
+
+const READ: &str = "pull_request_read";
+const ACT: &str = "pull_request_act";
+const LOGS: &str = "pipeline_logs";
+const RERUN: &str = "pipeline_rerun";
+
+const LISTED_THREADS: usize = 50;
+const COMMENT_CHARS: usize = 4_000;
+const DESCRIPTION_CHARS: usize = 8_000;
+const LOG_LINES: u64 = 200;
+const MAX_LOG_LINES: u64 = 1_000;
+/// Checks whose logs one call reads.
+const LOGGED_CHECKS: usize = 3;
+
+pub(crate) fn is_tool(tool: &str) -> bool {
+    matches!(tool, READ | ACT | LOGS | RERUN)
+}
+
+/// The tools as agents see them.
+pub(crate) fn definitions() -> Vec<Value> {
+    let number = json!({ "type": "integer", "description": "Defaults to this thread's." });
+    vec![
+        json!({
+            "name": READ,
+            "description": "Read a Bitbucket pull request: description, checks, open tasks, what holds its merge, and unresolved comment threads in full with their ids.",
+            "inputSchema": { "type": "object", "properties": {
+                "number": number,
+                "resolved": { "type": "boolean", "description": "Resolved threads too." },
+            } },
+        }),
+        json!({
+            "name": ACT,
+            "description": "Act on a Bitbucket pull request as the user: comment (body, and path with line for one on the diff); reply (id of a thread, body); resolve or reopen (id of a thread); complete_task (id); edit (title, body: the description). Only when the user asks for it: approve, request_changes, decline, merge.",
+            "inputSchema": { "type": "object", "properties": {
+                "action": { "type": "string", "enum": ["comment", "reply", "resolve", "reopen", "complete_task", "edit", "approve", "request_changes", "decline", "merge"] },
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "path": { "type": "string" },
+                "line": { "type": "integer", "description": "In the new file." },
+                "body": { "type": "string", "description": "Markdown." },
+                "method": { "type": "string", "enum": ["merge", "squash", "rebase", "fastForward"], "description": "For merge; the branch's default without it." },
+                "head": { "type": "string", "description": "For approve and merge: the head commit you read." },
+                "number": number,
+            }, "required": ["action"] },
+        }),
+        json!({
+            "name": LOGS,
+            "description": "The end of the logs of the steps that failed in a pull request's Bitbucket Pipelines.",
+            "inputSchema": { "type": "object", "properties": {
+                "check": { "type": "string", "description": "A check's name; every failing one without it." },
+                "lines": { "type": "integer", "description": "200 by default, at most 1000." },
+                "number": number,
+            } },
+        }),
+        json!({
+            "name": RERUN,
+            "description": "Run a pull request's failed Bitbucket Pipelines again, whole, on the same commit. For a flaky failure; a fix runs them when pushed.",
+            "inputSchema": { "type": "object", "properties": {
+                "check": { "type": "string", "description": "A check's name; every failing one without it." },
+                "number": number,
+            } },
+        }),
+    ]
+}
+
+/// The pull request a call is about.
+struct Target {
+    forge: Arc<dyn Forge>,
+    repository: RepositoryRef,
+    number: u32,
+}
+
+impl Target {
+    fn error(&self, error: &ForgeError) -> String {
+        match error {
+            ForgeError::NotFound => format!(
+                "Bitbucket shows the user's account no pull request #{}, or nothing by that id in it, in {}/{}",
+                self.number, self.repository.owner, self.repository.name
+            ),
+            error => agent_error(error, &self.repository),
+        }
+    }
+
+    fn detail(&self) -> Result<PullRequestDetail, String> {
+        self.forge
+            .pull_request_detail(&self.repository, self.number)
+            .map_err(|error| self.error(&error))
+    }
+
+    fn summary(&self) -> Result<PullRequest, String> {
+        self.forge
+            .pull_request(&self.repository, self.number)
+            .map_err(|error| self.error(&error))
+    }
+}
+
+fn target(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<Target, String> {
+    let (forge, repository, known, cwd) = {
+        let mut state = lock(shared);
+        state.read_origin(caller);
+        let (forge, repository) = state
+            .pull_request_target_of(caller)
+            .filter(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
+            .ok_or("this thread's repository isn't on Bitbucket: use the forge's own CLI, such as `gh`")?;
+        (
+            forge,
+            repository,
+            state.pull_requests.number(caller),
+            state.cwd(caller),
+        )
+    };
+    let asked = match &arguments["number"] {
+        Value::Null => None,
+        number => Some(
+            number
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .filter(|number| *number > 0)
+                .ok_or("`number` is not a pull request number")?,
+        ),
+    };
+    let number = match asked.or(known) {
+        Some(number) => number,
+        None => {
+            let branch = cwd
+                .and_then(|cwd| git::current_branch(&cwd))
+                .ok_or("this thread has no pull request: pass `number`")?;
+            forge
+                .pull_request_for_branch(&repository, &branch)
+                .map_err(|error| agent_error(&error, &repository))?
+                .ok_or_else(|| format!("{branch} has no pull request: pass `number`"))?
+                .number
+        }
+    };
+    Ok(Target {
+        forge,
+        repository,
+        number,
+    })
+}
+
+pub(crate) fn call(
+    weak: &Weak<Mutex<State>>,
+    caller: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, String> {
+    let shared = weak.upgrade().ok_or("hoshi is closing")?;
+    match tool {
+        READ => read(&target(&shared, caller, arguments)?, arguments),
+        ACT => {
+            let action = Asked::from(arguments)?;
+            allow(&lock(&shared), caller, &action)?;
+            let target = target(&shared, caller, arguments)?;
+            let done = act(&target, action, arguments);
+            show_changes(&shared, caller, target.number);
+            done
+        }
+        LOGS => logs(&target(&shared, caller, arguments)?, arguments),
+        RERUN => {
+            may_rerun(&lock(&shared), caller)?;
+            let target = target(&shared, caller, arguments)?;
+            let done = rerun(&target, arguments);
+            show_changes(&shared, caller, target.number);
+            done
+        }
+        _ => Err(format!("unknown tool {tool}")),
+    }
+}
+
+/// Reads the thread's pull request again when it is the one that changed.
+fn show_changes(shared: &Mutex<State>, caller: &str, number: u32) {
+    let mut state = lock(shared);
+    if state.pull_requests.number(caller) != Some(number) {
+        return;
+    }
+    state.pull_request_cache.outdate(caller);
+    let _ = state.pull_request_detail(caller);
+    state.pull_requests.check_soon(caller);
+    state.wake_sync();
+}
+
+fn cut(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        Some((at, _)) => format!("{}… [cut]", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+fn thread(thread: &ReviewThread) -> Value {
+    let comments: Vec<Value> = thread
+        .comments
+        .iter()
+        .map(|comment| {
+            json!({
+                "author": comment.author,
+                "at": comment.created_at,
+                "body": cut(&comment.body, COMMENT_CHARS),
+            })
+        })
+        .collect();
+    let mut shown = json!({ "id": thread.id, "comments": comments });
+    if let Some(path) = &thread.path {
+        shown["path"] = json!(path);
+        shown["line"] = json!(thread.line);
+    }
+    if thread.resolved {
+        shown["resolved"] = json!(true);
+    }
+    shown
+}
+
+fn read(target: &Target, arguments: &Value) -> Result<Value, String> {
+    let summary = target.summary()?;
+    let detail = target.detail()?;
+    let resolved = arguments["resolved"].as_bool().unwrap_or(false);
+    let (listed, left): (Vec<&ReviewThread>, Vec<&ReviewThread>) = detail
+        .review_threads
+        .iter()
+        .partition(|thread| resolved || !thread.resolved);
+    let mut answer = json!({
+        "number": summary.number,
+        "title": summary.title,
+        "url": summary.url,
+        "state": summary.state,
+        "author": summary.author,
+        "head": { "branch": summary.head_branch, "commit": summary.head_sha },
+        "base": summary.base_branch,
+        "description": cut(&detail.body, DESCRIPTION_CHARS),
+        "mergeability": detail.mergeability,
+        "mergeBlockers": detail.merge_blockers,
+        "reviewers": detail.reviewers,
+        "checks": detail.checks,
+        "openTasks": detail
+            .tasks
+            .iter()
+            .filter(|task| !task.resolved)
+            .map(|task| json!({ "id": task.id, "body": task.body }))
+            .collect::<Vec<_>>(),
+        "threads": listed.iter().take(LISTED_THREADS).map(|each| thread(each)).collect::<Vec<_>>(),
+    });
+    if listed.len() > LISTED_THREADS {
+        answer["threadsNotShown"] = json!(listed.len() - LISTED_THREADS);
+    }
+    if !left.is_empty() {
+        answer["resolvedThreads"] = json!(left.len());
+    }
+    Ok(answer)
+}
+
+/// What an agent asked to do, before what it needs of the pull request is read.
+#[derive(Debug, PartialEq)]
+enum Asked {
+    Ready(PullRequestAction),
+    Edit {
+        title: Option<String>,
+        body: Option<String>,
+    },
+    Approve,
+    Merge(Option<MergeMethod>),
+}
+
+impl Asked {
+    fn from(arguments: &Value) -> Result<Self, String> {
+        let id = || {
+            text(arguments, "id")
+                .map(str::to_owned)
+                .ok_or("`id` is required: pull_request_read lists them")
+        };
+        let body = || {
+            text(arguments, "body")
+                .map(str::to_owned)
+                .ok_or("`body` is empty")
+        };
+        Ok(Self::Ready(match text(arguments, "action") {
+            Some("comment") => match (text(arguments, "path"), &arguments["line"]) {
+                (None, Value::Null) => PullRequestAction::Comment { body: body()? },
+                (path, line) => PullRequestAction::CommentOnLine {
+                    place: DiffPlace {
+                        path: path.ok_or("`line` needs its `path`")?.to_owned(),
+                        line: line
+                            .as_u64()
+                            .and_then(|line| u32::try_from(line).ok())
+                            .ok_or("`path` needs a `line`")?,
+                        side: DiffSide::New,
+                    },
+                    body: body()?,
+                    pending: false,
+                },
+            },
+            Some("reply") => PullRequestAction::ReplyToThread {
+                thread_id: id()?,
+                body: body()?,
+            },
+            Some(action @ ("resolve" | "reopen")) => PullRequestAction::SetThreadResolved {
+                thread_id: id()?,
+                resolved: action == "resolve",
+            },
+            Some("complete_task") => PullRequestAction::SetTaskResolved {
+                task_id: id()?,
+                resolved: true,
+            },
+            Some("request_changes") => PullRequestAction::SetChangesRequested { requested: true },
+            Some("decline") => PullRequestAction::SetOpen { open: false },
+            Some("approve") => return Ok(Self::Approve),
+            Some("edit") => {
+                let title = text(arguments, "title").map(str::to_owned);
+                let body = arguments["body"].as_str().map(str::to_owned);
+                if title.is_none() && body.is_none() {
+                    return Err("pass `title`, `body` or both".into());
+                }
+                return Ok(Self::Edit { title, body });
+            }
+            Some("merge") => {
+                let method = match &arguments["method"] {
+                    Value::Null => None,
+                    method => Some(
+                        serde_json::from_value(method.clone())
+                            .map_err(|_| format!("unknown merge method {method}"))?,
+                    ),
+                };
+                return Ok(Self::Merge(method));
+            }
+            _ => return Err("unknown `action`".into()),
+        }))
+    }
+
+    /// A decision on the pull request that is the user's to make.
+    fn decides(&self) -> bool {
+        match self {
+            Self::Approve | Self::Merge(_) => true,
+            Self::Edit { .. } => false,
+            Self::Ready(action) => matches!(
+                action,
+                PullRequestAction::SetOpen { .. } | PullRequestAction::SetChangesRequested { .. }
+            ),
+        }
+    }
+}
+
+/// hoshi's tools run without asking, so what an agent would be asked about elsewhere is
+/// refused where the user approves each command.
+fn allow(state: &State, caller: &str, asked: &Asked) -> Result<(), String> {
+    let thread = state
+        .model
+        .thread(caller)
+        .ok_or("this thread no longer exists")?;
+    if thread.plan_mode {
+        return Err(
+            "this thread is planning: change the pull request once the plan is approved".into(),
+        );
+    }
+    if asked.decides() && thread.access_mode < AccessMode::Auto {
+        return Err("this thread's permissions leave that to the user: tell them to do it in hoshi's pull request panel".into());
+    }
+    Ok(())
+}
+
+/// A run can deploy and spends the workspace's minutes, so it is asked about like a command.
+fn may_rerun(state: &State, caller: &str) -> Result<(), String> {
+    let thread = state
+        .model
+        .thread(caller)
+        .ok_or("this thread no longer exists")?;
+    if thread.plan_mode {
+        return Err("this thread is planning: run it again once the plan is approved".into());
+    }
+    if thread.access_mode < AccessMode::Auto {
+        return Err("this thread's permissions leave that to the user: tell them to run it again on Bitbucket".into());
+    }
+    Ok(())
+}
+
+fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String> {
+    let at_head = || -> Result<(), String> {
+        let head = target.summary()?.head_sha.unwrap_or_default();
+        match text(arguments, "head") {
+            Some(read) if same_commit(read, &head) => Ok(()),
+            Some(_) => Err(format!(
+                "the head is now {head}: read what changed, then call again with it"
+            )),
+            None => Err(format!(
+                "pass `head`, the commit you read; it is now {head}"
+            )),
+        }
+    };
+    let decided = matches!(asked, Asked::Approve | Asked::Merge(_));
+    let action = match asked {
+        Asked::Ready(action) => action,
+        Asked::Approve => {
+            at_head()?;
+            PullRequestAction::SetApproved { approved: true }
+        }
+        Asked::Merge(method) => {
+            at_head()?;
+            let methods = target.detail()?.merge_methods;
+            let method = match method {
+                Some(method) if !methods.contains(&method) => {
+                    return Err(format!("the base branch allows only {}", json!(methods)));
+                }
+                Some(method) => method,
+                None => *methods.first().ok_or("the base branch allows no merge")?,
+            };
+            PullRequestAction::Merge { method }
+        }
+        Asked::Edit { title, body } => PullRequestAction::Edit {
+            title: match title {
+                Some(title) => title,
+                None => target.summary()?.title,
+            },
+            body,
+        },
+    };
+    let act = |action: &PullRequestAction| {
+        let id = target.number.to_string();
+        target
+            .forge
+            .act(&target.repository, target.number, &id, action)
+            .map_err(|error| target.error(&error))
+    };
+    act(&action)?;
+    let mut answer = json!({ "done": true, "number": target.number });
+    // Bitbucket takes no commit to decide on, so a push can come in between.
+    if decided
+        && let Some(read) = text(arguments, "head")
+        && let Ok(Some(head)) = target.summary().map(|summary| summary.head_sha)
+        && !same_commit(read, &head)
+    {
+        if action == (PullRequestAction::SetApproved { approved: true }) {
+            act(&PullRequestAction::SetApproved { approved: false }).map_err(|error| {
+                format!(
+                    "a push moved the head to {head} meanwhile, and taking the approval back failed, so the pull request stays approved with commits nobody read: tell the user ({error})"
+                )
+            })?;
+            return Err(format!(
+                "a push moved the head to {head} meanwhile, so the approval was taken back: read what changed, then call again with it"
+            ));
+        }
+        answer["warning"] = json!(format!(
+            "a push moved the head to {head} meanwhile, and that is what was merged: tell the user"
+        ));
+    }
+    Ok(answer)
+}
+
+/// Whether `read`, as an agent gives it, names the commit `head`; either may be short.
+fn same_commit(read: &str, head: &str) -> bool {
+    let (read, head) = (read.to_lowercase(), head.to_lowercase());
+    read.len() >= 7 && head.len() >= 7 && (read.starts_with(&head) || head.starts_with(&read))
+}
+
+/// The checks a call names, or every failing one; those of one run count once.
+fn checks(target: &Target, arguments: &Value) -> Result<Vec<PullRequestCheck>, String> {
+    pick_checks(target.detail()?.checks, text(arguments, "check"))
+}
+
+fn pick_checks(
+    all: Vec<PullRequestCheck>,
+    name: Option<&str>,
+) -> Result<Vec<PullRequestCheck>, String> {
+    let names = json!(all.iter().map(|check| &check.name).collect::<Vec<_>>());
+    let mut picked: Vec<PullRequestCheck> = Vec::new();
+    for check in all {
+        let wanted = match name {
+            Some(name) => check.name.eq_ignore_ascii_case(name),
+            None => check.state == ChecksState::Failing,
+        };
+        let known = check.url.is_some() && picked.iter().any(|each| each.url == check.url);
+        if wanted && !known {
+            picked.push(check);
+        }
+    }
+    if picked.is_empty() {
+        return Err(match name {
+            Some(name) => format!("there is no check {name}, only {names}"),
+            None => format!("no check is failing; pass `check` to name one of {names}"),
+        });
+    }
+    Ok(picked)
+}
+
+fn logs(target: &Target, arguments: &Value) -> Result<Value, String> {
+    let checks = checks(target, arguments)?;
+    let lines = arguments["lines"]
+        .as_u64()
+        .unwrap_or(LOG_LINES)
+        .clamp(1, MAX_LOG_LINES) as usize;
+    let shown = checks.len().min(LOGGED_CHECKS);
+    let mut answers = Vec::new();
+    for check in &checks[..shown] {
+        let read = target
+            .forge
+            .check_logs(&target.repository, check, (lines / shown).max(1));
+        answers.push(match read {
+            Ok(logs) => {
+                let steps: Vec<Value> = logs
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        json!({
+                            "step": step.name,
+                            "result": step.result,
+                            "log": step.log,
+                            "truncated": step.truncated,
+                        })
+                    })
+                    .collect();
+                let mut answer =
+                    json!({ "check": check.name, "result": logs.result, "steps": steps });
+                if !logs.also_failed.is_empty() {
+                    answer["alsoFailed"] = json!(logs.also_failed);
+                }
+                answer
+            }
+            Err(error) if shown == 1 => return Err(pipeline_error(target, &error)),
+            Err(error) => json!({ "check": check.name, "error": pipeline_error(target, &error) }),
+        });
+    }
+    let mut answer = json!({ "number": target.number, "checks": answers });
+    if checks.len() > shown {
+        let left: Vec<&str> = checks[shown..]
+            .iter()
+            .map(|check| check.name.as_str())
+            .collect();
+        answer["notRead"] = json!(left);
+    }
+    Ok(answer)
+}
+
+fn rerun(target: &Target, arguments: &Value) -> Result<Value, String> {
+    let checks = checks(target, arguments)?;
+    let head = target.summary()?.head_sha.unwrap_or_default();
+    let mut answers = Vec::new();
+    for check in &checks {
+        let started = target.forge.rerun_check(&target.repository, check, &head);
+        answers.push(match started {
+            Ok(url) => json!({ "check": check.name, "url": url }),
+            Err(error) if checks.len() == 1 => return Err(pipeline_error(target, &error)),
+            Err(error) => json!({ "check": check.name, "error": pipeline_error(target, &error) }),
+        });
+    }
+    Ok(json!({ "number": target.number, "started": answers }))
+}
+
+fn pipeline_error(target: &Target, error: &ForgeError) -> String {
+    match error {
+        ForgeError::NotFound => "Bitbucket no longer has this pipeline".into(),
+        ForgeError::Rejected(reason) => reason.clone(),
+        error => agent_error(error, &target.repository),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(name: &str, state: ChecksState, url: &str) -> PullRequestCheck {
+        PullRequestCheck {
+            name: name.into(),
+            state,
+            url: Some(url.into()),
+        }
+    }
+
+    #[test]
+    fn failing_checks_are_picked_once_per_run() {
+        let all = vec![
+            check("Lint", ChecksState::Passing, "r1"),
+            check("Tests", ChecksState::Failing, "r2"),
+            check("Tests (PR)", ChecksState::Failing, "r2"),
+            check("Types", ChecksState::Failing, "r3"),
+        ];
+        let names = |name: Option<&str>| {
+            pick_checks(all.clone(), name)
+                .map(|checks| checks.into_iter().map(|c| c.name).collect::<Vec<_>>())
+        };
+        assert_eq!(names(None).unwrap(), ["Tests", "Types"]);
+        assert_eq!(names(Some("lint")).unwrap(), ["Lint"]);
+        assert!(names(Some("Deploy")).unwrap_err().contains("Types"));
+        assert!(pick_checks(vec![all[0].clone()], None).is_err());
+    }
+
+    #[test]
+    fn actions_say_what_they_lack_and_which_are_the_users() {
+        let asked = |arguments: Value| Asked::from(&arguments);
+        assert_eq!(
+            asked(json!({ "action": "reply", "id": "9", "body": "Done" })),
+            Ok(Asked::Ready(PullRequestAction::ReplyToThread {
+                thread_id: "9".into(),
+                body: "Done".into()
+            }))
+        );
+        assert!(asked(json!({ "action": "reply", "body": "Done" })).is_err());
+        assert!(asked(json!({ "action": "comment", "body": " " })).is_err());
+        assert_eq!(
+            asked(json!({ "action": "comment", "path": "a.rs", "line": 4, "body": "Why?" })),
+            Ok(Asked::Ready(PullRequestAction::CommentOnLine {
+                place: DiffPlace {
+                    path: "a.rs".into(),
+                    line: 4,
+                    side: DiffSide::New
+                },
+                body: "Why?".into(),
+                pending: false
+            }))
+        );
+        for lacking in [json!({ "path": "a.rs" }), json!({ "line": 4 })] {
+            let mut arguments = json!({ "action": "comment", "body": "Why?" });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(lacking.as_object().unwrap().clone());
+            assert!(asked(arguments).is_err());
+        }
+        assert!(asked(json!({ "action": "edit" })).is_err());
+        assert!(asked(json!({ "action": "merge", "method": "octopus" })).is_err());
+        for (action, decides) in [
+            ("merge", true),
+            ("decline", true),
+            ("approve", true),
+            ("request_changes", true),
+        ] {
+            let asked = asked(json!({ "action": action })).unwrap();
+            assert_eq!(asked.decides(), decides, "{action}");
+        }
+        let resolve = asked(json!({ "action": "resolve", "id": "9" })).unwrap();
+        assert!(!resolve.decides());
+    }
+
+    #[test]
+    fn a_head_matches_by_its_short_hash_but_never_by_nothing() {
+        assert!(same_commit("1234567890ABCDEF", "1234567890ab"));
+        assert!(same_commit("1234567", "1234567890ab"));
+        assert!(!same_commit("", "1234567890ab"));
+        assert!(!same_commit("1234567890ab", ""));
+        assert!(!same_commit("7654321", "1234567890ab"));
+    }
+}

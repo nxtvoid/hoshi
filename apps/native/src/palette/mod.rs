@@ -5,6 +5,7 @@ pub(crate) mod add_project;
 mod commands;
 mod folder_path;
 mod frame;
+mod issues;
 mod pull_requests;
 mod search;
 #[cfg(test)]
@@ -20,6 +21,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::*;
 use hoshi_ui::prelude::*;
+use issues::IssueSearch;
 use pull_requests::PullRequestSearch;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -44,6 +46,7 @@ pub enum Mode {
     NewThread,
     AddProject,
     PullRequests,
+    Issues,
 }
 
 /// What the sidebar shows, which decides where a new thread goes, as the web reads its store.
@@ -81,6 +84,7 @@ pub struct Palette {
     icons: HashMap<String, Option<PathBuf>>,
     add: AddProject,
     pulls: PullRequestSearch,
+    issues: IssueSearch,
     sidebar: Option<SidebarScope>,
     _subscriptions: Vec<Subscription>,
 }
@@ -129,6 +133,7 @@ impl Palette {
             icons: HashMap::new(),
             add: AddProject::default(),
             pulls: PullRequestSearch::default(),
+            issues: IssueSearch::default(),
             sidebar: None,
             _subscriptions: subscriptions,
         };
@@ -145,9 +150,12 @@ impl Palette {
         self.busy = None;
         self.add = AddProject::default();
         self.pulls = PullRequestSearch::default();
+        self.issues = IssueSearch::default();
         self.set_query(String::new(), window, cx);
-        if mode == Mode::PullRequests {
-            self.search_pull_requests(cx);
+        match mode {
+            Mode::PullRequests => self.search_pull_requests(cx),
+            Mode::Issues => self.search_issues(cx),
+            _ => {}
         }
     }
 
@@ -185,6 +193,7 @@ impl Palette {
         match self.mode {
             Mode::AddProject => self.schedule_listing(cx),
             Mode::PullRequests if changed => self.search_pull_requests(cx),
+            Mode::Issues if changed => self.search_issues(cx),
             _ => {}
         }
         cx.notify();
@@ -195,6 +204,7 @@ impl Palette {
             Mode::Commands => m::palette_placeholder(),
             Mode::NewThread => m::new_thread_in_placeholder(),
             Mode::PullRequests => m::palette_pull_request_placeholder(),
+            Mode::Issues => m::palette_issue_placeholder(),
             Mode::AddProject => self.add.placeholder(),
         };
         self.input.update(cx, |input, cx| {
@@ -223,6 +233,7 @@ impl Palette {
             Mode::NewThread => self.new_thread_frame(cx),
             Mode::AddProject => self.add_project_frame(cx),
             Mode::PullRequests => self.pull_requests_frame(cx),
+            Mode::Issues => self.issues_frame(cx),
         }
     }
 
@@ -292,7 +303,15 @@ impl Palette {
         None
     }
 
+    /// What is listed answers the query before.
+    fn is_outdated(&self) -> bool {
+        self.mode == Mode::Issues && self.issues.searching
+    }
+
     fn enter(&mut self, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_outdated() {
+            return;
+        }
         let submits = self.frame(cx).submits;
         let entry = self.highlighted(cx);
         if submits && (entry.is_none() || held) {
@@ -303,6 +322,9 @@ impl Palette {
     }
 
     fn tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_outdated() {
+            return;
+        }
         match self.highlighted(cx) {
             Some(entry) => self.run(entry, window, cx),
             None => self.complete_tab(window, cx),
@@ -340,6 +362,7 @@ impl Palette {
             Target::PullRequest(pull_request) => {
                 self.start_from_pull_request(key, *pull_request, cx)
             }
+            Target::Issue(issue) => self.start_from_issue(key, *issue, cx),
         }
     }
 
@@ -367,12 +390,33 @@ impl Palette {
         None
     }
 
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_searching_issues(&self) -> bool {
+        self.issues.searching
+    }
+
+    #[cfg(test)]
+    pub fn entry_keys(&self, cx: &App) -> Vec<String> {
+        let groups = self.frame(cx).groups;
+        groups
+            .into_iter()
+            .flat_map(|group| group.entries)
+            .map(|entry| entry.key)
+            .collect()
+    }
+
     fn title(&self) -> String {
         match self.mode {
             Mode::Commands => m::palette_label(),
             Mode::NewThread => m::new_thread(),
             Mode::AddProject => m::add_project(),
             Mode::PullRequests => m::new_thread_from_pull_request(),
+            Mode::Issues => m::new_thread_from_issue(),
         }
     }
 

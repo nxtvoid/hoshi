@@ -102,7 +102,11 @@ impl State {
             (true, None) => return Err("a chat has no repository: leave `worktree` out".into()),
             (true, Some(project)) => {
                 let mut plan = self
-                    .plan_worktree(&thread_id, project, None)
+                    .plan_worktree(
+                        &thread_id,
+                        project,
+                        &hoshi_core::ThreadWorkspace::NewWorktree,
+                    )
                     .map_err(|error| error.to_string())?;
                 plan.base = base.map(str::to_owned);
                 let path = plan.path.to_string_lossy().into_owned();

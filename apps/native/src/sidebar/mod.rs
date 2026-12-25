@@ -253,6 +253,12 @@ impl Sidebar {
     }
 }
 
+impl Sidebar {
+    pub fn width(&self) -> f32 {
+        self.prefs.width
+    }
+}
+
 impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.hoshi().clone();
