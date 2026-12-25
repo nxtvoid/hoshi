@@ -1727,8 +1727,12 @@ fn deleting_a_thread_forgets_its_events_and_the_sequence_keeps_growing() {
             NOW,
         )
         .unwrap();
-    store.link_issue("t", Some("SHOP-1")).unwrap();
-    store.link_issue("u", Some("SHOP-2")).unwrap();
+    store
+        .link_issue("t", Some(("acme.atlassian.net", "SHOP-1")))
+        .unwrap();
+    store
+        .link_issue("u", Some(("acme.atlassian.net", "SHOP-2")))
+        .unwrap();
     let before = store.snapshot().unwrap().sequence;
 
     let deleted = store
@@ -1745,7 +1749,10 @@ fn deleting_a_thread_forgets_its_events_and_the_sequence_keeps_growing() {
     assert_eq!(event_threads(&store), ["u", "u", "t"]);
     assert_eq!(
         store.issue_links().unwrap(),
-        [("u".to_owned(), "SHOP-2".to_owned())]
+        HashMap::from([(
+            "u".to_owned(),
+            ("acme.atlassian.net".to_owned(), "SHOP-2".to_owned())
+        )])
     );
     let next = store.append(&[answer("u", "c")], NOW).unwrap();
     assert_eq!(next, [before + 2]);

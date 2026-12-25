@@ -303,6 +303,9 @@ impl Engine {
         let mut state = lock(&self.state);
         match restored {
             Ok(()) => {
+                if let Command::MessageSend { text, .. } = &command {
+                    state.link_issue_named_in(&thread_id, text);
+                }
                 state.start_worktree_setup(&thread_id);
                 state.end_op(op, Some(command))?;
             }

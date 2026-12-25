@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Where a token with its own scopes is taken, instead of at the site.
@@ -190,6 +191,9 @@ pub struct Jira {
     source: CredentialSource,
     /// `None` until read from `source`.
     credentials: Mutex<Option<Option<JiraCredentials>>>,
+    /// Counts the times the credentials were forgotten, so nothing the account before read
+    /// is kept for the next one.
+    connection: AtomicU64,
     /// The site's field for sprints, which each one numbers its own way.
     sprint_field: Mutex<Option<Option<String>>>,
     projects: Mutex<Option<(Instant, Vec<String>)>>,
@@ -251,10 +255,23 @@ impl Jira {
             agent,
             source: Box::new(source),
             credentials: Mutex::new(None),
+            connection: AtomicU64::new(0),
             sprint_field: Mutex::new(None),
             projects: Mutex::new(None),
             me: Mutex::new(None),
             media: Mutex::default(),
+        }
+    }
+
+    fn connection(&self) -> u64 {
+        self.connection.load(Ordering::SeqCst)
+    }
+
+    /// Keeps in `cache` what was asked for at `connection`, unless it is another one now.
+    fn keep<T>(&self, cache: &Mutex<T>, connection: u64, put: impl FnOnce(&mut T)) {
+        let mut cache = lock(cache);
+        if self.connection() == connection {
+            put(&mut cache);
         }
     }
 
@@ -346,6 +363,7 @@ impl Jira {
         if let Some(known) = lock(&self.media).get(attachment) {
             return Some(known.clone());
         }
+        let connection = self.connection();
         let path = format!("/rest/api/3/attachment/content/{}", encoded(attachment));
         let (url, authorization) = self.address(&path).ok()?;
         let answer = self
@@ -361,7 +379,9 @@ impl Jira {
         let target = answer.headers().get("location")?.to_str().ok()?;
         let (_, rest) = target.split_once("/file/")?;
         let id = rest.split(['/', '?']).next()?.to_owned();
-        lock(&self.media).insert(attachment.to_owned(), id.clone());
+        self.keep(&self.media, connection, |media| {
+            media.insert(attachment.to_owned(), id.clone());
+        });
         Some(id)
     }
 
@@ -440,6 +460,7 @@ impl Jira {
         if let Some(known) = &*lock(&self.sprint_field) {
             return known.clone();
         }
+        let connection = self.connection();
         let fields: Vec<Field> = self.get("/rest/api/3/field").ok()?;
         let found = fields
             .into_iter()
@@ -451,7 +472,9 @@ impl Jira {
                 custom == Some(SPRINT_FIELD)
             })
             .map(|field| field.id);
-        *lock(&self.sprint_field) = Some(found.clone());
+        self.keep(&self.sprint_field, connection, |field| {
+            *field = Some(found.clone())
+        });
         found
     }
 
@@ -531,6 +554,7 @@ impl IssueTracker for Jira {
     }
 
     fn forget_credentials(&self) {
+        self.connection.fetch_add(1, Ordering::SeqCst);
         *lock(&self.credentials) = None;
         *lock(&self.sprint_field) = None;
         *lock(&self.projects) = None;
@@ -555,6 +579,7 @@ impl IssueTracker for Jira {
         {
             return Ok(projects.clone());
         }
+        let connection = self.connection();
         let mut projects = Vec::new();
         for page in 0..PROJECT_PAGES {
             let start = page * PAGE;
@@ -567,7 +592,9 @@ impl IssueTracker for Jira {
                 break;
             }
         }
-        *lock(&self.projects) = Some((Instant::now(), projects.clone()));
+        self.keep(&self.projects, connection, |known| {
+            *known = Some((Instant::now(), projects.clone()))
+        });
         Ok(projects)
     }
 
@@ -680,8 +707,9 @@ impl IssueTracker for Jira {
         if let Some(me) = &*lock(&self.me) {
             return Ok(me.clone());
         }
+        let connection = self.connection();
         let me = self.get::<RawUser>("/rest/api/3/myself")?.person();
-        *lock(&self.me) = Some(me.clone());
+        self.keep(&self.me, connection, |known| *known = Some(me.clone()));
         Ok(me)
     }
 

@@ -13,6 +13,8 @@ pub struct IssueSearch {
     /// Each with whether the project has a thread on it; `None` until the first search answers.
     results: Option<Vec<(Issue, bool)>>,
     error: Option<String>,
+    /// What shows still answers the query before.
+    pub(super) searching: bool,
     task: Option<Task<()>>,
 }
 
@@ -31,6 +33,7 @@ impl Palette {
         };
         let engine = self.workspace.read(cx).engine.clone();
         let query = self.query.clone();
+        self.issues.searching = true;
         self.issues.task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DELAY).await;
             let found = cx
@@ -48,6 +51,7 @@ impl Palette {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.issues.searching = false;
                 match found {
                     Ok(found) => {
                         this.issues.results = Some(found);
@@ -151,9 +155,10 @@ impl Palette {
                         });
                         this.workspace.update(cx, |workspace, cx| {
                             if new {
-                                workspace.drafts.insert(
-                                    crate::drafts::key(Some(&thread_id), None),
+                                workspace.set_draft(
+                                    &crate::drafts::key(Some(&thread_id), None),
                                     crate::drafts::Draft::from_text(&prompt),
+                                    cx,
                                 );
                             }
                             workspace.open_thread(&thread_id, cx)

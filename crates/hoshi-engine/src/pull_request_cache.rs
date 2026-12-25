@@ -139,6 +139,8 @@ pub struct PullRequestCache {
     changes: HashMap<String, Vec<Change>>,
     /// The generation each thread's detail read started at.
     read_from: HashMap<String, u64>,
+    /// The threads whose detail changed elsewhere while it was being read.
+    outdated: HashSet<String>,
     /// Counts the changes the forge took: a read started at it or later has them all.
     generation: u64,
     next_change: u64,
@@ -185,12 +187,13 @@ impl PullRequestCache {
         now: Instant,
     ) -> (Option<PullRequestDetail>, bool) {
         let from = self.read_from.remove(thread_id).unwrap_or(self.generation);
+        let outdated = self.outdated.remove(thread_id);
         let landed = read.is_some();
         self.details.finish_reading(thread_id, read, now);
-        let mut again = false;
+        let mut again = landed && outdated;
         if landed && let Some(changes) = self.changes.get_mut(thread_id) {
             changes.retain(|change| change.taken.is_none_or(|taken| taken > from));
-            again = changes.iter().any(|change| change.taken.is_some());
+            again |= changes.iter().any(|change| change.taken.is_some());
         }
         if again {
             self.details.invalidate(thread_id);
@@ -292,6 +295,9 @@ impl PullRequestCache {
     /// Makes the next look at the detail read it again, as when it changed elsewhere.
     pub fn outdate(&mut self, thread_id: &str) {
         self.details.invalidate(thread_id);
+        if self.details.reading.contains(thread_id) {
+            self.outdated.insert(thread_id.to_owned());
+        }
     }
 
     pub fn identity(&mut self, id: &str) -> std::sync::Arc<()> {
@@ -310,6 +316,7 @@ impl PullRequestCache {
         self.files.forget(thread_id);
         self.changes.remove(thread_id);
         self.read_from.remove(thread_id);
+        self.outdated.remove(thread_id);
     }
 }
 
@@ -481,6 +488,20 @@ mod tests {
             !approved(shown) && !again,
             "a read from after the answer is the forge's word"
         );
+    }
+
+    #[test]
+    fn a_detail_that_changes_elsewhere_while_it_is_read_is_read_again() {
+        let mut cache = PullRequestCache::default();
+        let now = Instant::now();
+        let v1 = version(3, "a");
+        let read = || Some((v1.clone(), detail(false)));
+        assert!(cache.detail("t", &v1, now).1);
+        cache.outdate("t");
+        assert!(!cache.detail("t", &v1, now).1, "already being read");
+        assert!(cache.finish_detail("t", read(), now).1);
+        assert!(!cache.finish_detail("t", read(), now).1);
+        assert!(!cache.detail("t", &v1, now).1);
     }
 
     #[test]

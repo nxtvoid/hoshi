@@ -289,10 +289,7 @@ pub fn reviewer_choices(
         .filter(|each| {
             let login = each.login.as_str();
             let taken = Some(login) == author || current.contains(&login);
-            let shared = candidates
-                .iter()
-                .any(|other| other.login == login && other.id != each.id);
-            !taken || shared
+            !taken || each.shares_login
         })
         .cloned()
         .collect()
@@ -604,6 +601,7 @@ mod tests {
             id: id.into(),
             login: login.into(),
             name: None,
+            shares_login: false,
         };
         let choices = |candidates: &[ReviewerCandidate]| {
             reviewer_choices(candidates, Some("me"), &["bo"])
@@ -613,8 +611,8 @@ mod tests {
         };
         let mut candidates = vec![account("1", "me"), account("2", "ana"), account("3", "bo")];
         assert_eq!(choices(&candidates), ["2"]);
-        candidates.push(account("4", "bo"));
-        assert_eq!(choices(&candidates), ["2", "3", "4"]);
+        candidates[2].shares_login = true;
+        assert_eq!(choices(&candidates), ["2", "3"], "it may be the other bo");
         let labels = ["Bug", "ui", "debug"].map(|name| PullRequestLabel {
             name: name.into(),
             color: "fff000".into(),

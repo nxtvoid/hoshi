@@ -396,6 +396,7 @@ fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String
             )),
         }
     };
+    let decided = matches!(asked, Asked::Approve | Asked::Merge(_));
     let action = match asked {
         Asked::Ready(action) => action,
         Asked::Approve => {
@@ -422,16 +423,32 @@ fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String
             body,
         },
     };
-    target
-        .forge
-        .act(
-            &target.repository,
-            target.number,
-            &target.number.to_string(),
-            &action,
-        )
-        .map(|()| json!({ "done": true, "number": target.number }))
-        .map_err(|error| target.error(&error))
+    let act = |action: &PullRequestAction| {
+        let id = target.number.to_string();
+        target
+            .forge
+            .act(&target.repository, target.number, &id, action)
+            .map_err(|error| target.error(&error))
+    };
+    act(&action)?;
+    let mut answer = json!({ "done": true, "number": target.number });
+    // Bitbucket takes no commit to decide on, so a push can come in between.
+    if decided
+        && let Some(read) = text(arguments, "head")
+        && let Ok(Some(head)) = target.summary().map(|summary| summary.head_sha)
+        && !same_commit(read, &head)
+    {
+        if action == (PullRequestAction::SetApproved { approved: true }) {
+            act(&PullRequestAction::SetApproved { approved: false })?;
+            return Err(format!(
+                "a push moved the head to {head} meanwhile, so the approval was taken back: read what changed, then call again with it"
+            ));
+        }
+        answer["warning"] = json!(format!(
+            "a push moved the head to {head} meanwhile, and that is what was merged: tell the user"
+        ));
+    }
+    Ok(answer)
 }
 
 /// Whether `read`, as an agent gives it, names the commit `head`; either may be short.

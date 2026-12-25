@@ -806,6 +806,7 @@ impl super::pull_request::PullRequestForge for FakeForge {
                 id: format!("id-{login}"),
                 login: login.into(),
                 name: None,
+                shares_login: false,
             })
             .to_vec())
     }
@@ -967,6 +968,68 @@ fn a_reply_goes_to_its_review_thread_and_a_refusal_shows_the_forges_words(cx: &m
 }
 
 #[gpui_kit::test]
+fn a_comment_being_written_follows_its_line_when_the_diff_changes(cx: &mut TestAppContext) {
+    use super::pull_request::{Editing, Tab};
+    use hoshi_core::{DiffPlace, DiffSide, PullRequestAction};
+    let mut h = harness(cx, "pr-line-moves", 0);
+    let forge = Arc::new(FakeForge::default());
+    let surface = pull_request_surface(&mut h, forge.clone());
+    surface.update(&mut h.cx, |surface, cx| surface.select(Tab::Code, cx));
+    h.cx.run_until_parked();
+    let files = surface.read_with(&h.cx, |surface, _| surface.changed_files().unwrap());
+    let show = |h: &mut Harness, diff: &str| {
+        files.update(&mut h.cx, |files, cx| {
+            files.show_diff("src/other.rs", diff, cx)
+        });
+        redraw(&mut h.cx);
+    };
+    let at = |line| DiffPlace {
+        path: "src/other.rs".into(),
+        line,
+        side: DiffSide::New,
+    };
+    let writing = |h: &Harness, line| {
+        surface.read_with(&h.cx, |surface, _| {
+            surface.is_editing(&Editing::Line(at(line)))
+        })
+    };
+    show(&mut h, "@@ -1,3 +1,4 @@\n {\n+let a = 1;\n }\n {");
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_line(at(2), window, cx);
+        surface.type_into(&Editing::Line(at(2)), "Why?", window, cx);
+        surface.start_line(at(3), window, cx);
+        surface.type_into(&Editing::Line(at(3)), "Close it", window, cx);
+    });
+
+    show(&mut h, "@@ -1,3 +1,5 @@\n {\n+// new\n+let a = 1;\n }\n {");
+    assert!(!writing(&h, 2) && writing(&h, 3) && writing(&h, 4));
+    assert!(h.cx.debug_bounds("line-adrift").is_none());
+
+    show(&mut h, "@@ -1,3 +1,4 @@\n {\n+// new\n }\n {");
+    assert!(h.cx.debug_bounds("line-adrift").is_some());
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        for line in [3, 4] {
+            surface.send_text(Editing::Line(at(line)), false, window, cx);
+        }
+    });
+    redraw(&mut h.cx);
+    let said = |body: &str, line| PullRequestAction::CommentOnLine {
+        place: at(line),
+        body: body.into(),
+        pending: false,
+    };
+    assert_eq!(actions(&forge), [said("Close it", 3)]);
+
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_line(at(2), window, cx);
+        surface.send_text(Editing::Line(at(2)), false, window, cx);
+    });
+    redraw(&mut h.cx);
+    assert_eq!(actions(&forge).last(), Some(&said("Why?", 2)));
+    assert!(h.cx.debug_bounds("line-adrift").is_none());
+}
+
+#[gpui_kit::test]
 fn a_comment_on_a_line_goes_at_once_or_waits_in_the_review(cx: &mut TestAppContext) {
     use super::pull_request::{Editing, Tab};
     use hoshi_core::{DiffPlace, DiffSide, PendingComment, PullRequestAction, ReviewVerdict};
@@ -1052,14 +1115,16 @@ fn a_comment_on_a_line_goes_at_once_or_waits_in_the_review(cx: &mut TestAppConte
     );
     surface.update_in(&mut h.cx, |surface, window, cx| {
         surface.type_into(&Editing::Review, "Never mind", window, cx);
-        surface.discard_review(1, window, cx);
+        surface.discard_review(window, cx);
     });
     advance(&mut h, Duration::from_millis(500));
     press(&mut h, "enter");
     advance(&mut h, Duration::from_secs(1));
     assert_eq!(
         actions(&forge).last(),
-        Some(&PullRequestAction::DiscardReview)
+        Some(&PullRequestAction::DiscardReview {
+            comments: vec!["p1".into()]
+        })
     );
     surface.update_in(&mut h.cx, |surface, window, cx| {
         surface.submit_review(ReviewVerdict::Comment, window, cx)

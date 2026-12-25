@@ -388,14 +388,54 @@ pub fn is_lossy(document: &Value) -> bool {
 /// The document Jira keeps for `text`, in Markdown.
 pub fn from_markdown(text: &str) -> Value {
     let content = match to_mdast(text, &ParseOptions::gfm()) {
-        Ok(Node::Root(root)) => root
-            .children
-            .iter()
-            .flat_map(|node| to_blocks(node, false))
-            .collect(),
+        Ok(mut document) => {
+            let mut targets = HashMap::new();
+            definitions(&document, &mut targets);
+            resolve(&mut document, &targets);
+            to_blocks(&document, false)
+        }
         _ => vec![paragraph(words(text, &[]))],
     };
     json!({ "version": 1, "type": "doc", "content": content })
+}
+
+/// Where the references of a text point, by identifier; the first definition of one counts.
+fn definitions(node: &Node, targets: &mut HashMap<String, String>) {
+    if let Node::Definition(definition) = node {
+        targets
+            .entry(definition.identifier.clone())
+            .or_insert_with(|| definition.url.clone());
+    }
+    for child in node.children().into_iter().flatten() {
+        definitions(child, targets);
+    }
+}
+
+/// Turns the links and images that name a definition into ones with its address.
+fn resolve(node: &mut Node, targets: &HashMap<String, String>) {
+    let target = |identifier: &str| targets.get(identifier).cloned().unwrap_or_default();
+    match node {
+        Node::LinkReference(link) => {
+            *node = Node::Link(mdast::Link {
+                url: target(&link.identifier),
+                children: std::mem::take(&mut link.children),
+                position: link.position.take(),
+                title: None,
+            });
+        }
+        Node::ImageReference(image) => {
+            *node = Node::Image(mdast::Image {
+                url: target(&image.identifier),
+                alt: std::mem::take(&mut image.alt),
+                position: image.position.take(),
+                title: None,
+            });
+        }
+        _ => {}
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        resolve(child, targets);
+    }
 }
 
 fn paragraph(content: Vec<Value>) -> Value {
@@ -659,6 +699,16 @@ mod tests {
         ] {
             assert_eq!(round(text), text);
         }
+    }
+
+    #[test]
+    fn references_go_where_their_definitions_point() {
+        assert_eq!(
+            round(
+                "See [the docs][Ref] and ![diagram][pic].\n\n> [ref]\n\n[ref]: https://example.com/a\n[pic]: https://example.com/b.png"
+            ),
+            "See [the docs](https://example.com/a) and [diagram](https://example.com/b.png).\n\n> [ref](https://example.com/a)"
+        );
     }
 
     #[test]

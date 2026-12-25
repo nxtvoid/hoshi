@@ -5,7 +5,7 @@ mod review;
 mod summary;
 mod timeline;
 
-use super::changes::{ChangedFiles, Files, Remarks, Source, totals};
+use super::changes::{ChangedFiles, DiffRead, Files, Quoted, Remarks, Source, totals};
 use super::panel_message;
 use crate::m;
 use crate::state::Workspace;
@@ -81,6 +81,15 @@ impl Editing {
 struct TextBox {
     state: Entity<TextareaState>,
     _changes: Subscription,
+}
+
+/// A comment being written on a line of the diff.
+struct LineDraft {
+    text: TextBox,
+    /// The code it is about, to find it again once the diff changes.
+    code: Option<Quoted>,
+    /// That code is gone, so it can't be sent until it is moved to another line.
+    adrift: bool,
 }
 
 /// What changes when the forge's pull request changes, so the detail is read again.
@@ -359,7 +368,7 @@ pub struct PullRequestSurface {
     comment: Option<TextBox>,
     task: Option<TextBox>,
     edits: HashMap<String, TextBox>,
-    lines: HashMap<DiffPlace, TextBox>,
+    lines: HashMap<DiffPlace, LineDraft>,
     review: Option<TextBox>,
     reviewers: ReviewerPicker,
     labels: LabelPicker,
@@ -656,6 +665,10 @@ impl PullRequestSurface {
                     .with_remarks(remarks)
             });
             cx.observe(&code, |_, _, cx| cx.notify()).detach();
+            cx.subscribe(&code, |this, code, DiffRead { path }, cx| {
+                this.follow_lines(&code, path, cx)
+            })
+            .detach();
             self.code = Some(code);
             self.place_remarks(cx);
         }
@@ -762,7 +775,7 @@ impl PullRequestSurface {
             Editing::Comment => self.comment.as_ref(),
             Editing::Task => self.task.as_ref(),
             Editing::EditComment(id) => self.edits.get(id),
-            Editing::Line(place) => self.lines.get(place),
+            Editing::Line(place) => self.lines.get(place).map(|draft| &draft.text),
             Editing::Review => self.review.as_ref(),
         }
         .map(|text_box| &text_box.state)
@@ -797,7 +810,7 @@ impl PullRequestSurface {
             .chain(
                 self.lines
                     .iter()
-                    .map(|(place, text_box)| (Editing::Line(place.clone()), text_box)),
+                    .map(|(place, draft)| (Editing::Line(place.clone()), &draft.text)),
             )
             .chain(
                 self.review
@@ -955,7 +968,7 @@ impl PullRequestSurface {
             return;
         };
         let text = state.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || self.is_adrift(&editing) {
             return;
         }
         let action = match &editing {
@@ -990,9 +1003,9 @@ impl PullRequestSurface {
             Editing::Title | Editing::Review => return,
         };
         self.run(action, window, cx, move |this, window, cx| {
-            if this.text_box(&editing) != Some(&state) {
+            let Some(editing) = this.now_at(editing, &state) else {
                 return;
-            }
+            };
             if editing == Editing::Comment {
                 state.update(cx, |state, cx| state.set_value("", window, cx));
             } else {
@@ -1117,6 +1130,22 @@ impl PullRequestSurface {
             .into_any_element()
     }
 
+    /// Where the box `state` is by now, as a line's moves with its code; `None` once it closed.
+    fn now_at(&self, editing: Editing, state: &Entity<TextareaState>) -> Option<Editing> {
+        if self.text_box(&editing) == Some(state) {
+            return Some(editing);
+        }
+        self.lines
+            .iter()
+            .find(|(_, draft)| draft.text.state == *state)
+            .map(|(place, _)| Editing::Line(place.clone()))
+    }
+
+    fn is_adrift(&self, editing: &Editing) -> bool {
+        matches!(editing, Editing::Line(place)
+            if self.lines.get(place).is_some_and(|draft| draft.adrift))
+    }
+
     fn is_blank(&self, editing: &Editing, cx: &App) -> bool {
         self.text_box(editing)
             .is_none_or(|state| state.read(cx).value().trim().is_empty())
@@ -1127,6 +1156,7 @@ impl PullRequestSurface {
         let Some(state) = self.text_box(editing).cloned() else {
             return div().into_any_element();
         };
+        let to_agent = self.sending && matches!(editing, Editing::Line(_));
         let key = editing.key();
         div()
             .debug_selector(move || format!("pr-editor-{key}"))
@@ -1140,7 +1170,7 @@ impl PullRequestSurface {
                 text_area(&state)
                     .appearance(false)
                     .xsmall()
-                    .disabled(self.pending),
+                    .disabled(self.pending || to_agent),
             )
             .into_any_element()
     }

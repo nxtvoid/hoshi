@@ -49,6 +49,9 @@ query($owner: String!, $name: String!, $number: Int!) {
           }
         }
       }
+      reviews(first: 1, states: [PENDING]) { nodes {
+        comments(first: 100) { nodes { id body path line replyTo { id } } }
+      } }
       reviewThreads(first: 100) { nodes {
         id isResolved path line diffSide
         comments(first: 50) { nodes { id state author { login } body createdAt url } }
@@ -99,7 +102,30 @@ struct ActivityRepository {
 #[serde(rename_all = "camelCase")]
 struct ActivityPullRequest {
     timeline_items: Nodes<TimelineNode>,
+    #[serde(default)]
+    reviews: Nodes<PendingReview>,
     review_threads: Nodes<ThreadNode>,
+}
+
+/// The viewer's unfinished review, whose comments a long thread's page can leave out.
+#[derive(Deserialize)]
+struct PendingReview {
+    comments: Nodes<Draft>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Draft {
+    id: String,
+    body: String,
+    path: Option<String>,
+    line: Option<u32>,
+    reply_to: Option<Answered>,
+}
+
+#[derive(Deserialize)]
+struct Answered {
+    id: String,
 }
 
 /// Puts the activity read by [`ACTIVITY_QUERY`] into the rest of the detail.
@@ -113,6 +139,7 @@ pub(super) fn with_activity(mut core: DetailData, activity: ActivityData) -> Det
         .and_then(|repository| repository.pull_request.as_mut());
     if let (Some(pull_request), Some(activity)) = (pull_request, activity) {
         pull_request.timeline_items = activity.timeline_items;
+        pull_request.pending_reviews = activity.reviews;
         pull_request.review_threads = activity.review_threads;
     }
     core
@@ -137,6 +164,8 @@ struct DetailPullRequest {
     #[serde(default)]
     timeline_items: Nodes<TimelineNode>,
     commits: Nodes<CommitNode>,
+    #[serde(default)]
+    pending_reviews: Nodes<PendingReview>,
     #[serde(default)]
     review_threads: Nodes<ThreadNode>,
 }
@@ -316,12 +345,19 @@ pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeEr
         })
         .unwrap_or_default();
     let mut pending_comments = Vec::new();
-    let review_threads = pull_request
+    let review_threads: Vec<ReviewThread> = pull_request
         .review_threads
         .nodes
         .into_iter()
         .filter_map(|thread| thread_from(thread, &mut pending_comments))
         .collect();
+    for review in pull_request.pending_reviews.nodes {
+        for draft in review.comments.nodes {
+            if !pending_comments.iter().any(|known| known.id == draft.id) {
+                pending_comments.push(pending_from(draft, &review_threads));
+            }
+        }
+    }
     let mergeability = match pull_request.mergeable.as_str() {
         "MERGEABLE" => Mergeability::Mergeable,
         "CONFLICTING" => Mergeability::Conflicting,
@@ -466,6 +502,23 @@ fn thread_from(mut thread: ThreadNode, pending: &mut Vec<PendingComment>) -> Opt
     })
 }
 
+/// A pending comment that no thread's page had, in the thread it answers.
+fn pending_from(draft: Draft, threads: &[ReviewThread]) -> PendingComment {
+    let thread = draft.reply_to.and_then(|answered| {
+        threads
+            .iter()
+            .find(|thread| thread.comments.iter().any(|each| each.id == answered.id))
+    });
+    PendingComment {
+        id: draft.id,
+        thread_id: thread.map(|thread| thread.id.clone()),
+        path: draft.path,
+        line: thread.map_or(draft.line, |thread| thread.line),
+        side: thread.map(|thread| thread.side).unwrap_or_default(),
+        body: draft.body,
+    }
+}
+
 fn timeline_item_from(node: TimelineNode) -> Option<TimelineItem> {
     let author = node.author.map(|author| author.login);
     match node.typename.as_str() {
@@ -555,6 +608,45 @@ mod tests {
             ]}}
         ]}
     }}}}"###;
+
+    #[test]
+    fn pending_replies_a_long_threads_page_leaves_out_are_kept() {
+        let mut core = parse_graphql::<DetailData>(RESPONSE).unwrap();
+        let mut thread = core
+            .repository
+            .as_mut()
+            .and_then(|repository| repository.pull_request.as_mut())
+            .map(|pull_request| std::mem::take(&mut pull_request.review_threads))
+            .unwrap();
+        thread.nodes[0].comments.nodes[0].id = "c1".into();
+        let activity = ActivityData {
+            repository: Some(ActivityRepository {
+                pull_request: Some(ActivityPullRequest {
+                    timeline_items: Nodes::default(),
+                    reviews: serde_json::from_value(serde_json::json!({ "nodes": [
+                        { "comments": { "nodes": [
+                            { "id": "d1", "body": "First", "path": "src/a.rs", "line": null,
+                                "replyTo": { "id": "c1" } },
+                            { "id": "d2", "body": "New", "path": "src/b.rs", "line": 3,
+                                "replyTo": null }
+                        ] } }
+                    ] }))
+                    .unwrap(),
+                    review_threads: thread,
+                }),
+            }),
+        };
+        let detail = detail_from(with_activity(core, activity)).unwrap();
+        let pending: Vec<_> = detail
+            .pending_comments
+            .iter()
+            .map(|each| (each.id.as_str(), each.thread_id.as_deref(), each.line))
+            .collect();
+        assert_eq!(
+            pending,
+            [("d1", Some("PRRT_1"), Some(12)), ("d2", None, Some(3))]
+        );
+    }
 
     #[test]
     fn the_viewers_pending_comments_stay_out_of_the_threads() {

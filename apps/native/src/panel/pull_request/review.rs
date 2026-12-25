@@ -1,6 +1,6 @@
-use super::super::changes::Remark;
+use super::super::changes::{ChangedFiles, Found, Remark};
 use super::actions::can_comment;
-use super::{Editing, PullRequestSurface, card, is_viewer, people};
+use super::{Editing, LineDraft, PullRequestSurface, card, is_viewer, people};
 use crate::m;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
@@ -110,16 +110,76 @@ impl PullRequestSurface {
         cx: &mut Context<Self>,
     ) {
         if !self.lines.contains_key(&place) {
-            let text_box = self.new_text_box("", Some(m::write_comment), (3, 8), window, cx);
-            self.lines.insert(place.clone(), text_box);
+            let adrift = self
+                .lines
+                .iter()
+                .find(|(_, draft)| draft.adrift)
+                .map(|(place, _)| place.clone());
+            let text = match adrift.and_then(|place| self.lines.remove(&place)) {
+                Some(draft) => draft.text,
+                None => self.new_text_box("", Some(m::write_comment), (3, 8), window, cx),
+            };
+            let code = self.code.as_ref();
+            let draft = LineDraft {
+                text,
+                code: code.and_then(|code| code.read(cx).quote(&place)),
+                adrift: false,
+            };
+            self.lines.insert(place.clone(), draft);
             self.place_remarks(cx);
         }
-        if let Some(text_box) = self.lines.get(&place) {
-            text_box
+        if let Some(draft) = self.lines.get(&place) {
+            draft
+                .text
                 .state
                 .update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
+    }
+
+    /// Keeps the comments being written on `path` with their code, now that its diff was read
+    /// again.
+    pub(super) fn follow_lines(
+        &mut self,
+        code: &Entity<ChangedFiles>,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut written: Vec<(DiffPlace, LineDraft, Found)> = self
+            .lines
+            .extract_if(|place, _| place.path == path)
+            .map(|(place, draft)| {
+                let found = match &draft.code {
+                    Some(quoted) => code.read(cx).find(&place, quoted),
+                    None => Found::Unread,
+                };
+                (place, draft, found)
+            })
+            .collect();
+        // Those with a line of their own take it before the rest is put about where it was.
+        written.sort_by_key(|(place, _, found)| (!matches!(found, Found::At(_)), place.line));
+        let mut moved = false;
+        for (place, mut draft, found) in written {
+            let (mut to, adrift) = match found {
+                Found::At(to) if !self.lines.contains_key(&to) => (to, false),
+                Found::Unread => (place.clone(), draft.adrift),
+                Found::At(_) | Found::Gone => (place.clone(), true),
+            };
+            moved |= to != place || adrift != draft.adrift;
+            draft.adrift = adrift;
+            if !adrift && let Some(code) = code.read(cx).quote(&to) {
+                draft.code = Some(code);
+            }
+            // One adrift only shows about where it was, never over another.
+            while self.lines.contains_key(&to) {
+                to.line += 1;
+            }
+            self.lines.insert(to, draft);
+        }
+        if moved {
+            self.place_remarks(cx);
+            cx.notify();
+        }
     }
 
     /// What shows under a line of the diff.
@@ -252,7 +312,8 @@ impl PullRequestSurface {
     fn line_editor(&self, place: DiffPlace, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
         let editing = Editing::Line(place.clone());
         let key = editing.key();
-        let empty = self.is_blank(&editing, cx);
+        let adrift = self.is_adrift(&editing);
+        let empty = self.is_blank(&editing, cx) || adrift;
         let at_once = self.comments_at_once(cx);
         let boxed = self.boxed(&editing, colors);
         let (cancel, comment) = (editing.clone(), editing.clone());
@@ -261,6 +322,15 @@ impl PullRequestSurface {
             .flex_col()
             .gap_1p5()
             .child(boxed)
+            .when(adrift, |editor| {
+                editor.child(
+                    div()
+                        .debug_selector(|| "line-adrift".into())
+                        .text_xs()
+                        .text_color(colors.warning)
+                        .child(m::line_changed()),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -309,7 +379,7 @@ impl PullRequestSurface {
             return;
         };
         let text = state.read(cx).value().trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() || self.is_adrift(&editing) {
             return;
         }
         let at = format!("{}:{}", place.path, place.line);
@@ -318,7 +388,7 @@ impl PullRequestSurface {
             DiffSide::Old => m::removed_line_to_agent(at, text),
         };
         self.tell_agent(prompt, MessageAuthor::User, cx, move |this, cx| {
-            if this.text_box(&editing) == Some(&state) {
+            if let Some(editing) = this.now_at(editing, &state) {
                 this.cancel(&editing, cx);
             }
         });
@@ -340,18 +410,23 @@ impl PullRequestSurface {
         });
     }
 
-    pub(in crate::panel) fn discard_review(
-        &mut self,
-        count: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(in crate::panel) fn discard_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self.shown_detail(cx) else {
+            return;
+        };
+        let comments: Vec<String> = detail
+            .pending_comments
+            .iter()
+            .map(|comment| comment.id.clone())
+            .collect();
+        let count = comments.len();
         let request = ConfirmRequest::new(m::discard_review(), m::discard())
             .description(m::discard_review_confirm(count))
             .cancel_label(m::cancel())
             .destructive()
             .icon(IconName::Trash);
-        self.confirm_then(request, PullRequestAction::DiscardReview, window, cx);
+        let action = PullRequestAction::DiscardReview { comments };
+        self.confirm_then(request, action, window, cx);
     }
 
     /// Ends the review: under every tab while comments wait in it.
@@ -393,9 +468,14 @@ impl PullRequestSurface {
             .collect();
         let send = button("review-submit", m::send_review(), ButtonVariant::default())
             .on_click(submit(ReviewVerdict::Comment));
-        let discard = button("review-discard", m::discard(), ButtonVariant::Ghost).on_click(
-            cx.listener(move |this, _, window, cx| this.discard_review(count, window, cx)),
-        );
+        // One just written has no id until the forge is read again.
+        let unknown = detail
+            .pending_comments
+            .iter()
+            .any(|comment| comment.id.is_empty());
+        let discard = button("review-discard", m::discard(), ButtonVariant::Ghost)
+            .disabled(self.pending || unknown)
+            .on_click(cx.listener(|this, _, window, cx| this.discard_review(window, cx)));
         div()
             .debug_selector(|| "review-bar".into())
             .flex_none()

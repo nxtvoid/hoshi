@@ -204,7 +204,8 @@ pub fn issue_branch(key: &str, title: &str) -> String {
             break;
         }
         words.push('-');
-        words.push_str(&word);
+        // Only the first word can be longer than all the room there is.
+        words.push_str(&word[..word.len().min(BRANCH_TITLE_CHARS)]);
     }
     format!("{key}{words}")
 }
@@ -262,6 +263,10 @@ mod tests {
             "SHOP-9-add-a-csv-export-to-the-reports-page"
         );
         assert_eq!(issue_branch("SHOP-9", "修正"), "SHOP-9");
+        assert_eq!(
+            issue_branch("SHOP-9", &format!("{} fails", "a".repeat(250))),
+            format!("SHOP-9-{}", "a".repeat(40))
+        );
     }
 
     #[test]

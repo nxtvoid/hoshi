@@ -432,3 +432,20 @@ fn links_written_like_a_picture_stay_and_hide_none() {
         "![b](https://acme.example/b.png) [x](jira-attachment:y) ![a.png](/tmp/7.png)"
     );
 }
+
+#[test]
+fn what_the_account_before_was_told_is_not_kept_for_the_next() {
+    let api = FakeApi::start([]);
+    let jira = api.jira();
+    let asked_at = jira.connection();
+    jira.forget_credentials();
+    jira.keep(&jira.projects, asked_at, |projects| {
+        *projects = Some((Instant::now(), vec!["OLD".into()]))
+    });
+    assert_eq!(*lock(&jira.projects), None);
+    let asked_at = jira.connection();
+    jira.keep(&jira.projects, asked_at, |projects| {
+        *projects = Some((Instant::now(), vec!["SHOP".into()]))
+    });
+    assert_eq!(jira.projects(), Ok(vec!["SHOP".to_owned()]));
+}

@@ -479,6 +479,96 @@ fn what_is_written_in_the_tracker_shows_without_asking_for_it(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn what_is_written_about_an_issue_waits_while_another_thread_shows(cx: &mut TestAppContext) {
+    let (mut cx, shown) = open_thread(cx);
+    let cx = &mut cx;
+    let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
+    let engine = cx.read(|cx| workspace.read(cx).engine.clone());
+    let tracker = Arc::new(FakeTracker::default());
+    *tracker.offline.lock().unwrap() = true;
+    engine.set_issue_tracker(tracker.clone());
+    engine.link_issue("t", Some("SHOP-142")).unwrap();
+    let issues = cx.read(|cx| workspace.read(cx).issues.clone());
+    issues.update(cx, |issues, cx| issues.reload_account(cx));
+    let read = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let shown = issues.read(cx).shown("SHOP-142");
+            (shown.detail.is_some(), shown.error.is_some())
+        })
+    };
+    wait_until(cx, "the first read fails", |cx| read(cx) == (false, true));
+    let panel = cx.read(|cx| shown.read(cx).panel.clone());
+    panel.update(cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Issue, cx)
+    });
+    *tracker.offline.lock().unwrap() = false;
+    wait_until(cx, "it is read once the connection is back", |cx| {
+        read(cx) == (true, false) && cx.debug_bounds("issue-comment-box").is_some()
+    });
+
+    click(cx, "issue-comment-box");
+    cx.simulate_input("Half a thought");
+    redraw(cx);
+    engine
+        .dispatch(hoshi_core::Command::ThreadCreate {
+            thread_id: "u".into(),
+            project_id: Some("p".into()),
+            title: "another".into(),
+            workspace: hoshi_core::ThreadWorkspace::Local,
+            provider: hoshi_core::default_provider(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: hoshi_core::AccessMode::default(),
+            plan_mode: false,
+        })
+        .unwrap();
+    wait_until(cx, "the other thread is there", |cx| {
+        cx.read(|cx| workspace.read(cx).model.thread("u").is_some())
+    });
+    panel.update(cx, |panel, cx| {
+        panel.open_surface("u", SurfaceKind::Diff, cx)
+    });
+    let away = |cx: &mut VisualTestContext| {
+        workspace.update(cx, |workspace, cx| workspace.open_thread("u", cx));
+        wait_until(cx, "the panel goes", |cx| {
+            cx.debug_bounds("issue-comment-box").is_none()
+        });
+    };
+    let back = |cx: &mut VisualTestContext| {
+        workspace.update(cx, |workspace, cx| workspace.open_thread("t", cx));
+        wait_until(cx, "the panel comes back", |cx| {
+            cx.debug_bounds("issue-comment-box").is_some()
+        });
+    };
+    away(cx);
+    assert_eq!(
+        cx.read(|cx| issues.read(cx).draft("SHOP-142").comment),
+        "Half a thought"
+    );
+    back(cx);
+    click(cx, "issue-comment-send");
+    wait_until(cx, "what was kept is sent", |_| {
+        !tracker.acted.lock().unwrap().is_empty()
+    });
+    assert_eq!(
+        tracker.acted.lock().unwrap()[0],
+        IssueAction::Comment {
+            body: "Half a thought".into(),
+            to_customer: false,
+            reply_to: None,
+        }
+    );
+    away(cx);
+    assert_eq!(
+        cx.read(|cx| issues.read(cx).draft("SHOP-142")),
+        super::Draft::default(),
+        "what was sent isn't kept"
+    );
+}
+
+#[gpui_kit::test]
 fn picking_an_issue_starts_its_thread_once_with_the_ask_written(cx: &mut TestAppContext) {
     let (mut cx, shown) = open_thread(cx);
     let cx = &mut cx;
@@ -519,6 +609,17 @@ fn picking_an_issue_starts_its_thread_once_with_the_ask_written(cx: &mut TestApp
                 palette.entry_keys(cx) == ["issue:SHOP-7"]
             })
         });
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("enter");
+        redraw(cx);
+        let idle = |cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                let palette = shown.read(cx).palette.as_ref().unwrap().0.read(cx);
+                (palette.is_busy(), palette.is_searching_issues())
+            })
+        };
+        assert_eq!(idle(cx), (false, true), "it answers the query before");
+        wait_until(cx, "the search answers", |cx| idle(cx) == (false, false));
         cx.simulate_keystrokes("enter");
         wait_until(cx, "the thread opens", |cx| {
             cx.read(|cx| shown.read(cx).palette.is_none())

@@ -47,6 +47,7 @@ impl User {
             id: self.uuid.clone()?,
             login: self.login()?,
             name: self.display_name.clone(),
+            shares_login: false,
         })
     }
 
@@ -600,6 +601,29 @@ pub fn pending(comments: &[RawComment]) -> Vec<&RawComment> {
         .collect();
     pending.sort_by_key(|comment| comment.id);
     pending
+}
+
+/// The comment everyone sees that `pending` was already published as, answering `parent`: the
+/// same words by the same account at the same place, written later.
+pub fn published_copy(
+    pending: &RawComment,
+    parent: Option<u64>,
+    comments: &[RawComment],
+) -> Option<u64> {
+    let author = |comment: &RawComment| comment.user.as_ref()?.uuid.clone();
+    let place = |comment: &RawComment| comment.inline.as_ref().map(Inline::to_json);
+    let writer = author(pending)?;
+    comments
+        .iter()
+        .find(|each| {
+            each.shown()
+                && author(each).as_ref() == Some(&writer)
+                && each.created_on > pending.created_on
+                && each.content.raw == pending.content.raw
+                && each.parent.as_ref().map(|parent| parent.id) == parent
+                && (parent.is_some() || place(each) == place(pending))
+        })
+        .map(|each| each.id)
 }
 
 pub fn pending_comments(comments: &[RawComment]) -> Vec<PendingComment> {

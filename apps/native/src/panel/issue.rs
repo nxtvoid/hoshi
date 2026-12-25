@@ -6,7 +6,10 @@ use super::conversation::{
 };
 use super::panel_message;
 use super::pull_request::{chip, section_title, skeleton};
-use crate::issues::{Issues, Shown, error_message, external_button, key_and_kind, moves_menu};
+use crate::issues::{
+    Draft, Issues, Shown, Taken, Writing, error_message, external_button, key_and_kind, moves_menu,
+    written_in,
+};
 use crate::m;
 use crate::state::Workspace;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -29,23 +32,11 @@ struct PeoplePicker {
     search: Option<Task<()>>,
 }
 
-/// A text being written in a box of its own, beside the one for a new comment.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Writing {
-    Description,
-    /// An answer in the thread that comment starts.
-    Reply(String),
-    /// The signed-in account's comment of that id, rewritten.
-    Edit(String),
-}
-
-impl Writing {
-    fn key(&self) -> String {
-        match self {
-            Self::Description => "description".into(),
-            Self::Reply(id) => format!("reply-{id}"),
-            Self::Edit(id) => format!("edit-{id}"),
-        }
+fn box_key(writing: &Writing) -> String {
+    match writing {
+        Writing::Description => "description".into(),
+        Writing::Reply(id) => format!("reply-{id}"),
+        Writing::Edit(id) => format!("edit-{id}"),
     }
 }
 
@@ -55,6 +46,8 @@ pub struct IssueSurface {
     thread_id: String,
     /// The issue what is written here is for.
     key: Option<String>,
+    /// The account it is written with; see [`Issues::generation`].
+    generation: usize,
     comment: Entity<TextareaState>,
     to_customer: bool,
     newest_first: bool,
@@ -98,7 +91,15 @@ impl IssueSurface {
         });
         let subscriptions = vec![
             keys,
-            cx.on_release(|this, cx| this.let_go_of_pictures(cx)),
+            cx.on_release(|this, cx| {
+                this.keep_draft(cx);
+                this.let_go_of_pictures(cx)
+            }),
+            cx.subscribe_in(&issues, window, |this, _, taken: &Taken, window, cx| {
+                if this.key.as_ref() == Some(&taken.key) {
+                    this.sent(&taken.action, window, cx);
+                }
+            }),
             cx.observe_in(&issues, window, |this, _, window, cx| {
                 this.keep_up(window, cx)
             }),
@@ -117,11 +118,13 @@ impl IssueSurface {
         if let Some(key) = &key {
             issues.update(cx, |issues, cx| issues.read(key, false, cx));
         }
-        Self {
+        let generation = issues.read(cx).generation();
+        let mut this = Self {
             workspace,
             issues,
             thread_id,
             key,
+            generation,
             comment,
             to_customer: false,
             newest_first,
@@ -136,7 +139,74 @@ impl IssueSurface {
                 search: None,
             },
             _subscriptions: subscriptions,
+        };
+        this.restore_draft(window, cx);
+        this
+    }
+
+    /// Leaves what is being written with the issues, for when this issue shows again.
+    fn keep_draft(&self, cx: &mut App) {
+        let Some(key) = &self.key else {
+            return;
+        };
+        let text = |state: &Entity<TextareaState>| state.read(cx).value().to_string();
+        let draft = Draft {
+            comment: text(&self.comment),
+            to_customer: self.to_customer,
+            title: self
+                .title
+                .as_ref()
+                .map(|(title, _)| title.read(cx).value().to_string()),
+            writings: self
+                .writings
+                .iter()
+                .map(|(writing, (state, _))| (writing.clone(), text(state)))
+                .collect(),
+        };
+        self.issues.update(cx, |issues, _| {
+            issues.keep_draft(key, self.generation, draft)
+        });
+    }
+
+    fn restore_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let issues = self.issues.read(cx);
+        self.generation = issues.generation();
+        let draft = self
+            .key
+            .as_ref()
+            .map(|key| issues.draft(key))
+            .unwrap_or_default();
+        self.to_customer = draft.to_customer;
+        self.comment.update(cx, |comment, cx| {
+            comment.set_value(draft.comment, window, cx)
+        });
+        self.title = draft.title.map(|title| Self::title_box(title, window, cx));
+        self.writings = draft
+            .writings
+            .into_iter()
+            .map(|(writing, text)| {
+                let text_box = Self::text_box(&writing, &text, window, cx);
+                (writing, text_box)
+            })
+            .collect();
+    }
+
+    /// Closes or empties the box whose text the tracker took.
+    fn sent(&mut self, action: &IssueAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            IssueAction::Comment { reply_to: None, .. } => {
+                self.to_customer = false;
+                self.comment
+                    .update(cx, |comment, cx| comment.set_value("", window, cx));
+            }
+            IssueAction::Edit { title: Some(_), .. } => self.title = None,
+            action => {
+                if let Some(writing) = written_in(action) {
+                    self.writings.remove(&writing);
+                }
+            }
         }
+        cx.notify();
     }
 
     /// Looks for what changed in the tracker, while the user has hoshi in front.
@@ -174,7 +244,7 @@ impl IssueSurface {
         cx.notify();
     }
 
-    /// Lets go of what was written for another issue.
+    /// Puts what was written away with its issue when another one shows.
     fn keep_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self
             .issues
@@ -182,16 +252,13 @@ impl IssueSurface {
             .key_of(&self.thread_id)
             .map(str::to_owned);
         if self.key != key {
+            self.keep_draft(cx);
             self.let_go_of_pictures(cx);
             self.key = key;
-            self.to_customer = false;
-            self.title = None;
-            self.writings.clear();
+            self.restore_draft(window, cx);
             self.people.open = false;
             self.people.found = None;
             self.people.search = None;
-            self.comment
-                .update(cx, |comment, cx| comment.set_value("", window, cx));
         }
         cx.notify();
     }
@@ -209,34 +276,29 @@ impl IssueSurface {
             to_customer: self.to_customer,
             reply_to: None,
         };
-        self.act(key, action, window, cx, |this, taken, window, cx| {
-            if !taken {
-                return;
-            }
-            this.to_customer = false;
-            this.comment
-                .update(cx, |comment, cx| comment.set_value("", window, cx));
-        });
+        self.act(key, action, window, cx, |_| {});
     }
 
-    /// Changes the issue; `done` runs with whether the tracker took it, unless another one shows
-    /// by then.
+    /// Changes the issue; `refused` runs if the tracker doesn't take it, unless another one
+    /// shows by then.
     fn act(
         &self,
         key: String,
         action: IssueAction,
         window: &mut Window,
         cx: &mut Context<Self>,
-        done: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+        refused: impl FnOnce(&mut Self) + 'static,
     ) {
         let sent = self
             .issues
             .update(cx, |issues, cx| issues.act(&key, action, cx));
         cx.spawn_in(window, async move |this, cx| {
-            let taken = sent.await;
-            this.update_in(cx, |this, window, cx| {
+            if sent.await {
+                return;
+            }
+            this.update(cx, |this, cx| {
                 if this.key.as_ref() == Some(&key) {
-                    done(this, taken, window, cx);
+                    refused(this);
                     cx.notify();
                 }
             })
@@ -306,6 +368,19 @@ impl IssueSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let text_box = Self::text_box(&writing, initial, window, cx);
+        text_box.0.update(cx, |state, cx| state.focus(window, cx));
+        *self.opened.borrow_mut() = Some(writing.clone());
+        self.writings.insert(writing, text_box);
+        cx.notify();
+    }
+
+    fn text_box(
+        writing: &Writing,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<TextareaState>, Subscription) {
         let state = cx.new(|cx| {
             let state = match writing {
                 Writing::Reply(_) => crate::locale::textarea(m::write_reply, window, cx),
@@ -324,10 +399,7 @@ impl IssueSurface {
                 cx.notify();
             }
         });
-        state.update(cx, |state, cx| state.focus(window, cx));
-        *self.opened.borrow_mut() = Some(writing.clone());
-        self.writings.insert(writing, (state, changes));
-        cx.notify();
+        (state, changes)
     }
 
     /// What was written stays while it is on its way, as it may be refused.
@@ -374,25 +446,30 @@ impl IssueSurface {
             },
             Writing::Edit(id) => IssueAction::EditComment { id, body: text },
         };
-        self.act(key, action, window, cx, move |this, taken, _, _| {
-            if taken {
-                this.writings.remove(&writing);
-            } else {
-                *this.opened.borrow_mut() = Some(writing);
-            }
+        self.act(key, action, window, cx, move |this| {
+            *this.opened.borrow_mut() = Some(writing);
         });
     }
 
     fn write_title(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        let title = Self::title_box(title, window, cx);
+        title.0.update(cx, |state, cx| state.focus(window, cx));
+        self.title = Some(title);
+        cx.notify();
+    }
+
+    fn title_box(
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Subscription) {
         let state = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let events = cx.subscribe_in(&state, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 this.save_title(window, cx);
             }
         });
-        state.update(cx, |state, cx| state.focus(window, cx));
-        self.title = Some((state, events));
-        cx.notify();
+        (state, events)
     }
 
     fn save_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -415,11 +492,7 @@ impl IssueSurface {
             title: Some(title),
             description: None,
         };
-        self.act(key, action, window, cx, |this, taken, _, _| {
-            if taken {
-                this.title = None;
-            }
-        });
+        self.act(key, action, window, cx, |_| {});
     }
 
     fn delete_comment(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -438,7 +511,7 @@ impl IssueSurface {
                     this.update_in(cx, |this, window, cx| {
                         if this.key.as_ref() == Some(&key) {
                             let action = IssueAction::DeleteComment { id };
-                            this.act(key, action, window, cx, |_, _, _, _| {});
+                            this.act(key, action, window, cx, |_| {});
                         }
                     })
                     .ok();
@@ -460,7 +533,7 @@ impl IssueSurface {
             return div().into_any_element();
         };
         let blank = writing != Writing::Description && state.read(cx).value().trim().is_empty();
-        let key = writing.key();
+        let key = box_key(&writing);
         let (boxed, saves) = (format!("issue-{key}"), format!("issue-{key}-save"));
         let cancelled = writing.clone();
         let reveal = {

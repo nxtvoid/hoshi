@@ -304,6 +304,9 @@ impl Palette {
     }
 
     fn enter(&mut self, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Issues && self.issues.searching {
+            return;
+        }
         let submits = self.frame(cx).submits;
         let entry = self.highlighted(cx);
         if submits && (entry.is_none() || held) {
@@ -377,6 +380,16 @@ impl Palette {
         })
         .detach();
         None
+    }
+
+    #[cfg(test)]
+    pub fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_searching_issues(&self) -> bool {
+        self.issues.searching
     }
 
     #[cfg(test)]

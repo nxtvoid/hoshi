@@ -188,6 +188,7 @@ impl SettingsView {
                             .label(m::cancel())
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Sm)
+                            .disabled(form.pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.jira.open = false;
                                 this.jira.error = None;

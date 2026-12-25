@@ -37,7 +37,7 @@ impl PullRequestSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let discards = action == PullRequestAction::DiscardReview;
+        let discards = matches!(action, PullRequestAction::DiscardReview { .. });
         let generation = self.editor_generation;
         let this = cx.weak_entity();
         window.defer(cx, move |window, cx| {

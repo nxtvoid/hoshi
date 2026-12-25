@@ -747,7 +747,7 @@ impl Engine {
         });
         let pull_requests = PullRequestSync::new(known);
         let pull_request_links = store.pull_request_links()?.into_iter().collect();
-        let issue_links = store.issue_links()?.into_iter().collect();
+        let issue_links = store.issue_links()?;
         let watches = store.pull_request_watches()?.into_iter().collect();
         let context_usages = snapshot
             .context_usages

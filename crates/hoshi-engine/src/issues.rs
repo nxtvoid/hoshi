@@ -34,8 +34,8 @@ type Missed = Mutex<HashMap<PathBuf, Instant>>;
 
 pub(crate) struct Issues {
     pub tracker: Option<Arc<dyn IssueTracker>>,
-    /// The issue each thread was started on or told about, by thread id.
-    pub links: HashMap<String, String>,
+    /// The site and key of the issue each thread was started on or told about, by thread id.
+    pub links: HashMap<String, (String, String)>,
     /// As last read, by key.
     read: HashMap<String, (Instant, IssueDetail)>,
     /// Counts the changes of account, so an answer for the previous one is let go.
@@ -49,7 +49,7 @@ pub(crate) struct Issues {
 }
 
 impl Issues {
-    pub fn new(links: HashMap<String, String>, files: PathBuf) -> Self {
+    pub fn new(links: HashMap<String, (String, String)>, files: PathBuf) -> Self {
         Self {
             tracker: None,
             links,
@@ -64,6 +64,12 @@ impl Issues {
 
     pub fn account(&self) -> Option<TrackerAccount> {
         self.tracker.as_ref()?.account()
+    }
+
+    /// The issue the thread was linked to, while its site is the one connected.
+    fn linked(&self, thread_id: &str) -> Option<&str> {
+        let (site, key) = self.links.get(thread_id)?;
+        (self.account()?.site == *site).then_some(key.as_str())
     }
 
     fn keep(&mut self, detail: IssueDetail) {
@@ -246,12 +252,14 @@ pub(crate) fn placed(mut detail: IssueDetail, folder: &Path) -> IssueDetail {
     detail
 }
 
+/// An issue, and which of the accounts connected since hoshi started read it.
+pub(crate) struct Read {
+    pub detail: IssueDetail,
+    account: u64,
+}
+
 /// Reads an issue, or gives it as last read when that is recent and `fresh` isn't asked.
-pub(crate) fn read(
-    shared: &Mutex<State>,
-    key: &str,
-    fresh: bool,
-) -> Result<IssueDetail, ForgeError> {
+pub(crate) fn read(shared: &Mutex<State>, key: &str, fresh: bool) -> Result<Read, ForgeError> {
     loop {
         let (tracker, asked_at) = {
             let state = lock(shared);
@@ -259,7 +267,10 @@ pub(crate) fn read(
                 && let Some((at, detail)) = state.issues.read.get(key)
                 && at.elapsed() < FRESH_FOR
             {
-                return Ok(detail.clone());
+                return Ok(Read {
+                    detail: detail.clone(),
+                    account: state.issues.account,
+                });
             }
             let issues = &state.issues;
             (state.issue_tracker()?, (issues.account, issues.changes))
@@ -268,23 +279,26 @@ pub(crate) fn read(
         let mut state = lock(shared);
         if (state.issues.account, state.issues.changes) == asked_at {
             state.issues.keep(detail.clone());
-            return Ok(detail);
+            return Ok(Read {
+                detail,
+                account: asked_at.0,
+            });
         }
     }
 }
 
-/// Tells the UI what an issue is now, and again once its pictures are here.
-pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetail {
+/// Tells the UI what an issue is now, and again once its pictures are here. Nothing is told
+/// of what an account that is gone read.
+pub(crate) fn show(weak: &Weak<Mutex<State>>, read: Read) -> IssueDetail {
+    let Read { detail, account } = read;
     let Some(shared) = weak.upgrade() else {
         return detail;
     };
-    let (folder, tracker, notify, account, bringing, missed) = {
+    let (folder, tracker, bringing, missed) = {
         let state = lock(&shared);
         (
             state.issues.files.clone(),
             state.issues.tracker.clone(),
-            state.notify.clone(),
-            state.issues.account,
             state.issues.bringing.clone(),
             state.issues.missed.clone(),
         )
@@ -300,7 +314,13 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetai
         .iter()
         .any(|each| !file_of(&folder, each).is_file())
         || shown.issue.kind_icon.is_none() && detail.issue.kind_icon.is_some();
-    notify(Notification::Issue(Box::new(shown.clone())));
+    {
+        let state = lock(&shared);
+        if state.issues.account != account {
+            return shown;
+        }
+        (state.notify)(Notification::Issue(Box::new(shown.clone())));
+    }
     if let Some(tracker) = tracker.filter(|_| missing) {
         let weak = weak.clone();
         thread::spawn(move || {
@@ -332,17 +352,24 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, detail: IssueDetail) -> IssueDetai
     shown
 }
 
-/// Changes an issue and reads it again.
+/// Changes an issue and reads it again; `None` when the change was made and that read failed,
+/// as making it again would say everything twice.
 pub(crate) fn act(
     shared: &Mutex<State>,
     key: &str,
     action: &IssueAction,
-) -> Result<IssueDetail, ForgeError> {
+) -> Result<Option<Read>, ForgeError> {
     let tracker = lock(shared).issue_tracker()?;
     let done = tracker.act(key, action);
-    lock(shared).issues.changes += 1;
+    {
+        let issues = &mut lock(shared).issues;
+        issues.changes += 1;
+        issues.read.remove(key);
+    }
     done?;
-    read(shared, key, true)
+    Ok(read(shared, key, true)
+        .inspect_err(|error| eprintln!("hoshi: didn't read {key} after changing it: {error:?}"))
+        .ok())
 }
 
 /// The issue a thread works on: the one it was started on or told about, else the one its
@@ -356,8 +383,9 @@ pub(crate) fn of_thread(
         if state.issues.account().is_none() {
             return Ok(None);
         }
-        if let Some(key) = state.issues.links.get(thread_id) {
-            return Ok(Some(key.clone()));
+        // One linked on another site has a branch named after that site's issue.
+        if state.issues.links.contains_key(thread_id) {
+            return Ok(state.issues.linked(thread_id).map(str::to_owned));
         }
         let branch = state
             .model
@@ -404,9 +432,21 @@ impl State {
                 thread_id: thread_id.to_owned(),
             });
         }
-        self.store.link_issue(thread_id, key).map_err(internal)?;
-        match key {
-            Some(key) => self.issues.links.insert(thread_id.into(), key.into()),
+        let site = self.issues.account().map(|account| account.site);
+        let issue = match key {
+            Some(key) => Some((site.ok_or(CommandError::ForgeUnavailable)?, key.to_owned())),
+            None => None,
+        };
+        self.store
+            .link_issue(
+                thread_id,
+                issue
+                    .as_ref()
+                    .map(|(site, key)| (site.as_str(), key.as_str())),
+            )
+            .map_err(internal)?;
+        match issue {
+            Some(issue) => self.issues.links.insert(thread_id.into(), issue),
             None => self.issues.links.remove(thread_id),
         };
         (self.notify)(Notification::ThreadIssue(thread_id.to_owned()));
@@ -421,12 +461,11 @@ impl State {
         else {
             return;
         };
-        if self.issues.links.contains_key(thread_id)
-            || self
-                .issues
-                .account()
-                .is_none_or(|account| account.site != host)
-        {
+        let connected = move |state: &State| {
+            let account = state.issues.account();
+            account.is_some_and(|account| account.site == host)
+        };
+        if self.issues.linked(thread_id).is_some() || !connected(self) {
             return;
         }
         let weak = self.this.clone();
@@ -435,8 +474,14 @@ impl State {
             let Some(shared) = weak.upgrade() else {
                 return;
             };
-            if of_thread(&shared, &thread_id) == Ok(None)
-                && let Err(error) = lock(&shared).link_issue(&thread_id, Some(&key))
+            if of_thread(&shared, &thread_id) != Ok(None) {
+                return;
+            }
+            // Another message, or another account, may have been first.
+            let mut state = lock(&shared);
+            if state.issues.linked(&thread_id).is_none()
+                && connected(&state)
+                && let Err(error) = state.link_issue(&thread_id, Some(&key))
             {
                 eprintln!("hoshi: didn't link {key} to its thread: {error:?}");
             }
@@ -477,7 +522,7 @@ impl Engine {
         Ok(())
     }
 
-    fn issue_account_changed(&self) {
+    pub(crate) fn issue_account_changed(&self) {
         let mut state = lock(&self.state);
         if let Some(tracker) = &state.issues.tracker {
             tracker.forget_credentials();
@@ -497,7 +542,7 @@ impl Engine {
     /// later, as a [`Notification::Issue`].
     pub fn issue(&self, key: &str, fresh: bool) -> Result<IssueDetail, CommandError> {
         read(&self.state, key, fresh)
-            .map(|detail| show(&Arc::downgrade(&self.state), detail))
+            .map(|read| show(&Arc::downgrade(&self.state), read))
             .map_err(forge_error)
     }
 
@@ -506,14 +551,15 @@ impl Engine {
         file_of(&lock(&self.state).issue_files(), attachment)
     }
 
-    /// Changes an issue and gives it as it is after.
+    /// Changes an issue and gives it as it is after; `None` when the tracker took the change
+    /// but couldn't be read again.
     pub fn act_on_issue(
         &self,
         key: &str,
         action: &IssueAction,
-    ) -> Result<IssueDetail, CommandError> {
+    ) -> Result<Option<IssueDetail>, CommandError> {
         act(&self.state, key, action)
-            .map(|detail| show(&Arc::downgrade(&self.state), detail))
+            .map(|read| read.map(|read| show(&Arc::downgrade(&self.state), read)))
             .map_err(forge_error)
     }
 
@@ -547,9 +593,9 @@ impl Engine {
                 thread.project_id.as_deref() == Some(project_id)
                     && !thread.archived
                     && thread.parent_thread_id.is_none()
-                    && match state.issues.links.get(&thread.id) {
-                        Some(linked) => linked == key,
-                        None => thread
+                    && match state.issues.links.contains_key(&thread.id) {
+                        true => state.issues.linked(&thread.id) == Some(key),
+                        false => thread
                             .branch
                             .as_deref()
                             .and_then(|branch| issue_key_in(branch, &project))

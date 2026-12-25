@@ -71,9 +71,9 @@ pub(crate) fn call(
         SEARCH => search(&shared, arguments),
         READ => {
             let key = key(&shared, caller, arguments)?;
-            let detail = issues::read(&shared, &key, true).map_err(|error| said(&error, &key))?;
-            let answer = shown(&shared, detail.clone());
-            issues::show(weak, detail);
+            let read = issues::read(&shared, &key, true).map_err(|error| said(&error, &key))?;
+            let answer = shown(&shared, read.detail.clone());
+            issues::show(weak, read);
             Ok(answer)
         }
         ACT => {
@@ -84,8 +84,15 @@ pub(crate) fn call(
             }
             let key = key(&shared, caller, arguments)?;
             let action = action(&shared, &key, arguments)?;
-            let detail = issues::act(&shared, &key, &action).map_err(|error| said(&error, &key))?;
-            let detail = issues::show(weak, detail);
+            let read = issues::act(&shared, &key, &action).map_err(|error| said(&error, &key))?;
+            let Some(read) = read else {
+                return Ok(json!({
+                    "key": key,
+                    "done": true,
+                    "note": "Jira took the change but couldn't be read after it: don't make it again",
+                }));
+            };
+            let detail = issues::show(weak, read);
             Ok(json!({
                 "key": key,
                 "status": detail.issue.status.name,
@@ -117,7 +124,16 @@ fn key(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<String,
             .ok_or_else(|| "this thread has no issue: pass `key`".into());
     };
     let named = match parse_issue_url(asked) {
-        Some((_, key)) => key,
+        Some((host, key)) => {
+            let site = lock(shared).issues.account().map(|account| account.site);
+            if site.as_ref().is_some_and(|site| *site != host) {
+                return Err(format!(
+                    "{asked} is on another site than the one hoshi is connected to, {}",
+                    site.unwrap_or_default()
+                ));
+            }
+            key
+        }
         None => asked.trim().to_uppercase(),
     };
     is_issue_key(&named)
@@ -273,8 +289,8 @@ fn action(shared: &Mutex<State>, key: &str, arguments: &Value) -> Result<IssueAc
         }),
         Some("move") => {
             let to = needed("to")?;
-            let detail = issues::read(shared, key, true).map_err(|error| said(&error, key))?;
-            pick_move(&detail, &to)
+            let read = issues::read(shared, key, true).map_err(|error| said(&error, key))?;
+            pick_move(&read.detail, &to)
         }
         Some("assign") => {
             let person = needed("person")?;
@@ -291,7 +307,10 @@ fn action(shared: &Mutex<State>, key: &str, arguments: &Value) -> Result<IssueAc
                     let same = |name: &str| name.to_lowercase() == person.to_lowercase();
                     let one = match found.as_slice() {
                         [one] => Some(one),
-                        many => many.iter().find(|each| same(&each.name)),
+                        many => {
+                            let mut named = many.iter().filter(|each| same(&each.name));
+                            named.next().filter(|_| named.next().is_none())
+                        }
                     };
                     let one = one.ok_or_else(|| {
                         let names: Vec<&str> =
@@ -320,8 +339,8 @@ fn action(shared: &Mutex<State>, key: &str, arguments: &Value) -> Result<IssueAc
 
 /// Jira only takes answers to the comment that starts a thread, not to those in it.
 fn thread_of(shared: &Mutex<State>, key: &str, id: &str) -> Result<String, String> {
-    let detail = issues::read(shared, key, false).map_err(|error| said(&error, key))?;
-    let comment = detail.comments.iter().find(|comment| comment.id == id);
+    let read = issues::read(shared, key, false).map_err(|error| said(&error, key))?;
+    let comment = read.detail.comments.iter().find(|comment| comment.id == id);
     comment
         .map(|comment| comment.thread().to_owned())
         .ok_or_else(|| format!("{key} has no comment `{id}` among those jira_read lists"))

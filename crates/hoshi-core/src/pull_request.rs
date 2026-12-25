@@ -377,6 +377,8 @@ pub struct ReviewerCandidate {
     pub id: String,
     pub login: String,
     pub name: Option<String>,
+    /// Another account has the same login, found by the search or not.
+    pub shares_login: bool,
 }
 
 /// Something to do before merging, kept apart from comments; only Bitbucket has them.
@@ -556,8 +558,10 @@ pub enum PullRequestAction {
         verdict: ReviewVerdict,
         body: String,
     },
-    /// Deletes the pending comments.
-    DiscardReview,
+    /// Deletes the pending comments the user saw, by id; one written since stays.
+    DiscardReview {
+        comments: Vec<String>,
+    },
     SetThreadResolved {
         thread_id: String,
         resolved: bool,
@@ -746,6 +750,7 @@ impl PullRequestDetail {
                 let posted = self.review_threads.iter().any(|thread| {
                     thread.path.as_ref() == Some(&place.path)
                         && thread.line == Some(place.line)
+                        && thread.side == place.side
                         && thread.comments.first().is_some_and(|comment| {
                             comment.body.trim() == body.trim()
                                 && same_person(comment.author.as_deref(), viewer)
@@ -784,9 +789,10 @@ impl PullRequestDetail {
                     body: body.clone(),
                 })
             }
-            PullRequestAction::SubmitReview { .. } | PullRequestAction::DiscardReview => {
-                self.pending_comments.clear()
-            }
+            PullRequestAction::SubmitReview { .. } => self.pending_comments.clear(),
+            PullRequestAction::DiscardReview { comments } => self
+                .pending_comments
+                .retain(|comment| !comments.contains(&comment.id)),
             PullRequestAction::DeleteComment { comment_id } => {
                 self.pending_comments
                     .retain(|comment| comment.id.is_empty() || comment.id != *comment_id);
@@ -872,7 +878,7 @@ impl PullRequestDetail {
         let known = self.pending_comments.iter().any(|each| {
             each.body.trim() == comment.body.trim()
                 && each.thread_id == comment.thread_id
-                && (&each.path, each.line) == (&comment.path, comment.line)
+                && (&each.path, each.line, each.side) == (&comment.path, comment.line, comment.side)
         });
         if !known {
             self.pending_comments.push(comment);
@@ -1225,6 +1231,51 @@ mod tests {
                 .contains(&MergeBlocker::ChangesRequested),
             "a request for changes nobody is known for stays"
         );
+    }
+
+    #[test]
+    fn the_same_words_on_both_sides_of_a_line_are_two_comments() {
+        let mut detail = bare_detail();
+        let now = "2026-11-02T00:00:00Z";
+        for pending in [false, true] {
+            for side in [DiffSide::Old, DiffSide::New, DiffSide::New] {
+                let comment = PullRequestAction::CommentOnLine {
+                    place: DiffPlace {
+                        path: "b.rs".into(),
+                        line: 7,
+                        side,
+                    },
+                    body: "Why?".into(),
+                    pending,
+                };
+                detail.expect(&comment, Some("ana"), now);
+            }
+        }
+        let on_line = |path: &Option<String>| path.as_deref() == Some("b.rs");
+        let threads = detail.review_threads.iter();
+        assert_eq!(threads.filter(|each| on_line(&each.path)).count(), 2);
+        assert_eq!(detail.pending_comments.len(), 2);
+    }
+
+    #[test]
+    fn discarding_only_drops_the_comments_seen() {
+        let pending = |id: &str| PendingComment {
+            id: id.into(),
+            thread_id: None,
+            path: None,
+            line: None,
+            side: DiffSide::New,
+            body: id.into(),
+        };
+        let mut detail = PullRequestDetail {
+            pending_comments: vec![pending("1"), pending("2")],
+            ..bare_detail()
+        };
+        let discard = PullRequestAction::DiscardReview {
+            comments: vec!["1".into()],
+        };
+        detail.expect(&discard, Some("ana"), "2026-11-02T00:00:00Z");
+        assert_eq!(detail.pending_comments, [pending("2")]);
     }
 
     #[test]

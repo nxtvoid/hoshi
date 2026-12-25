@@ -443,6 +443,7 @@
   "comment_on_line": "Comentar esta línea",
   "send_to_agent": "Enviar al agente",
   "add_to_review": "Añadir a la revisión",
+  "line_changed": "Esta línea ha cambiado. Pulsa + en otra línea para llevar allí tu comentario.",
   "pending_comment": "Pendiente",
   "send_review": "Enviar",
   "write_review_summary": "Resumen de la revisión (opcional)",

@@ -10,6 +10,13 @@ struct FakeTracker {
     icons: AtomicUsize,
     without_icons: Mutex<bool>,
     disconnected: Mutex<bool>,
+    /// Connected to `other.atlassian.net` instead.
+    elsewhere: Mutex<bool>,
+    unreadable: Mutex<bool>,
+    /// Two people assignable have the same name.
+    namesakes: Mutex<bool>,
+    /// Holds reads back while it is locked.
+    reading: Mutex<()>,
     acted: Mutex<Vec<IssueAction>>,
     created: Mutex<Vec<NewIssue>>,
     reads: AtomicUsize,
@@ -84,7 +91,10 @@ fn comment(id: &str, reply_to: Option<&str>) -> IssueComment {
 impl IssueTracker for FakeTracker {
     fn account(&self) -> Option<TrackerAccount> {
         (!*self.disconnected.lock().unwrap()).then(|| TrackerAccount {
-            site: "acme.atlassian.net".into(),
+            site: match *self.elsewhere.lock().unwrap() {
+                true => "other.atlassian.net".into(),
+                false => "acme.atlassian.net".into(),
+            },
             name: "Ana Lee".into(),
         })
     }
@@ -100,6 +110,10 @@ impl IssueTracker for FakeTracker {
     }
     fn issue(&self, key: &str) -> Result<IssueDetail, ForgeError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        let _held = self.reading.lock().unwrap();
+        if *self.unreadable.lock().unwrap() {
+            return Err(ForgeError::Network("offline".into()));
+        }
         let mut detail = detail(key);
         detail.older_comments = self.acted.lock().unwrap().len() as u32;
         Ok(detail)
@@ -109,7 +123,11 @@ impl IssueTracker for FakeTracker {
             id: id.into(),
             name: name.into(),
         };
-        Ok(vec![person("a1", "Ana Lee"), person("a2", "Ana Leeds")])
+        let mut people = vec![person("a1", "Ana Lee"), person("a2", "Ana Leeds")];
+        if *self.namesakes.lock().unwrap() {
+            people.push(person("a3", "Ana Lee"));
+        }
+        Ok(people)
     }
     fn me(&self) -> Result<IssuePerson, ForgeError> {
         Err(ForgeError::NotFound)
@@ -213,11 +231,103 @@ fn a_thread_takes_the_issue_its_message_links_to_and_keeps_the_first() {
     assert_eq!(issue().as_deref(), Some("SHOP-142"));
     assert_eq!(
         lock(&harness.engine.state).store.issue_links().unwrap(),
-        [("t".to_owned(), "SHOP-142".to_owned())]
+        HashMap::from([(
+            "t".to_owned(),
+            ("acme.atlassian.net".to_owned(), "SHOP-142".to_owned())
+        )])
     );
 
     harness.engine.link_issue("t", None).unwrap();
     assert_eq!(issue(), None);
+}
+
+#[test]
+fn an_issue_is_not_taken_for_another_sites_of_the_same_key() {
+    let (harness, tracker) = connected("issue-site");
+    let named = ThreadWorkspace::NamedWorktree {
+        branch: "SHOP-142-login-loops".into(),
+    };
+    harness.create_thread("a1234567-rest", named).unwrap();
+    let engine = &harness.engine;
+    engine
+        .link_issue("a1234567-rest", Some("SHOP-142"))
+        .unwrap();
+    let issue = || engine.thread_issue("a1234567-rest").unwrap();
+    let on_it = || engine.thread_on_issue("p", "SHOP-142");
+    assert_eq!(issue().as_deref(), Some("SHOP-142"));
+
+    *tracker.elsewhere.lock().unwrap() = true;
+    assert_eq!(issue(), None);
+    assert_eq!(on_it(), None);
+    let state = Arc::downgrade(&engine.state);
+    let act = |key: &str| {
+        let arguments = serde_json::json!({ "action": "comment", "body": "Done", "key": key });
+        jira_tools::call(&state, "a1234567-rest", "jira_act", &arguments)
+    };
+    let refused = act("https://acme.atlassian.net/browse/SHOP-142").unwrap_err();
+    assert!(refused.contains("other.atlassian.net"), "{refused}");
+    assert!(tracker.acted.lock().unwrap().is_empty());
+    act("https://other.atlassian.net/browse/SHOP-142").unwrap();
+
+    *tracker.elsewhere.lock().unwrap() = false;
+    assert_eq!(issue().as_deref(), Some("SHOP-142"));
+    assert_eq!(on_it().as_deref(), Some("a1234567-rest"));
+}
+
+#[test]
+fn a_message_that_brings_its_worktree_back_links_its_issue_too() {
+    let (harness, _) = connected("issue-restored");
+    let id = "a1234567-rest";
+    harness
+        .create_thread(id, ThreadWorkspace::NewWorktree)
+        .unwrap();
+    harness.engine.release_worktree(id).unwrap();
+    harness.send(id, "m1", "Fix https://acme.atlassian.net/browse/SHOP-142");
+    let started = Instant::now();
+    while harness.engine.thread_issue(id).unwrap().as_deref() != Some("SHOP-142") {
+        assert!(started.elapsed() < Duration::from_secs(10), "never linked");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_change_the_tracker_took_is_not_a_failure_when_it_cannot_be_read_after() {
+    let (harness, tracker) = connected("issue-unread");
+    let engine = &harness.engine;
+    engine.issue("SHOP-142", false).unwrap();
+    *tracker.unreadable.lock().unwrap() = true;
+    let moved = IssueAction::Move { id: "11".into() };
+    assert_eq!(engine.act_on_issue("SHOP-142", &moved).unwrap(), None);
+    assert!(
+        engine.issue("SHOP-142", false).is_err(),
+        "what it was before isn't shown as what it is"
+    );
+    let state = Arc::downgrade(&engine.state);
+    let arguments = serde_json::json!({ "action": "comment", "body": "Done", "key": "SHOP-142" });
+    let done = jira_tools::call(&state, "t", "jira_act", &arguments).unwrap();
+    assert_eq!(done["done"], true);
+    assert_eq!(tracker.acted.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn what_the_account_before_read_is_never_told() {
+    let (harness, tracker) = connected("issue-account");
+    let engine = &harness.engine;
+    let state = Arc::downgrade(&engine.state);
+    let read = crate::issues::read(&engine.state, "SHOP-142", false).unwrap();
+    let told = Arc::new(AtomicUsize::new(0));
+    let counted = told.clone();
+    lock(&engine.state).notify = Arc::new(move |notification| {
+        if matches!(notification, Notification::Issue(_)) {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    engine.issue_account_changed();
+    crate::issues::show(&state, read);
+    assert_eq!(told.load(Ordering::SeqCst), 0);
+    assert_eq!(tracker.downloads.load(Ordering::SeqCst), 0);
+    engine.issue("SHOP-142", false).unwrap();
+    assert!(told.load(Ordering::SeqCst) > 0);
 }
 
 #[test]
@@ -340,6 +450,8 @@ fn an_agent_reads_and_changes_its_threads_issue_within_its_permissions() {
     let assign = |person: &str| act(serde_json::json!({ "action": "assign", "person": person }));
     assign("ana lee").unwrap();
     assert!(assign("Ana").unwrap_err().contains("Ana Leeds"));
+    *tracker.namesakes.lock().unwrap() = true;
+    assert!(assign("ana lee").unwrap_err().contains("not one person"));
     let comment = |customer: bool| {
         act(serde_json::json!({ "action": "comment", "body": "Done", "to_customer": customer }))
     };

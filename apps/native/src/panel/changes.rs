@@ -96,6 +96,78 @@ pub enum RowKind {
     Note(Note),
 }
 
+/// A line of a diff with the ones around it, to tell it from others that read the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quoted {
+    text: String,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// Where a quoted line is in the diff now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Found {
+    At(DiffPlace),
+    Gone,
+    /// The file's diff isn't loaded.
+    Unread,
+}
+
+/// A file's diff was read, for the first time or again.
+pub struct DiffRead {
+    pub path: String,
+}
+
+impl EventEmitter<DiffRead> for ChangedFiles {}
+
+/// Each line of one side of a diff, by its number, with its neighbors.
+fn quoted(lines: &[DiffLine], side: DiffSide) -> Vec<(u32, Quoted)> {
+    let numbered: Vec<(u32, &str)> = lines
+        .iter()
+        .filter_map(|line| {
+            let number = match side {
+                DiffSide::New => line.new_line,
+                DiffSide::Old => line.old_line,
+            };
+            Some((number?, line.text.as_str()))
+        })
+        .collect();
+    let text = |index: Option<usize>| Some(numbered.get(index?)?.1.to_owned());
+    numbered
+        .iter()
+        .enumerate()
+        .map(|(index, (number, line))| {
+            let quoted = Quoted {
+                text: (*line).to_owned(),
+                before: text(index.checked_sub(1)),
+                after: text(Some(index + 1)),
+            };
+            (*number, quoted)
+        })
+        .collect()
+}
+
+/// The line that reads as `sought` nearest to `near`. One of several only counts with a
+/// neighbor of its own, as a lone brace is everywhere.
+fn find_line(lines: &[DiffLine], side: DiffSide, near: u32, sought: &Quoted) -> Option<u32> {
+    let same: Vec<(u32, usize)> = quoted(lines, side)
+        .into_iter()
+        .filter(|(_, line)| line.text == sought.text)
+        .map(|(number, line)| {
+            let neighbors = [(&line.before, &sought.before), (&line.after, &sought.after)];
+            let kept = neighbors
+                .iter()
+                .filter(|(now, then)| now.is_some() && now == then);
+            (number, kept.count())
+        })
+        .collect();
+    let alone = same.len() == 1 && !sought.text.trim().is_empty();
+    same.into_iter()
+        .filter(|(_, neighbors)| alone || *neighbors > 0)
+        .min_by_key(|(number, neighbors)| (std::cmp::Reverse(*neighbors), number.abs_diff(near)))
+        .map(|(number, _)| number)
+}
+
 type DrawRemark = Rc<dyn Fn(&DiffPlace, &Remark, &mut Window, &mut App) -> AnyElement>;
 type StartComment = Rc<dyn Fn(DiffPlace, &mut Window, &mut App)>;
 
@@ -345,6 +417,34 @@ impl ChangedFiles {
         }
     }
 
+    fn lines_of(&self, path: &str) -> Option<&[DiffLine]> {
+        match self.diffs.get(path)? {
+            FileDiffState::Ready { lines, .. } => Some(lines),
+            _ => None,
+        }
+    }
+
+    /// What the diff says at `place`.
+    pub fn quote(&self, place: &DiffPlace) -> Option<Quoted> {
+        quoted(self.lines_of(&place.path)?, place.side)
+            .into_iter()
+            .find(|(number, _)| *number == place.line)
+            .map(|(_, quoted)| quoted)
+    }
+
+    /// Where the line that was `sought` at `place` is now.
+    pub fn find(&self, place: &DiffPlace, sought: &Quoted) -> Found {
+        let Some(lines) = self.lines_of(&place.path) else {
+            return Found::Unread;
+        };
+        find_line(lines, place.side, place.line, sought).map_or(Found::Gone, |line| {
+            Found::At(DiffPlace {
+                line,
+                ..place.clone()
+            })
+        })
+    }
+
     pub fn files(&self) -> &Files {
         &self.files
     }
@@ -478,6 +578,7 @@ impl ChangedFiles {
                 if let Some(range) = this.file_rows(&path) {
                     this.list.remeasure_items(range);
                 }
+                cx.emit(DiffRead { path });
             })
             .ok();
         })
@@ -517,6 +618,9 @@ impl ChangedFiles {
         };
         self.diffs = HashMap::from([(path.to_owned(), ready)]);
         self.rebuild(cx);
+        cx.emit(DiffRead {
+            path: path.to_owned(),
+        });
     }
 
     #[cfg(test)]

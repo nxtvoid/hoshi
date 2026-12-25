@@ -143,7 +143,7 @@ pub(super) fn plan(
         PullRequestAction::CommentOnLine { .. }
         | PullRequestAction::DraftReply { .. }
         | PullRequestAction::SubmitReview { .. }
-        | PullRequestAction::DiscardReview
+        | PullRequestAction::DiscardReview { .. }
         | PullRequestAction::SetApproved { .. }
         | PullRequestAction::SetChangesRequested { .. } => {
             Call::Unsupported("hoshi can't do this on GitHub yet")
@@ -203,6 +203,7 @@ pub(super) fn candidates_from(data: AssignableData) -> Vec<ReviewerCandidate> {
                     id: user.login.clone(),
                     login: user.login,
                     name: user.name.filter(|name| !name.trim().is_empty()),
+                    shares_login: false,
                 })
                 .collect()
         })

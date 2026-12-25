@@ -192,15 +192,16 @@ pub struct Bitbucket {
     homes: Mutex<HashMap<(String, String), Home>>,
     extras: Mutex<HashMap<PullRequestKey, Extras>>,
     members: Mutex<HashMap<String, Members>>,
-    /// What the reviews that failed halfway had published, for the next try.
-    unfinished: Mutex<HashMap<PullRequestKey, SentReview>>,
+    /// What the reviews that failed halfway had published, for the next try, by the email of
+    /// the account that sent them.
+    unfinished: Mutex<HashMap<(String, PullRequestKey), SentReview>>,
 }
 
 /// How far a review got.
 #[derive(Default)]
 struct SentReview {
-    /// The comment each pending one was published as.
-    comments: HashMap<u64, u64>,
+    /// The comment each pending one was published as, and what it said then.
+    comments: HashMap<u64, (u64, String)>,
     tasks: HashSet<u64>,
     words: Option<String>,
 }
@@ -644,7 +645,10 @@ impl Bitbucket {
         body: &str,
     ) -> Result<(), ForgeError> {
         let comments = self.comments(repository, number)?;
-        let key = (repository.owner.clone(), repository.name.clone(), number);
+        let key = (
+            self.credentials()?.email,
+            (repository.owner.clone(), repository.name.clone(), number),
+        );
         let mut sent = lock(&self.unfinished).remove(&key).unwrap_or_default();
         let done = self.send_review(
             &pull_request_path(repository, number),
@@ -671,12 +675,11 @@ impl Bitbucket {
     ) -> Result<(), ForgeError> {
         let pending = model::pending(comments);
         if !pending.is_empty() {
-            let mut tasks = tasks()?;
-            tasks.retain(|task| task.pending);
+            let tasks = tasks()?;
             let mut published = Ok(());
             let mut finished = Vec::new();
             for comment in &pending {
-                published = self.publish(path, comment, &tasks, sent);
+                published = self.publish(path, comment, comments, &tasks, sent);
                 if published.is_err() {
                     break;
                 }
@@ -710,11 +713,13 @@ impl Bitbucket {
         }
     }
 
-    /// Posts a pending comment and its tasks again for everyone, but for what `sent` has.
+    /// Posts a pending comment and its tasks again for everyone, but for what `sent` or
+    /// Bitbucket itself has from a try before.
     fn publish(
         &self,
         path: &str,
         comment: &RawComment,
+        comments: &[RawComment],
         tasks: &[RawTask],
         sent: &mut SentReview,
     ) -> Result<(), ForgeError> {
@@ -722,12 +727,30 @@ impl Bitbucket {
         struct Posted {
             id: u64,
         }
-        let posted = match sent.comments.get(&comment.id) {
-            Some(posted) => *posted,
+        let parent = comment.parent.as_ref().map(|parent| {
+            let published = sent.comments.get(&parent.id);
+            published.map_or(parent.id, |(posted, _)| *posted)
+        });
+        if !sent.comments.contains_key(&comment.id)
+            && let Some(copy) = model::published_copy(comment, parent, comments)
+            && !sent.comments.values().any(|(posted, _)| *posted == copy)
+        {
+            let said = comment.content.raw.clone();
+            sent.comments.insert(comment.id, (copy, said));
+        }
+        let posted = match sent.comments.get_mut(&comment.id) {
+            Some((posted, said)) => {
+                if *said != comment.content.raw {
+                    let now = json!({ "content": { "raw": comment.content.raw } });
+                    let path = format!("{path}/comments/{posted}");
+                    self.request(Method::Put, &path, Some(&now))?;
+                    said.clone_from(&comment.content.raw);
+                }
+                *posted
+            }
             None => {
                 let mut again = json!({ "content": { "raw": comment.content.raw } });
-                if let Some(parent) = &comment.parent {
-                    let parent = sent.comments.get(&parent.id).unwrap_or(&parent.id);
+                if let Some(parent) = parent {
                     again["parent"] = json!({ "id": parent });
                 } else if let Some(inline) = &comment.inline {
                     again["inline"] = inline.to_json();
@@ -736,29 +759,43 @@ impl Bitbucket {
                     self.request(Method::Post, &format!("{path}/comments"), Some(&again))?;
                 let posted: Posted = serde_json::from_str(&answer)
                     .map_err(|error| ForgeError::Unexpected(error.to_string()))?;
-                sent.comments.insert(comment.id, posted.id);
+                let said = comment.content.raw.clone();
+                sent.comments.insert(comment.id, (posted.id, said));
                 posted.id
             }
         };
+        let on = |task: &RawTask| task.comment.as_ref().map(|on| on.id);
         for task in tasks {
-            let on_comment = task.comment.as_ref().map(|on| on.id) == Some(comment.id);
-            if on_comment && !sent.tasks.contains(&task.id) {
+            if !task.pending || on(task) != Some(comment.id) || sent.tasks.contains(&task.id) {
+                continue;
+            }
+            let there = tasks.iter().any(|each| {
+                !each.pending && on(each) == Some(posted) && each.content.raw == task.content.raw
+            });
+            if !there {
                 let again = json!({
                     "content": { "raw": task.content.raw },
                     "comment": { "id": posted },
                 });
                 self.request(Method::Post, &format!("{path}/tasks"), Some(&again))?;
-                sent.tasks.insert(task.id);
             }
+            sent.tasks.insert(task.id);
         }
         Ok(())
     }
 
-    fn discard_review(&self, repository: &RepositoryRef, number: u32) -> Result<(), ForgeError> {
+    fn discard_review(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+        discarded: &[String],
+    ) -> Result<(), ForgeError> {
         let path = pull_request_path(repository, number);
         let comments = self.comments(repository, number)?;
         for comment in model::pending(&comments).into_iter().rev() {
-            self.delete_comment(&path, comment.id)?;
+            if discarded.contains(&comment.id.to_string()) {
+                self.delete_comment(&path, comment.id)?;
+            }
         }
         Ok(())
     }
@@ -968,7 +1005,6 @@ impl Forge for Bitbucket {
         lock(&self.homes).clear();
         lock(&self.extras).clear();
         lock(&self.members).clear();
-        lock(&self.unfinished).clear();
     }
 
     fn pull_request_for_branch(
@@ -1178,7 +1214,7 @@ impl Forge for Bitbucket {
             Plan::SubmitReview { verdict, body } => {
                 self.submit_review(repository, number, verdict, &body)
             }
-            Plan::DiscardReview => self.discard_review(repository, number),
+            Plan::DiscardReview { comments } => self.discard_review(repository, number, &comments),
             Plan::Unsupported(reason) => Err(ForgeError::Rejected(reason.to_owned())),
         };
         lock(&self.extras).remove(&(repository.owner.clone(), repository.name.clone(), number));
@@ -1192,12 +1228,19 @@ impl Forge for Bitbucket {
     ) -> Result<Vec<ReviewerCandidate>, ForgeError> {
         let needle = query.trim().trim_start_matches('@').to_lowercase();
         let named = |text: &str| text.to_lowercase().contains(&needle);
-        let mut candidates: Vec<ReviewerCandidate> = self
-            .workspace_members(repository)?
+        let members = self.workspace_members(repository)?;
+        let mut candidates: Vec<ReviewerCandidate> = members
             .iter()
             .filter_map(User::candidate)
             .filter(|each| named(&each.login) || each.name.as_deref().is_some_and(named))
             .collect();
+        for candidate in &mut candidates {
+            let same = |other: &User| {
+                other.login().as_ref() == Some(&candidate.login)
+                    && other.uuid.as_ref() != Some(&candidate.id)
+            };
+            candidate.shares_login = members.iter().any(same);
+        }
         candidates.sort_by_key(|each| each.login.to_lowercase());
         Ok(candidates)
     }
@@ -1495,17 +1538,115 @@ mod tests {
     fn discarding_a_review_deletes_replies_first() {
         let (api, bitbucket) = half_sent_review();
         let repository = crate::fake::repository();
-        let done = bitbucket.act(&repository, 3, "3", &PullRequestAction::DiscardReview);
-        assert_eq!(done, Ok(()));
-        let deleted: Vec<String> = api
-            .requests()
-            .into_iter()
-            .filter_map(|(asked, _)| asked.strip_prefix("DELETE ").map(str::to_owned))
-            .collect();
-        assert_eq!(
-            deleted,
-            [9, 7].map(|id| format!("{PULL_REQUEST}/comments/{id}"))
+        let discard = |ids: &[&str]| {
+            let comments = ids.iter().map(|id| (*id).to_owned()).collect();
+            bitbucket.act(
+                &repository,
+                3,
+                "3",
+                &PullRequestAction::DiscardReview { comments },
+            )
+        };
+        let deleted = || -> Vec<String> {
+            api.requests()
+                .into_iter()
+                .filter_map(|(asked, _)| asked.strip_prefix("DELETE ").map(str::to_owned))
+                .collect()
+        };
+        let path = |id: u32| format!("{PULL_REQUEST}/comments/{id}");
+        assert_eq!(discard(&["9"]), Ok(()));
+        assert_eq!(deleted(), [path(9)], "one written since stays");
+        assert_eq!(discard(&["7", "9"]), Ok(()));
+        assert_eq!(deleted(), [9, 9, 7].map(path));
+    }
+
+    #[test]
+    fn a_comment_edited_after_a_failed_review_is_published_as_it_is_now() {
+        let (api, bitbucket) = half_sent_review();
+        let submit = || {
+            let action = PullRequestAction::SubmitReview {
+                verdict: ReviewVerdict::Comment,
+                body: String::new(),
+            };
+            bitbucket.act(&crate::fake::repository(), 3, "3", &action)
+        };
+        api.answer(&format!("POST {PULL_REQUEST}/tasks"), 500, "{}");
+        assert!(submit().is_err());
+
+        bitbucket.forget_credentials();
+        api.answer(&format!("POST {PULL_REQUEST}/tasks"), 201, "{}");
+        api.answer(&format!("PUT {PULL_REQUEST}/comments/20"), 200, "{}");
+        api.answer(
+            &format!("GET {PULL_REQUEST}/comments?pagelen=50"),
+            200,
+            r#"{"values":[{"id":7,"content":{"raw":"Why so?"},"pending":true,
+                "created_on":"2026-11-07T10:01:00+00:00",
+                "inline":{"path":"a.rs","from":null,"to":4}}]}"#,
         );
+        assert_eq!(submit(), Ok(()));
+        assert_eq!(
+            sent(&api, &format!("POST {PULL_REQUEST}/comments")).len(),
+            1,
+            "the accounts were only read again"
+        );
+        assert_eq!(
+            sent(&api, &format!("PUT {PULL_REQUEST}/comments/20")),
+            [json!({ "content": { "raw": "Why so?" } })]
+        );
+    }
+
+    #[test]
+    fn a_review_that_failed_before_a_restart_is_told_from_what_bitbucket_has() {
+        let (api, bitbucket) = half_sent_review();
+        let comment = |id: u32, at: &str, user: &str, pending: bool| {
+            json!({ "id": id, "content": { "raw": "Why?" }, "pending": pending,
+                "created_on": format!("2026-11-07T{at}:00+00:00"), "user": { "uuid": user },
+                "inline": { "path": "a.rs", "from": null, "to": 4 } })
+        };
+        let task = |id: u32, on: u32, pending: bool| {
+            json!({ "id": id, "content": { "raw": "Test it" }, "state": "UNRESOLVED",
+                "comment": { "id": on }, "created_on": "2026-11-07T10:01:00+00:00",
+                "pending": pending })
+        };
+        let answer = |listing: &str, values: Vec<Value>| {
+            let values = json!({ "values": values }).to_string();
+            api.answer(
+                &format!("GET {PULL_REQUEST}/{listing}?pagelen=50"),
+                200,
+                &values,
+            );
+        };
+        answer(
+            "comments",
+            vec![
+                comment(5, "10:00", "{1}", false),
+                comment(7, "10:01", "{1}", true),
+                comment(20, "10:05", "{1}", false),
+            ],
+        );
+        answer("tasks", vec![task(5, 7, true), task(6, 20, false)]);
+        let submit = || {
+            let action = PullRequestAction::SubmitReview {
+                verdict: ReviewVerdict::Comment,
+                body: String::new(),
+            };
+            bitbucket.act(&crate::fake::repository(), 3, "3", &action)
+        };
+        assert_eq!(submit(), Ok(()));
+        let posted = || sent(&api, &format!("POST {PULL_REQUEST}/comments")).len();
+        assert_eq!(posted(), 0);
+        assert!(sent(&api, &format!("POST {PULL_REQUEST}/tasks")).is_empty());
+
+        answer(
+            "comments",
+            vec![
+                comment(5, "10:00", "{1}", false),
+                comment(8, "10:06", "{1}", true),
+                comment(21, "10:07", "{2}", false),
+            ],
+        );
+        assert_eq!(submit(), Ok(()));
+        assert_eq!(posted(), 1, "neither an older one nor someone else's");
     }
 
     #[test]
@@ -1540,6 +1681,12 @@ mod tests {
                 .collect()
         };
         assert_eq!(ids("ruiz"), ["{2}"]);
+        let shares = |query: &str| {
+            let found = bitbucket.reviewer_candidates(&repository, query).unwrap();
+            found[0].shares_login
+        };
+        assert!(shares("ruiz"), "the other ana isn't among those found");
+        assert!(!shares("bo"));
         assert_eq!(ids("@ana"), ["{1}", "{2}"]);
         assert_eq!(api.requests().len(), 1, "the members are kept");
 

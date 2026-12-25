@@ -27,7 +27,9 @@ pub enum Plan {
         verdict: ReviewVerdict,
         body: String,
     },
-    DiscardReview,
+    DiscardReview {
+        comments: Vec<String>,
+    },
     /// The forge has no way to do it.
     Unsupported(&'static str),
 }
@@ -115,7 +117,9 @@ pub fn plan(action: &PullRequestAction) -> Plan {
             verdict: *verdict,
             body: body.clone(),
         },
-        PullRequestAction::DiscardReview => Plan::DiscardReview,
+        PullRequestAction::DiscardReview { comments } => Plan::DiscardReview {
+            comments: comments.clone(),
+        },
         PullRequestAction::SetThreadResolved {
             thread_id,
             resolved,

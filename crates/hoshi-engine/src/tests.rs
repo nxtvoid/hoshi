@@ -5652,6 +5652,9 @@ struct FakeBitbucket {
     /// The detail of every opened pull request, when they have one.
     detail: Mutex<Option<PullRequestDetail>>,
     acted: Mutex<Vec<PullRequestAction>>,
+    /// The head someone pushes as soon as the next change is made.
+    pushed: Mutex<Option<String>>,
+    head: Mutex<Option<String>>,
 }
 
 impl FakeBitbucket {
@@ -5706,6 +5709,10 @@ impl Forge for FakeBitbucket {
             .iter()
             .map(Self::pull_request)
             .find(|pull_request| pull_request.number == number)
+            .map(|pull_request| PullRequest {
+                head_sha: self.head.lock().unwrap().clone().or(pull_request.head_sha),
+                ..pull_request
+            })
             .ok_or(ForgeError::NotFound)
     }
     fn search_pull_requests(
@@ -5738,6 +5745,9 @@ impl Forge for FakeBitbucket {
         action: &PullRequestAction,
     ) -> Result<(), ForgeError> {
         self.acted.lock().unwrap().push(action.clone());
+        if let Some(head) = self.pushed.lock().unwrap().take() {
+            *self.head.lock().unwrap() = Some(head);
+        }
         Ok(())
     }
     fn create_pull_request(
@@ -5883,9 +5893,9 @@ fn an_agent_on_bitbucket_pushes_its_branch_and_opens_its_pull_request() {
 
 #[test]
 fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissions() {
-    let repo = git::tests::temp_repository("engine-pr-act");
+    let repo = git::tests::temp_repository("engine-bitbucket-act");
     let harness = Harness::new(
-        "pr-act",
+        "bitbucket-act",
         repo,
         Store::open_in_memory().unwrap(),
         completed_turn(),
@@ -6018,6 +6028,20 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
             },
         ]
     );
+
+    forge.acted.lock().unwrap().clear();
+    *forge.pushed.lock().unwrap() = Some("feedfacefeed".into());
+    let approve = |head: &str| act(serde_json::json!({ "action": "approve", "head": head }));
+    let moved = approve("1234567890ab").unwrap_err();
+    assert!(moved.contains("feedfacefeed") && moved.contains("taken back"));
+    assert_eq!(
+        *forge.acted.lock().unwrap(),
+        [true, false].map(|approved| PullRequestAction::SetApproved { approved })
+    );
+    approve("feedfacefeed").unwrap();
+    *forge.pushed.lock().unwrap() = Some("0123456789ab".into());
+    let merged = act(serde_json::json!({ "action": "merge", "head": "feedfacefeed" })).unwrap();
+    assert!(merged["warning"].as_str().unwrap().contains("0123456789ab"));
 }
 
 #[test]

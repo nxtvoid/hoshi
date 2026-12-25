@@ -11,7 +11,9 @@ const PENDING_REVIEW_QUERY: &str = "
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      reviews(first: 1, states: [PENDING]) { nodes { id comments { totalCount } } }
+      reviews(first: 1, states: [PENDING]) { nodes {
+        id body comments(first: 100) { totalCount nodes { id } }
+      } }
     }
   }
 }";
@@ -60,13 +62,18 @@ struct PendingReviews {
 #[derive(Deserialize)]
 struct PendingReview {
     id: String,
-    comments: Count,
+    /// What another client wrote for the whole review.
+    #[serde(default)]
+    body: String,
+    comments: PendingComments,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Count {
+struct PendingComments {
     total_count: u32,
+    #[serde(default)]
+    nodes: Vec<Id>,
 }
 
 #[derive(Deserialize)]
@@ -146,10 +153,23 @@ impl GitHub {
                 input[key] = json!(id);
                 self.mutate(mutation, json!({ "input": input }))
             }),
-            PullRequestAction::DiscardReview => pending().and_then(|review| match review {
-                Some(review) => self.delete_review(&review.id),
-                None => Ok(()),
-            }),
+            PullRequestAction::DiscardReview { comments } => {
+                pending().and_then(|review| match review {
+                    Some(review)
+                        if review
+                            .comments
+                            .nodes
+                            .iter()
+                            .any(|each| !comments.contains(&each.id)) =>
+                    {
+                        Err(ForgeError::Conflict(
+                            "the review has comments written since: look at it again".into(),
+                        ))
+                    }
+                    Some(review) => self.delete_review(&review.id),
+                    None => Ok(()),
+                })
+            }
             _ => return None,
         })
     }
@@ -189,7 +209,9 @@ impl GitHub {
         pending: Result<Option<PendingReview>, ForgeError>,
     ) -> Result<(), ForgeError> {
         match pending? {
-            Some(review) if review.comments.total_count == 0 => self.delete_review(&review.id),
+            Some(review) if review.comments.total_count == 0 && review.body.trim().is_empty() => {
+                self.delete_review(&review.id)
+            }
             _ => Ok(()),
         }
     }
@@ -233,9 +255,18 @@ mod tests {
 
     fn pending_with(comments: u32) -> String {
         json!({ "data": { "repository": { "pullRequest": { "reviews": { "nodes": [
-            { "id": "PRR_1", "comments": { "totalCount": comments } }
+            { "id": "PRR_1", "body": "", "comments": {
+                "totalCount": comments,
+                "nodes": (1..=comments).map(|id| json!({ "id": id.to_string() })).collect::<Vec<_>>(),
+            } }
         ] } } } } })
         .to_string()
+    }
+
+    fn discard(comments: &[&str]) -> PullRequestAction {
+        PullRequestAction::DiscardReview {
+            comments: comments.iter().map(|id| (*id).to_owned()).collect(),
+        }
     }
 
     fn comment(pending: bool) -> PullRequestAction {
@@ -366,9 +397,23 @@ mod tests {
     }
 
     #[test]
-    fn discarding_deletes_the_pending_review() {
-        let (done, inputs) = sent(&pending_with(2), &PullRequestAction::DiscardReview);
+    fn discarding_deletes_the_pending_review_the_user_saw() {
+        let (done, inputs) = sent(&pending_with(2), &discard(&["1", "2"]));
         assert_eq!(done, Ok(()));
         assert_eq!(inputs, [json!({ "pullRequestReviewId": "PRR_1" })]);
+        let (done, inputs) = sent(&pending_with(2), &discard(&["1"]));
+        assert!(matches!(done, Err(ForgeError::Conflict(_))));
+        assert!(inputs.is_empty());
+    }
+
+    #[test]
+    fn a_review_with_only_its_own_words_is_not_an_empty_one() {
+        let mut written: Value = serde_json::from_str(&pending_with(0)).unwrap();
+        written["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0]["body"] =
+            json!("Summary");
+        let written = written.to_string();
+        let (_, inputs) = sent(&written, &comment(false));
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["event"], "COMMENT");
     }
 }

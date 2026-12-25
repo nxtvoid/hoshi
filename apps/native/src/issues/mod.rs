@@ -32,6 +32,73 @@ pub struct Shown {
     refresh_from: Option<Instant>,
 }
 
+/// A text being written in a box of its own, beside the one for a new comment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Writing {
+    Description,
+    /// An answer in the thread that comment starts.
+    Reply(String),
+    /// The signed-in account's comment of that id, rewritten.
+    Edit(String),
+}
+
+/// What was being written about an issue when its panel closed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    pub comment: String,
+    pub to_customer: bool,
+    pub title: Option<String>,
+    pub writings: HashMap<Writing, String>,
+}
+
+impl Draft {
+    /// Lets go of what `action` sent.
+    fn sent(&mut self, action: &IssueAction) {
+        match action {
+            IssueAction::Comment { reply_to: None, .. } => {
+                self.comment.clear();
+                self.to_customer = false;
+            }
+            IssueAction::Edit { title, description } => {
+                if title.is_some() {
+                    self.title = None;
+                }
+                if description.is_some() {
+                    self.writings.remove(&Writing::Description);
+                }
+            }
+            action => {
+                if let Some(writing) = written_in(action) {
+                    self.writings.remove(&writing);
+                }
+            }
+        }
+    }
+}
+
+/// The box whose text `action` sends, but for the title's and the new comment's.
+pub fn written_in(action: &IssueAction) -> Option<Writing> {
+    match action {
+        IssueAction::Comment {
+            reply_to: Some(id), ..
+        } => Some(Writing::Reply(id.clone())),
+        IssueAction::EditComment { id, .. } => Some(Writing::Edit(id.clone())),
+        IssueAction::Edit {
+            description: Some(_),
+            ..
+        } => Some(Writing::Description),
+        _ => None,
+    }
+}
+
+/// The tracker took a change to the issue `key`.
+pub struct Taken {
+    pub key: String,
+    pub action: IssueAction,
+}
+
+impl EventEmitter<Taken> for Issues {}
+
 /// What a thread's issue is looked up by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Followed {
@@ -48,6 +115,8 @@ pub struct Issues {
     /// Each thread's issue, by thread id, once looked up.
     keys: HashMap<String, String>,
     issues: HashMap<String, Shown>,
+    /// By issue, until its panel shows again.
+    drafts: HashMap<String, Draft>,
     /// Counts the changes of account, so an answer for the previous one is let go.
     generation: usize,
 }
@@ -60,6 +129,7 @@ impl Issues {
             followed: None,
             keys: HashMap::new(),
             issues: HashMap::new(),
+            drafts: HashMap::new(),
             generation: 0,
         };
         this.reload_account(cx);
@@ -79,6 +149,26 @@ impl Issues {
         self.issues.get(key).cloned().unwrap_or_default()
     }
 
+    pub fn generation(&self) -> usize {
+        self.generation
+    }
+
+    pub fn draft(&self, key: &str) -> Draft {
+        self.drafts.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Keeps what was being written about an issue with the account of `generation`.
+    pub fn keep_draft(&mut self, key: &str, generation: usize, draft: Draft) {
+        if generation != self.generation {
+            return;
+        }
+        if draft == Draft::default() {
+            self.drafts.remove(key);
+        } else {
+            self.drafts.insert(key.to_owned(), draft);
+        }
+    }
+
     /// Another account reads the issues, or none: nothing read with the last one stays.
     pub fn reload_account(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
@@ -90,6 +180,7 @@ impl Issues {
                 if this.account != account {
                     this.keys.clear();
                     this.issues.clear();
+                    this.drafts.clear();
                     this.generation += 1;
                 }
                 this.account = account;
@@ -178,7 +269,10 @@ impl Issues {
                         shown.detail = Some(detail);
                         shown.error = None;
                     }
-                    Err(error) => shown.error = Some(error_message(&error)),
+                    Err(error) => {
+                        shown.error = Some(error_message(&error));
+                        shown.refresh_from = Some(cx.background_executor().now() + REFRESH_AFTER);
+                    }
                 }
                 cx.notify();
             })
@@ -187,15 +281,12 @@ impl Issues {
         .detach();
     }
 
-    /// Looks whether the issue changed in the tracker. A failure stays quiet: what was read
-    /// last still shows.
+    /// Looks whether the issue changed in the tracker, or tries again to read one that never
+    /// was. A failure stays quiet: what was read last still shows.
     pub fn refresh(&mut self, key: &str, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let Some(shown) = self.issues.get_mut(key).filter(|shown| {
-            shown.detail.is_some()
-                && !shown.reading
-                && !shown.changing
-                && shown.refresh_from.is_none_or(|from| from <= now)
+            !shown.reading && !shown.changing && shown.refresh_from.is_none_or(|from| from <= now)
         }) else {
             return;
         };
@@ -250,9 +341,9 @@ impl Issues {
         let (engine, key) = (self.engine.clone(), key.to_owned());
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let asked = key.clone();
+            let (asked, sent) = (key.clone(), action.clone());
             let changed = cx
-                .background_spawn(async move { engine.act_on_issue(&asked, &action) })
+                .background_spawn(async move { engine.act_on_issue(&asked, &sent) })
                 .await;
             this.update(cx, |this, cx| {
                 let Some(shown) = this.of_generation(generation, &key) else {
@@ -260,9 +351,23 @@ impl Issues {
                 };
                 shown.changing = false;
                 let took = changed.is_ok();
+                let mut unread = false;
                 match changed {
-                    Ok(detail) => shown.detail = Some(detail),
+                    Ok(Some(detail)) => shown.detail = Some(detail),
+                    Ok(None) => {
+                        shown.refresh_from = None;
+                        unread = true;
+                    }
                     Err(error) => shown.error = Some(error_message(&error)),
+                }
+                if unread {
+                    this.refresh(&key, cx);
+                }
+                if took {
+                    if let Some(draft) = this.drafts.get_mut(&key) {
+                        draft.sent(&action);
+                    }
+                    cx.emit(Taken { key, action });
                 }
                 cx.notify();
                 took
@@ -281,6 +386,9 @@ impl Issues {
         if let Some(shown) = self.issues.get_mut(&detail.issue.key)
             && shown.detail.as_ref() != Some(&detail)
         {
+            if shown.detail.is_none() {
+                shown.error = None;
+            }
             shown.detail = Some(detail);
             cx.notify();
         }
