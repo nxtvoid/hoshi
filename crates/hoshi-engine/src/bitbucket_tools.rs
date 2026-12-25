@@ -208,13 +208,6 @@ fn show_changes(shared: &Mutex<State>, caller: &str, number: u32) {
     state.wake_sync();
 }
 
-fn cut(text: &str, chars: usize) -> String {
-    match text.char_indices().nth(chars) {
-        Some((at, _)) => format!("{}… [cut]", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
 fn thread(thread: &ReviewThread) -> Value {
     let comments: Vec<Value> = thread
         .comments
@@ -223,7 +216,7 @@ fn thread(thread: &ReviewThread) -> Value {
             json!({
                 "author": comment.author,
                 "at": comment.created_at,
-                "body": cut(&comment_images::mark(&comment.id, &comment.body).0, COMMENT_CHARS),
+                "body": comment_images::mark_and_cut(&comment.id, &comment.body, COMMENT_CHARS),
             })
         })
         .collect();
@@ -254,7 +247,7 @@ fn read(target: &Target, arguments: &Value) -> Result<Value, String> {
         "author": summary.author,
         "head": { "branch": summary.head_branch, "commit": summary.head_sha },
         "base": summary.base_branch,
-        "description": cut(&comment_images::mark("description", &detail.body).0, DESCRIPTION_CHARS),
+        "description": comment_images::mark_and_cut("description", &detail.body, DESCRIPTION_CHARS),
         "mergeability": detail.mergeability,
         "mergeBlockers": detail.merge_blockers,
         "reviewers": detail.reviewers,

@@ -16,9 +16,22 @@ pub(crate) fn mark(owner: &str, body: &str) -> (String, Vec<CommentImage>) {
     let mut marked = String::with_capacity(body.len());
     let mut images: Vec<CommentImage> = Vec::new();
     let mut rest = body;
-    while let Some(at) = rest.find(['!', '`']) {
+    let mut fences_close = true;
+    while let Some(at) = rest.find(['!', '`', '~']) {
         let (before, found) = rest.split_at(at);
         marked.push_str(before);
+        if found.starts_with('~') {
+            let mut code = run_length(found, b'~');
+            if code >= 3 && fences_close && starts_line(&marked) {
+                match tilde_block_length(found, code) {
+                    Some(block) => code = block,
+                    None => fences_close = false,
+                }
+            }
+            marked.push_str(&found[..code]);
+            rest = &found[code..];
+            continue;
+        }
         if found.starts_with('`') {
             let code = code_length(found);
             marked.push_str(&found[..code]);
@@ -44,15 +57,59 @@ pub(crate) fn mark(owner: &str, body: &str) -> (String, Vec<CommentImage>) {
     (marked, images)
 }
 
+/// `body` marked and cut after `chars` characters, or after the id those end in the middle of.
+pub(crate) fn mark_and_cut(owner: &str, body: &str, chars: usize) -> String {
+    let (marked, images) = mark(owner, body);
+    let Some((limit, _)) = marked.char_indices().nth(chars) else {
+        return marked;
+    };
+    let end = images
+        .iter()
+        .flat_map(|image| {
+            let id = format!("[image {}]", image.id);
+            marked
+                .match_indices(&id)
+                .map(|(at, id)| at..at + id.len())
+                .collect::<Vec<_>>()
+        })
+        .find(|id| id.start < limit && limit < id.end)
+        .map_or(limit, |id| id.end);
+    format!("{}… [cut]", &marked[..end])
+}
+
 pub(crate) fn address_hash(url: &str) -> String {
     let digest = Sha256::digest(url.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn run_length(text: &str, of: u8) -> usize {
+    text.bytes().take_while(|byte| *byte == of).count()
+}
+
+/// Whether what follows `before` starts a line, besides an indent too short to be code.
+fn starts_line(before: &str) -> bool {
+    let line = before.trim_end_matches(' ');
+    before.len() - line.len() <= 3 && (line.is_empty() || line.ends_with('\n'))
+}
+
+/// The length of the block of code `text` opens with `open` tildes, up to the line that
+/// closes it.
+fn tilde_block_length(text: &str, open: usize) -> Option<usize> {
+    let mut end = 0;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        end += line.len();
+        let fence = line.trim();
+        if index > 0 && fence.len() >= open && fence.bytes().all(|byte| byte == b'~') {
+            return Some(end);
+        }
+    }
+    None
+}
+
 /// The length of the code `text` starts with, up to its closing backticks; only the
 /// backticks when nothing closes them.
 fn code_length(text: &str) -> usize {
-    let ticks = |text: &str| text.bytes().take_while(|byte| *byte == b'`').count();
+    let ticks = |text: &str| run_length(text, b'`');
     let open = ticks(text);
     let fenced = open >= 3;
     let mut at = open;
@@ -83,14 +140,17 @@ fn image_at(text: &str) -> Option<(&str, &str)> {
 }
 
 /// `text` split at the `close` that matches an `open` before it, on its first line and within
-/// `limit` bytes.
+/// `limit` bytes. One after a backslash is text.
 fn closed(text: &str, open: u8, close: u8, limit: usize) -> Option<(&str, &str)> {
     let mut depth = 0usize;
+    let mut escaped = false;
     for (at, byte) in text.bytes().enumerate().take(limit) {
         if byte == b'\n' {
             return None;
         }
-        if byte == open {
+        if escaped || byte == b'\\' {
+            escaped = !escaped;
+        } else if byte == open {
             depth += 1;
         } else if byte == close {
             if depth == 0 {
@@ -171,6 +231,18 @@ mod tests {
                 format!("![]({SHOT}){{: open\nkeep this }}"),
                 format!("[image {shot}]{{: open\nkeep this }}"),
             ),
+            (
+                format!(r"![shot \[v1]({SHOT}) and \\ more"),
+                format!(r"[image {shot}] and \\ more"),
+            ),
+            (
+                format!("~~~\nnever closed ![]({SHOT})"),
+                format!("~~~\nnever closed [image {shot}]"),
+            ),
+            (
+                format!("It took ~~~ long\n![]({SHOT})\n~~~"),
+                format!("It took ~~~ long\n[image {shot}]\n~~~"),
+            ),
         ] {
             assert_eq!(marked(&body), (expected, vec![SHOT.to_owned()]));
         }
@@ -183,12 +255,30 @@ mod tests {
             "![](https://bitbucket.org/acme/shop?from=/images/)".into(),
             format!("Use vec![0] and [see]({SHOT})"),
             format!("Write `![]({SHOT})`, as in\n```\n![]({SHOT})\n```"),
+            format!("As in\n  ~~~ md\n![]({SHOT})\n~~\n~~~~\nabove"),
             format!("![]({SHOT}\nfix this (now)"),
             "¡Listo! ![unfinished".into(),
             "![".repeat(50_000),
             "`!".repeat(50_001),
+            "~~~a\n".repeat(50_000),
         ] {
             assert_eq!(marked(&body), (body.clone(), Vec::new()));
         }
+    }
+
+    #[test]
+    fn a_cut_never_splits_an_id() {
+        let body = format!("Look: ![]({SHOT}) and more");
+        let shot = id(SHOT);
+
+        assert_eq!(
+            mark_and_cut("41", &body, 10),
+            format!("Look: [image {shot}]… [cut]")
+        );
+        assert_eq!(mark_and_cut("41", &body, 4), "Look… [cut]");
+        assert_eq!(
+            mark_and_cut("41", &body, 500),
+            format!("Look: [image {shot}] and more")
+        );
     }
 }

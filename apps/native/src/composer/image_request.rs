@@ -32,15 +32,19 @@ impl ImageSlots {
             .or_else(|| ids.iter().copied().find(empty))
     }
 
-    /// Puts `sources` in the slots of `ids` still empty, in order; what has no slot is left.
-    fn fill(&mut self, ids: &[&str], sources: Vec<Source>) {
+    /// Puts `sources` in the slots of `ids` still empty, in order, and returns those left
+    /// without one.
+    fn fill(&mut self, ids: &[&str], sources: Vec<Source>) -> Vec<Source> {
+        let mut left = Vec::new();
         for source in sources {
             let Some(id) = self.next(ids).map(str::to_owned) else {
-                return;
+                left.push(source);
+                continue;
             };
             self.pasted.insert(id, source);
             self.picked = None;
         }
+        left
     }
 }
 
@@ -79,16 +83,20 @@ impl Composer {
         if images.is_empty() && rest.is_empty() {
             return rest;
         }
-        if !self.sending.contains(&request.id) {
-            let slots = self.image_slots.entry(request.id.clone()).or_default();
-            slots.fill(&slot_ids(comments), images);
+        let left = if self.sending.contains(&request.id) {
+            images
+        } else {
             self.error = None;
-        }
+            let slots = self.image_slots.entry(request.id.clone()).or_default();
+            slots.fill(&slot_ids(comments), images)
+        };
         if self.pending_request(cx).is_some() {
             if let Some(other) = rest.first() {
                 self.error = Some(m::image_request_not_an_image(other.name()).into());
             }
             rest.clear();
+        } else {
+            rest.extend(left);
         }
         cx.notify();
         rest
@@ -367,6 +375,11 @@ impl Composer {
             .into_any_element()
     }
 
+    fn pick_slot(&mut self, request_id: &str, id: &str) {
+        let slots = self.image_slots.entry(request_id.to_owned()).or_default();
+        slots.picked = Some(id.to_owned());
+    }
+
     fn image_slot(
         &self,
         request: &ThreadItem,
@@ -411,9 +424,16 @@ impl Composer {
                         cfg!(target_os = "macos"),
                     )))
                 })
+                .on_drop({
+                    let (request_id, id) = (request_id.clone(), id.clone());
+                    cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        this.pick_slot(&request_id, &id);
+                        this.attach_paths(paths.paths().to_vec(), window, cx);
+                    })
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    let slots = this.image_slots.entry(request_id.clone()).or_default();
-                    slots.picked = Some(id.clone());
+                    this.pick_slot(&request_id, &id);
                     this.focus(window, cx);
                     cx.notify();
                 }))

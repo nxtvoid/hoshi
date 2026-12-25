@@ -2645,9 +2645,8 @@ fn pasted_png(edge: u32) -> gpui_kit::ClipboardItem {
     }
 }
 
-#[gpui_kit::test]
-fn pasted_images_go_to_the_slots_the_agent_asked_for(cx: &mut TestAppContext) {
-    let mut h = harness(cx, "image-slots");
+/// Asks for two images of a comment and one of another.
+fn image_request(thread_id: &str) -> ThreadItem {
     let image = |id: &str| hoshi_core::CommentImage {
         id: id.into(),
         url: format!("https://bitbucket.org/acme/shop/images/{id}.png"),
@@ -2661,9 +2660,9 @@ fn pasted_images_go_to_the_slots_the_agent_asked_for(cx: &mut TestAppContext) {
         url: "https://bitbucket.org/acme/shop/pull-requests/12".into(),
         images: images.iter().map(|id| image(id)).collect(),
     };
-    let request = ThreadItem {
+    ThreadItem {
         id: "r1".into(),
-        thread_id: "t".into(),
+        thread_id: thread_id.into(),
         created_at: "2026-11-09T12:00:00Z".into(),
         content: ItemContent::ImageRequest {
             number: 12,
@@ -2674,7 +2673,13 @@ fn pasted_images_go_to_the_slots_the_agent_asked_for(cx: &mut TestAppContext) {
             status: hoshi_core::RequestStatus::Pending,
             given: None,
         },
-    };
+    }
+}
+
+#[gpui_kit::test]
+fn pasted_images_go_to_the_slots_the_agent_asked_for(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "image-slots");
+    let request = image_request("t");
     h.workspace.update(&mut h.cx, |workspace, cx| {
         workspace
             .model
@@ -2767,4 +2772,69 @@ fn pasted_images_go_to_the_slots_the_agent_asked_for(cx: &mut TestAppContext) {
         .composer
         .read_with(&h.cx, |composer, _| composer.attachments.len());
     assert_eq!(attached, 1);
+}
+
+#[gpui_kit::test]
+fn a_delegated_tasks_images_go_where_they_are_dropped(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "image-drop");
+    let engine = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.engine.clone());
+    engine
+        .dispatch(Command::ThreadCreate {
+            thread_id: "c".into(),
+            project_id: Some("p".into()),
+            title: "Fix CI".into(),
+            workspace: ThreadWorkspace::Local,
+            provider: hoshi_core::default_provider(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: AccessMode::default(),
+            plan_mode: false,
+        })
+        .unwrap();
+    h.cx.run_until_parked();
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.model.apply(&Event::ThreadDelegated {
+            thread_id: "c".into(),
+            parent_thread_id: "t".into(),
+            shares_worktree: false,
+        });
+        workspace.model.apply(&Event::ItemAdded {
+            item: image_request("c"),
+        });
+        cx.notify();
+    });
+    redraw(&mut h);
+    let shot = std::env::temp_dir().join(format!("hoshi-{}.png", uuid::Uuid::new_v4()));
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
+        .save(&shot)
+        .unwrap();
+    let state = |h: &Harness| {
+        h.composer.read_with(&h.cx, |composer, _| {
+            let mut ids = composer.pasted_image_ids("r1");
+            ids.sort();
+            (ids, composer.attachments.len())
+        })
+    };
+
+    let position = h.cx.debug_bounds("image-slot-42-1").unwrap().center();
+    h.cx.simulate_event(gpui_kit::FileDropEvent::Entered {
+        position,
+        paths: gpui_kit::ExternalPaths(vec![shot.clone()].into()),
+    });
+    h.cx.simulate_event(gpui_kit::FileDropEvent::Submit { position });
+    redraw(&mut h);
+    assert_eq!(state(&h), (vec!["42-1".to_owned()], 0));
+
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.attach_paths(vec![shot.clone(); 3], window, cx)
+    });
+    redraw(&mut h);
+    let _ = std::fs::remove_file(&shot);
+    let (filled, attached) = state(&h);
+    assert_eq!(filled, ["41-1", "41-2", "42-1"]);
+    assert_eq!(attached, 1, "the one without a slot goes to the message");
 }

@@ -5668,6 +5668,15 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
 
     let asking = ask(&["41-74286b", "41-c4a0ad"]);
     let (request_id, comments) = opened();
+    let folder = lock(&harness.engine.state).comment_images_dir.clone();
+    let half_good = [pasted("41-74286b", b"before"), pasted("41-c4a0ad", b"")];
+    assert!(
+        harness
+            .engine
+            .answer_image_request("t", &request_id, &half_good)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     assert_eq!(harness.thread("t").status, ThreadStatus::WaitingForInput);
     assert_eq!(comments.len(), 1);
     assert_eq!(comments[0].text, "Cut off, before and after");
@@ -5701,6 +5710,21 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
 
     let known = ask(&["41-c4a0ad"]).join().unwrap().unwrap();
     assert_eq!(known["images"][0]["path"], path);
+    let two_cards = [ask(&["41-74286b"]), ask(&["41-74286b"])];
+    let cards = [opened().0, opened().0];
+    answer(&cards[0], &[pasted("41-74286b", b"png")]).unwrap();
+    let jpeg = PastedImage {
+        mime_type: "image/jpeg".into(),
+        ..pasted("41-74286b", b"jpeg")
+    };
+    answer(&cards[1], &[jpeg]).unwrap();
+    for card in two_cards {
+        card.join().unwrap().unwrap();
+    }
+    let latest = ask(&["41-74286b"]).join().unwrap().unwrap();
+    let latest = latest["images"][0]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(latest).unwrap(), b"jpeg");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     assert_eq!(known.get("notSeen"), None);
     assert!(ask(&["41-000000"]).join().unwrap().is_err());
     assert_eq!(harness.thread("t").status, ThreadStatus::Working);
@@ -5715,7 +5739,7 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
             _ => None,
         })
         .collect();
-    assert_eq!(given, [Some(1), Some(0)]);
+    assert_eq!(given, [Some(1), Some(0), Some(1), Some(1)]);
 }
 
 #[test]

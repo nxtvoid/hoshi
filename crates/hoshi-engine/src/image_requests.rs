@@ -101,7 +101,35 @@ fn kept(folder: &Path, url: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn keep(folder: &Path, url: &str, image: &PastedImage) -> Result<(), String> {
+/// A pasted image on disk that agents don't get until it is published.
+struct Unpublished {
+    partial: PathBuf,
+    stem: PathBuf,
+    extension: &'static str,
+}
+
+impl Unpublished {
+    /// Makes it the only image kept for its address.
+    fn publish(&self) -> std::io::Result<()> {
+        std::fs::rename(&self.partial, self.stem.with_extension(self.extension))?;
+        for other in EXTENSIONS.iter().filter(|other| **other != self.extension) {
+            let _ = std::fs::remove_file(self.stem.with_extension(other));
+        }
+        Ok(())
+    }
+
+    fn withdraw(&self) {
+        let _ = std::fs::remove_file(self.stem.with_extension(self.extension));
+    }
+}
+
+impl Drop for Unpublished {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.partial);
+    }
+}
+
+fn write(folder: &Path, url: &str, image: &PastedImage) -> Result<Unpublished, String> {
     let extension = match image.mime_type.as_str() {
         "image/png" => "png",
         "image/jpeg" => "jpg",
@@ -114,14 +142,13 @@ fn keep(folder: &Path, url: &str, image: &PastedImage) -> Result<(), String> {
     }
     let failed = |error: std::io::Error| error.to_string();
     std::fs::create_dir_all(folder).map_err(failed)?;
-    let partial = folder.join(format!("{}.part", delegation::new_id()));
-    let path = folder.join(format!("{}.{extension}", address_hash(url)));
-    std::fs::write(&partial, &image.bytes)
-        .and_then(|()| std::fs::rename(&partial, path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&partial);
-        })
-        .map_err(failed)
+    let written = Unpublished {
+        partial: folder.join(format!("{}.part", delegation::new_id())),
+        stem: folder.join(address_hash(url)),
+        extension,
+    };
+    std::fs::write(&written.partial, &image.bytes).map_err(failed)?;
+    Ok(written)
 }
 
 /// The `pull_request_images` tool: shows a card with a slot for each image not kept yet and
@@ -242,24 +269,39 @@ impl Engine {
                 .ok_or_else(refused)?;
             (asked, state.comment_images_dir.clone())
         };
-        let mut given = 0;
-        for asked in asked.iter().flat_map(|comment| &comment.images) {
-            if let Some(image) = images.iter().find(|image| image.id == asked.id) {
-                keep(&folder, &asked.url, image)
-                    .map_err(|detail| CommandError::Internal { detail })?;
-                given += 1;
-            }
-        }
+        let written = asked
+            .iter()
+            .flat_map(|comment| &comment.images)
+            .filter_map(|asked| {
+                let image = images.iter().find(|image| image.id == asked.id)?;
+                Some(write(&folder, &asked.url, image))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|detail| CommandError::Internal { detail })?;
         let mut state = lock(&self.state);
         if state.model.pending_request(request_id).is_none() {
             return Err(refused());
         }
-        state.run_command(Command::RequestRespond {
-            answer_attachments: Vec::new(),
-            thread_id: thread_id.to_owned(),
-            request_id: request_id.to_owned(),
-            response: RequestResponse::Images { given },
-        })?;
+        let answered = written
+            .iter()
+            .try_for_each(Unpublished::publish)
+            .map_err(|error| CommandError::Internal {
+                detail: error.to_string(),
+            })
+            .and_then(|()| {
+                state.run_command(Command::RequestRespond {
+                    answer_attachments: Vec::new(),
+                    thread_id: thread_id.to_owned(),
+                    request_id: request_id.to_owned(),
+                    response: RequestResponse::Images {
+                        given: written.len() as u32,
+                    },
+                })
+            });
+        if let Err(error) = answered {
+            written.iter().for_each(Unpublished::withdraw);
+            return Err(error);
+        }
         if let Some(waiter) = state.image_waits.remove(request_id) {
             let _ = waiter.send(());
         }
