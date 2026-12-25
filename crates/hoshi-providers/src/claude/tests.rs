@@ -991,6 +991,25 @@ fn a_process_waits_for_the_end_of_a_command_that_left_the_list_first() {
 }
 
 #[test]
+fn a_stopped_command_that_left_the_list_first_is_told_again_once_nothing_is_due() {
+    let mut parser = ClaudeParser::new(None);
+    leave_sleep_running(&mut parser);
+
+    feed(&mut parser, &[roster(json!([]))]);
+    assert!(parser.queue.state().may_wake);
+
+    let stopped = feed(
+        &mut parser,
+        &[
+            json!({ "type": "system", "subtype": "task_notification", "task_id": "b1",
+                    "run_id": "run-b1", "tool_use_id": "toolu_bg", "status": "stopped" }),
+        ],
+    );
+    assert_eq!(rosters(&stopped), [(Vec::new(), false)]);
+    assert!(only_waits_for_a_turn(&parser));
+}
+
+#[test]
 fn a_completed_turn_keeps_its_process_for_the_next_one_and_a_failed_one_does_not() {
     let mut parser = ClaudeParser::new(None);
 

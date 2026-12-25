@@ -154,6 +154,8 @@ struct Harness {
     adapter: Arc<FakeAdapter>,
     events: Receiver<Event>,
     startups: Receiver<hoshi_core::ThreadStartup>,
+    /// The background commands the app was told of.
+    backgrounds: Receiver<ThreadBackgroundTasks>,
     root: String,
     data_dir: PathBuf,
 }
@@ -961,12 +963,16 @@ impl Harness {
     fn new(name: &str, root: PathBuf, store: Store, script: Vec<ProviderOutput>) -> Self {
         let (sender, events) = mpsc::channel();
         let (startup, startups) = mpsc::channel();
+        let (background, backgrounds) = mpsc::channel();
         let notify: Notify = Arc::new(move |notification| match notification {
             Notification::Event(envelope) => {
                 let _ = sender.send(envelope.event);
             }
             Notification::TurnStartup(update) => {
                 let _ = startup.send(update);
+            }
+            Notification::BackgroundTasks(update) => {
+                let _ = background.send(update);
             }
             _ => {}
         });
@@ -997,6 +1003,7 @@ impl Harness {
             adapter,
             events,
             startups,
+            backgrounds,
             root,
             data_dir,
         };
@@ -4449,6 +4456,7 @@ fn a_task_a_restart_cut_short_answers_once_the_user_has_it_finish() {
         adapter: again.clone(),
         events,
         startups: mpsc::channel().1,
+        backgrounds: mpsc::channel().1,
         root: String::new(),
         data_dir,
     };
@@ -8136,6 +8144,15 @@ fn running_in_background(harness: &Harness) -> Vec<ThreadBackgroundTasks> {
     harness.engine.snapshot().background_tasks
 }
 
+/// The commands the app was last told run in the background, since it was last asked.
+fn told_running(harness: &Harness) -> Option<Vec<BackgroundTask>> {
+    harness
+        .backgrounds
+        .try_iter()
+        .last()
+        .map(|background| background.tasks)
+}
+
 #[test]
 fn a_retry_clears_once_the_answer_starts_streaming() {
     let harness = Harness::in_memory("retry-stream", Vec::new());
@@ -8637,6 +8654,45 @@ fn stopping_a_resting_thread_stops_every_command_it_left_running() {
     assert_eq!(*process.stopped.lock().unwrap(), ["b1", "b2"]);
     assert!(!*process.closed.lock().unwrap());
     assert_eq!(harness.thread("t").active_turn_id, None);
+}
+
+#[test]
+fn a_stopped_command_no_longer_shows_running_though_its_process_is_kept() {
+    let (harness, process) = leave_dev_server_running("kept-process-stopped-roster");
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+    assert_eq!(told_running(&harness), Some(vec![dev_server()]));
+
+    process.report(ProviderOutput::BackgroundTasks {
+        tasks: Vec::new(),
+        waiting: false,
+    });
+
+    assert_eq!(told_running(&harness), Some(Vec::new()));
+    assert!(running_in_background(&harness).is_empty());
+    assert!(!*process.closed.lock().unwrap());
+}
+
+#[test]
+fn a_command_its_agent_will_wake_for_shows_running_until_it_does() {
+    let (harness, process) = leave_dev_server_running("kept-process-ended-roster");
+    *process.may_wake.lock().unwrap() = true;
+    assert_eq!(told_running(&harness), Some(vec![dev_server()]));
+
+    process.report(ProviderOutput::BackgroundTasks {
+        tasks: Vec::new(),
+        waiting: false,
+    });
+    assert_eq!(told_running(&harness), None);
+    assert_eq!(running_in_background(&harness).len(), 1);
+
+    process.report(ProviderOutput::Woke);
+    assert_eq!(told_running(&harness), Some(Vec::new()));
+    assert!(running_in_background(&harness).is_empty());
 }
 
 #[test]

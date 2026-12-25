@@ -237,7 +237,7 @@ impl ClaudeParser {
                     let mut outputs = self.background_agent_ended(&value);
                     self.background_agents.remove(task);
                     self.reviving.remove(task);
-                    self.ending.remove(task);
+                    let left_list_first = self.ending.remove(task);
                     outputs.extend(self.background_command_ended(task));
                     let stopped = value["status"] == "stopped";
                     let unanswered = stopped && !self.agent_tasks.contains(task);
@@ -262,6 +262,9 @@ impl ClaudeParser {
                         } else {
                             self.ended_tasks.push_back((run.to_owned(), ended));
                         }
+                    } else if left_list_first && self.background_commands.is_empty() {
+                        // Told while Claude could still have answered it, which it now won't.
+                        outputs.push(self.background_roster());
                     }
                     outputs.extend(self.end_between_runs());
                     return outputs;
