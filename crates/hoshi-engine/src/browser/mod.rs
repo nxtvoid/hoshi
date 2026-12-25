@@ -4046,32 +4046,48 @@ mod tests {
         .unwrap();
         let pdf_deadline = Instant::now() + Duration::from_secs(15);
         let mut received = 0;
+        let mut inspected = 0;
         let mut undecodable = 0;
         let mut last_colors = None;
         loop {
-            let (jpeg, size, width, height) = pdf_deadline
-                .checked_duration_since(Instant::now())
-                .ok_or(std::sync::mpsc::RecvTimeoutError::Timeout)
-                .and_then(|remaining| frames.recv_timeout(remaining))
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "waiting for full-size PDF frame failed ({error:?}): {received} frames, {undecodable} undecodable, \
-                         last (yellow, dark)={last_colors:?}, dpr={dpr}, browser={product:?}"
-                    )
-                });
-            received += 1;
-            assert_eq!(
-                (size, width, height),
-                (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
-            );
-            let Some(colors) = pdf_colors(&jpeg) else {
-                undecodable += 1;
-                continue;
-            };
-            if shows_pdf_fixture(colors) {
-                break;
+            let expired = Instant::now() >= pdf_deadline;
+            let first =
+                match frames.recv_timeout(pdf_deadline.saturating_duration_since(Instant::now())) {
+                    Ok(frame) => Some(frame),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(error) => panic!("{error} after {received} frames, browser={product:?}"),
+                };
+            let mut newest = None;
+            // Only the newest is inspected: a slow runner falls behind reading every pixel of each.
+            for (jpeg, size, width, height) in first.into_iter().chain(frames.try_iter()) {
+                received += 1;
+                assert_eq!(
+                    (size, width, height),
+                    (Some(DEFAULT_SIZE), DEFAULT_SIZE.0, DEFAULT_SIZE.1)
+                );
+                newest = Some(jpeg);
             }
-            last_colors = Some(colors);
+            if let Some(jpeg) = newest {
+                inspected += 1;
+                match pdf_colors(&jpeg) {
+                    Some(colors) if shows_pdf_fixture(colors) => break,
+                    Some(colors) => last_colors = Some(colors),
+                    None => undecodable += 1,
+                }
+            }
+            if expired {
+                let screenshot = page
+                    .call("Page.captureScreenshot", json!({ "format": "jpeg" }))
+                    .map(|shot| {
+                        let jpeg = STANDARD.decode(shot["data"].as_str().unwrap_or_default());
+                        jpeg.ok().and_then(|jpeg| pdf_colors(&jpeg))
+                    });
+                panic!(
+                    "no full-size PDF frame in time: {received} frames, {inspected} inspected, \
+                     {undecodable} undecodable, last (yellow, dark)={last_colors:?}, \
+                     screenshot={screenshot:?}, dpr={dpr}, browser={product:?}"
+                );
+            }
         }
         assert!(!page.screenshot().unwrap().is_empty());
         page.go(-1, Duration::from_secs(10)).unwrap();
