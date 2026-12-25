@@ -109,13 +109,15 @@ struct Unpublished {
 }
 
 impl Unpublished {
-    /// Makes it the only image kept for its address.
+    /// Makes it the only image kept for its address, or fails.
     fn publish(&self) -> std::io::Result<()> {
-        std::fs::rename(&self.partial, self.stem.with_extension(self.extension))?;
         for other in EXTENSIONS.iter().filter(|other| **other != self.extension) {
-            let _ = std::fs::remove_file(self.stem.with_extension(other));
+            match std::fs::remove_file(self.stem.with_extension(other)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
         }
-        Ok(())
+        std::fs::rename(&self.partial, self.stem.with_extension(self.extension))
     }
 
     fn withdraw(&self) {
@@ -306,5 +308,32 @@ impl Engine {
             let _ = waiter.send(());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_is_not_published_beside_an_older_one_that_stays() {
+        let folder = std::env::temp_dir().join(format!("hoshi-{}", delegation::new_id()));
+        let url = "https://bitbucket.org/acme/shop/images/1.png";
+        let undeletable = folder.join(format!("{}.png", address_hash(url)));
+        std::fs::create_dir_all(&undeletable).unwrap();
+        let jpeg = PastedImage {
+            id: "41-1".into(),
+            mime_type: "image/jpeg".into(),
+            bytes: b"jpeg".to_vec(),
+        };
+
+        assert!(write(&folder, url, &jpeg).unwrap().publish().is_err());
+        assert_eq!(kept(&folder, url), None);
+
+        std::fs::remove_dir(&undeletable).unwrap();
+        write(&folder, url, &jpeg).unwrap().publish().unwrap();
+        let path = kept(&folder, url).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"jpeg");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
