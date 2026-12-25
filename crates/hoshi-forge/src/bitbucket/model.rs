@@ -545,14 +545,9 @@ fn roots(comments: &[RawComment]) -> HashMap<u64, u64> {
 }
 
 /// Comments people left on a line of code or on the whole pull request, one thread per
-/// reply chain, oldest first. Bitbucket lets either kind be resolved. A general thread only
-/// `author` wrote is a note, not a review, and an app's word on the whole pull request is a
-/// report, not a review.
-pub fn review_threads(
-    comments: &[RawComment],
-    pull_request_url: &str,
-    author: Option<&str>,
-) -> Vec<ReviewThread> {
+/// reply chain, oldest first. Bitbucket lets either kind be resolved. An app's word on the
+/// whole pull request is a report, not a review.
+pub fn review_threads(comments: &[RawComment], pull_request_url: &str) -> Vec<ReviewThread> {
     let roots = roots(comments);
     let by_id: HashMap<u64, &RawComment> = comments.iter().map(|each| (each.id, each)).collect();
     let mut order: Vec<u64> = Vec::new();
@@ -592,13 +587,6 @@ pub fn review_threads(
                     .map(|comment| comment.review_comment(pull_request_url))
                     .collect(),
             }
-        })
-        .filter(|thread| {
-            thread.path.is_some()
-                || !thread
-                    .comments
-                    .iter()
-                    .all(|comment| is_login(comment.author.as_deref(), author))
         })
         .collect()
 }
@@ -640,7 +628,7 @@ fn is_login(login: Option<&str>, other: Option<&str>) -> bool {
 
 /// Open threads whose last word isn't `author`'s.
 pub fn unresolved_threads(comments: &[RawComment], author: Option<&str>) -> u32 {
-    let threads = review_threads(comments, "", author);
+    let threads = review_threads(comments, "");
     threads
         .iter()
         .filter(|thread| !thread.resolved)

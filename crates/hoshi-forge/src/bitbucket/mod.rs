@@ -1114,11 +1114,7 @@ impl Forge for Bitbucket {
             reviewers: model::reviewers(&raw),
             voters: model::voters(&raw),
             labels: Vec::new(),
-            review_threads: model::review_threads(
-                &comments,
-                &raw.url(),
-                raw.author.as_ref().and_then(model::User::login).as_deref(),
-            ),
+            review_threads: model::review_threads(&comments, &raw.url()),
             timeline: model::timeline(&raw, &comments, &commits),
             checks,
             tasks: model::tasks(&tasks),

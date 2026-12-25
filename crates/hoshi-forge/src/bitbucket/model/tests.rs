@@ -193,7 +193,7 @@ fn groups_comments_on_code_and_on_the_whole_pull_request_into_threads() {
         comment(4, None, false, "2026-11-07T07:30:00+00:00"),
         resolved,
     ];
-    let threads = review_threads(&comments, "", Some("ana"));
+    let threads = review_threads(&comments, "");
     assert_eq!(threads.len(), 3);
     assert_eq!(threads[0].id, "1");
     assert_eq!(threads[0].path.as_deref(), Some("src/a.rs"));
@@ -217,7 +217,7 @@ fn groups_comments_on_code_and_on_the_whole_pull_request_into_threads() {
 }
 
 #[test]
-fn apps_and_the_author_s_own_general_notes_are_no_review() {
+fn the_author_s_own_notes_show_but_wait_for_nobody_and_apps_reports_do_not() {
     let mut bot = comment(1, None, false, "2026-11-07T07:00:00+00:00");
     bot.user =
         serde_json::from_value(serde_json::json!({"display_name": "Scanner", "type": "app_user"}))
@@ -238,9 +238,13 @@ fn apps_and_the_author_s_own_general_notes_are_no_review() {
         inline_note,
         inline_bot,
     ];
-    let threads = review_threads(&comments, "", Some("Ana"));
+    let threads = review_threads(&comments, "");
     let ids: Vec<_> = threads.iter().map(|thread| thread.id.as_str()).collect();
-    assert_eq!(ids, ["3", "5", "6"], "an app's word on a line is a review");
+    assert_eq!(
+        ids,
+        ["2", "3", "5", "6"],
+        "an app's word on a line is a review"
+    );
     assert_eq!(unresolved_threads(&comments, Some("ana")), 2);
 }
 
@@ -503,7 +507,7 @@ fn a_comment_keeps_what_to_edit_and_whom_it_names() {
         "html": "<p><span data-atlassian-id=\"7:a\">@Ana Lee</span> see</p>"
     }))
     .unwrap();
-    let comment = &review_threads(&[raw], "", None)[0].comments[0];
+    let comment = &review_threads(&[raw], "")[0].comments[0];
     assert_eq!(
         comment.body,
         "@Ana Lee see ![](https://bitbucket.org/x/images/1-image.png)"
