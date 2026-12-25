@@ -41,8 +41,8 @@ pub(crate) struct Lingering {
     /// As a delegated task, it holds back its answer until it wakes for the commands it
     /// awaits.
     pub holds_answer: bool,
-    /// Its commands all ended, which shows once it wakes or ends: a task waiting on them
-    /// would otherwise read as done for a moment.
+    /// Its commands all ended. While its agent is to answer that, it shows once it wakes or
+    /// ends: a task waiting on them would otherwise read as done for a moment.
     pub ended: bool,
     /// When it last reported anything, by the wall clock: a monotonic one stops while the
     /// computer sleeps on Linux and macOS, and the process would outlive its sign-in.
@@ -294,10 +294,16 @@ impl State {
         }
         match output {
             ProviderOutput::BackgroundTasks { tasks, .. } if tasks.is_empty() => {
-                if let Some(lingering) = self.lingering.get_mut(thread_id) {
+                let settled = self.lingering.get_mut(thread_id).and_then(|lingering| {
                     lingering.ended = true;
-                }
-                self.save_recovery(thread_id);
+                    let answers = lingering.holds_answer || lingering.running.may_wake();
+                    if answers {
+                        None
+                    } else {
+                        lingering.background.take()
+                    }
+                });
+                self.clear_background(thread_id, settled.as_ref());
             }
             ProviderOutput::BackgroundTasks { tasks, waiting } => {
                 let background = ThreadBackgroundTasks {

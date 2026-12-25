@@ -489,4 +489,73 @@ mod tests {
         assert_eq!(process.parent, Some(4000));
         assert_eq!(process.started_at, Some(1_700_000_015_000));
     }
+
+    /// Ends the server of a test that failed before stopping it.
+    #[cfg(target_os = "linux")]
+    struct EndOnFailure(u32);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for EndOnFailure {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                let _ = signal("KILL", None, &[self.0]);
+            }
+        }
+    }
+
+    /// A server in a session of its own, as a build tool's daemon runs, that ignores the
+    /// polite signal is the thread's until stopped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detached_server_is_attributed_to_its_thread_and_stops() {
+        use crate::servers::{TERMINAL_VARIABLE, THREAD_VARIABLE, attribute};
+
+        const SERVER: &str = r#"
+import os, signal, socket, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+server = socket.create_server(("127.0.0.1", 0))
+if os.fork():
+    os._exit(0)
+os.setsid()
+print(os.getpid(), flush=True)
+null = os.open(os.devnull, os.O_RDWR)
+os.dup2(null, 1)
+os.dup2(null, 2)
+time.sleep(60)
+"#;
+        let thread_id = format!("servers-test-{}", std::process::id());
+        let started = Command::new("python3")
+            .args(["-c", SERVER])
+            .env(THREAD_VARIABLE, &thread_id)
+            .env(TERMINAL_VARIABLE, "")
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&started.stdout)
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("the server did not start: {started:?}"));
+        let _end = EndOnFailure(pid);
+        let own_pid = std::process::id();
+        let mut procfs = ProcFs::new("/proc");
+        let mut servers = || {
+            attribute(&procfs.scan().unwrap(), own_pid)
+                .remove(&thread_id)
+                .unwrap_or_default()
+        };
+
+        let found = servers();
+        let [server] = found.as_slice() else {
+            panic!("not one server: {found:?}");
+        };
+        assert_eq!(server.pid, pid);
+        assert_eq!(server.origin, ServerOrigin::Agent);
+
+        ProcFs::new("/proc").stop(pid, own_pid).unwrap();
+
+        let deadline = Instant::now() + STOP_GRACE;
+        while !servers().is_empty() {
+            assert!(Instant::now() < deadline, "the server still listens");
+            thread::sleep(STOP_POLL);
+        }
+    }
 }
