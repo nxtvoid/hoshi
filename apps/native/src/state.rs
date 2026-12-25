@@ -631,9 +631,9 @@ impl Workspace {
                 }
                 cx.notify();
             }
-            Notification::Issue(detail) => self
+            Notification::Issue { account, detail } => self
                 .issues
-                .update(cx, |issues, cx| issues.receive(*detail, cx)),
+                .update(cx, |issues, cx| issues.told(account, *detail, cx)),
             Notification::ThreadIssue(thread_id) => self
                 .issues
                 .update(cx, |issues, cx| issues.thread_changed(&thread_id, cx)),

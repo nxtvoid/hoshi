@@ -479,6 +479,31 @@ fn what_is_written_in_the_tracker_shows_without_asking_for_it(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn what_the_account_before_read_is_let_go_however_late_it_arrives(cx: &mut TestAppContext) {
+    let (mut cx, shown) = open_thread(cx);
+    let cx = &mut cx;
+    let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
+    let engine = cx.read(|cx| workspace.read(cx).engine.clone());
+    engine.set_issue_tracker(Arc::new(FakeTracker::default()));
+    engine.link_issue("t", Some("SHOP-142")).unwrap();
+    let issues = cx.read(|cx| workspace.read(cx).issues.clone());
+    issues.update(cx, |issues, cx| issues.reload_account(cx));
+    let read = |cx: &mut VisualTestContext| cx.read(|cx| issues.read(cx).shown("SHOP-142").detail);
+    wait_until(cx, "the issue is read", |cx| read(cx).is_some());
+
+    let current = read(cx).unwrap();
+    let mut other = current.clone();
+    other.description = "Of another account".into();
+    issues.update(cx, |issues, cx| {
+        issues.account_number = 2;
+        issues.told(1, other.clone(), cx);
+    });
+    assert_eq!(read(cx), Some(current));
+    issues.update(cx, |issues, cx| issues.told(2, other.clone(), cx));
+    assert_eq!(read(cx), Some(other));
+}
+
+#[gpui_kit::test]
 fn what_is_written_about_an_issue_waits_while_another_thread_shows(cx: &mut TestAppContext) {
     let (mut cx, shown) = open_thread(cx);
     let cx = &mut cx;

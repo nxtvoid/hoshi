@@ -319,7 +319,10 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, read: Read) -> IssueDetail {
         if state.issues.account != account {
             return shown;
         }
-        (state.notify)(Notification::Issue(Box::new(shown.clone())));
+        (state.notify)(Notification::Issue {
+            account,
+            detail: Box::new(shown.clone()),
+        });
     }
     if let Some(tracker) = tracker.filter(|_| missing) {
         let weak = weak.clone();
@@ -345,7 +348,10 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, read: Read) -> IssueDetail {
             if state.issues.account == account {
                 let latest = state.issues.read.get(&detail.issue.key);
                 let latest = latest.map_or(detail, |(_, latest)| latest.clone());
-                (state.notify)(Notification::Issue(Box::new(placed(latest, &folder))));
+                (state.notify)(Notification::Issue {
+                    account,
+                    detail: Box::new(placed(latest, &folder)),
+                });
             }
         });
     }
@@ -494,10 +500,19 @@ impl Engine {
         lock(&self.state).issues.tracker = Some(tracker);
     }
 
-    /// The account issues are read with; `None` when none is connected.
-    pub fn issue_account(&self) -> Option<TrackerAccount> {
-        let tracker = lock(&self.state).issues.tracker.clone()?;
-        tracker.account()
+    /// The account issues are read with, `None` when none is connected, and its number: each
+    /// one connected since hoshi started has a higher one.
+    pub fn issue_account(&self) -> (u64, Option<TrackerAccount>) {
+        loop {
+            let (number, tracker) = {
+                let issues = &lock(&self.state).issues;
+                (issues.account, issues.tracker.clone())
+            };
+            let account = tracker.and_then(|tracker| tracker.account());
+            if lock(&self.state).issues.account == number {
+                return (number, account);
+            }
+        }
     }
 
     /// Checks the token with the site, then keeps it in the system's credential store.

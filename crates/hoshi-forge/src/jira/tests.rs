@@ -449,3 +449,19 @@ fn what_the_account_before_was_told_is_not_kept_for_the_next() {
     });
     assert_eq!(jira.projects(), Ok(vec!["SHOP".to_owned()]));
 }
+
+#[test]
+fn a_connection_counts_as_another_only_once_its_credentials_are_gone() {
+    let api = FakeApi::start([]);
+    let jira = api.jira();
+    let asked_at = jira.connection();
+    std::thread::scope(|scope| {
+        let credentials = lock(&jira.credentials);
+        let forgetting = scope.spawn(|| jira.forget_credentials());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(jira.connection(), asked_at);
+        drop(credentials);
+        forgetting.join().unwrap();
+    });
+    assert_ne!(jira.connection(), asked_at);
+}

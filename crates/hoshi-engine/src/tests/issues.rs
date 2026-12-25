@@ -317,12 +317,14 @@ fn what_the_account_before_read_is_never_told() {
     let read = crate::issues::read(&engine.state, "SHOP-142", false).unwrap();
     let told = Arc::new(AtomicUsize::new(0));
     let counted = told.clone();
+    let (before, _) = engine.issue_account();
     lock(&engine.state).notify = Arc::new(move |notification| {
-        if matches!(notification, Notification::Issue(_)) {
+        if matches!(notification, Notification::Issue { .. }) {
             counted.fetch_add(1, Ordering::SeqCst);
         }
     });
     engine.issue_account_changed();
+    assert!(engine.issue_account().0 > before);
     crate::issues::show(&state, read);
     assert_eq!(told.load(Ordering::SeqCst), 0);
     assert_eq!(tracker.downloads.load(Ordering::SeqCst), 0);
@@ -391,7 +393,7 @@ fn a_picture_that_comes_late_never_brings_back_an_older_issue() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let keep = told.clone();
     lock(&harness.engine.state).notify = Arc::new(move |notification| {
-        if let Notification::Issue(detail) = notification {
+        if let Notification::Issue { detail, .. } = notification {
             keep.lock().unwrap().push(*detail);
         }
     });

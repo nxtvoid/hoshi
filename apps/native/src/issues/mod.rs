@@ -110,6 +110,8 @@ struct Followed {
 pub struct Issues {
     engine: Arc<Engine>,
     account: Option<TrackerAccount>,
+    /// The engine's number for that account; see [`Engine::issue_account`].
+    account_number: u64,
     /// The open thread, as its issue was last looked up.
     followed: Option<Followed>,
     /// Each thread's issue, by thread id, once looked up.
@@ -126,6 +128,7 @@ impl Issues {
         let mut this = Self {
             engine,
             account: None,
+            account_number: 0,
             followed: None,
             keys: HashMap::new(),
             issues: HashMap::new(),
@@ -173,7 +176,7 @@ impl Issues {
     pub fn reload_account(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
-            let account = cx
+            let (number, account) = cx
                 .background_spawn(async move { engine.issue_account() })
                 .await;
             this.update(cx, |this, cx| {
@@ -184,6 +187,7 @@ impl Issues {
                     this.generation += 1;
                 }
                 this.account = account;
+                this.account_number = number;
                 this.look_up(cx);
                 cx.notify();
             })
@@ -382,7 +386,14 @@ impl Issues {
             .filter(|_| self.generation == generation)
     }
 
-    pub fn receive(&mut self, detail: IssueDetail, cx: &mut Context<Self>) {
+    /// Takes in what the engine says of an issue, which can arrive after its account is gone.
+    pub fn told(&mut self, account: u64, detail: IssueDetail, cx: &mut Context<Self>) {
+        if account >= self.account_number {
+            self.receive(detail, cx);
+        }
+    }
+
+    fn receive(&mut self, detail: IssueDetail, cx: &mut Context<Self>) {
         if let Some(shown) = self.issues.get_mut(&detail.issue.key)
             && shown.detail.as_ref() != Some(&detail)
         {

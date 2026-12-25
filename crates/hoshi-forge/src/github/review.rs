@@ -129,7 +129,13 @@ impl GitHub {
                 place,
                 body,
                 pending: false,
-            } => self.drop_empty(pending()).and_then(|()| {
+            } => self.drop_empty(pending()).and_then(|dropped| {
+                if !dropped {
+                    return Err(ForgeError::Conflict(
+                        "you have a pending review here: add the comment to it, or send it first"
+                            .into(),
+                    ));
+                }
                 let review = json!({
                     "pullRequestId": forge_id,
                     "event": "COMMENT",
@@ -202,17 +208,17 @@ impl GitHub {
             .ok_or_else(|| ForgeError::Unexpected("GitHub started no review".into()))
     }
 
-    /// A review whose comments were all deleted would still stop comments made at once; with
-    /// comments, GitHub says itself why it takes no other.
+    /// Deletes a review with nothing in it, which would still stop comments made at once;
+    /// whether none is left.
     fn drop_empty(
         &self,
         pending: Result<Option<PendingReview>, ForgeError>,
-    ) -> Result<(), ForgeError> {
+    ) -> Result<bool, ForgeError> {
         match pending? {
             Some(review) if review.comments.total_count == 0 && review.body.trim().is_empty() => {
-                self.delete_review(&review.id)
+                self.delete_review(&review.id).map(|()| true)
             }
-            _ => Ok(()),
+            left => Ok(left.is_none()),
         }
     }
 
@@ -329,9 +335,9 @@ mod tests {
         assert_eq!(inputs[0], json!({ "pullRequestReviewId": "PRR_1" }));
         assert_eq!(inputs.len(), 2);
 
-        let (_, inputs) = sent(&pending_with(2), &comment(false));
-        assert_eq!(inputs.len(), 1, "a review with comments is never deleted");
-        assert_eq!(inputs[0]["event"], "COMMENT");
+        let (done, inputs) = sent(&pending_with(2), &comment(false));
+        assert!(matches!(done, Err(ForgeError::Conflict(_))));
+        assert!(inputs.is_empty(), "a review with comments is never deleted");
     }
 
     #[test]
@@ -412,8 +418,8 @@ mod tests {
         written["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0]["body"] =
             json!("Summary");
         let written = written.to_string();
-        let (_, inputs) = sent(&written, &comment(false));
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0]["event"], "COMMENT");
+        let (done, inputs) = sent(&written, &comment(false));
+        assert!(matches!(done, Err(ForgeError::Conflict(_))));
+        assert!(inputs.is_empty());
     }
 }

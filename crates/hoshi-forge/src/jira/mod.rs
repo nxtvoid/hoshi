@@ -554,8 +554,12 @@ impl IssueTracker for Jira {
     }
 
     fn forget_credentials(&self) {
-        self.connection.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.credentials) = None;
+        {
+            // In one step, so no one asks as the account before and counts as the next.
+            let mut credentials = lock(&self.credentials);
+            self.connection.fetch_add(1, Ordering::SeqCst);
+            *credentials = None;
+        }
         *lock(&self.sprint_field) = None;
         *lock(&self.projects) = None;
         *lock(&self.me) = None;

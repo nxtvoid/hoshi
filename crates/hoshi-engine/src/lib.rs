@@ -171,8 +171,12 @@ pub enum Notification {
     Providers(ProvidersStatus),
     /// What a sweep of merged worktrees just did.
     MergedCleanup(MergedCleanup),
-    /// An issue as just read, or once its pictures are here.
-    Issue(Box<hoshi_core::IssueDetail>),
+    /// An issue as just read, or once its pictures are here, and the number of the account
+    /// that read it; see [`Engine::issue_account`].
+    Issue {
+        account: u64,
+        detail: Box<hoshi_core::IssueDetail>,
+    },
     /// The issue of this thread is another one, or none.
     ThreadIssue(String),
     /// Another account reads the issues, or none.
