@@ -53,7 +53,7 @@ pub enum Source {
 }
 
 impl Source {
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         match self {
             Self::Path(path) => path
                 .file_name()
@@ -72,7 +72,7 @@ impl Source {
         }
     }
 
-    fn read(&self) -> std::io::Result<Vec<u8>> {
+    pub fn read(&self) -> std::io::Result<Vec<u8>> {
         match self {
             Self::Path(path) => std::fs::read(path),
             Self::Pasted(image) => Ok(image.bytes.clone()),
@@ -154,6 +154,17 @@ fn sendable_type(name: &str) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         _ => None,
     }
+}
+
+/// `image` with the extension of what `bytes` are, whatever the file was called; `None` when
+/// they aren't an image.
+pub fn name_of_image(bytes: &[u8]) -> Option<String> {
+    let format = image::guess_format(bytes).ok()?;
+    format
+        .extensions_str()
+        .iter()
+        .map(|extension| format!("image.{extension}"))
+        .find(|name| is_image(name))
 }
 
 /// An image as every provider takes it: its name, type and bytes. One of another type, or too
@@ -400,9 +411,10 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (sources, too_large) = within_limit(sources);
+        let sources = self.fill_image_slots(sources, cx);
         let has_text = !self.editor.read(cx).is_empty(cx);
         let mut chips = Vec::new();
-        let (sources, too_large) = within_limit(sources);
         if let Some(source) = too_large {
             self.error =
                 Some(m::composer_attachment_too_large(max_file_label(), source.name()).into());
@@ -865,7 +877,8 @@ mod pasted_text_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        Source, clipboard_sources, file_type, format_size, is_image, prepare_image, within_limit,
+        Source, clipboard_sources, file_type, format_size, is_image, name_of_image, prepare_image,
+        within_limit,
     };
     use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat};
     use hoshi_engine::MAX_FILE_BYTES;
@@ -875,6 +888,24 @@ mod tests {
             name: name.into(),
             text: "x".repeat(bytes).into(),
         }
+    }
+
+    #[test]
+    fn an_image_is_named_by_its_bytes_and_can_be_sent() {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4));
+        for (format, sent_as) in [
+            (image::ImageFormat::Png, "image/png"),
+            (image::ImageFormat::Jpeg, "image/jpeg"),
+            (image::ImageFormat::Bmp, "image/png"),
+            (image::ImageFormat::Pnm, "image/png"),
+        ] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut bytes, format).unwrap();
+            let bytes = bytes.into_inner();
+            let name = name_of_image(&bytes).unwrap();
+            assert_eq!(prepare_image(&name, bytes).unwrap().1, sent_as);
+        }
+        assert_eq!(name_of_image(b"notes"), None);
     }
 
     #[test]

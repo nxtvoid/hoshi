@@ -3,6 +3,7 @@
 
 use crate::pull_request_tool::{agent_error, text};
 use crate::{State, git, lock};
+use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
     PullRequestAction, PullRequestCheck, PullRequestDetail, ReviewThread,
@@ -15,6 +16,7 @@ const READ: &str = "pull_request_read";
 const ACT: &str = "pull_request_act";
 const LOGS: &str = "pipeline_logs";
 const RERUN: &str = "pipeline_rerun";
+const IMAGES: &str = "pull_request_images";
 
 const LISTED_THREADS: usize = 50;
 const COMMENT_CHARS: usize = 4_000;
@@ -25,7 +27,7 @@ const MAX_LOG_LINES: u64 = 1_000;
 const LOGGED_CHECKS: usize = 3;
 
 pub(crate) fn is_tool(tool: &str) -> bool {
-    matches!(tool, READ | ACT | LOGS | RERUN)
+    matches!(tool, READ | ACT | LOGS | RERUN | IMAGES)
 }
 
 /// The tools as agents see them.
@@ -71,6 +73,14 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "check": { "type": "string", "description": "A check's name; every failing one without it." },
                 "number": number,
             } },
+        }),
+        json!({
+            "name": IMAGES,
+            "description": "Ask the user, in a card they paste into, for images of a Bitbucket pull request's comments, shown as [image <id>] in pull_request_read: Bitbucket gives them to nobody else. Waits. Only when a comment you have to act on or explain can't be understood from its text and the code; pass just those images.",
+            "inputSchema": { "type": "object", "properties": {
+                "images": { "type": "array", "items": { "type": "string" }, "description": "Image ids." },
+                "number": number,
+            }, "required": ["images"] },
         }),
     ]
 }
@@ -168,6 +178,12 @@ pub(crate) fn call(
             show_changes(&shared, caller, target.number);
             done
         }
+        IMAGES => {
+            let target = target(&shared, caller, arguments)?;
+            let (summary, detail) = (target.summary()?, target.detail()?);
+            drop(shared);
+            image_requests::request_images(weak, caller, &summary, &detail, arguments)
+        }
         LOGS => logs(&target(&shared, caller, arguments)?, arguments),
         RERUN => {
             may_rerun(&lock(&shared), caller)?;
@@ -192,13 +208,6 @@ fn show_changes(shared: &Mutex<State>, caller: &str, number: u32) {
     state.wake_sync();
 }
 
-fn cut(text: &str, chars: usize) -> String {
-    match text.char_indices().nth(chars) {
-        Some((at, _)) => format!("{}… [cut]", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
 fn thread(thread: &ReviewThread) -> Value {
     let comments: Vec<Value> = thread
         .comments
@@ -207,7 +216,7 @@ fn thread(thread: &ReviewThread) -> Value {
             json!({
                 "author": comment.author,
                 "at": comment.created_at,
-                "body": cut(&comment.body, COMMENT_CHARS),
+                "body": comment_images::mark_and_cut(&comment.id, &comment.body, COMMENT_CHARS),
             })
         })
         .collect();
@@ -238,7 +247,7 @@ fn read(target: &Target, arguments: &Value) -> Result<Value, String> {
         "author": summary.author,
         "head": { "branch": summary.head_branch, "commit": summary.head_sha },
         "base": summary.base_branch,
-        "description": cut(&detail.body, DESCRIPTION_CHARS),
+        "description": comment_images::mark_and_cut("description", &detail.body, DESCRIPTION_CHARS),
         "mergeability": detail.mergeability,
         "mergeBlockers": detail.merge_blockers,
         "reviewers": detail.reviewers,

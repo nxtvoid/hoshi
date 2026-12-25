@@ -496,6 +496,33 @@ fn the_user_s_message_answer_secret_pin_archive_or_wake_end_the_snooze() {
         assert_eq!(woke(&events).is_some(), saved);
     }
 
+    let images = ThreadItem {
+        id: "images".into(),
+        thread_id: "t".into(),
+        created_at: NOW.into(),
+        content: ItemContent::ImageRequest {
+            number: 12,
+            comments: Vec::new(),
+            status: RequestStatus::Pending,
+            given: None,
+        },
+    };
+    for (response, wakes) in [
+        (RequestResponse::Images { given: 2 }, Some(true)),
+        (RequestResponse::Images { given: 0 }, Some(false)),
+        (RequestResponse::Secret { saved: true }, None),
+    ] {
+        let model = model(vec![snoozed("t")], vec![images.clone()]);
+        let command = Command::RequestRespond {
+            answer_attachments: Vec::new(),
+            thread_id: "t".into(),
+            request_id: "images".into(),
+            response,
+        };
+        let decided = decide(&model, command, NOW).ok();
+        assert_eq!(decided.map(|events| woke(&events).is_some()), wakes);
+    }
+
     let mut pinned = model(vec![snoozed("t")], Vec::new());
     let pin = Command::ThreadPin {
         thread_id: "t".into(),

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Above what providers accept for one image.
-const MAX_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 10 * 1024 * 1024;
 /// The largest file a message carries.
 pub const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 /// Longest name a saved file keeps, in characters.

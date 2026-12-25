@@ -282,6 +282,7 @@ pub fn is_request(name: &str) -> bool {
             | "TaskList"
             | "TaskGet"
             | "mcp__hoshi__request_secret"
+            | "mcp__hoshi__pull_request_images"
     )
 }
 

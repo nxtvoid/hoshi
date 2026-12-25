@@ -2632,3 +2632,209 @@ fn drag_autoscroll_scrolls_and_clears_when_mouse_moves_without_button(cx: &mut T
     assert!(!dragging);
     assert!(!scrolling);
 }
+
+fn pasted_png(edge: u32) -> gpui_kit::ClipboardItem {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(edge, edge))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    gpui_kit::ClipboardItem {
+        entries: vec![gpui_kit::ClipboardEntry::Image(
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png),
+        )],
+    }
+}
+
+/// Asks for two images of a comment and one of another.
+fn image_request(thread_id: &str) -> ThreadItem {
+    let image = |id: &str| hoshi_core::CommentImage {
+        id: id.into(),
+        url: format!("https://bitbucket.org/acme/shop/images/{id}.png"),
+    };
+    let comment = |author: &str, images: &[&str]| hoshi_core::ImageComment {
+        author: Some(author.into()),
+        at: Some("2026-11-09T12:00:00Z".into()),
+        path: Some("src/login.css".into()),
+        line: Some(18),
+        text: "The button is cut off".into(),
+        url: "https://bitbucket.org/acme/shop/pull-requests/12".into(),
+        images: images.iter().map(|id| image(id)).collect(),
+    };
+    ThreadItem {
+        id: "r1".into(),
+        thread_id: thread_id.into(),
+        created_at: "2026-11-09T12:00:00Z".into(),
+        content: ItemContent::ImageRequest {
+            number: 12,
+            comments: vec![
+                comment("Ana Lee", &["41-1", "41-2"]),
+                comment("Bo Diaz", &["42-1"]),
+            ],
+            status: hoshi_core::RequestStatus::Pending,
+            given: None,
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn pasted_images_go_to_the_slots_the_agent_asked_for(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "image-slots");
+    let request = image_request("t");
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace
+            .model
+            .apply(&hoshi_core::Event::ItemAdded { item: request });
+        cx.notify();
+    });
+    redraw(&mut h);
+    let filled = |h: &Harness| {
+        h.composer.read_with(&h.cx, |composer, _| {
+            let mut ids = composer.pasted_image_ids("r1");
+            ids.sort();
+            ids
+        })
+    };
+    let paste = |h: &mut Harness| {
+        h.cx.write_to_clipboard(pasted_png(4));
+        h.cx.simulate_keystrokes("secondary-v");
+        redraw(h);
+    };
+
+    let link = h.cx.debug_bounds("image-comment-open-0").unwrap();
+    assert!(link.size.width < px(200.), "{link:?}");
+
+    let last = h.cx.debug_bounds("image-slot-42-1").unwrap();
+    h.cx.simulate_click(last.center(), gpui_kit::Modifiers::none());
+    redraw(&mut h);
+    paste(&mut h);
+    assert_eq!(filled(&h), ["42-1"]);
+    paste(&mut h);
+    assert_eq!(filled(&h), ["41-1", "42-1"]);
+    paste(&mut h);
+    paste(&mut h);
+    assert_eq!(filled(&h), ["41-1", "41-2", "42-1"]);
+    let attached = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.attachments.len());
+    assert_eq!(attached, 0);
+
+    assert!(h.cx.debug_bounds("image-request-text-waits").is_none());
+    h.cx.simulate_input("wait");
+    h.cx.simulate_keystrokes("enter");
+    redraw(&mut h);
+    assert!(h.cx.debug_bounds("image-request-text-waits").is_some());
+    let refused = |h: &Harness| {
+        h.composer
+            .read_with(&h.cx, |composer, _| composer.error.is_some())
+    };
+    assert!(!refused(&h));
+    let dropped = std::env::temp_dir().join(format!("hoshi-{}.pdf", uuid::Uuid::new_v4()));
+    std::fs::write(&dropped, "%PDF").unwrap();
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.attach_paths(vec![dropped.clone()], window, cx)
+    });
+    redraw(&mut h);
+    let _ = std::fs::remove_file(&dropped);
+    assert!(refused(&h));
+    h.composer.update(&mut h.cx, |composer, _| {
+        assert!(composer.attachments.is_empty());
+        composer.error = None;
+    });
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.set_text("", window, cx)
+    });
+    redraw(&mut h);
+    assert!(h.cx.debug_bounds("image-request-text-waits").is_none());
+
+    let first = h.cx.debug_bounds("image-slot-41-1").unwrap();
+    let remove = first.top_right() + gpui_kit::point(px(-14.), px(14.));
+    h.cx.simulate_click(remove, gpui_kit::Modifiers::none());
+    redraw(&mut h);
+    assert_eq!(filled(&h), ["41-2", "42-1"]);
+    h.cx.simulate_keystrokes("enter");
+    assert!(refused(&h), "the engine never opened this request");
+    redraw(&mut h);
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let mut item = workspace.model.pending_request("r1").unwrap().clone();
+        if let ItemContent::ImageRequest { status, .. } = &mut item.content {
+            *status = hoshi_core::RequestStatus::Cancelled;
+        }
+        workspace
+            .model
+            .apply(&hoshi_core::Event::ItemAdded { item });
+        cx.notify();
+    });
+    redraw(&mut h);
+    assert!(filled(&h).is_empty());
+    paste(&mut h);
+    let attached = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.attachments.len());
+    assert_eq!(attached, 1);
+}
+
+#[gpui_kit::test]
+fn a_delegated_tasks_images_go_where_they_are_dropped(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "image-drop");
+    let engine = h
+        .workspace
+        .read_with(&h.cx, |workspace, _| workspace.engine.clone());
+    engine
+        .dispatch(Command::ThreadCreate {
+            thread_id: "c".into(),
+            project_id: Some("p".into()),
+            title: "Fix CI".into(),
+            workspace: ThreadWorkspace::Local,
+            provider: hoshi_core::default_provider(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            ultracode: false,
+            access_mode: AccessMode::default(),
+            plan_mode: false,
+        })
+        .unwrap();
+    h.cx.run_until_parked();
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.model.apply(&Event::ThreadDelegated {
+            thread_id: "c".into(),
+            parent_thread_id: "t".into(),
+            shares_worktree: false,
+        });
+        workspace.model.apply(&Event::ItemAdded {
+            item: image_request("c"),
+        });
+        cx.notify();
+    });
+    redraw(&mut h);
+    let shot = std::env::temp_dir().join(format!("hoshi-{}.png", uuid::Uuid::new_v4()));
+    image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4))
+        .save(&shot)
+        .unwrap();
+    let state = |h: &Harness| {
+        h.composer.read_with(&h.cx, |composer, _| {
+            let mut ids = composer.pasted_image_ids("r1");
+            ids.sort();
+            (ids, composer.attachments.len())
+        })
+    };
+
+    let position = h.cx.debug_bounds("image-slot-42-1").unwrap().center();
+    h.cx.simulate_event(gpui_kit::FileDropEvent::Entered {
+        position,
+        paths: gpui_kit::ExternalPaths(vec![shot.clone()].into()),
+    });
+    h.cx.simulate_event(gpui_kit::FileDropEvent::Submit { position });
+    redraw(&mut h);
+    assert_eq!(state(&h), (vec!["42-1".to_owned()], 0));
+
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.attach_paths(vec![shot.clone(); 3], window, cx)
+    });
+    redraw(&mut h);
+    let _ = std::fs::remove_file(&shot);
+    let (filled, attached) = state(&h);
+    assert_eq!(filled, ["41-1", "41-2", "42-1"]);
+    assert_eq!(attached, 1, "the one without a slot goes to the message");
+}

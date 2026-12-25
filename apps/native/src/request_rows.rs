@@ -353,6 +353,23 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
             )
             .into_any_element()
         }
+        ItemContent::ImageRequest {
+            number,
+            comments,
+            status,
+            given,
+        } => {
+            let total: usize = comments.iter().map(|comment| comment.images.len()).sum();
+            let given = given.unwrap_or(0) as usize;
+            let text = match status {
+                RequestStatus::Pending => m::image_request_waiting(total, *number),
+                RequestStatus::Cancelled => m::image_request_unanswered(total, *number),
+                _ if given == 0 => m::image_request_skipped(total, *number),
+                _ => m::image_request_given(total, given, *number),
+            };
+            let skipped = *status == RequestStatus::Resolved && given == 0;
+            title_row(status_icon(*status, skipped, colors), text, colors).into_any_element()
+        }
         _ => div().into_any_element(),
     }
 }

@@ -293,7 +293,7 @@ const PENDING_REQUESTS: &str = "
     SELECT id, thread_id, created_at, content_json FROM thread_items
     WHERE json_extract(content_json, '$.status') = 'pending'
       AND json_extract(content_json, '$.kind')
-          IN ('approval', 'questions', 'proposedPlan', 'secretRequest')
+          IN ('approval', 'questions', 'proposedPlan', 'secretRequest', 'imageRequest')
     ORDER BY ordinal";
 
 const OPEN_TOOL_CALLS: &str = "

@@ -750,7 +750,7 @@ mod tests {
         assert!(!on_github.iter().any(|name| name == "create_pull_request"));
         assert_eq!(on_github.len() + 1, names(&everything).len());
         let nothing_conditional = names(&|_, _| false);
-        assert_eq!(nothing_conditional.len() + 24, names(&everything).len());
+        assert_eq!(nothing_conditional.len() + 25, names(&everything).len());
         assert!(
             !nothing_conditional
                 .iter()
@@ -800,6 +800,7 @@ mod tests {
                 "pull_request_act",
                 "pipeline_logs",
                 "pipeline_rerun",
+                "pull_request_images",
                 "jira_search",
                 "jira_read",
                 "jira_act"

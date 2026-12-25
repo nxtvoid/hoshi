@@ -6,12 +6,13 @@ use hoshi_core::{
     Command, CommandError, ItemContent, ProviderOutput, RequestResponse, RequestStatus,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-const DEFAULT_WAIT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const DEFAULT_WAIT: Duration = Duration::from_secs(10 * 60);
 const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// Secret files go once they are this old.
@@ -83,8 +84,8 @@ pub(crate) fn request_secret(
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let shared = state.upgrade().ok_or("hoshi is closing")?;
     if let Some(value) = text("value") {
+        let shared = state.upgrade().ok_or("hoshi is closing")?;
         let dir = lock(&shared).secrets_dir.clone();
         return save(&dir, &value).map(|path| saved(&path));
     }
@@ -94,23 +95,56 @@ pub(crate) fn request_secret(
         .as_u64()
         .map_or(DEFAULT_WAIT, Duration::from_millis)
         .clamp(CHECK_EVERY, MAX_WAIT);
+    let content = ItemContent::SecretRequest {
+        label,
+        reason,
+        placeholder: text("placeholder"),
+        status: RequestStatus::Pending,
+        saved: None,
+    };
+    Ok(
+        match ask(state, caller, content, wait, |state| {
+            &mut state.secret_waits
+        })? {
+            Asked::Answered(Some(path)) => saved(&path),
+            Asked::Answered(None) => unsaved("declined", DECLINED_NOTE),
+            Asked::Cancelled => unsaved("cancelled", CANCELLED_NOTE),
+            Asked::TimedOut => unsaved("timed_out", TIMED_OUT_NOTE),
+        },
+    )
+}
+
+/// How a card in a thread ended.
+pub(crate) enum Asked<T> {
+    Answered(T),
+    /// It closed with the turn.
+    Cancelled,
+    TimedOut,
+}
+
+/// The calls waiting for the user, by request id.
+pub(crate) type Waits<T> = HashMap<String, mpsc::Sender<T>>;
+
+/// Shows `content` as a card in the caller's thread and waits for the answer to reach the
+/// sender kept in `waits`. It holds on to nothing meanwhile, so hoshi can close.
+pub(crate) fn ask<T>(
+    weak: &Weak<Mutex<State>>,
+    caller: &str,
+    content: ItemContent,
+    wait: Duration,
+    waits: fn(&mut State) -> &mut Waits<T>,
+) -> Result<Asked<T>, String> {
     let request_id = delegation::new_id();
     let (sender, receiver) = mpsc::channel();
     let turn_id = {
+        let shared = weak.upgrade().ok_or("hoshi is closing")?;
         let mut state = lock(&shared);
         let turn_id = state
             .model
             .thread(caller)
             .and_then(|thread| thread.active_turn_id.clone())
             .ok_or("this thread has no running turn to ask in")?;
-        state.secret_waits.insert(request_id.clone(), sender);
-        let content = ItemContent::SecretRequest {
-            label,
-            reason,
-            placeholder: text("placeholder"),
-            status: RequestStatus::Pending,
-            saved: None,
-        };
+        waits(&mut state).insert(request_id.clone(), sender);
         let opened = ProviderOutput::RequestOpened {
             request_id: request_id.clone(),
             content,
@@ -121,28 +155,25 @@ pub(crate) fn request_secret(
     let deadline = Instant::now() + wait;
     loop {
         match receiver.recv_timeout(CHECK_EVERY) {
-            Ok(Some(path)) => return Ok(saved(&path)),
-            Ok(None) | Err(RecvTimeoutError::Disconnected) => {
-                return Ok(unsaved("declined", DECLINED_NOTE));
-            }
+            Ok(answer) => return Ok(Asked::Answered(answer)),
+            Err(RecvTimeoutError::Disconnected) => return Ok(Asked::Cancelled),
             Err(RecvTimeoutError::Timeout) => {
+                let shared = weak.upgrade().ok_or("hoshi is closing")?;
                 let mut state = lock(&shared);
                 if state.model.pending_request(&request_id).is_none() {
-                    state.secret_waits.remove(&request_id);
+                    waits(&mut state).remove(&request_id);
                     drop(state);
-                    return Ok(match receiver.try_recv() {
-                        Ok(Some(path)) => saved(&path),
-                        Ok(None) => unsaved("declined", DECLINED_NOTE),
-                        Err(_) => unsaved("cancelled", CANCELLED_NOTE),
-                    });
+                    return Ok(receiver
+                        .try_recv()
+                        .map_or(Asked::Cancelled, Asked::Answered));
                 }
                 if Instant::now() >= deadline {
-                    state.secret_waits.remove(&request_id);
+                    waits(&mut state).remove(&request_id);
                     let withdrawn = ProviderOutput::RequestWithdrawn {
                         request_id: request_id.clone(),
                     };
                     state.record(caller, &turn_id, withdrawn);
-                    return Ok(unsaved("timed_out", TIMED_OUT_NOTE));
+                    return Ok(Asked::TimedOut);
                 }
             }
         }
