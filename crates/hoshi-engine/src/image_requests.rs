@@ -125,6 +125,17 @@ impl Unpublished {
     }
 }
 
+/// Publishes all of `images`, or none, leaving the ones kept for those it didn't get to.
+fn publish_all(images: &[Unpublished]) -> std::io::Result<()> {
+    for (index, image) in images.iter().enumerate() {
+        if let Err(error) = image.publish() {
+            images[..index].iter().for_each(Unpublished::withdraw);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Unpublished {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.partial);
@@ -284,22 +295,17 @@ impl Engine {
         if state.model.pending_request(request_id).is_none() {
             return Err(refused());
         }
-        let answered = written
-            .iter()
-            .try_for_each(Unpublished::publish)
-            .map_err(|error| CommandError::Internal {
-                detail: error.to_string(),
-            })
-            .and_then(|()| {
-                state.run_command(Command::RequestRespond {
-                    answer_attachments: Vec::new(),
-                    thread_id: thread_id.to_owned(),
-                    request_id: request_id.to_owned(),
-                    response: RequestResponse::Images {
-                        given: written.len() as u32,
-                    },
-                })
-            });
+        publish_all(&written).map_err(|error| CommandError::Internal {
+            detail: error.to_string(),
+        })?;
+        let answered = state.run_command(Command::RequestRespond {
+            answer_attachments: Vec::new(),
+            thread_id: thread_id.to_owned(),
+            request_id: request_id.to_owned(),
+            response: RequestResponse::Images {
+                given: written.len() as u32,
+            },
+        });
         if let Err(error) = answered {
             written.iter().for_each(Unpublished::withdraw);
             return Err(error);
@@ -315,17 +321,43 @@ impl Engine {
 mod tests {
     use super::*;
 
+    fn jpeg(bytes: &[u8]) -> PastedImage {
+        PastedImage {
+            id: "41-1".into(),
+            mime_type: "image/jpeg".into(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_failed_answer_keeps_the_images_it_did_not_get_to() {
+        let folder = std::env::temp_dir().join(format!("hoshi-{}", delegation::new_id()));
+        let [first, stuck, last] = ["1", "2", "3"]
+            .map(|name| format!("https://bitbucket.org/acme/shop/images/{name}.png"));
+        std::fs::create_dir_all(folder.join(format!("{}.png", address_hash(&stuck)))).unwrap();
+        write(&folder, &last, &jpeg(b"older"))
+            .unwrap()
+            .publish()
+            .unwrap();
+        let answer =
+            [&first, &stuck, &last].map(|url| write(&folder, url, &jpeg(b"newer")).unwrap());
+
+        assert!(publish_all(&answer).is_err());
+
+        assert_eq!(kept(&folder, &first), None);
+        let path = kept(&folder, &last).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"older");
+        drop(answer);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn an_image_is_not_published_beside_an_older_one_that_stays() {
         let folder = std::env::temp_dir().join(format!("hoshi-{}", delegation::new_id()));
         let url = "https://bitbucket.org/acme/shop/images/1.png";
         let undeletable = folder.join(format!("{}.png", address_hash(url)));
         std::fs::create_dir_all(&undeletable).unwrap();
-        let jpeg = PastedImage {
-            id: "41-1".into(),
-            mime_type: "image/jpeg".into(),
-            bytes: b"jpeg".to_vec(),
-        };
+        let jpeg = jpeg(b"jpeg");
 
         assert!(write(&folder, url, &jpeg).unwrap().publish().is_err());
         assert_eq!(kept(&folder, url), None);
