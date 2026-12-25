@@ -1,18 +1,22 @@
 //! A thread's issue whole: its fields, description, files and comments, with what the account
 //! can change of it.
 
+use super::conversation::{
+    Chosen, Message, comment_menu, confirm_delete, conversation, reply_prompt,
+};
 use super::panel_message;
-use super::pull_request::{card, chip, section_title, skeleton};
+use super::pull_request::{chip, section_title, skeleton};
 use crate::issues::{Issues, Shown, error_message, external_button, key_and_kind, moves_menu};
 use crate::m;
-use crate::sections::relative_time;
 use crate::state::Workspace;
-use chrono::Utc;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 use hoshi_core::{IssueAction, IssueAttachment, IssueComment, IssueDetail, IssuePerson};
 use hoshi_ui::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
@@ -25,6 +29,26 @@ struct PeoplePicker {
     search: Option<Task<()>>,
 }
 
+/// A text being written in a box of its own, beside the one for a new comment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Writing {
+    Description,
+    /// An answer in the thread that comment starts.
+    Reply(String),
+    /// The signed-in account's comment of that id, rewritten.
+    Edit(String),
+}
+
+impl Writing {
+    fn key(&self) -> String {
+        match self {
+            Self::Description => "description".into(),
+            Self::Reply(id) => format!("reply-{id}"),
+            Self::Edit(id) => format!("edit-{id}"),
+        }
+    }
+}
+
 pub struct IssueSurface {
     workspace: Entity<Workspace>,
     issues: Entity<Issues>,
@@ -33,14 +57,27 @@ pub struct IssueSurface {
     key: Option<String>,
     comment: Entity<TextareaState>,
     to_customer: bool,
+    newest_first: bool,
+    title: Option<(Entity<InputState>, Subscription)>,
+    writings: HashMap<Writing, (Entity<TextareaState>, Subscription)>,
+    scroll: ScrollHandle,
+    /// The box just opened or refused, until it is scrolled into view.
+    opened: Rc<RefCell<Option<Writing>>>,
     people: PeoplePicker,
     _subscriptions: Vec<Subscription>,
 }
+
+pub enum IssueSurfaceEvent {
+    Sorted { newest_first: bool },
+}
+
+impl EventEmitter<IssueSurfaceEvent> for IssueSurface {}
 
 impl IssueSurface {
     pub fn new(
         workspace: Entity<Workspace>,
         thread_id: String,
+        newest_first: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -48,7 +85,20 @@ impl IssueSurface {
         let comment =
             cx.new(|cx| crate::locale::textarea(m::write_comment, window, cx).auto_grow(3, 10));
         let query = cx.new(|cx| crate::locale::input(m::search_people, window, cx));
+        let this = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let handled = this
+                .update(cx, |this, cx| {
+                    this.key_pressed(&event.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        });
         let subscriptions = vec![
+            keys,
+            cx.on_release(|this, cx| this.let_go_of_pictures(cx)),
             cx.observe_in(&issues, window, |this, _, window, cx| {
                 this.keep_up(window, cx)
             }),
@@ -74,6 +124,11 @@ impl IssueSurface {
             key,
             comment,
             to_customer: false,
+            newest_first,
+            title: None,
+            writings: HashMap::new(),
+            scroll: ScrollHandle::new(),
+            opened: Rc::default(),
             people: PeoplePicker {
                 open: false,
                 query,
@@ -84,6 +139,41 @@ impl IssueSurface {
         }
     }
 
+    /// Looks for what changed in the tracker, while the user has hoshi in front.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = &self.key
+            && cx.active_window().is_some()
+        {
+            self.issues.update(cx, |issues, cx| issues.refresh(key, cx));
+        }
+    }
+
+    /// GPUI keeps each picture it drew, as large as it is unpacked, until told otherwise.
+    fn let_go_of_pictures(&self, cx: &mut App) {
+        let Some(detail) = self.shown(cx).detail else {
+            return;
+        };
+        let engine = self.workspace.read(cx).engine.clone();
+        for attachment in &detail.attachments {
+            if !attachment.mime_type.starts_with("image/") {
+                continue;
+            }
+            let source = ImageSource::from(engine.issue_file(attachment));
+            if let ImageSource::Resource(resource) = &source
+                && let Some(Ok(image)) = cx.fetch_asset::<ImgResourceLoader>(resource)
+            {
+                cx.drop_image(image, None);
+            }
+            source.remove_asset(cx);
+        }
+    }
+
+    fn sort(&mut self, newest_first: bool, cx: &mut Context<Self>) {
+        self.newest_first = newest_first;
+        cx.emit(IssueSurfaceEvent::Sorted { newest_first });
+        cx.notify();
+    }
+
     /// Lets go of what was written for another issue.
     fn keep_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self
@@ -92,8 +182,11 @@ impl IssueSurface {
             .key_of(&self.thread_id)
             .map(str::to_owned);
         if self.key != key {
+            self.let_go_of_pictures(cx);
             self.key = key;
             self.to_customer = false;
+            self.title = None;
+            self.writings.clear();
             self.people.open = false;
             self.people.found = None;
             self.people.search = None;
@@ -114,25 +207,479 @@ impl IssueSurface {
         let action = IssueAction::Comment {
             body,
             to_customer: self.to_customer,
+            reply_to: None,
         };
+        self.act(key, action, window, cx, |this, taken, window, cx| {
+            if !taken {
+                return;
+            }
+            this.to_customer = false;
+            this.comment
+                .update(cx, |comment, cx| comment.set_value("", window, cx));
+        });
+    }
+
+    /// Changes the issue; `done` runs with whether the tracker took it, unless another one shows
+    /// by then.
+    fn act(
+        &self,
+        key: String,
+        action: IssueAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         let sent = self
             .issues
             .update(cx, |issues, cx| issues.act(&key, action, cx));
         cx.spawn_in(window, async move |this, cx| {
-            if !sent.await {
-                return;
-            }
+            let taken = sent.await;
             this.update_in(cx, |this, window, cx| {
                 if this.key.as_ref() == Some(&key) {
-                    this.to_customer = false;
-                    this.comment
-                        .update(cx, |comment, cx| comment.set_value("", window, cx));
+                    done(this, taken, window, cx);
                     cx.notify();
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn shown(&self, cx: &App) -> Shown {
+        let issues = self.issues.read(cx);
+        self.key
+            .as_ref()
+            .map(|key| issues.shown(key))
+            .unwrap_or_default()
+    }
+
+    /// Ctrl+Enter sends the box being written in and Escape leaves it; whether it was one of
+    /// those.
+    fn key_pressed(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = keystroke.modifiers;
+        let submit = keystroke.key == "enter"
+            && !modifiers.shift
+            && !modifiers.alt
+            && if cfg!(target_os = "macos") {
+                modifiers.platform
+            } else {
+                modifiers.control
+            };
+        let escape = keystroke.key == "escape" && !modifiers.modified();
+        if !submit && !escape {
+            return false;
+        }
+        if submit && self.comment.focus_handle(cx).is_focused(window) {
+            self.send_comment(window, cx);
+            return true;
+        }
+        let writing = self
+            .writings
+            .iter()
+            .find(|(_, (state, _))| state.focus_handle(cx).is_focused(window))
+            .map(|(writing, _)| writing.clone());
+        let titled = self
+            .title
+            .as_ref()
+            .is_some_and(|(title, _)| title.focus_handle(cx).is_focused(window));
+        match writing {
+            Some(writing) if submit => self.save(writing, window, cx),
+            Some(writing) => self.cancel(&writing, cx),
+            None if titled && escape => {
+                self.title = None;
+                cx.notify();
+            }
+            None => return false,
+        }
+        true
+    }
+
+    fn write(
+        &mut self,
+        writing: Writing,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = cx.new(|cx| {
+            let state = match writing {
+                Writing::Reply(_) => crate::locale::textarea(m::write_reply, window, cx),
+                _ => TextareaState::new(window, cx),
+            };
+            let (least, most) = match writing {
+                Writing::Description => (6, 14),
+                _ => (3, 10),
+            };
+            state
+                .auto_grow(least, most)
+                .default_value(initial.to_owned())
+        });
+        let changes = cx.subscribe(&state, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        state.update(cx, |state, cx| state.focus(window, cx));
+        *self.opened.borrow_mut() = Some(writing.clone());
+        self.writings.insert(writing, (state, changes));
+        cx.notify();
+    }
+
+    /// What was written stays while it is on its way, as it may be refused.
+    fn cancel(&mut self, writing: &Writing, cx: &mut Context<Self>) {
+        if !self.shown(cx).changing {
+            self.writings.remove(writing);
+            cx.notify();
+        }
+    }
+
+    fn save(&mut self, writing: Writing, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown(cx);
+        let (Some(key), Some(detail), Some((state, _))) =
+            (self.key.clone(), shown.detail, self.writings.get(&writing))
+        else {
+            return;
+        };
+        let text = state.read(cx).value().trim().to_owned();
+        if shown.changing || text.is_empty() && writing != Writing::Description {
+            return;
+        }
+        let before = match &writing {
+            Writing::Description => Some(&detail.description),
+            Writing::Reply(_) => None,
+            Writing::Edit(id) => detail
+                .comments
+                .iter()
+                .find(|comment| comment.id == *id)
+                .map(|comment| &comment.body),
+        };
+        if before.is_some_and(|before| before.trim() == text) {
+            self.cancel(&writing, cx);
+            return;
+        }
+        let action = match writing.clone() {
+            Writing::Description => IssueAction::Edit {
+                title: None,
+                description: Some(text),
+            },
+            Writing::Reply(id) => IssueAction::Comment {
+                body: text,
+                to_customer: false,
+                reply_to: Some(id),
+            },
+            Writing::Edit(id) => IssueAction::EditComment { id, body: text },
+        };
+        self.act(key, action, window, cx, move |this, taken, _, _| {
+            if taken {
+                this.writings.remove(&writing);
+            } else {
+                *this.opened.borrow_mut() = Some(writing);
+            }
+        });
+    }
+
+    fn write_title(&mut self, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        let state = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let events = cx.subscribe_in(&state, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.save_title(window, cx);
+            }
+        });
+        state.update(cx, |state, cx| state.focus(window, cx));
+        self.title = Some((state, events));
+        cx.notify();
+    }
+
+    fn save_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown(cx);
+        let (Some(key), Some(detail), Some((state, _))) =
+            (self.key.clone(), shown.detail, &self.title)
+        else {
+            return;
+        };
+        if shown.changing {
+            return;
+        }
+        let title = state.read(cx).value().trim().to_owned();
+        if title.is_empty() || title == detail.issue.title {
+            self.title = None;
+            cx.notify();
+            return;
+        }
+        let action = IssueAction::Edit {
+            title: Some(title),
+            description: None,
+        };
+        self.act(key, action, window, cx, |this, taken, _, _| {
+            if taken {
+                this.title = None;
+            }
+        });
+    }
+
+    fn delete_comment(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.key.clone() else {
+            return;
+        };
+        let this = cx.weak_entity();
+        // The menu that asked for it closes first.
+        window.defer(cx, move |window, cx| {
+            let confirmed = DialogLayer::confirm(confirm_delete(), window, cx);
+            window
+                .spawn(cx, async move |cx| {
+                    if !confirmed.await {
+                        return;
+                    }
+                    this.update_in(cx, |this, window, cx| {
+                        if this.key.as_ref() == Some(&key) {
+                            let action = IssueAction::DeleteComment { id };
+                            this.act(key, action, window, cx, |_, _, _, _| {});
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+        });
+    }
+
+    /// The box of `writing` with its buttons.
+    fn editor(
+        &self,
+        writing: Writing,
+        save: String,
+        changing: bool,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some((state, _)) = self.writings.get(&writing) else {
+            return div().into_any_element();
+        };
+        let blank = writing != Writing::Description && state.read(cx).value().trim().is_empty();
+        let key = writing.key();
+        let (boxed, saves) = (format!("issue-{key}"), format!("issue-{key}-save"));
+        let cancelled = writing.clone();
+        let reveal = {
+            let (opened, scroll) = (self.opened.clone(), self.scroll.clone());
+            let (writing, this) = (writing.clone(), cx.entity_id());
+            move |children: Vec<Bounds<Pixels>>, _: &mut Window, cx: &mut App| {
+                if opened.borrow().as_ref() != Some(&writing) {
+                    return;
+                }
+                opened.take();
+                let below = children.last().map_or(px(0.), |buttons| {
+                    buttons.bottom() + px(12.) - scroll.bounds().bottom()
+                });
+                if below > px(0.) {
+                    let offset = scroll.offset();
+                    scroll.set_offset(point(offset.x, offset.y - below));
+                    cx.defer(move |cx| cx.notify(this));
+                }
+            }
+        };
+        div()
+            .on_children_prepainted(reveal)
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                div()
+                    .debug_selector(move || boxed)
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(colors.input)
+                    .px_2p5()
+                    .py_1p5()
+                    .text_xs()
+                    .child(
+                        text_area(state)
+                            .appearance(false)
+                            .xsmall()
+                            .disabled(changing),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1p5()
+                    .child(
+                        Button::new(SharedString::from(format!("issue-{key}-cancel")))
+                            .label(m::cancel())
+                            .size(ButtonSize::Xs)
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(changing)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.cancel(&cancelled, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector({
+                                let saves = saves.clone();
+                                move || saves
+                            })
+                            .child(
+                                Button::new(SharedString::from(saves))
+                                    .label(save)
+                                    .size(ButtonSize::Xs)
+                                    .disabled(changing || blank)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save(writing.clone(), window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn title(
+        &self,
+        detail: &IssueDetail,
+        changing: bool,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let frame = div()
+            .debug_selector(|| "issue-title".into())
+            .flex_1()
+            .min_w_0()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD);
+        if let Some((title, _)) = &self.title {
+            return frame
+                .child(text_input(title).small().disabled(changing))
+                .into_any_element();
+        }
+        let title = detail.issue.title.clone();
+        let written = title.clone();
+        frame
+            .group("issue-title")
+            .flex()
+            .items_start()
+            .gap_1()
+            .child(div().min_w_0().line_height(px(24.)).child(title))
+            .when(detail.allowed.edit && !changing, |row| {
+                row.child(
+                    div()
+                        .id("issue-edit-title")
+                        .debug_selector(|| "issue-edit-title".into())
+                        .flex_none()
+                        .mt(px(3.))
+                        .p_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(colors.muted_foreground)
+                        .opacity(0.)
+                        .group_hover("issue-title", |button| button.opacity(1.))
+                        .hover(|button| button.text_color(colors.foreground))
+                        .child(Icon::new(IconName::Pencil).size_3p5())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.write_title(written.clone(), window, cx)
+                        }))
+                        .with_tooltip(m::edit_title()),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A thread of comments, with a box to answer in it unless its first one is gone or a
+    /// customer could read the answer.
+    fn thread(
+        &self,
+        comments: &[&IssueComment],
+        detail: &IssueDetail,
+        changing: bool,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let messages = comments
+            .iter()
+            .map(|comment| self.message(comment, detail, changing, colors, cx))
+            .collect();
+        let first = comments[0].thread().to_owned();
+        let there = comments[0].reply_to.is_none() || detail.older_comments > 0;
+        let foot = (detail.allowed.comment && !detail.has_customer && there).then(|| {
+            let reply = Writing::Reply(first.clone());
+            if self.writings.contains_key(&reply) {
+                return self.editor(reply, m::reply(), changing, colors, cx);
+            }
+            let open =
+                cx.listener(move |this, _, window, cx| this.write(reply.clone(), "", window, cx));
+            div()
+                .flex()
+                .child(reply_prompt(&first, colors, open))
+                .into_any_element()
+        });
+        conversation(None, messages, Vec::new(), foot, colors)
+    }
+
+    fn message(
+        &self,
+        comment: &IssueComment,
+        detail: &IssueDetail,
+        changing: bool,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> Message {
+        let id = SharedString::from(format!("issue-comment-{}", comment.id));
+        let writing = Writing::Edit(comment.id.clone());
+        let editing = self.writings.contains_key(&writing);
+        let edit = detail.allowed.edit_comments.then(|| {
+            if comment.locked {
+                let url = format!("{}?focusedCommentId={}", detail.issue.url, comment.id);
+                let open: Chosen = Rc::new(move |_, cx| cx.open_url(&url));
+                return (m::edit_in_jira(), open);
+            }
+            let (this, body, writing) = (cx.weak_entity(), comment.body.clone(), writing.clone());
+            let open: Chosen = Rc::new(move |window, cx| {
+                this.update(cx, |this, cx| {
+                    this.write(writing.clone(), &body, window, cx)
+                })
+                .ok();
+            });
+            (m::edit(), open)
+        });
+        let delete = detail.allowed.delete_comments.then(|| {
+            let (this, id) = (cx.weak_entity(), comment.id.clone());
+            let delete: Chosen = Rc::new(move |window, cx| {
+                this.update(cx, |this, cx| this.delete_comment(id.clone(), window, cx))
+                    .ok();
+            });
+            delete
+        });
+        let changeable = comment.mine && !editing && (edit.is_some() || delete.is_some());
+        Message {
+            author: comment.author.clone().unwrap_or_default(),
+            mine: comment.mine,
+            created_at: comment.created_at.clone(),
+            mark: comment.internal.then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(colors.muted_foreground)
+                    .child(
+                        Icon::new(IconName::Lock)
+                            .size_3()
+                            .text_color(colors.warning),
+                    )
+                    .child(m::issue_internal())
+                    .into_any_element()
+            }),
+            menu: changeable.then(|| comment_menu(&comment.id, changing, edit, delete)),
+            body: if editing {
+                self.editor(writing, m::save(), changing, colors, cx)
+            } else {
+                crate::markdown::markdown(id.clone(), comment.body.clone(), colors)
+                    .into_any_element()
+            },
+            id,
+        }
     }
 
     fn set_people_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -297,7 +844,13 @@ impl IssueSurface {
             .into_any_element()
     }
 
-    fn header(&self, detail: &IssueDetail, shown: &Shown, colors: &Colors) -> impl IntoElement {
+    fn header(
+        &self,
+        detail: &IssueDetail,
+        shown: &Shown,
+        colors: &Colors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         div()
             .flex_none()
             .flex()
@@ -326,16 +879,7 @@ impl IssueSurface {
                     .flex()
                     .items_start()
                     .gap_3()
-                    .child(
-                        div()
-                            .debug_selector(|| "issue-title".into())
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .line_height(px(24.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(detail.issue.title.clone()),
-                    )
+                    .child(self.title(detail, shown.changing, colors, cx))
                     .child(div().flex_none().child(moves_menu(
                         "issue-status",
                         Align::End,
@@ -452,8 +996,6 @@ impl IssueSurface {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let changing = shown.changing;
-        self.comment
-            .update(cx, |comment, cx| comment.set_disabled(changing, cx));
         let empty = self.comment.read(cx).value().trim().is_empty();
         let to_customer = self.to_customer;
         let this = cx.weak_entity();
@@ -470,7 +1012,12 @@ impl IssueSurface {
                     .px_2p5()
                     .py_1p5()
                     .text_xs()
-                    .child(text_area(&self.comment).appearance(false).xsmall()),
+                    .child(
+                        text_area(&self.comment)
+                            .appearance(false)
+                            .xsmall()
+                            .disabled(changing),
+                    ),
             )
             .child(
                 div()
@@ -530,7 +1077,7 @@ impl IssueSurface {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let muted = colors.muted_foreground;
-        let section = |title: String| {
+        let section = |title: Div| {
             div()
                 .flex()
                 .flex_col()
@@ -538,9 +1085,38 @@ impl IssueSurface {
                 .pt_3()
                 .border_t_1()
                 .border_color(colors.border)
-                .child(section_title(title, colors))
+                .child(title)
         };
-        let description = if detail.description.trim().is_empty() {
+        let describing = self.writings.contains_key(&Writing::Description);
+        let describe = (detail.allowed.edit && !describing).then(|| {
+            let (locked, url) = (detail.description_locked, detail.issue.url.clone());
+            let written = detail.description.clone();
+            div()
+                .debug_selector(|| "issue-edit-description".into())
+                .child(
+                    Button::new("issue-edit-description")
+                        .icon(if locked {
+                            IconName::ExternalLink
+                        } else {
+                            IconName::Pencil
+                        })
+                        .label(if locked { m::edit_in_jira() } else { m::edit() })
+                        .size(ButtonSize::Xs)
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(shown.changing)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if locked {
+                                cx.open_url(&url);
+                            } else {
+                                this.write(Writing::Description, &written, window, cx);
+                            }
+                        })),
+                )
+        });
+        let description = if describing {
+            let changing = shown.changing;
+            self.editor(Writing::Description, m::save(), changing, colors, cx)
+        } else if detail.description.trim().is_empty() {
             div()
                 .text_xs()
                 .text_color(muted)
@@ -556,18 +1132,74 @@ impl IssueSurface {
                 ))
                 .into_any_element()
         };
-        let now = Utc::now();
+        let newest_first = self.newest_first;
+        let threads = threads(&detail.comments, newest_first);
+        let sort = (threads.len() > 1).then(|| {
+            div().debug_selector(|| "issue-sort".into()).child(
+                Button::new("issue-sort")
+                    .icon(if newest_first {
+                        IconName::ArrowDownWideNarrow
+                    } else {
+                        IconName::ArrowUpNarrowWide
+                    })
+                    .label(if newest_first {
+                        m::newest_first()
+                    } else {
+                        m::oldest_first()
+                    })
+                    .size(ButtonSize::Xs)
+                    .variant(ButtonVariant::Ghost)
+                    .on_click(cx.listener(move |this, _, _, cx| this.sort(!newest_first, cx))),
+            )
+        });
+        let older = (detail.older_comments > 0).then(|| {
+            let url = detail.issue.url.clone();
+            div()
+                .id("issue-older-comments")
+                .text_xs()
+                .text_color(muted)
+                .cursor_pointer()
+                .hover(|this| this.text_color(colors.foreground))
+                .child(m::issue_older_comments(detail.older_comments as usize))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .into_any_element()
+        });
+        let new = detail.allowed.comment.then(|| {
+            div()
+                .pb_4()
+                .child(self.comment_box(detail, shown, colors, cx))
+        });
+        let (above, below) = if newest_first {
+            (None, older)
+        } else {
+            (older, None)
+        };
+        let threads: Vec<AnyElement> = threads
+            .iter()
+            .map(|thread| self.thread(thread, detail, shown.changing, colors, cx))
+            .collect();
         div()
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
             .child(self.fields(detail, shown, colors, cx))
-            .child(section(m::pr_description()).child(description))
+            .child(
+                section(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .min_h_6()
+                        .child(section_title(m::pr_description(), colors))
+                        .children(describe),
+                )
+                .child(description),
+            )
             .when(!detail.attachments.is_empty(), |this| {
                 let site = site_of(&detail.issue.url).to_owned();
                 this.child(
-                    section(m::issue_attachments()).child(
+                    section(section_title(m::issue_attachments(), colors)).child(
                         div().flex().flex_wrap().gap_1().text_xs().children(
                             detail
                                 .attachments
@@ -578,28 +1210,19 @@ impl IssueSurface {
                 )
             })
             .child(
-                section(m::issue_comments())
-                    .when(detail.older_comments > 0, |this| {
-                        let url = detail.issue.url.clone();
-                        this.child(
-                            div()
-                                .id("issue-older-comments")
-                                .text_xs()
-                                .text_color(muted)
-                                .cursor_pointer()
-                                .hover(|this| this.text_color(colors.foreground))
-                                .child(m::issue_older_comments(detail.older_comments as usize))
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
-                        )
-                    })
-                    .children(
-                        detail.comments.iter().map(|each| {
-                            comment(each, relative_time(&each.created_at, now), colors)
-                        }),
-                    )
-                    .when(detail.allowed.comment, |this| {
-                        this.child(self.comment_box(detail, shown, colors, cx))
-                    }),
+                section(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .min_h_6()
+                        .child(section_title(m::issue_comments(), colors))
+                        .children(sort),
+                )
+                .children(new)
+                .children(above)
+                .children(threads)
+                .children(below),
             )
             .into_any_element()
     }
@@ -628,41 +1251,22 @@ fn attachment(attachment: &IssueAttachment, site: &str, colors: &Colors) -> impl
         .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
-fn comment(comment: &IssueComment, time: String, colors: &Colors) -> impl IntoElement {
-    let muted = colors.muted_foreground;
-    card(colors)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2p5()
-                .py_1p5()
-                .border_b_1()
-                .border_color(colors.border.opacity(0.6))
-                .text_color(muted)
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.foreground)
-                        .child(comment.author.clone().unwrap_or_default()),
-                )
-                .when(comment.internal, |this| {
-                    this.child(
-                        Icon::new(IconName::Lock)
-                            .size_3()
-                            .text_color(colors.warning),
-                    )
-                    .child(m::issue_internal())
-                })
-                .child(div().flex_1())
-                .child(time),
-        )
-        .child(div().px_2p5().py_2().child(crate::markdown::markdown(
-            SharedString::from(format!("issue-comment-{}", comment.id)),
-            comment.body.clone(),
-            colors,
-        )))
+/// The comments by thread, each from the one that starts it: in the order they started, or
+/// the one last written in first.
+fn threads(comments: &[IssueComment], newest_first: bool) -> Vec<Vec<&IssueComment>> {
+    let mut threads: Vec<Vec<&IssueComment>> = Vec::new();
+    for comment in comments {
+        let same = |thread: &Vec<&IssueComment>| thread[0].thread() == comment.thread();
+        let at = threads.iter().position(same).unwrap_or_else(|| {
+            threads.push(Vec::new());
+            threads.len() - 1
+        });
+        threads[at].push(comment);
+        if newest_first {
+            threads[..=at].rotate_right(1);
+        }
+    }
+    threads
 }
 
 impl Render for IssueSurface {
@@ -683,7 +1287,7 @@ impl Render for IssueSurface {
                 .children(banner);
         };
         frame
-            .child(self.header(detail, &shown, &colors))
+            .child(self.header(detail, &shown, &colors, cx))
             .children(banner)
             .child(
                 div()
@@ -692,7 +1296,43 @@ impl Render for IssueSurface {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .child(self.body(detail, &shown, &colors, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threads;
+    use hoshi_core::IssueComment;
+
+    #[test]
+    fn answers_go_under_the_comment_that_starts_their_thread_even_once_it_is_gone() {
+        let comment = |id: &str, reply_to: Option<&str>| IssueComment {
+            id: id.into(),
+            author: None,
+            body: String::new(),
+            created_at: String::new(),
+            internal: false,
+            reply_to: reply_to.map(str::to_owned),
+            mine: false,
+            locked: false,
+        };
+        let comments = [
+            comment("2", Some("1")),
+            comment("3", None),
+            comment("4", None),
+            comment("5", Some("1")),
+            comment("6", Some("3")),
+        ];
+        let shown = |newest_first: bool| -> Vec<Vec<&str>> {
+            threads(&comments, newest_first)
+                .iter()
+                .map(|thread| thread.iter().map(|each| each.id.as_str()).collect())
+                .collect()
+        };
+        assert_eq!(shown(false), [vec!["2", "5"], vec!["3", "6"], vec!["4"]]);
+        assert_eq!(shown(true), [vec!["3", "6"], vec!["2", "5"], vec!["4"]]);
     }
 }

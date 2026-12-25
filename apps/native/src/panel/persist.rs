@@ -14,6 +14,7 @@ pub struct Saved {
     pub open: HashSet<String>,
     pub maximized: bool,
     pub width: f32,
+    pub newest_comments_first: bool,
     pub threads: HashMap<String, ThreadSurfaces>,
 }
 
@@ -23,6 +24,7 @@ impl Default for Saved {
             open: HashSet::new(),
             maximized: false,
             width: DEFAULT_WIDTH,
+            newest_comments_first: true,
             threads: HashMap::new(),
         }
     }
@@ -150,6 +152,10 @@ pub fn parse(text: &str) -> Saved {
             .map_or(DEFAULT_WIDTH, |width| {
                 (width as f32).clamp(MIN_WIDTH, MAX_WIDTH).round()
             }),
+        newest_comments_first: value
+            .get("newestCommentsFirst")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         threads,
     }
 }
@@ -178,6 +184,7 @@ pub fn serialize(saved: &Saved) -> String {
         "openThreads": open,
         "maximized": saved.maximized,
         "width": saved.width,
+        "newestCommentsFirst": saved.newest_comments_first,
         "threads": threads,
     })
     .to_string()
@@ -203,6 +210,7 @@ mod tests {
         let mut saved = Saved {
             maximized: true,
             width: 512.,
+            newest_comments_first: false,
             ..Saved::default()
         };
         saved.open.insert("t1".into());

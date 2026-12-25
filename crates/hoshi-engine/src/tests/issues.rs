@@ -1,7 +1,7 @@
 use super::*;
 use hoshi_core::{
-    Issue, IssueAction, IssueAttachment, IssueDetail, IssueMove, IssuePermissions, IssuePerson,
-    IssueStage, IssueStatus, NewIssue, TrackerAccount,
+    Issue, IssueAction, IssueAttachment, IssueComment, IssueDetail, IssueMove, IssuePermissions,
+    IssuePerson, IssueStage, IssueStatus, NewIssue, TrackerAccount,
 };
 use hoshi_forge::IssueTracker;
 
@@ -55,14 +55,29 @@ fn detail(key: &str) -> IssueDetail {
             mime_type: "image/png".into(),
             bytes: 3,
         }],
-        comments: Vec::new(),
+        comments: vec![comment("1", None), comment("2", Some("1"))],
         older_comments: 0,
         has_customer: true,
         allowed: IssuePermissions {
             comment: true,
             edit: true,
             assign: true,
+            edit_comments: true,
+            delete_comments: true,
         },
+    }
+}
+
+fn comment(id: &str, reply_to: Option<&str>) -> IssueComment {
+    IssueComment {
+        id: id.into(),
+        author: Some("Bo Diaz".into()),
+        body: "Which browser?".into(),
+        created_at: "2026-11-07T11:00:00Z".into(),
+        internal: false,
+        reply_to: reply_to.map(str::to_owned),
+        mine: false,
+        locked: false,
     }
 }
 
@@ -317,6 +332,7 @@ fn an_agent_reads_and_changes_its_threads_issue_within_its_permissions() {
     assert_eq!(read["key"], "SHOP-142");
     let file = read["attachments"][0]["path"].as_str().unwrap();
     assert_eq!(std::fs::read(file).unwrap(), b"png");
+    assert_eq!(read["comments"][1]["replyTo"], "1");
 
     let moving = |to: &str| act(serde_json::json!({ "action": "move", "to": to }));
     moving("in progress").unwrap();
@@ -329,6 +345,11 @@ fn an_agent_reads_and_changes_its_threads_issue_within_its_permissions() {
     };
     comment(false).unwrap();
     assert!(comment(true).unwrap_err().contains("answering customers"));
+    let answer = |id: &str| {
+        act(serde_json::json!({ "action": "comment", "body": "Firefox", "reply_to": id }))
+    };
+    answer("2").unwrap();
+    assert!(answer("9").unwrap_err().contains("no comment `9`"));
     assert_eq!(
         *tracker.acted.lock().unwrap(),
         [
@@ -338,7 +359,13 @@ fn an_agent_reads_and_changes_its_threads_issue_within_its_permissions() {
             },
             IssueAction::Comment {
                 body: "Done".into(),
-                to_customer: false
+                to_customer: false,
+                reply_to: None,
+            },
+            IssueAction::Comment {
+                body: "Firefox".into(),
+                to_customer: false,
+                reply_to: Some("1".into()),
             },
         ]
     );

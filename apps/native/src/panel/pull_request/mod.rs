@@ -1075,7 +1075,7 @@ impl PullRequestSurface {
         let drafts = matches!(editing, Editing::Reply(_)) && self.can_comment(cx);
         let at_once = !drafts || self.comments_at_once(cx);
         let drafted = editing.clone();
-        let boxed = self.boxed(&editing, colors, cx);
+        let boxed = self.boxed(&editing, colors);
         div()
             .flex()
             .flex_col()
@@ -1123,12 +1123,10 @@ impl PullRequestSurface {
     }
 
     /// An open text box in its border, without buttons.
-    fn boxed(&self, editing: &Editing, colors: &Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn boxed(&self, editing: &Editing, colors: &Colors) -> AnyElement {
         let Some(state) = self.text_box(editing).cloned() else {
             return div().into_any_element();
         };
-        let pending = self.pending;
-        state.update(cx, |state, cx| state.set_disabled(pending, cx));
         let key = editing.key();
         div()
             .debug_selector(move || format!("pr-editor-{key}"))
@@ -1138,7 +1136,12 @@ impl PullRequestSurface {
             .px_2p5()
             .py_1p5()
             .text_xs()
-            .child(text_area(&state).appearance(false).xsmall())
+            .child(
+                text_area(&state)
+                    .appearance(false)
+                    .xsmall()
+                    .disabled(self.pending),
+            )
             .into_any_element()
     }
 

@@ -85,13 +85,8 @@ impl PullRequestSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let request = ConfirmRequest::new(m::delete_comment(), m::delete())
-            .description(m::delete_comment_confirm())
-            .cancel_label(m::cancel())
-            .destructive()
-            .icon(IconName::Trash);
         self.confirm_then(
-            request,
+            crate::panel::conversation::confirm_delete(),
             PullRequestAction::DeleteComment { comment_id },
             window,
             cx,
@@ -305,13 +300,11 @@ impl PullRequestSurface {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let (Some((title, _)), Some(_)) = (&self.title, detail) {
-            let pending = self.pending;
-            title.update(cx, |title, cx| title.set_disabled(pending, cx));
             return div()
                 .debug_selector(|| "pr-title-input".into())
                 .text_base()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(text_input(title))
+                .child(text_input(title).disabled(self.pending))
                 .into_any_element();
         }
         let editable = detail.is_some_and(|detail| detail.can_edit);

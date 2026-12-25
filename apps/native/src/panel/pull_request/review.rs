@@ -254,7 +254,7 @@ impl PullRequestSurface {
         let key = editing.key();
         let empty = self.is_blank(&editing, cx);
         let at_once = self.comments_at_once(cx);
-        let boxed = self.boxed(&editing, colors, cx);
+        let boxed = self.boxed(&editing, colors);
         let (cancel, comment) = (editing.clone(), editing.clone());
         div()
             .flex()
@@ -413,7 +413,7 @@ impl PullRequestSurface {
                     .text_color(colors.muted_foreground)
                     .child(m::pending_comments_count(count)),
             )
-            .child(self.boxed(&Editing::Review, colors, cx))
+            .child(self.boxed(&Editing::Review, colors))
             .child(
                 div()
                     .flex()

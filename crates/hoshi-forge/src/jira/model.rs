@@ -58,12 +58,25 @@ impl RawKind {
             .is_some_and(|own| own.eq_ignore_ascii_case(name))
     }
 
-    /// The one called `name` on the site, or else in English.
+    fn is_standard(&self, asked: Standard) -> bool {
+        asked == Standard::Subtask && self.subtask
+            || [Some(&self.name), self.untranslated_name.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|name| Standard::named(name) == Some(asked))
+    }
+
+    /// The one called `name` on the site, or else in English, or else by another of its usual
+    /// names: a site in Spanish can still call its subtasks `Subtask`.
     pub fn named<'a>(kinds: &'a [Self], name: &str) -> Option<&'a Self> {
         kinds
             .iter()
             .find(|kind| kind.name.to_lowercase() == name.to_lowercase())
             .or_else(|| kinds.iter().find(|kind| kind.is_untranslated(name)))
+            .or_else(|| {
+                let asked = Standard::named(name)?;
+                kinds.iter().find(|kind| kind.is_standard(asked))
+            })
     }
 
     /// The one to create at `level` when nobody says which: a task, or else the first.
@@ -72,6 +85,35 @@ impl RawKind {
         at_level()
             .find(|kind| kind.is_untranslated("Task"))
             .or_else(|| at_level().next())
+    }
+}
+
+/// The kinds Jira's own templates bring.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standard {
+    Epic,
+    Story,
+    Task,
+    Bug,
+    Subtask,
+}
+
+impl Standard {
+    /// By its name in a language hoshi speaks, however it is spaced or hyphenated.
+    fn named(name: &str) -> Option<Self> {
+        let plain: String = name
+            .to_lowercase()
+            .chars()
+            .filter(|each| each.is_alphanumeric())
+            .collect();
+        Some(match plain.as_str() {
+            "epic" | "épica" | "epica" => Self::Epic,
+            "story" | "userstory" | "historia" | "historiadeusuario" => Self::Story,
+            "task" | "tarea" => Self::Task,
+            "bug" | "error" => Self::Bug,
+            "subtask" | "subtarea" => Self::Subtask,
+            _ => return None,
+        })
     }
 }
 
@@ -187,6 +229,7 @@ struct RawComment {
     body: Value,
     created: String,
     jsd_public: Option<bool>,
+    parent_id: Option<u64>,
 }
 
 /// Newest first.
@@ -302,6 +345,7 @@ impl RawIssue {
         comments: RawComments,
         sprint_field: Option<&str>,
         allowed: IssuePermissions,
+        me: Option<&str>,
     ) -> IssueDetail {
         let has_customer = self.has_customer();
         let fields = &mut self.fields;
@@ -348,6 +392,10 @@ impl RawIssue {
             .rev()
             .map(|comment| IssueComment {
                 id: comment.id,
+                reply_to: comment.parent_id.map(|id| id.to_string()),
+                mine: me.is_some()
+                    && comment.author.as_ref().map(|user| user.account_id.as_str()) == me,
+                locked: adf::is_lossy(&comment.body),
                 author: comment.author.map(|user| user.name()),
                 body: adf::to_markdown(&comment.body),
                 created_at: moment(&comment.created),

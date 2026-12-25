@@ -1,5 +1,6 @@
 mod browser;
 mod changes;
+mod conversation;
 mod diff_surface;
 mod file_surface;
 mod issue;
@@ -21,7 +22,7 @@ use gpui_kit::component::Selectable as _;
 use gpui_kit::*;
 use hoshi_ui::assets::file_icon;
 use hoshi_ui::prelude::*;
-use issue::IssueSurface;
+use issue::{IssueSurface, IssueSurfaceEvent};
 use markdown_surface::MarkdownSurface;
 use pdf_surface::PdfSurface;
 use pull_request::PullRequestSurface;
@@ -44,6 +45,9 @@ const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// How often the markdown file in view is checked for changes.
 const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 
+/// How often the issue in view is looked at for changes made elsewhere.
+const FOLLOW_ISSUE_EVERY: Duration = Duration::from_secs(20);
+
 /// Draws and ends the panel's terminal surfaces; the panel offers terminals once one is set.
 pub trait TerminalHost: 'static {
     fn render(
@@ -64,7 +68,10 @@ enum SurfaceView {
         _events: Subscription,
     },
     PullRequest(Entity<PullRequestSurface>),
-    Issue(Entity<IssueSurface>),
+    Issue {
+        view: Entity<IssueSurface>,
+        _events: Subscription,
+    },
     Browser(Entity<BrowserSurface>),
     File(Entity<FileSurface>),
     Pdf(Entity<PdfSurface>),
@@ -88,6 +95,7 @@ pub struct RightPanel {
     width: f32,
     /// The panel takes the chat's place.
     maximized: bool,
+    newest_comments_first: bool,
     add_menu_open: bool,
     focus: FocusHandle,
     focus_requested: bool,
@@ -195,6 +203,7 @@ impl RightPanel {
             following: None,
             width: saved.width,
             maximized: saved.maximized,
+            newest_comments_first: saved.newest_comments_first,
             add_menu_open: false,
             focus: cx.focus_handle(),
             focus_requested: false,
@@ -211,6 +220,7 @@ impl RightPanel {
             open: self.open.clone(),
             maximized: self.maximized,
             width: self.width,
+            newest_comments_first: self.newest_comments_first,
             threads: self.threads.clone(),
         }
     }
@@ -448,7 +458,7 @@ impl RightPanel {
             return match view {
                 SurfaceView::Diff { view, .. } => view.clone().into_any_element(),
                 SurfaceView::PullRequest(view) => view.clone().into_any_element(),
-                SurfaceView::Issue(view) => view.clone().into_any_element(),
+                SurfaceView::Issue { view, .. } => view.clone().into_any_element(),
                 SurfaceView::Browser(view) => view.clone().into_any_element(),
                 SurfaceView::File(view) => view.clone().into_any_element(),
                 SurfaceView::Pdf(view) => view.clone().into_any_element(),
@@ -483,7 +493,19 @@ impl RightPanel {
             }
             SurfaceState::Issue => {
                 let thread = thread_id.to_owned();
-                SurfaceView::Issue(cx.new(|cx| IssueSurface::new(workspace, thread, window, cx)))
+                let newest_first = self.newest_comments_first;
+                let view =
+                    cx.new(|cx| IssueSurface::new(workspace, thread, newest_first, window, cx));
+                let events = cx.subscribe(&view, |this, _, event, cx| match event {
+                    IssueSurfaceEvent::Sorted { newest_first } => {
+                        this.newest_comments_first = *newest_first;
+                        this.save(cx);
+                    }
+                });
+                SurfaceView::Issue {
+                    view,
+                    _events: events,
+                }
             }
             SurfaceState::Browser => {
                 let thread = thread_id.to_owned();
@@ -515,29 +537,24 @@ impl RightPanel {
         self.surface_view(thread_id, surface, window, cx)
     }
 
-    /// Follows the file of the markdown surface in view, and stops following any other.
+    /// Follows the markdown file or the issue in view, and stops following any other.
     fn follow(&mut self, shown: Option<&str>, cx: &mut Context<Self>) {
-        let view = shown.and_then(|id| match self.views.get(id) {
-            Some(SurfaceView::Markdown(view)) => Some((id, view.downgrade())),
-            _ => None,
-        });
-        let Some((id, view)) = view else {
-            self.following = None;
-            return;
-        };
-        if self
-            .following
-            .as_ref()
-            .is_some_and(|(followed, _)| followed == id)
-        {
+        let followed = self.following.as_ref().map(|(id, _)| id.as_str());
+        if shown.is_some() && followed == shown {
             return;
         }
-        let task = cx.spawn(async move |_, cx| {
-            while view.update(cx, |view, cx| view.refresh(cx)).is_ok() {
-                cx.background_executor().timer(FOLLOW_EVERY).await;
-            }
+        self.following = shown.and_then(|id| {
+            let task = match self.views.get(id)? {
+                SurfaceView::Markdown(view) => {
+                    refresh_every(FOLLOW_EVERY, view, MarkdownSurface::refresh, cx)
+                }
+                SurfaceView::Issue { view, .. } => {
+                    refresh_every(FOLLOW_ISSUE_EVERY, view, IssueSurface::refresh, cx)
+                }
+                _ => return None,
+            };
+            Some((id.to_owned(), task))
         });
-        self.following = Some((id.to_owned(), task));
     }
 
     fn tab(
@@ -760,6 +777,20 @@ impl RightPanel {
             cx.stop_propagation();
         }
     }
+}
+
+fn refresh_every<T: 'static>(
+    every: Duration,
+    view: &Entity<T>,
+    refresh: fn(&mut T, &mut Context<T>),
+    cx: &mut Context<RightPanel>,
+) -> Task<()> {
+    let view = view.downgrade();
+    cx.spawn(async move |_, cx| {
+        while view.update(cx, refresh).is_ok() {
+            cx.background_executor().timer(every).await;
+        }
+    })
 }
 
 impl Render for RightPanel {

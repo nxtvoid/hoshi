@@ -1,10 +1,12 @@
 use crate::palette::Mode;
 use crate::panel::SurfaceKind;
 use crate::thread_header::tests::{open_thread, redraw};
-use gpui_kit::{Modifiers, TestAppContext, VisualTestContext};
+use gpui_kit::{
+    ImageSource, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+};
 use hoshi_core::{
-    Issue, IssueAction, IssueComment, IssueDetail, IssueMove, IssuePermissions, IssuePerson,
-    IssueStage, IssueStatus, NewIssue, TrackerAccount,
+    Issue, IssueAction, IssueAttachment, IssueComment, IssueDetail, IssueMove, IssuePermissions,
+    IssuePerson, IssueStage, IssueStatus, NewIssue, TrackerAccount,
 };
 use hoshi_engine::{ForgeError, IssueTracker};
 use std::sync::{Arc, Mutex};
@@ -15,12 +17,45 @@ struct FakeTracker {
     acted: Mutex<Vec<IssueAction>>,
     refuses: Mutex<bool>,
     hides_people: Mutex<bool>,
+    without_customer: Mutex<bool>,
+    /// Written in the tracker itself.
+    elsewhere: Mutex<Vec<IssueComment>>,
+    offline: Mutex<bool>,
 }
 
 fn status(name: &str, stage: IssueStage) -> IssueStatus {
     IssueStatus {
         name: name.into(),
         stage,
+    }
+}
+
+fn comment(id: &str, reply_to: Option<&str>, author: &str) -> IssueComment {
+    IssueComment {
+        id: id.into(),
+        author: Some(author.into()),
+        body: "Seen twice".into(),
+        created_at: "2026-11-07T11:00:00Z".into(),
+        internal: true,
+        reply_to: reply_to.map(str::to_owned),
+        mine: author == "Ana Lee",
+        locked: false,
+    }
+}
+
+/// A PNG of one pixel.
+const PIXEL: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0,
+    0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 72,
+    175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+fn picture() -> IssueAttachment {
+    IssueAttachment {
+        id: "7".into(),
+        name: "shot.png".into(),
+        mime_type: "image/png".into(),
+        bytes: 9,
     }
 }
 
@@ -56,6 +91,14 @@ impl IssueTracker for FakeTracker {
         Ok(Vec::new())
     }
     fn issue(&self, key: &str) -> Result<IssueDetail, ForgeError> {
+        if *self.offline.lock().unwrap() {
+            return Err(ForgeError::Network("offline".into()));
+        }
+        let mut comments = vec![
+            comment("1", None, "Bo Diaz"),
+            comment("2", Some("1"), "Ana Lee"),
+        ];
+        comments.extend(self.elsewhere.lock().unwrap().iter().cloned());
         Ok(IssueDetail {
             issue: issue(key),
             description: "It **loops** after signing in.".into(),
@@ -69,20 +112,16 @@ impl IssueTracker for FakeTracker {
                 name: "Start".into(),
                 to: status("In Progress", IssueStage::InProgress),
             }],
-            attachments: Vec::new(),
-            comments: vec![IssueComment {
-                id: "1".into(),
-                author: Some("Bo Diaz".into()),
-                body: "Seen twice".into(),
-                created_at: "2026-11-07T11:00:00Z".into(),
-                internal: true,
-            }],
+            attachments: vec![picture()],
+            comments,
             older_comments: 2,
-            has_customer: true,
+            has_customer: !*self.without_customer.lock().unwrap(),
             allowed: IssuePermissions {
                 comment: true,
                 edit: true,
                 assign: true,
+                edit_comments: true,
+                delete_comments: true,
             },
         })
     }
@@ -111,7 +150,7 @@ impl IssueTracker for FakeTracker {
         Err(ForgeError::NotFound)
     }
     fn attachment(&self, _: &str, _: u64) -> Result<Vec<u8>, ForgeError> {
-        Err(ForgeError::NotFound)
+        Ok(PIXEL.to_vec())
     }
     fn kind_icon(&self, _: &str) -> Result<Vec<u8>, ForgeError> {
         Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#.to_vec())
@@ -195,7 +234,8 @@ fn the_card_sums_the_issue_up_and_the_panel_shows_and_changes_it(cx: &mut TestAp
         acted(),
         [IssueAction::Comment {
             body: "On it".into(),
-            to_customer: false
+            to_customer: false,
+            reply_to: None,
         }]
     );
     wait_until(cx, "the error goes", |cx| {
@@ -234,6 +274,207 @@ fn the_card_sums_the_issue_up_and_the_panel_shows_and_changes_it(cx: &mut TestAp
     assert!(cx.debug_bounds("issue-body").is_none());
     panel.update(cx, |panel, cx| {
         panel.open_surface("t", SurfaceKind::Issue, cx)
+    });
+}
+
+#[gpui_kit::test]
+fn an_issue_is_edited_and_its_comments_answered_edited_and_deleted(cx: &mut TestAppContext) {
+    let (mut cx, shown) = open_thread(cx);
+    let cx = &mut cx;
+    let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
+    let engine = cx.read(|cx| workspace.read(cx).engine.clone());
+    let tracker = Arc::new(FakeTracker::default());
+    engine.set_issue_tracker(tracker.clone());
+    engine.link_issue("t", Some("SHOP-142")).unwrap();
+    let issues = cx.read(|cx| workspace.read(cx).issues.clone());
+    issues.update(cx, |issues, cx| issues.reload_account(cx));
+    let panel = cx.read(|cx| shown.read(cx).panel.clone());
+    panel.update(cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Issue, cx)
+    });
+    wait_until(cx, "the comments show", |cx| {
+        cx.debug_bounds("comment-actions-2").is_some()
+    });
+    assert!(cx.debug_bounds("comment-actions-1").is_none(), "Bo's own");
+    assert!(cx.debug_bounds("reply-1").is_none(), "a customer's request");
+
+    *tracker.without_customer.lock().unwrap() = true;
+    issues.update(cx, |issues, cx| issues.read("SHOP-142", true, cx));
+    wait_until(cx, "the thread takes answers", |cx| {
+        cx.debug_bounds("reply-1").is_some()
+    });
+    assert!(cx.debug_bounds("reply-2").is_none(), "one box a thread");
+
+    let last = || tracker.acted.lock().unwrap().last().cloned();
+    let sends = |cx: &mut VisualTestContext, action: IssueAction| {
+        wait_until(cx, &format!("{action:?} is sent"), |_| {
+            last().as_ref() == Some(&action)
+        });
+        wait_until(cx, "the change is over", |cx| {
+            cx.read(|cx| !issues.read(cx).shown("SHOP-142").changing)
+        });
+    };
+    let reply = IssueAction::Comment {
+        body: "Firefox".into(),
+        to_customer: false,
+        reply_to: Some("1".into()),
+    };
+    *tracker.refuses.lock().unwrap() = true;
+    click(cx, "reply-1");
+    cx.simulate_input("Firefox");
+    redraw(cx);
+    let bottom = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).unwrap().bottom();
+    assert!(bottom(cx, "issue-reply-1-save") < bottom(cx, "issue-body"));
+    click(cx, "issue-reply-1-save");
+    wait_until(cx, "the refusal shows", |cx| {
+        cx.debug_bounds("issue-error").is_some()
+    });
+    *tracker.refuses.lock().unwrap() = false;
+    click(cx, "issue-reply-1-save");
+    sends(cx, reply);
+    assert!(cx.debug_bounds("issue-reply-1").is_none());
+
+    click(cx, "comment-actions-2");
+    click(cx, "menu-item-comment-edit");
+    assert!(cx.debug_bounds("issue-edit-2").is_some());
+    cx.simulate_keystrokes("escape");
+    redraw(cx);
+    assert!(cx.debug_bounds("issue-edit-2").is_none());
+    click(cx, "comment-actions-2");
+    click(cx, "menu-item-comment-edit");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Seen once");
+    let changing = |cx: &mut VisualTestContext, changing: bool| {
+        issues.update(cx, |issues, cx| {
+            issues.issues.get_mut("SHOP-142").unwrap().changing = changing;
+            cx.notify();
+        });
+        redraw(cx);
+    };
+    changing(cx, true);
+    cx.simulate_input(", lost once it is saved");
+    changing(cx, false);
+    click(cx, "issue-edit-2-save");
+    let edit = IssueAction::EditComment {
+        id: "2".into(),
+        body: "Seen once".into(),
+    };
+    sends(cx, edit);
+
+    click(cx, "issue-edit-description");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Steps");
+    click(cx, "issue-description-save");
+    let describe = IssueAction::Edit {
+        title: None,
+        description: Some("Steps".into()),
+    };
+    sends(cx, describe);
+
+    click(cx, "issue-edit-title");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Login works");
+    cx.simulate_keystrokes("enter");
+    let retitle = IssueAction::Edit {
+        title: Some("Login works".into()),
+        description: None,
+    };
+    sends(cx, retitle);
+
+    let before = tracker.acted.lock().unwrap().len();
+    click(cx, "comment-actions-2");
+    click(cx, "menu-item-comment-delete");
+    wait_until(cx, "it asks first", |cx| {
+        cx.debug_bounds("hoshi-dialog-popup-0").is_some()
+    });
+    assert_eq!(tracker.acted.lock().unwrap().len(), before);
+    let keystroke = Keystroke::parse("enter").unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke });
+    sends(cx, IssueAction::DeleteComment { id: "2".into() });
+}
+
+#[gpui_kit::test]
+fn what_is_written_in_the_tracker_shows_without_asking_for_it(cx: &mut TestAppContext) {
+    let (mut cx, shown) = open_thread(cx);
+    let cx = &mut cx;
+    let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
+    let engine = cx.read(|cx| workspace.read(cx).engine.clone());
+    let tracker = Arc::new(FakeTracker::default());
+    engine.set_issue_tracker(tracker.clone());
+    engine.link_issue("t", Some("SHOP-142")).unwrap();
+    let issues = cx.read(|cx| workspace.read(cx).issues.clone());
+    issues.update(cx, |issues, cx| issues.reload_account(cx));
+    wait_until(cx, "the chip shows", |cx| {
+        cx.debug_bounds("header-issue").is_some()
+    });
+    let comments = |cx: &mut VisualTestContext| {
+        cx.read(|cx| {
+            let shown = issues.read(cx).shown("SHOP-142");
+            assert_eq!(shown.error, None);
+            shown.detail.map_or(0, |detail| detail.comments.len())
+        })
+    };
+    let write = |id: &str| {
+        let written = comment(id, Some("1"), "Bo Diaz");
+        tracker.elsewhere.lock().unwrap().push(written);
+    };
+    wait_until(cx, "the issue is read", |cx| comments(cx) == 2);
+
+    cx.deactivate_window();
+    write("3");
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(comments(cx), 2, "nothing is asked with hoshi behind");
+    cx.update(|window, _| window.activate_window());
+    wait_until(cx, "coming back shows it", |cx| comments(cx) == 3);
+
+    let panel = cx.read(|cx| shown.read(cx).panel.clone());
+    panel.update(cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Issue, cx)
+    });
+    wait_until(cx, "the panel shows", |cx| {
+        cx.debug_bounds("issue-body").is_some()
+    });
+    let below = |cx: &mut VisualTestContext, above: &'static str, below: &'static str| {
+        let top = |cx: &mut VisualTestContext, id| cx.debug_bounds(id).unwrap().top();
+        top(cx, above) < top(cx, below)
+    };
+    let mut answer = comment("4", None, "Ana Lee");
+    answer.body = "See ![shot.png](jira-attachment:shot.png)".into();
+    tracker.elsewhere.lock().unwrap().push(answer);
+    wait_until(cx, "the panel in view keeps up", |cx| {
+        comments(cx) == 4 && cx.debug_bounds("comment-actions-4").is_some()
+    });
+    assert!(below(cx, "issue-comment-box", "comment-actions-4"));
+    assert!(below(cx, "comment-actions-4", "comment-actions-2"));
+    click(cx, "issue-sort");
+    assert!(below(cx, "comment-actions-2", "comment-actions-4"));
+    assert!(
+        below(cx, "issue-comment-box", "comment-actions-2"),
+        "it stays put"
+    );
+
+    let kept = ImageSource::from(engine.issue_file(&picture()));
+    wait_until(cx, "the picture is drawn", |cx| {
+        cx.read(|cx| kept.is_asset_cached(cx))
+    });
+
+    *tracker.offline.lock().unwrap() = true;
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    assert_eq!(comments(cx), 4, "what was read stays");
+
+    panel.update(cx, |panel, cx| {
+        let tab = panel.surfaces("t").unwrap().active().unwrap().id.clone();
+        panel.close_surface("t", &tab, cx)
+    });
+    wait_until(cx, "the picture goes with the panel", |cx| {
+        cx.read(|cx| !kept.is_asset_cached(cx))
     });
 }
 

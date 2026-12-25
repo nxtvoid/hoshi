@@ -56,6 +56,22 @@ pub struct IssueComment {
     pub created_at: String,
     /// Only the team sees it, not the customer who opened the request.
     pub internal: bool,
+    /// The comment that started the thread it answers in; it may be gone or too old to be read.
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// The signed-in account wrote it.
+    #[serde(default)]
+    pub mine: bool,
+    /// Like [`IssueDetail::description_locked`].
+    #[serde(default)]
+    pub locked: bool,
+}
+
+impl IssueComment {
+    /// The comment that starts its thread: itself, or the one it answers.
+    pub fn thread(&self) -> &str {
+        self.reply_to.as_deref().unwrap_or(&self.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +105,11 @@ pub struct IssuePermissions {
     pub comment: bool,
     pub edit: bool,
     pub assign: bool,
+    /// Its own ones only, as the next.
+    #[serde(default)]
+    pub edit_comments: bool,
+    #[serde(default)]
+    pub delete_comments: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,11 +142,25 @@ pub enum IssueAction {
         body: String,
         /// The customer reads it too; one more comment where there is no customer.
         to_customer: bool,
+        /// The comment that starts the thread it answers in, by its id.
+        reply_to: Option<String>,
+    },
+    EditComment {
+        id: String,
+        /// Markdown.
+        body: String,
+    },
+    DeleteComment {
+        id: String,
     },
     /// By [`IssueMove::id`].
-    Move { id: String },
+    Move {
+        id: String,
+    },
     /// By [`IssuePerson::id`]; `None` leaves it without anyone.
-    Assign { person: Option<String> },
+    Assign {
+        person: Option<String>,
+    },
     Edit {
         title: Option<String>,
         /// Markdown.

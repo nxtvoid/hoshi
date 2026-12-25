@@ -152,6 +152,7 @@ enum Method {
     Get,
     Post,
     Put,
+    Delete,
 }
 
 /// Where issues live. Its calls ask the network, but for [`Self::account`].
@@ -192,6 +193,7 @@ pub struct Jira {
     /// The site's field for sprints, which each one numbers its own way.
     sprint_field: Mutex<Option<Option<String>>>,
     projects: Mutex<Option<(Instant, Vec<String>)>>,
+    me: Mutex<Option<IssuePerson>>,
     /// What texts call each attachment, by its id; see [`Self::media_id`].
     media: Mutex<HashMap<String, String>>,
 }
@@ -220,6 +222,22 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+fn internal() -> Value {
+    json!([{ "key": "sd.public.comment", "value": { "internal": true } }])
+}
+
+fn locked(what: &str) -> ForgeError {
+    ForgeError::Rejected(format!(
+        "the {what} has mentions, pictures or other formatting that writing it from here would lose: edit it in Jira"
+    ))
+}
+
+fn comment_id(id: &str) -> Result<&str, ForgeError> {
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(id)
+        .ok_or(ForgeError::NotFound)
+}
+
 impl Jira {
     pub fn new(source: impl Fn() -> Option<JiraCredentials> + Send + Sync + 'static) -> Self {
         let agent = ureq::Agent::config_builder()
@@ -235,6 +253,7 @@ impl Jira {
             credentials: Mutex::new(None),
             sprint_field: Mutex::new(None),
             projects: Mutex::new(None),
+            me: Mutex::new(None),
             media: Mutex::default(),
         }
     }
@@ -361,6 +380,11 @@ impl Jira {
                 .get(&url)
                 .header("Authorization", &authorization)
                 .call(),
+            Method::Delete => self
+                .agent
+                .delete(&url)
+                .header("Authorization", &authorization)
+                .call(),
             Method::Post | Method::Put => match method {
                 Method::Post => self.agent.post(&url),
                 _ => self.agent.put(&url),
@@ -442,7 +466,7 @@ impl Jira {
             have_permission: bool,
         }
         let answer: Answer = self.get(&format!(
-            "/rest/api/3/mypermissions?issueKey={key}&permissions=ADD_COMMENTS,EDIT_ISSUES,ASSIGN_ISSUES"
+            "/rest/api/3/mypermissions?issueKey={key}&permissions=ADD_COMMENTS,EDIT_ISSUES,ASSIGN_ISSUES,EDIT_OWN_COMMENTS,EDIT_ALL_COMMENTS,DELETE_OWN_COMMENTS,DELETE_ALL_COMMENTS"
         ))?;
         let has = |name: &str| {
             answer
@@ -454,6 +478,8 @@ impl Jira {
             comment: has("ADD_COMMENTS"),
             edit: has("EDIT_ISSUES"),
             assign: has("ASSIGN_ISSUES"),
+            edit_comments: has("EDIT_OWN_COMMENTS") || has("EDIT_ALL_COMMENTS"),
+            delete_comments: has("DELETE_OWN_COMMENTS") || has("DELETE_ALL_COMMENTS"),
         })
     }
 
@@ -483,6 +509,20 @@ impl Jira {
         let raw: Value = self.get(&format!("/rest/api/3/issue/{key}?fields=description"))?;
         Ok(adf::is_lossy(&raw["fields"]["description"]))
     }
+
+    /// What a comment is written over with. An internal note says so again, or the customer
+    /// could come to read it.
+    fn rewritten(&self, path: &str, body: &str) -> Result<Value, ForgeError> {
+        let now: Value = self.get(path)?;
+        if adf::is_lossy(&now["body"]) {
+            return Err(locked("comment"));
+        }
+        let mut comment = json!({ "body": adf::from_markdown(body) });
+        if now["jsdPublic"] == json!(false) {
+            comment["properties"] = internal();
+        }
+        Ok(comment)
+    }
 }
 
 impl IssueTracker for Jira {
@@ -494,6 +534,7 @@ impl IssueTracker for Jira {
         *lock(&self.credentials) = None;
         *lock(&self.sprint_field) = None;
         *lock(&self.projects) = None;
+        *lock(&self.me) = None;
         lock(&self.media).clear();
     }
 
@@ -589,13 +630,14 @@ impl IssueTracker for Jira {
         }
         let site = self.credentials()?.site;
         let sprint = self.sprint_field();
-        let (raw, comments, allowed) = std::thread::scope(|scope| {
+        let (raw, comments, allowed, me) = std::thread::scope(|scope| {
             let comments = scope.spawn(|| {
                 self.get::<RawComments>(&format!(
                     "/rest/api/3/issue/{key}/comment?orderBy=-created&maxResults={PAGE}"
                 ))
             });
             let allowed = scope.spawn(|| self.permissions(key));
+            let me = scope.spawn(|| self.me().ok());
             let sprint = sprint.as_deref().map(|id| format!(",{id}"));
             let raw = self.get::<RawIssue>(&format!(
                 "/rest/api/3/issue/{key}?fields={FIELDS},{MORE_FIELDS}{}&expand=transitions",
@@ -606,6 +648,7 @@ impl IssueTracker for Jira {
                 raw,
                 comments.join().unwrap_or_else(|_| Err(panicked())),
                 allowed.join().unwrap_or_else(|_| Err(panicked())),
+                me.join().ok().flatten(),
             )
         });
         // Reading what is allowed can fail on its own; Jira still refuses what isn't.
@@ -613,10 +656,13 @@ impl IssueTracker for Jira {
             comment: true,
             edit: true,
             assign: true,
+            edit_comments: true,
+            delete_comments: true,
         });
         let (mut raw, mut comments) = (raw?, comments?);
         raw.name_pictures(&mut comments, |id| self.media_id(id));
-        Ok(raw.detail(&site, comments, sprint.as_deref(), allowed))
+        let me = me.as_ref().map(|me| me.id.as_str());
+        Ok(raw.detail(&site, comments, sprint.as_deref(), allowed, me))
     }
 
     fn people(&self, key: &str, query: &str) -> Result<Vec<IssuePerson>, ForgeError> {
@@ -631,8 +677,12 @@ impl IssueTracker for Jira {
     }
 
     fn me(&self) -> Result<IssuePerson, ForgeError> {
-        self.get::<RawUser>("/rest/api/3/myself")
-            .map(RawUser::person)
+        if let Some(me) = &*lock(&self.me) {
+            return Ok(me.clone());
+        }
+        let me = self.get::<RawUser>("/rest/api/3/myself")?.person();
+        *lock(&self.me) = Some(me.clone());
+        Ok(me)
     }
 
     fn act(&self, key: &str, action: &IssueAction) -> Result<(), ForgeError> {
@@ -641,14 +691,38 @@ impl IssueTracker for Jira {
         }
         let path = format!("/rest/api/3/issue/{key}");
         let (method, path, body) = match action {
-            IssueAction::Comment { body, to_customer } => {
+            IssueAction::Comment {
+                body,
+                to_customer,
+                reply_to,
+            } => {
                 let mut comment = json!({ "body": adf::from_markdown(body) });
+                let has_customer =
+                    (!to_customer || reply_to.is_some()) && self.has_customer(key)?;
+                if let Some(id) = reply_to {
+                    if has_customer {
+                        return Err(ForgeError::Rejected(
+                            "comments on a service request don't take replies: comment on its own"
+                                .into(),
+                        ));
+                    }
+                    let id: u64 = id.parse().map_err(|_| ForgeError::NotFound)?;
+                    comment["parentId"] = json!(id);
+                }
                 // Without this, a comment on a customer's request answers them.
-                if !to_customer && self.has_customer(key)? {
-                    comment["properties"] =
-                        json!([{ "key": "sd.public.comment", "value": { "internal": true } }]);
+                if !to_customer && has_customer {
+                    comment["properties"] = internal();
                 }
                 (Method::Post, format!("{path}/comment"), comment)
+            }
+            IssueAction::EditComment { id, body } => {
+                let path = format!("{path}/comment/{}", comment_id(id)?);
+                let comment = self.rewritten(&path, body)?;
+                (Method::Put, path, comment)
+            }
+            IssueAction::DeleteComment { id } => {
+                let path = format!("{path}/comment/{}", comment_id(id)?);
+                return self.request(Method::Delete, &path, None).map(drop);
             }
             IssueAction::Move { id } => (
                 Method::Post,
@@ -667,9 +741,7 @@ impl IssueTracker for Jira {
                 }
                 if let Some(description) = description {
                     if self.description_locked(key)? {
-                        return Err(ForgeError::Rejected(
-                            "the description has mentions, pictures or other formatting that writing it from here would lose: edit it in Jira".into(),
-                        ));
+                        return Err(locked("description"));
                     }
                     fields["description"] = adf::from_markdown(description);
                 }

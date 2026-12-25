@@ -42,12 +42,13 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": ACT,
-            "description": "Change a Jira issue as the user, when they ask for it: comment (body); move (to: a move or status jira_read lists); assign (person: a name, \"me\" or \"nobody\"); edit (title, body: the description); create (project, title, body, type such as Bug, parent).",
+            "description": "Change a Jira issue as the user, when they ask for it: comment (body, reply_to to answer in a comment's thread); move (to: a move or status jira_read lists); assign (person: a name, \"me\" or \"nobody\"); edit (title, body: the description); create (project, title, body, type such as Bug, parent).",
             "inputSchema": { "type": "object", "properties": {
                 "action": { "type": "string", "enum": ["comment", "move", "assign", "edit", "create"] },
                 "key": key,
                 "body": { "type": "string", "description": "Markdown." },
                 "to_customer": { "type": "boolean", "description": "A service request's comment is an internal note without it. Only when the user asks to answer the customer." },
+                "reply_to": { "type": "string", "description": "A comment's id, as jira_read lists it." },
                 "to": { "type": "string" },
                 "person": { "type": "string" },
                 "title": { "type": "string" },
@@ -231,12 +232,16 @@ fn shown(shared: &Mutex<State>, detail: IssueDetail) -> Value {
         .iter()
         .map(|comment| {
             let mut shown = json!({
+                "id": comment.id,
                 "author": comment.author,
                 "at": comment.created_at,
                 "body": cut(&comment.body, COMMENT_CHARS),
             });
             if comment.internal {
                 shown["internal"] = json!(true);
+            }
+            if let Some(id) = &comment.reply_to {
+                shown["replyTo"] = json!(id);
             }
             shown
         })
@@ -261,6 +266,10 @@ fn action(shared: &Mutex<State>, key: &str, arguments: &Value) -> Result<IssueAc
         Some("comment") => Ok(IssueAction::Comment {
             body: needed("body")?,
             to_customer: arguments["to_customer"].as_bool().unwrap_or(false),
+            reply_to: match text(arguments, "reply_to") {
+                Some(id) => Some(thread_of(shared, key, id)?),
+                None => None,
+            },
         }),
         Some("move") => {
             let to = needed("to")?;
@@ -307,6 +316,15 @@ fn action(shared: &Mutex<State>, key: &str, arguments: &Value) -> Result<IssueAc
         }
         _ => Err("`action` must be comment, move, assign, edit or create".into()),
     }
+}
+
+/// Jira only takes answers to the comment that starts a thread, not to those in it.
+fn thread_of(shared: &Mutex<State>, key: &str, id: &str) -> Result<String, String> {
+    let detail = issues::read(shared, key, false).map_err(|error| said(&error, key))?;
+    let comment = detail.comments.iter().find(|comment| comment.id == id);
+    comment
+        .map(|comment| comment.thread().to_owned())
+        .ok_or_else(|| format!("{key} has no comment `{id}` among those jira_read lists"))
 }
 
 fn pick_move(detail: &IssueDetail, to: &str) -> Result<IssueAction, String> {

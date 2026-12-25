@@ -142,6 +142,15 @@ impl HoshiWindow {
         issues::follow(&workspace, cx);
         let issues = workspace.read(cx).issues.clone();
         cx.observe(&issues, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                let workspace = this.workspace.read(cx);
+                workspace.engine.refresh_pull_requests();
+                let issues = workspace.issues.clone();
+                issues.update(cx, |issues, cx| issues.refresh_open(cx));
+            }
+        })
+        .detach();
         let setup_bar =
             cx.new(|cx| terminal::WorktreeSetupBar::new(workspace.clone(), &terminal, cx));
         let snooze_status = cx.new(|cx| snooze::SnoozeLine::status(workspace.clone(), cx));

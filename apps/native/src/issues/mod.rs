@@ -13,6 +13,12 @@ use hoshi_core::{IssueAction, IssueDetail, TrackerAccount};
 use hoshi_engine::Engine;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The least between two looks at an issue that no one asked for.
+const REFRESH_AFTER: Duration = Duration::from_secs(5);
+/// The same once one failed, as without a connection or past the tracker's limit.
+const REFRESH_AFTER_FAILURE: Duration = Duration::from_secs(2 * 60);
 
 /// What is known of an issue.
 #[derive(Clone, Debug, Default)]
@@ -23,6 +29,7 @@ pub struct Shown {
     pub reading: bool,
     /// A change is on its way to the tracker.
     pub changing: bool,
+    refresh_from: Option<Instant>,
 }
 
 /// What a thread's issue is looked up by.
@@ -180,6 +187,57 @@ impl Issues {
         .detach();
     }
 
+    /// Looks whether the issue changed in the tracker. A failure stays quiet: what was read
+    /// last still shows.
+    pub fn refresh(&mut self, key: &str, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(shown) = self.issues.get_mut(key).filter(|shown| {
+            shown.detail.is_some()
+                && !shown.reading
+                && !shown.changing
+                && shown.refresh_from.is_none_or(|from| from <= now)
+        }) else {
+            return;
+        };
+        shown.reading = true;
+        let (engine, key) = (self.engine.clone(), key.to_owned());
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let asked = key.clone();
+            let read = cx
+                .background_spawn(async move { engine.issue(&asked, true) })
+                .await;
+            this.update(cx, |this, cx| {
+                let now = cx.background_executor().now();
+                let Some(shown) = this.of_generation(generation, &key) else {
+                    return;
+                };
+                shown.reading = false;
+                shown.refresh_from = Some(match read {
+                    Ok(_) => now + REFRESH_AFTER,
+                    Err(_) => now + REFRESH_AFTER_FAILURE,
+                });
+                if let Ok(detail) = read {
+                    this.receive(detail, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Looks again at the open thread's issue, as when the user comes back to the window.
+    pub fn refresh_open(&mut self, cx: &mut Context<Self>) {
+        let key = self
+            .followed
+            .as_ref()
+            .and_then(|followed| self.key_of(&followed.thread_id))
+            .map(str::to_owned);
+        if let Some(key) = key {
+            self.refresh(&key, cx);
+        }
+    }
+
     /// Changes the issue, one change at a time; whether the tracker took it.
     pub fn act(&mut self, key: &str, action: IssueAction, cx: &mut Context<Self>) -> Task<bool> {
         let shown = self.issues.entry(key.to_owned()).or_default();
@@ -220,7 +278,9 @@ impl Issues {
     }
 
     pub fn receive(&mut self, detail: IssueDetail, cx: &mut Context<Self>) {
-        if let Some(shown) = self.issues.get_mut(&detail.issue.key) {
+        if let Some(shown) = self.issues.get_mut(&detail.issue.key)
+            && shown.detail.as_ref() != Some(&detail)
+        {
             shown.detail = Some(detail);
             cx.notify();
         }

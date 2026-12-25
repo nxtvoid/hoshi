@@ -97,13 +97,19 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
             "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50",
             200,
             r#"{"total":5,"comments":[
-                {"id":"2","created":"2026-11-07T12:00:00.000+0000","jsdPublic":false,"author":null,"body":null},
+                {"id":"2","created":"2026-11-07T12:00:00.000+0000","jsdPublic":false,"author":{"accountId":"a1"},"parentId":1,
+                    "body":{"type":"doc","content":[{"type":"mention","attrs":{"text":"@Bo"}}]}},
                 {"id":"1","created":"2026-11-07T11:00:00.000+0000","jsdPublic":true,"author":null,"body":null}]}"#,
         ),
         (
-            "GET /rest/api/3/mypermissions?issueKey=SHOP-142&permissions=ADD_COMMENTS,EDIT_ISSUES,ASSIGN_ISSUES",
+            "GET /rest/api/3/mypermissions?issueKey=SHOP-142&permissions=ADD_COMMENTS,EDIT_ISSUES,ASSIGN_ISSUES,EDIT_OWN_COMMENTS,EDIT_ALL_COMMENTS,DELETE_OWN_COMMENTS,DELETE_ALL_COMMENTS",
             200,
-            r#"{"permissions":{"ADD_COMMENTS":{"havePermission":true},"EDIT_ISSUES":{"havePermission":false}}}"#,
+            r#"{"permissions":{"ADD_COMMENTS":{"havePermission":true},"EDIT_ISSUES":{"havePermission":false},"EDIT_OWN_COMMENTS":{"havePermission":true}}}"#,
+        ),
+        (
+            "GET /rest/api/3/myself",
+            200,
+            r#"{"accountId":"a1","displayName":"Ana Lee"}"#,
         ),
     ]);
 
@@ -132,6 +138,13 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
         .map(|comment| (comment.id.as_str(), comment.internal))
         .collect();
     assert_eq!(order, [("1", false), ("2", true)]);
+    let [first, answer] = detail.comments.as_slice() else {
+        panic!("two comments");
+    };
+    assert!(!first.mine && !first.locked && first.reply_to.is_none());
+    assert!(answer.mine && answer.locked);
+    assert_eq!(answer.thread(), "1");
+    assert!(detail.allowed.edit_comments && !detail.allowed.delete_comments);
     assert_eq!(detail.older_comments, 3);
     assert!(detail.allowed.comment && !detail.allowed.edit && !detail.allowed.assign);
 }
@@ -199,6 +212,7 @@ fn a_comment_reaches_the_customer_only_when_asked() {
     let comment = |to_customer| IssueAction::Comment {
         body: "On it".into(),
         to_customer,
+        reply_to: None,
     };
     let sent = "POST /rest/api/3/issue/SHOP-142/comment";
 
@@ -209,6 +223,67 @@ fn a_comment_reaches_the_customer_only_when_asked() {
     );
     jira.act("SHOP-142", &comment(true)).unwrap();
     assert_eq!(wrote(&api, sent)["properties"], Value::Null);
+}
+
+#[test]
+fn an_answer_goes_in_its_thread_but_not_on_a_customers_request() {
+    let fields = "GET /rest/api/3/issue/SHOP-142?fields=summary,status,issuetype,priority,project,assignee,updated";
+    let api = FakeApi::start([
+        (
+            fields,
+            200,
+            r#"{"key":"SHOP-142","fields":{"status":{"name":"Doing"}}}"#,
+        ),
+        ("POST /rest/api/3/issue/SHOP-142/comment", 201, "{}"),
+    ]);
+    let jira = api.jira();
+    let answer = IssueAction::Comment {
+        body: "On it".into(),
+        to_customer: false,
+        reply_to: Some("10003".into()),
+    };
+    let sent = "POST /rest/api/3/issue/SHOP-142/comment";
+
+    jira.act("SHOP-142", &answer).unwrap();
+    assert_eq!(wrote(&api, sent)["parentId"], 10003);
+
+    api.answer(fields, 200, ISSUE);
+    let refused = jira.act("SHOP-142", &answer);
+    assert!(matches!(refused, Err(ForgeError::Rejected(_))));
+}
+
+#[test]
+fn a_comment_is_written_over_only_whole_and_stays_internal() {
+    let read = "GET /rest/api/3/issue/SHOP-142/comment/7";
+    let sent = "PUT /rest/api/3/issue/SHOP-142/comment/7";
+    let gone = "DELETE /rest/api/3/issue/SHOP-142/comment/7";
+    let api = FakeApi::start([
+        (read, 200, r#"{"jsdPublic":false,"body":{"type":"doc"}}"#),
+        (sent, 200, "{}"),
+        (gone, 204, ""),
+    ]);
+    let jira = api.jira();
+    let edit = |id: &str| {
+        let (id, body) = (id.to_owned(), "Better".to_owned());
+        jira.act("SHOP-142", &IssueAction::EditComment { id, body })
+    };
+
+    edit("7").unwrap();
+    let written = wrote(&api, sent);
+    assert_eq!(written["body"], adf::from_markdown("Better"));
+    assert_eq!(written["properties"][0]["value"]["internal"], true);
+
+    api.answer(
+        read,
+        200,
+        r#"{"body":{"type":"doc","content":[{"type":"mention"}]}}"#,
+    );
+    assert!(matches!(edit("7"), Err(ForgeError::Rejected(_))));
+    assert_eq!(edit("../7"), Err(ForgeError::NotFound));
+
+    jira.act("SHOP-142", &IssueAction::DeleteComment { id: "7".into() })
+        .unwrap();
+    assert!(api.requests().iter().any(|(request, _)| request == gone));
 }
 
 #[test]
@@ -304,6 +379,10 @@ fn an_issue_is_created_as_the_kind_asked_or_told_which_there_are() {
     assert_eq!(kind(), "2");
     create(Some("error"), None).unwrap();
     assert_eq!(kind(), "2");
+    for name in ["Subtarea", "sub-tarea", "subtask"] {
+        create(Some(name), Some("SHOP-90")).unwrap();
+        assert_eq!(kind(), "3", "{name}");
+    }
     create(None, None).unwrap();
     assert_eq!(kind(), "1");
     create(None, Some("SHOP-90")).unwrap();

@@ -4,6 +4,7 @@ use super::{
     people, review_look, section_title, thread_place,
 };
 use crate::m;
+use crate::panel::conversation::{Message, comment_menu, conversation, reply_prompt};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
@@ -12,6 +13,7 @@ use hoshi_core::{
     ReviewState, ReviewThread, ThreadStatus,
 };
 use hoshi_ui::prelude::*;
+use std::rc::Rc;
 
 impl PullRequestSurface {
     /// The small × on a chip that takes it off the pull request.
@@ -295,6 +297,7 @@ impl PullRequestSurface {
                     .when(editable && !editing, |row| {
                         row.child(div().flex_1()).child(
                             Button::new("edit-description")
+                                .icon(IconName::Pencil)
                                 .label(m::edit())
                                 .size(ButtonSize::Xs)
                                 .variant(ButtonVariant::Ghost)
@@ -610,58 +613,33 @@ impl PullRequestSurface {
 
     /// The ⋯ on the signed-in account's own comment: edit or delete it.
     pub(super) fn comment_menu(&self, id: &str, body: &str, cx: &mut Context<Self>) -> AnyElement {
-        let this = cx.weak_entity();
         let generation = self.editor_generation;
-        let (id, body) = (id.to_owned(), body.to_owned());
-        let pending = self.pending;
-        Popover::new(SharedString::from(format!("comment-menu-{id}")))
-            .align(Align::End)
-            .w(px(144.))
-            .trigger({
-                let id = id.clone();
-                move |open| {
-                    use gpui_kit::component::Selectable as _;
-                    Button::new(SharedString::from(format!("comment-actions-{id}")))
-                        .icon(IconName::Ellipsis)
-                        .size(ButtonSize::IconXs)
-                        .variant(ButtonVariant::Ghost)
-                        .selected(open)
-                        .tooltip(Tooltip::new(m::comment_actions()))
-                }
-            })
-            .menu(move |menu, _, _| {
-                let (edit, delete) = (this.clone(), this.clone());
-                let (edit_id, delete_id, body) = (id.clone(), id.clone(), body.clone());
-                menu.item(
-                    MenuOption::new("comment-edit", m::edit())
-                        .disabled(pending)
-                        .on_select(move |window, cx| {
-                            let (id, body) = (edit_id.clone(), body.clone());
-                            edit.update(cx, |this, cx| {
-                                if this.same_target(generation, cx) {
-                                    this.start_edit_comment(id, &body, window, cx)
-                                }
-                            })
-                            .ok();
-                        }),
-                )
-                .item(
-                    MenuOption::new("comment-delete", m::delete())
-                        .disabled(pending)
-                        .destructive()
-                        .on_select(move |window, cx| {
-                            let id = delete_id.clone();
-                            delete
-                                .update(cx, |this, cx| {
-                                    if this.same_target(generation, cx) {
-                                        this.delete_comment(id, window, cx)
-                                    }
-                                })
-                                .ok();
-                        }),
-                )
-            })
-            .into_any_element()
+        let (edited, body, deleted) = (id.to_owned(), body.to_owned(), id.to_owned());
+        let (edit, delete) = (cx.weak_entity(), cx.weak_entity());
+        comment_menu(
+            id,
+            self.pending,
+            Some((
+                m::edit(),
+                Rc::new(move |window, cx| {
+                    edit.update(cx, |this, cx| {
+                        if this.same_target(generation, cx) {
+                            this.start_edit_comment(edited.clone(), &body, window, cx)
+                        }
+                    })
+                    .ok();
+                }),
+            )),
+            Some(Rc::new(move |window, cx| {
+                delete
+                    .update(cx, |this, cx| {
+                        if this.same_target(generation, cx) {
+                            this.delete_comment(deleted.clone(), window, cx)
+                        }
+                    })
+                    .ok();
+            })),
+        )
     }
 
     /// A review thread as a conversation: who said what and when, one under the other, and
@@ -681,11 +659,8 @@ impl PullRequestSurface {
         let on_code = thread.path.is_some();
         let place = thread_place(thread);
         let id = thread.id.clone();
-        let now = chrono::Utc::now();
-        let last = thread.comments.len().saturating_sub(1);
         let messages = thread.comments.iter().enumerate().map(|(index, comment)| {
             let editing = self.edits.contains_key(&comment.id);
-            let group = SharedString::from(format!("pr-comment-{}-{index}", thread.id));
             let own =
                 edits && !comment.id.is_empty() && is_viewer(comment.author.as_deref(), viewer);
             let source = if comment.source.is_empty() {
@@ -693,16 +668,8 @@ impl PullRequestSurface {
             } else {
                 &comment.source
             };
-            let menu = (own && !editing).then(|| {
-                let selector = format!("comment-actions-{}", comment.id);
-                div()
-                    .debug_selector(move || selector)
-                    .opacity(0.)
-                    .group_hover(group.clone(), |menu| menu.opacity(1.))
-                    .child(self.comment_menu(&comment.id, source, cx))
-            });
-            let author = comment.author.clone().unwrap_or_default();
-            let mine = is_viewer(comment.author.as_deref(), viewer);
+            let menu = (own && !editing).then(|| self.comment_menu(&comment.id, source, cx));
+            let id = SharedString::from(format!("pr-comment-{}-{index}", thread.id));
             let body = if editing {
                 self.editor(
                     Editing::EditComment(comment.id.clone()),
@@ -713,58 +680,24 @@ impl PullRequestSurface {
                 )
             } else {
                 crate::markdown::comment_markdown(
-                    SharedString::from(format!("pr-comment-{}-{index}", thread.id)),
+                    id.clone(),
                     &comment.body,
                     people.iter().cloned(),
                     colors,
                 )
                 .into_any_element()
             };
-            div()
-                .group(group.clone())
-                .relative()
-                .flex()
-                .gap_2p5()
-                .when(index < last, |message| message.pb_3())
-                .when(index < last, |message| {
-                    message.child(
-                        div()
-                            .absolute()
-                            .left(px(10.5))
-                            .top(px(26.))
-                            .bottom(px(2.))
-                            .w(px(1.))
-                            .bg(colors.border),
-                    )
-                })
-                .child(avatar(&author, mine, colors))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .h_5()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(author))
-                                .when(!comment.created_at.is_empty(), |header| {
-                                    header.child(div().text_color(colors.muted_foreground).child(
-                                        crate::sections::relative_time(&comment.created_at, now),
-                                    ))
-                                })
-                                .child(div().flex_1())
-                                .children(menu),
-                        )
-                        .child(body),
-                )
-                .into_any_element()
+            Message {
+                id,
+                author: comment.author.clone().unwrap_or_default(),
+                mine: is_viewer(comment.author.as_deref(), viewer),
+                created_at: comment.created_at.clone(),
+                mark: None,
+                menu,
+                body,
+            }
         });
-        let messages: Vec<AnyElement> = messages.collect();
+        let messages: Vec<Message> = messages.collect();
         let pending_replies: Vec<AnyElement> = pending_replies
             .iter()
             .map(|(index, comment)| {
@@ -783,28 +716,13 @@ impl PullRequestSurface {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("reply-{id}")))
-                        .debug_selector({
-                            let id = id.clone();
-                            move || format!("reply-{id}")
-                        })
-                        .flex_1()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.background.opacity(0.6))
-                        .text_color(colors.muted_foreground)
-                        .cursor_text()
-                        .hover(|input| input.border_color(colors.ring.opacity(0.6)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_reply(reply.clone(), window, cx)
-                        }))
-                        .child(m::reply_to_thread()),
-                )
+                .child(reply_prompt(
+                    &id,
+                    colors,
+                    cx.listener(move |this, _, window, cx| {
+                        this.start_reply(reply.clone(), window, cx)
+                    }),
+                ))
                 .child(
                     Button::new(SharedString::from(format!("resolve-{id}")))
                         .label(m::resolve())
@@ -821,63 +739,15 @@ impl PullRequestSurface {
                 )
                 .into_any_element()
         };
-        card(colors)
-            .child(
-                div()
-                    .px_2p5()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(colors.border.opacity(0.6))
-                    .when(on_code, |header| header.font_family(mono))
-                    .text_color(colors.muted_foreground)
-                    .child(place),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .px_2p5()
-                    .pt_2p5()
-                    .pb_2()
-                    .children(messages),
-            )
-            .children(pending_replies)
-            .child(
-                div()
-                    .px_2p5()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(colors.border.opacity(0.6))
-                    .child(footer),
-            )
-            .into_any_element()
+        let head = div()
+            .px_2p5()
+            .py_1p5()
+            .border_b_1()
+            .border_color(colors.border.opacity(0.6))
+            .when(on_code, |header| header.font_family(mono))
+            .text_color(colors.muted_foreground)
+            .child(place)
+            .into_any_element();
+        conversation(Some(head), messages, pending_replies, Some(footer), colors)
     }
-}
-
-/// A person's initials in a circle; the signed-in account's in its own color.
-fn avatar(name: &str, mine: bool, colors: &Colors) -> AnyElement {
-    let initials: String = name
-        .split_whitespace()
-        .filter_map(|word| word.chars().next())
-        .take(2)
-        .flat_map(char::to_uppercase)
-        .collect();
-    let (background, foreground) = if mine {
-        (colors.primary, colors.primary_foreground)
-    } else {
-        (colors.secondary, colors.secondary_foreground)
-    };
-    div()
-        .flex_none()
-        .size(px(22.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(background)
-        .text_color(foreground)
-        .text_size(px(9.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(initials)
-        .into_any_element()
 }
