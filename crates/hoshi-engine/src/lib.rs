@@ -7,6 +7,7 @@ mod background;
 mod bitbucket_tools;
 mod browser;
 mod checkpoint;
+mod comment_images;
 mod delegation;
 mod diff;
 mod document_text;
@@ -17,6 +18,8 @@ mod git;
 mod git_actions;
 mod handoffs;
 mod html_pages;
+mod image_requests;
+pub use image_requests::PastedImage;
 mod issues;
 mod jira_tools;
 mod keep_awake;
@@ -403,7 +406,12 @@ struct State {
     secrets_dir: PathBuf,
     /// The `request_secret` calls waiting for the user, by request id: they get the file the
     /// secret was saved to, or `None` when the user declined.
-    secret_waits: HashMap<String, mpsc::Sender<Option<PathBuf>>>,
+    secret_waits: secret_requests::Waits<Option<PathBuf>>,
+    /// The `pull_request_images` calls waiting for the user: they are told once the
+    /// images are saved.
+    image_waits: secret_requests::Waits<()>,
+    /// Images of comments the user pasted for agents.
+    comment_images_dir: PathBuf,
     /// What each thread's agent was told about its pull request, watched now or before.
     watches: HashMap<String, hoshi_core::PullRequestWatch>,
     /// When each watched pull request was last read in detail, and as what.
@@ -835,6 +843,8 @@ impl Engine {
             checkpoints: Arc::new(Checkpointer::new()),
             secrets_dir: data_dir.join("secrets"),
             secret_waits: HashMap::new(),
+            image_waits: HashMap::new(),
+            comment_images_dir: data_dir.join("caches").join("comment-images"),
             watches,
             watch_reads: HashMap::new(),
             pending_wakes: HashMap::new(),
@@ -880,6 +890,7 @@ impl Engine {
         // A task the close cut short answers once the user has it finish.
         state.delegations = state.pending_delegations();
         secret_requests::forget_old(&state.secrets_dir);
+        issues::sweep(&state.comment_images_dir);
         state.forget_unused_chat_folders();
         let thread_ids = state
             .model
@@ -1823,8 +1834,12 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
             };
             if swept.elapsed() >= SECRETS_SWEPT_EVERY {
                 swept = Instant::now();
-                let secrets = lock(&shared).secrets_dir.clone();
+                let (secrets, images) = {
+                    let state = lock(&shared);
+                    (state.secrets_dir.clone(), state.comment_images_dir.clone())
+                };
                 secret_requests::forget_old(&secrets);
+                issues::sweep(&images);
             }
             lock(&shared).compact_idle_threads(unix_millis());
             lock(&shared).start_waiting_switches();

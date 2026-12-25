@@ -53,7 +53,7 @@ pub enum Source {
 }
 
 impl Source {
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         match self {
             Self::Path(path) => path
                 .file_name()
@@ -72,7 +72,7 @@ impl Source {
         }
     }
 
-    fn read(&self) -> std::io::Result<Vec<u8>> {
+    pub fn read(&self) -> std::io::Result<Vec<u8>> {
         match self {
             Self::Path(path) => std::fs::read(path),
             Self::Pasted(image) => Ok(image.bytes.clone()),
@@ -154,6 +154,14 @@ fn sendable_type(name: &str) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         _ => None,
     }
+}
+
+/// `image` with the extension of what `bytes` are, whatever the file was called; `None` when
+/// they aren't an image.
+pub fn name_of_image(bytes: &[u8]) -> Option<String> {
+    let format = image::guess_format(bytes).ok()?;
+    let name = format!("image.{}", format.extensions_str().first()?);
+    is_image(&name).then_some(name)
 }
 
 /// An image as every provider takes it: its name, type and bytes. One of another type, or too
@@ -400,9 +408,10 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (sources, too_large) = within_limit(sources);
+        let sources = self.fill_image_slots(sources, cx);
         let has_text = !self.editor.read(cx).is_empty(cx);
         let mut chips = Vec::new();
-        let (sources, too_large) = within_limit(sources);
         if let Some(source) = too_large {
             self.error =
                 Some(m::composer_attachment_too_large(max_file_label(), source.name()).into());

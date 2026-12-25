@@ -620,6 +620,102 @@
   "pr_update_closed": "closed, stopped watching",
   "pr_update_stopped": "stopped watching",
   "pr_watching_tooltip": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
+  "image_request_title": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "The agent needs to see {count} image",
+        "countPlural=*": "The agent needs to see {count} images"
+      }
+    }
+  ],
+  "image_request_note": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Bitbucket only shows it to you. Copy it there and paste it here.",
+        "countPlural=*": "Bitbucket only shows them to you. Copy them there and paste them here."
+      }
+    }
+  ],
+  "image_request_progress": "{given} of {total}",
+  "image_request_skip": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Go on without it",
+        "countPlural=*": "Go on without them"
+      }
+    }
+  ],
+  "image_request_send": "Send",
+  "image_request_send_some": "Send {count}",
+  "image_request_slot": "Paste here",
+  "image_request_open": "Open in Bitbucket",
+  "image_request_description": "Description",
+  "image_request_composer_placeholder": "Paste images here. To write, answer the card first",
+  "image_request_text_waits": "Your text stays here. Answer this card before sending it.",
+  "image_request_not_an_image": "{name} isn't an image the agent can see.",
+  "image_request_waiting": [
+    {
+      "declarations": [
+        "input count",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Waiting for {count} image of #{number}",
+        "countPlural=*": "Waiting for {count} images of #{number}"
+      }
+    }
+  ],
+  "image_request_given": [
+    {
+      "declarations": [
+        "input count",
+        "input given",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Got the image of #{number}",
+        "countPlural=*": "Got {given} of {count} images of #{number}"
+      }
+    }
+  ],
+  "image_request_skipped": [
+    {
+      "declarations": [
+        "input count",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Went on without the image of #{number}",
+        "countPlural=*": "Went on without the images of #{number}"
+      }
+    }
+  ],
+  "image_request_unanswered": [
+    {
+      "declarations": [
+        "input count",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Image of #{number} not given",
+        "countPlural=*": "Images of #{number} not given"
+      }
+    }
+  ],
   "secret_request_note": "Saved to a file only the agent's commands read. It never goes to the chat.",
   "secret_request_save": "Save",
   "secret_request_composer_placeholder": "Answer the card above first",

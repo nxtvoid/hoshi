@@ -641,6 +641,16 @@ pub enum ItemContent {
         /// Once resolved: whether the user saved one or declined.
         saved: Option<bool>,
     },
+    /// Images of a pull request's comments the agent asked the user for, as the forge gives
+    /// them only to a signed-in browser.
+    ImageRequest {
+        /// The pull request's number.
+        number: u32,
+        comments: Vec<ImageComment>,
+        status: RequestStatus,
+        /// Once resolved: how many the user gave.
+        given: Option<u32>,
+    },
     /// Context handed to the agent at the start of its turn, from `sources`: `included_items`
     /// items whole, `omitted_items` left out to fit.
     ContextHandoff {
@@ -710,10 +720,37 @@ impl ItemContent {
             Self::Approval { status, .. }
             | Self::Questions { status, .. }
             | Self::ProposedPlan { status, .. }
-            | Self::SecretRequest { status, .. } => Some(*status),
+            | Self::SecretRequest { status, .. }
+            | Self::ImageRequest { status, .. } => Some(*status),
             _ => None,
         }
     }
+}
+
+/// A comment some of whose images the agent asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageComment {
+    pub author: Option<String>,
+    /// RFC 3339; `None` for the pull request's description.
+    pub at: Option<String>,
+    /// The file and line it is on, if any.
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    /// Its text without the images, cut for display.
+    pub text: String,
+    /// Where the forge shows it.
+    pub url: String,
+    /// The images asked for, in the order it has them.
+    pub images: Vec<CommentImage>,
+}
+
+/// An image of a comment, by an id agents can ask for it with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentImage {
+    pub id: String,
+    pub url: String,
 }
 
 /// The provider failed to reach the model and tries again; holds until the run's next output

@@ -66,4 +66,6 @@ pub enum RequestResponse {
     Answers { answers: Vec<String> },
     /// For a secret: whether the user saved one. The value goes straight to the engine.
     Secret { saved: bool },
+    /// For images: how many the user gave. They go straight to the engine.
+    Images { given: u32 },
 }

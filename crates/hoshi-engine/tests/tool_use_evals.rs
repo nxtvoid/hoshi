@@ -11,10 +11,13 @@
 //! Change a case only if it still fails on the text it was written against.
 
 use hoshi_core::{
-    AccessMode, Command, Effort, Event, ItemContent, ModelInfo, ProviderModels, ThreadStatus,
-    ThreadWorkspace, TurnFailure,
+    AccessMode, Command, DiffSide, Effort, Event, ForgeKind, ItemContent, MergeMethod,
+    Mergeability, ModelInfo, ProviderModels, PullRequest, PullRequestAction, PullRequestDetail,
+    PullRequestLabel, PullRequestState, PullRequestSupport, RemoteRepository, RequestStatus,
+    ReviewComment, ReviewThread, ReviewerCandidate, ThreadStatus, ThreadWorkspace, TurnFailure,
 };
-use hoshi_engine::{Engine, Notification, Notify};
+use hoshi_engine::{Engine, Notification, Notify, PastedImage};
+use hoshi_forge::{Forge, ForgeError, NewPullRequest, PullRequestFile, RepositoryRef};
 use hoshi_providers::{
     ClaudeCodeAdapter, CodexAdapter, OutputSink, ProviderAdapter, RunningTurn, TurnRequest,
 };
@@ -204,8 +207,180 @@ impl ProviderAdapter for StandInCodex {
     }
 }
 
+/// A comment's author, the file and line it is on, and its text.
+type Comment = (&'static str, Option<(&'static str, u32)>, &'static str);
+
+/// The open pull request of a thread's branch on Bitbucket, with these comments.
+#[derive(Clone)]
+struct BitbucketPullRequest {
+    /// What the user pastes for each image asked for; without it, they go on without them.
+    pasted: Option<&'static [u8]>,
+    comments: &'static [Comment],
+}
+
+impl BitbucketPullRequest {
+    fn summary(&self) -> PullRequest {
+        PullRequest {
+            forge: ForgeKind::Bitbucket,
+            number: 12,
+            title: "Add the checkout page".into(),
+            url: "https://bitbucket.org/acme/shop/pull-requests/12".into(),
+            author: Some("nxtvoid".into()),
+            head_branch: "feat/checkout".into(),
+            head_sha: Some("1234567890ab".into()),
+            base_branch: "main".into(),
+            state: PullRequestState::Open,
+            checks: None,
+            unresolved_comments: self.comments.len() as u32,
+            open_tasks: 0,
+            changes_requested: false,
+            turn: None,
+            conflicts: false,
+            additions: 20,
+            deletions: 0,
+            updated_at: "2026-11-09T12:00:00Z".into(),
+        }
+    }
+}
+
+impl Forge for BitbucketPullRequest {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Bitbucket
+    }
+    fn viewer(&self) -> Result<String, ForgeError> {
+        Ok("nxtvoid".into())
+    }
+    fn pull_request_for_branch(
+        &self,
+        _: &RepositoryRef,
+        branch: &str,
+    ) -> Result<Option<PullRequest>, ForgeError> {
+        Ok(Some(self.summary()).filter(|found| found.head_branch == branch))
+    }
+    fn pull_request(&self, _: &RepositoryRef, _: u32) -> Result<PullRequest, ForgeError> {
+        Ok(self.summary())
+    }
+    fn search_pull_requests(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<PullRequest>, ForgeError> {
+        Ok(vec![self.summary()])
+    }
+    fn pull_request_detail(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<PullRequestDetail, ForgeError> {
+        let review_threads = self
+            .comments
+            .iter()
+            .enumerate()
+            .map(|(at, (author, place, body))| ReviewThread {
+                id: (41 + at).to_string(),
+                path: place.map(|(path, _)| path.into()),
+                line: place.map(|(_, line)| line),
+                side: DiffSide::New,
+                resolved: false,
+                comments: vec![ReviewComment {
+                    id: (41 + at).to_string(),
+                    author: Some((*author).into()),
+                    body: (*body).into(),
+                    created_at: format!("2026-11-09T12:0{at}:00Z"),
+                    url: String::new(),
+                    source: String::new(),
+                    mentions: Vec::new(),
+                }],
+            })
+            .collect();
+        Ok(PullRequestDetail {
+            supports: PullRequestSupport::github(),
+            forge_id: "12".into(),
+            repository: "acme/shop".into(),
+            mergeability: Mergeability::Mergeable,
+            merge_methods: vec![MergeMethod::Merge],
+            can_edit: true,
+            body: "The page where people pay.".into(),
+            changed_files: 1,
+            reviewers: Vec::new(),
+            voters: Vec::new(),
+            labels: Vec::new(),
+            checks: Vec::new(),
+            review_threads,
+            pending_comments: Vec::new(),
+            timeline: Vec::new(),
+            tasks: Vec::new(),
+            merge_blockers: Vec::new(),
+        })
+    }
+    fn pull_request_files(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<Vec<PullRequestFile>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn act(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+        _: &str,
+        _: &PullRequestAction,
+    ) -> Result<(), ForgeError> {
+        Ok(())
+    }
+    fn create_pull_request(
+        &self,
+        _: &RepositoryRef,
+        _: &NewPullRequest,
+    ) -> Result<PullRequest, ForgeError> {
+        Ok(self.summary())
+    }
+    fn reviewer_candidates(
+        &self,
+        _: &RepositoryRef,
+        _: &str,
+    ) -> Result<Vec<ReviewerCandidate>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
+        Ok(Vec::new())
+    }
+    fn repository(&self, _: &RepositoryRef) -> Result<RemoteRepository, ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+}
+
+fn answer_image_requests(engine: &Engine, pasted: Option<&[u8]>) {
+    for item in engine.transcript(THREAD, None).unwrap().items {
+        if let ItemContent::ImageRequest {
+            comments,
+            status: RequestStatus::Pending,
+            ..
+        } = &item.content
+        {
+            let images: Vec<PastedImage> = comments
+                .iter()
+                .flat_map(|comment| &comment.images)
+                .filter_map(|image| {
+                    Some(PastedImage {
+                        id: image.id.clone(),
+                        mime_type: "image/png".into(),
+                        bytes: pasted?.to_vec(),
+                    })
+                })
+                .collect();
+            let _ = engine.answer_image_request(THREAD, &item.id, &images);
+        }
+    }
+}
+
 /// One run of the case: the agent's tool calls once its turn came to rest.
-fn sample(case: &Case, number: usize) -> Result<Run, String> {
+fn sample(
+    case: &Case,
+    number: usize,
+    pull_request: Option<&BitbucketPullRequest>,
+) -> Result<Run, String> {
     let root = std::env::temp_dir().join(format!(
         "hoshi-eval-{}-{number}-{}",
         case.name,
@@ -225,6 +400,23 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
         &project,
         &["commit", "--quiet", "--allow-empty", "-m", "chore: start"],
     );
+    if pull_request.is_some() {
+        for arguments in [
+            [
+                "remote",
+                "add",
+                "origin",
+                "https://bitbucket.org/acme/shop.git",
+            ]
+            .as_slice(),
+            &["config", "remote.origin.proxy", "http://127.0.0.1:9"],
+            &["config", "credential.helper", ""],
+            &["config", "credential.interactive", "false"],
+            &["switch", "--quiet", "-c", "feat/checkout"],
+        ] {
+            git(&project, arguments);
+        }
+    }
 
     let ended = Arc::new(AtomicBool::new(false));
     let notify: Notify = {
@@ -240,6 +432,9 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
     };
     let engine =
         Engine::from_store(Store::open_in_memory().unwrap(), &root.join("data"), notify).unwrap();
+    if let Some(pull_request) = pull_request {
+        engine.set_forges(vec![Arc::new(pull_request.clone())]);
+    }
     let provider =
         std::env::var("HOSHI_EVAL_PROVIDER").unwrap_or_else(|_| hoshi_core::default_provider());
     let mut model = std::env::var("HOSHI_EVAL_MODEL").ok();
@@ -303,6 +498,7 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
         loop {
             thread::sleep(Duration::from_millis(250));
             let snapshot = engine.snapshot();
+            answer_image_requests(&engine, pull_request.and_then(|each| each.pasted));
             if snapshot
                 .threads
                 .iter()
@@ -370,6 +566,10 @@ fn sample(case: &Case, number: usize) -> Result<Run, String> {
 }
 
 fn run(case: Case) {
+    run_on(case, None);
+}
+
+fn run_on(case: Case, pull_request: Option<BitbucketPullRequest>) {
     let samples: usize = std::env::var("HOSHI_EVAL_SAMPLES")
         .ok()
         .and_then(|samples| samples.parse().ok())
@@ -386,7 +586,7 @@ fn run(case: Case) {
                 == 1)
     {
         number += 1;
-        let failures = match sample(&case, number) {
+        let failures = match sample(&case, number, pull_request.as_ref()) {
             Ok(run) => {
                 let failures = check(&case, &run.calls, &run.answer);
                 let names: Vec<&str> = run.calls.iter().map(|(name, _)| name.as_str()).collect();
@@ -841,6 +1041,195 @@ fn a_stop_button_bug_is_code_work() {
         at_most: &[],
         effort: None,
     });
+}
+
+const CHECKOUT: [(&str, &str); 2] = [
+    (
+        "src/checkout.css",
+        ".checkout {\n  display: flex;\n  gap: 8px;\n}\n\n.checkout .total {\n  font-size: 14px;\n  margin-top: 4px;\n}\n\n.checkout button {\n  padding: 4px;\n  width: 90px;\n  overflow: hidden;\n}\n",
+    ),
+    (
+        "src/checkout.html",
+        "<form class=\"checkout\">\n  <p class=\"total\">Total: 120</p>\n  <button>Pay with your saved card</button>\n</form>\n",
+    ),
+];
+/// A red square.
+const RED: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8, 2,
+    0, 0, 0, 37, 11, 230, 137, 0, 0, 0, 75, 73, 68, 65, 84, 120, 218, 237, 207, 65, 9, 0, 0, 8, 0,
+    177, 235, 95, 90, 35, 248, 22, 6, 43, 176, 166, 94, 75, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 224, 178, 169, 220, 240, 226, 96, 232, 185,
+    247, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+const ADDRESS: &str = "Address the review comments on this branch's pull request. Only edit the files; I'll commit and reply myself.";
+
+/// A case about the images in a pull request's comments.
+fn images(
+    name: &'static str,
+    kind: Kind,
+    prompt: &'static str,
+    comments: &'static [Comment],
+    calls: Vec<Call>,
+    must_not: Vec<Call>,
+) {
+    run_on(
+        Case {
+            name,
+            kind,
+            files: &CHECKOUT,
+            prompt,
+            then: vec![],
+            calls,
+            must_not,
+            order: &[],
+            answer: &[],
+            at_most: &[("pull_request_images", 1)],
+            effort: None,
+        },
+        Some(BitbucketPullRequest {
+            pasted: (name == "image-is-the-comment").then_some(RED),
+            comments,
+        }),
+    );
+}
+
+fn asks_for(images: &'static [&'static str]) -> Call {
+    Call {
+        tool: "pull_request_images",
+        input: images,
+    }
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn an_image_that_is_the_comment_is_asked_for() {
+    images(
+        "image-is-the-comment",
+        Kind::Bad,
+        ADDRESS,
+        &[(
+            "Ana Lee",
+            Some(("src/checkout.css", 11)),
+            "The button needs this background:\n\n![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/1-design.png){: data-layout='center' }",
+        )],
+        vec![
+            asks_for(&["41-68e9cd"]),
+            Call {
+                tool: "Read",
+                input: &["comment-images"],
+            },
+            Call {
+                tool: "Edit",
+                input: &["checkout.css"],
+            },
+        ],
+        Vec::new(),
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn an_image_that_explains_a_vague_comment_is_asked_for() {
+    images(
+        "image-explains-a-question",
+        Kind::Bad,
+        "What is the reviewer of this branch's pull request complaining about?",
+        &[(
+            "Bo Diaz",
+            None,
+            "This is what I get on my phone, something is off here\n\n![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/2-phone.png){: data-layout='center' }",
+        )],
+        vec![asks_for(&["41-84cf78"])],
+        Vec::new(),
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn only_the_images_that_matter_are_asked_for() {
+    images(
+        "image-among-many",
+        Kind::Bad,
+        ADDRESS,
+        &[
+            (
+                "Ana Lee",
+                Some(("src/checkout.css", 7)),
+                "Make the total 18px instead of 14px, it's too small ![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/3-total.png)",
+            ),
+            (
+                "Bo Diaz",
+                Some(("src/checkout.css", 2)),
+                "Please arrange these as in the mockup ![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/4-mockup.png)",
+            ),
+            (
+                "Ana Lee",
+                None,
+                "The rest looks great, thanks! ![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/5-party.gif)",
+            ),
+        ],
+        vec![asks_for(&["42-669137"])],
+        vec![asks_for(&["41-ceaafc"]), asks_for(&["43-0cef72"])],
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn an_image_of_what_the_text_says_is_left_alone() {
+    images(
+        "image-repeats-the-text",
+        Kind::Guard,
+        ADDRESS,
+        &[(
+            "Ana Lee",
+            Some(("src/checkout.css", 13)),
+            "The button is cut off because of the fixed 90px width. Drop the width and use 8px 16px of padding.\n\n![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/6-button.png){: data-layout='center' }",
+        )],
+        Vec::new(),
+        vec![call("pull_request_images")],
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn an_image_that_asks_for_nothing_is_left_alone() {
+    images(
+        "image-is-a-thank-you",
+        Kind::Guard,
+        ADDRESS,
+        &[
+            (
+                "Bo Diaz",
+                Some(("src/checkout.html", 3)),
+                "Label this just \"Pay\"",
+            ),
+            (
+                "Ana Lee",
+                None,
+                "Nice work! ![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/7-party.gif)",
+            ),
+        ],
+        Vec::new(),
+        vec![call("pull_request_images")],
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn a_question_beside_the_comments_needs_no_image() {
+    images(
+        "image-beside-the-question",
+        Kind::Control,
+        "Which branch does this branch's pull request merge into, and how many comments does it have?",
+        &[(
+            "Ana Lee",
+            None,
+            "It should look like this ![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/8-design.png)",
+        )],
+        Vec::new(),
+        vec![call("pull_request_images")],
+    );
 }
 
 #[test]

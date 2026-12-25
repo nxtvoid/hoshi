@@ -1,4 +1,5 @@
-//! What the agent waits on, above the composer: an approval, a plan, questions or a secret.
+//! What the agent waits on, above the composer: an approval, a plan, questions, a secret
+//! or images.
 
 use super::Composer;
 use crate::m;
@@ -353,6 +354,9 @@ impl Composer {
                 let field = self.secret_field(request, placeholder.clone(), window, cx);
                 self.secret_panel(request, label, reason, field, cx)
             }
+            ItemContent::ImageRequest {
+                number, comments, ..
+            } => self.images_panel(request, *number, comments, cx),
             _ => div().into_any_element(),
         }
     }
@@ -667,7 +671,12 @@ impl Composer {
     }
 }
 
-fn panel_title(icon: IconName, text: String, aside: Option<String>, colors: &Colors) -> Div {
+pub(super) fn panel_title(
+    icon: IconName,
+    text: String,
+    aside: Option<String>,
+    colors: &Colors,
+) -> Div {
     panel_title_element(icon, div().child(text), aside, colors)
 }
 
@@ -700,14 +709,14 @@ fn panel_title_element(icon: IconName, text: Div, aside: Option<String>, colors:
         })
 }
 
-fn muted_note(text: String, colors: &Colors) -> Div {
+pub(super) fn muted_note(text: String, colors: &Colors) -> Div {
     div()
         .text_xs()
         .text_color(colors.muted_foreground)
         .child(text)
 }
 
-fn actions() -> Div {
+pub(super) fn actions() -> Div {
     div().flex().flex_wrap().justify_end().gap_1p5()
 }
 

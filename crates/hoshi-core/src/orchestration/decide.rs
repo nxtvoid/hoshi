@@ -539,7 +539,9 @@ pub fn decide(model: &ReadModel, command: Command, now: &str) -> Result<Vec<Even
             );
             let wakes = matches!(
                 response,
-                RequestResponse::Answers { .. } | RequestResponse::Secret { saved: true }
+                RequestResponse::Answers { .. }
+                    | RequestResponse::Secret { saved: true }
+                    | RequestResponse::Images { given: 1.. }
             );
             let mut events = vec![Event::ItemAdded {
                 item: ThreadItem {
@@ -641,6 +643,17 @@ pub(super) fn resolved(
             status: RequestStatus::Resolved,
             saved: Some(*saved),
         }),
+        (
+            ItemContent::ImageRequest {
+                number, comments, ..
+            },
+            RequestResponse::Images { given },
+        ) => Some(ItemContent::ImageRequest {
+            number,
+            comments,
+            status: RequestStatus::Resolved,
+            given: Some(*given),
+        }),
         (ItemContent::Questions { questions, .. }, RequestResponse::Answers { answers })
             if answers.len() == questions.len() =>
         {
@@ -683,7 +696,8 @@ pub(super) fn cancelled(content: &ItemContent) -> ItemContent {
         ItemContent::Approval { status, .. }
         | ItemContent::Questions { status, .. }
         | ItemContent::ProposedPlan { status, .. }
-        | ItemContent::SecretRequest { status, .. } => *status = RequestStatus::Cancelled,
+        | ItemContent::SecretRequest { status, .. }
+        | ItemContent::ImageRequest { status, .. } => *status = RequestStatus::Cancelled,
         _ => {}
     }
     content

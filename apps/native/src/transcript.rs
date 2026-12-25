@@ -803,6 +803,7 @@ fn thinks(rows: &[Row], items: &[ThreadItem]) -> bool {
         ItemContent::Approval { status, .. }
         | ItemContent::Questions { status, .. }
         | ItemContent::SecretRequest { status, .. }
+        | ItemContent::ImageRequest { status, .. }
         | ItemContent::ProposedPlan { status, .. } => *status == RequestStatus::Pending,
         ItemContent::Compaction { status, .. } => *status == CompactionStatus::Running,
         _ => false,
@@ -954,6 +955,7 @@ fn shown(item: &ThreadItem) -> bool {
         | ItemContent::Questions { .. }
         | ItemContent::ProposedPlan { .. }
         | ItemContent::SecretRequest { .. }
+        | ItemContent::ImageRequest { .. }
         | ItemContent::ModelRerouted { .. }
         | ItemContent::ProviderRecovered { .. }
         | ItemContent::McpServerFailed { .. }
@@ -1491,7 +1493,8 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
         ItemContent::Approval { .. }
         | ItemContent::Questions { .. }
         | ItemContent::ProposedPlan { .. }
-        | ItemContent::SecretRequest { .. } => request_rows::request_row(item, ctx, cx),
+        | ItemContent::SecretRequest { .. }
+        | ItemContent::ImageRequest { .. } => request_rows::request_row(item, ctx, cx),
         _ => div().into_any_element(),
     }
 }

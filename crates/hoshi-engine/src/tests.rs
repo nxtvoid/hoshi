@@ -5592,6 +5592,202 @@ fn a_secret_the_user_saves_reaches_the_agent_as_a_file_only() {
 }
 
 #[test]
+fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
+    let harness = Harness::in_memory("comment-images", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let pull_request = FakeBitbucket::pull_request(&hoshi_forge::NewPullRequest {
+        head: "fix/login".into(),
+        base: "main".into(),
+        title: "Fix the login".into(),
+        body: String::new(),
+        draft: false,
+    });
+    let image =
+        |name: &str| format!("![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/{name}.png)");
+    let comment = hoshi_core::ReviewComment {
+        id: "41".into(),
+        author: Some("Ana Lee".into()),
+        body: format!("Cut off,\nbefore {} and after {}", image("1"), image("2")),
+        created_at: "2026-11-09T12:00:00Z".into(),
+        url: "https://bitbucket.org/acme/shop/pull-requests/12#comment-41".into(),
+        source: String::new(),
+        mentions: Vec::new(),
+    };
+    let detail = PullRequestDetail {
+        supports: hoshi_core::PullRequestSupport::github(),
+        forge_id: "12".into(),
+        repository: "acme/shop".into(),
+        mergeability: hoshi_core::Mergeability::Mergeable,
+        merge_methods: Vec::new(),
+        can_edit: true,
+        body: String::new(),
+        changed_files: 1,
+        reviewers: Vec::new(),
+        voters: Vec::new(),
+        labels: Vec::new(),
+        checks: Vec::new(),
+        review_threads: vec![hoshi_core::ReviewThread {
+            id: "41".into(),
+            path: Some("src/login.css".into()),
+            line: Some(18),
+            side: hoshi_core::DiffSide::New,
+            resolved: false,
+            comments: vec![comment],
+        }],
+        pending_comments: Vec::new(),
+        timeline: Vec::new(),
+        tasks: Vec::new(),
+        merge_blockers: Vec::new(),
+    };
+    let ask = |images: &'static [&'static str]| {
+        let state = Arc::downgrade(&harness.engine.state);
+        let (pull_request, detail) = (pull_request.clone(), detail.clone());
+        thread::spawn(move || {
+            let arguments = serde_json::json!({ "images": images });
+            image_requests::request_images(&state, "t", &pull_request, &detail, &arguments)
+        })
+    };
+    let opened = || {
+        harness.wait_for(|event| match event {
+            Event::ItemAdded { item } => match &item.content {
+                ItemContent::ImageRequest {
+                    comments,
+                    status: RequestStatus::Pending,
+                    ..
+                } => Some((item.id.clone(), comments.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let pasted = |id: &str, bytes: &[u8]| PastedImage {
+        id: id.into(),
+        mime_type: "image/png".into(),
+        bytes: bytes.to_vec(),
+    };
+
+    let asking = ask(&["41-74286b", "41-c4a0ad"]);
+    let (request_id, comments) = opened();
+    assert_eq!(harness.thread("t").status, ThreadStatus::WaitingForInput);
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].text, "Cut off, before and after");
+    assert_eq!(comments[0].line, Some(18));
+    let answer = |request_id: &str, images: &[PastedImage]| {
+        harness.engine.answer_image_request("t", request_id, images)
+    };
+    answer(
+        &request_id,
+        &[pasted("41-c4a0ad", b"after"), pasted("9-1", b"x")],
+    )
+    .unwrap();
+    let first = asking.join().unwrap().unwrap();
+    assert_eq!(first["status"], "answered");
+    assert_eq!(first["notSeen"], serde_json::json!(["41-74286b"]));
+    assert_eq!(first["images"].as_array().unwrap().len(), 1);
+    assert_eq!(first["images"][0]["id"], "41-c4a0ad");
+    let path = first["images"][0]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"after");
+    assert!(answer(&request_id, &[]).is_err());
+
+    let again = ask(&["41-74286b", "41-c4a0ad"]);
+    let (request_id, comments) = opened();
+    let slots: Vec<&str> = comments[0].images.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(slots, ["41-74286b"]);
+    answer(&request_id, &[]).unwrap();
+    assert_eq!(
+        again.join().unwrap().unwrap()["notSeen"],
+        serde_json::json!(["41-74286b"])
+    );
+
+    let known = ask(&["41-c4a0ad"]).join().unwrap().unwrap();
+    assert_eq!(known["images"][0]["path"], path);
+    assert_eq!(known.get("notSeen"), None);
+    assert!(ask(&["41-000000"]).join().unwrap().is_err());
+    assert_eq!(harness.thread("t").status, ThreadStatus::Working);
+    let given: Vec<Option<u32>> = harness
+        .engine
+        .transcript("t", None)
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|item| match item.content {
+            ItemContent::ImageRequest { given, .. } => Some(given),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(given, [Some(1), Some(0)]);
+}
+
+#[test]
+fn a_card_nobody_answers_is_withdrawn() {
+    let harness = Harness::in_memory("card-timeout", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let content = ItemContent::ImageRequest {
+        number: 12,
+        comments: Vec::new(),
+        status: RequestStatus::Pending,
+        given: None,
+    };
+    let state = Arc::downgrade(&harness.engine.state);
+    let asked = secret_requests::ask(&state, "t", content, Duration::ZERO, |state| {
+        &mut state.image_waits
+    });
+
+    assert!(matches!(asked, Ok(secret_requests::Asked::TimedOut)));
+    assert!(lock(&harness.engine.state).image_waits.is_empty());
+    assert_eq!(harness.thread("t").status, ThreadStatus::Working);
+    let items = harness.engine.transcript("t", None).unwrap().items;
+    assert!(items.iter().any(|item| matches!(
+        item.content,
+        ItemContent::ImageRequest {
+            status: RequestStatus::Cancelled,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_card_for_images_left_open_closes_with_the_app() {
+    let dir = scratch_dir("card-restart");
+    let database = dir.join("state.sqlite");
+    let store = Store::open(&database).unwrap();
+    let harness = Harness::new("card-restart", dir, store, Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let turn_id = harness.wait_for(|event| match event {
+        Event::TurnStarted { turn_id, .. } => Some(turn_id),
+        _ => None,
+    });
+    let item = hoshi_core::ThreadItem {
+        id: "card".into(),
+        thread_id: "t".into(),
+        created_at: now(),
+        content: ItemContent::ImageRequest {
+            number: 12,
+            comments: Vec::new(),
+            status: RequestStatus::Pending,
+            given: None,
+        },
+    };
+    lock(&harness.engine.state)
+        .commit(&[Event::ItemAdded { item }], &now())
+        .unwrap();
+    assert_eq!(harness.thread("t").active_turn_id, Some(turn_id));
+    drop(harness);
+
+    let (engine, ..) = reopen("card-restart", &database);
+
+    let card = engine.thread_item("t", "card").unwrap().unwrap();
+    assert!(matches!(
+        card.content,
+        ItemContent::ImageRequest {
+            status: RequestStatus::Cancelled,
+            ..
+        }
+    ));
+    assert!(engine.answer_image_request("t", "card", &[]).is_err());
+}
+
+#[test]
 fn a_git_action_commits_on_a_new_branch_and_pushes_it() {
     let origin = git::tests::temp_repository("engine-git-origin");
     let origin_dir = origin.to_string_lossy().into_owned();

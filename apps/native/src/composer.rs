@@ -15,6 +15,7 @@ mod footer;
 mod handoff;
 mod held;
 mod history;
+mod image_request;
 mod model_mentions;
 pub(crate) use model_mentions::written_model_at;
 mod model_picker;
@@ -123,6 +124,8 @@ pub struct Composer {
     /// How far the user got through each request's questions, by request id.
     progress: HashMap<String, QuestionProgress>,
     secret: Option<SecretField>,
+    /// The images pasted for each image request still open, by its id.
+    image_slots: HashMap<String, image_request::ImageSlots>,
     sending: HashSet<String>,
     menu: Option<FooterMenu>,
     show_legacy: bool,
@@ -248,6 +251,7 @@ impl Composer {
             placeholder,
             progress: HashMap::new(),
             secret: None,
+            image_slots: HashMap::new(),
             sending: HashSet::new(),
             menu: FooterMenu::from_env(),
             show_legacy: false,
@@ -651,6 +655,13 @@ impl Composer {
             self.answer_typed(&request, text, window, cx);
             return;
         }
+        if text.is_empty()
+            && self.attachments.is_empty()
+            && let Some(request) = self.image_request(cx)
+        {
+            self.send_pasted_images(&request, cx);
+            return;
+        }
         if self.attachments.is_empty()
             && let Some(action) = suggestions::standalone_action(&text, &self.actions(cx))
         {
@@ -745,6 +756,12 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(request.content, ItemContent::ImageRequest { .. }) {
+            if text.is_empty() {
+                self.send_pasted_images(request, cx);
+            }
+            return;
+        }
         if self.sending.contains(&request.id)
             || (text.is_empty()
                 && (!matches!(request.content, ItemContent::Questions { .. })
@@ -835,6 +852,7 @@ impl Composer {
     ) {
         let placeholder: SharedString = match request.map(|request| &request.content) {
             Some(ItemContent::SecretRequest { .. }) => m::secret_request_composer_placeholder(),
+            Some(ItemContent::ImageRequest { .. }) => m::image_request_composer_placeholder(),
             Some(ItemContent::Approval { .. }) => m::request_approval_placeholder(),
             Some(ItemContent::Questions { .. }) => m::request_question_placeholder(),
             Some(ItemContent::ProposedPlan { .. }) => m::request_plan_placeholder(),
@@ -871,6 +889,7 @@ impl Render for Composer {
         {
             self.secret = None;
         }
+        self.drop_answered_slots(cx);
         let panel = match (&request, &delegated) {
             (Some(request), _) => Some(self.render_request(request, None, window, cx)),
             (None, delegated) => {
@@ -892,9 +911,9 @@ impl Render for Composer {
             }
         };
         let written = !self.text(cx).trim().is_empty();
-        let secret_pending = matches!(
+        let card_pending = matches!(
             request.as_ref().map(|request| &request.content),
-            Some(ItemContent::SecretRequest { .. })
+            Some(ItemContent::SecretRequest { .. } | ItemContent::ImageRequest { .. })
         );
         let attached = !self.attached(cx).is_empty();
         let blocked = self.attachments_saving(cx)
@@ -907,7 +926,7 @@ impl Render for Composer {
             && request
                 .as_ref()
                 .is_none_or(|r| !self.sending.contains(&r.id))
-            && !secret_pending
+            && !card_pending
             && !blocked;
         let resumable =
             !working && request.is_none() && self.queue(cx).is_some_and(|queue| queue.can_resume);

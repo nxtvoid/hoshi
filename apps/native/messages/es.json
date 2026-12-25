@@ -620,6 +620,102 @@
   "pr_update_closed": "cerrado, ya no se vigila",
   "pr_update_stopped": "ya no se vigila",
   "pr_watching_tooltip": "Vigilando: el agente se reactiva cuando terminan las comprobaciones, alguien comenta o la rama tiene conflictos",
+  "image_request_title": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "El agente necesita ver {count} imagen",
+        "countPlural=*": "El agente necesita ver {count} imágenes"
+      }
+    }
+  ],
+  "image_request_note": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Bitbucket solo te la muestra a ti. Cópiala allí y pégala aquí.",
+        "countPlural=*": "Bitbucket solo te las muestra a ti. Cópialas allí y pégalas aquí."
+      }
+    }
+  ],
+  "image_request_progress": "{given} de {total}",
+  "image_request_skip": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Seguir sin ella",
+        "countPlural=*": "Seguir sin ellas"
+      }
+    }
+  ],
+  "image_request_send": "Enviar",
+  "image_request_send_some": "Enviar {count}",
+  "image_request_slot": "Pegar aquí",
+  "image_request_open": "Abrir en Bitbucket",
+  "image_request_description": "Descripción",
+  "image_request_composer_placeholder": "Pega aquí las imágenes. Para escribir, responde antes la tarjeta",
+  "image_request_text_waits": "Tu texto se queda aquí. Responde esta tarjeta antes de enviarlo.",
+  "image_request_not_an_image": "{name} no es una imagen que el agente pueda ver.",
+  "image_request_waiting": [
+    {
+      "declarations": [
+        "input count",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Esperando {count} imagen de #{number}",
+        "countPlural=*": "Esperando {count} imágenes de #{number}"
+      }
+    }
+  ],
+  "image_request_given": [
+    {
+      "declarations": [
+        "input count",
+        "input given",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Recibió la imagen de #{number}",
+        "countPlural=*": "Recibió {given} de {count} imágenes de #{number}"
+      }
+    }
+  ],
+  "image_request_skipped": [
+    {
+      "declarations": [
+        "input count",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Siguió sin la imagen de #{number}",
+        "countPlural=*": "Siguió sin las imágenes de #{number}"
+      }
+    }
+  ],
+  "image_request_unanswered": [
+    {
+      "declarations": [
+        "input count",
+        "input number",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "Imagen de #{number} sin respuesta",
+        "countPlural=*": "Imágenes de #{number} sin respuesta"
+      }
+    }
+  ],
   "secret_request_note": "Se guarda en un archivo que solo leen los comandos del agente. Nunca va al chat.",
   "secret_request_save": "Guardar",
   "secret_request_composer_placeholder": "Responde primero a la tarjeta de arriba",

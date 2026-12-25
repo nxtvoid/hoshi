@@ -444,8 +444,8 @@ pub(crate) fn reply(
     }
     let tool_use_id = &pending.tool_use_id;
     let result = match response {
-        // Secrets are hoshi's own requests; none reaches the agent's.
-        RequestResponse::Secret { .. } => {
+        // Secrets and images are hoshi's own requests; none reaches the agent's.
+        RequestResponse::Secret { .. } | RequestResponse::Images { .. } => {
             json!({ "behavior": "deny", "message": "", "toolUseID": tool_use_id })
         }
         RequestResponse::Answers { answers } => {
