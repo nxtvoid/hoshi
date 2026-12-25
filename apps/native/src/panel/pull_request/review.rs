@@ -124,6 +124,7 @@ impl PullRequestSurface {
                 text,
                 code: code.and_then(|code| code.read(cx).quote(&place)),
                 adrift: false,
+                held: code.is_some_and(|code| !code.read(cx).is_current(&place.path)),
             };
             self.lines.insert(place.clone(), draft);
             self.place_remarks(cx);
@@ -133,6 +134,14 @@ impl PullRequestSurface {
                 .text
                 .state
                 .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Keeps the comments being written on lines from going out until the diff is read again.
+    pub(super) fn hold_lines(&mut self, cx: &mut Context<Self>) {
+        for draft in self.lines.values_mut() {
+            draft.held = true;
         }
         cx.notify();
     }
@@ -165,8 +174,9 @@ impl PullRequestSurface {
                 Found::Unread => (place.clone(), draft.adrift),
                 Found::At(_) | Found::Gone => (place.clone(), true),
             };
-            moved |= to != place || adrift != draft.adrift;
+            moved |= to != place || adrift != draft.adrift || draft.held;
             draft.adrift = adrift;
+            draft.held = false;
             if !adrift && let Some(code) = code.read(cx).quote(&to) {
                 draft.code = Some(code);
             }
@@ -313,7 +323,7 @@ impl PullRequestSurface {
         let editing = Editing::Line(place.clone());
         let key = editing.key();
         let adrift = self.is_adrift(&editing);
-        let empty = self.is_blank(&editing, cx) || adrift;
+        let empty = self.is_blank(&editing, cx) || !self.is_in_place(&editing);
         let at_once = self.comments_at_once(cx);
         let boxed = self.boxed(&editing, colors);
         let (cancel, comment) = (editing.clone(), editing.clone());
@@ -379,7 +389,7 @@ impl PullRequestSurface {
             return;
         };
         let text = state.read(cx).value().trim().to_owned();
-        if text.is_empty() || self.is_adrift(&editing) {
+        if text.is_empty() || !self.is_in_place(&editing) {
             return;
         }
         let at = format!("{}:{}", place.path, place.line);

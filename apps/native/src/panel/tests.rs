@@ -1001,6 +1001,10 @@ fn a_comment_being_written_follows_its_line_when_the_diff_changes(cx: &mut TestA
         surface.type_into(&Editing::Line(at(3)), "Close it", window, cx);
     });
 
+    files.update(&mut h.cx, |files, cx| files.reload(cx));
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.send_text(Editing::Line(at(2)), false, window, cx);
+    });
     show(&mut h, "@@ -1,3 +1,5 @@\n {\n+// new\n+let a = 1;\n }\n {");
     assert!(!writing(&h, 2) && writing(&h, 3) && writing(&h, 4));
     assert!(h.cx.debug_bounds("line-adrift").is_none());
@@ -1018,7 +1022,11 @@ fn a_comment_being_written_follows_its_line_when_the_diff_changes(cx: &mut TestA
         body: body.into(),
         pending: false,
     };
-    assert_eq!(actions(&forge), [said("Close it", 3)]);
+    assert_eq!(
+        actions(&forge),
+        [said("Close it", 3)],
+        "not while the diff was read again, nor without a line"
+    );
 
     surface.update_in(&mut h.cx, |surface, window, cx| {
         surface.start_line(at(2), window, cx);

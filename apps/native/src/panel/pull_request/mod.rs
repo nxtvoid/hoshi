@@ -5,7 +5,7 @@ mod review;
 mod summary;
 mod timeline;
 
-use super::changes::{ChangedFiles, DiffRead, Files, Quoted, Remarks, Source, totals};
+use super::changes::{ChangedFiles, DiffEvent, Files, Quoted, Remarks, Source, totals};
 use super::panel_message;
 use crate::m;
 use crate::state::Workspace;
@@ -90,6 +90,8 @@ struct LineDraft {
     code: Option<Quoted>,
     /// That code is gone, so it can't be sent until it is moved to another line.
     adrift: bool,
+    /// The diff is being read again, so the line may be another one by now.
+    held: bool,
 }
 
 /// What changes when the forge's pull request changes, so the detail is read again.
@@ -665,8 +667,9 @@ impl PullRequestSurface {
                     .with_remarks(remarks)
             });
             cx.observe(&code, |_, _, cx| cx.notify()).detach();
-            cx.subscribe(&code, |this, code, DiffRead { path }, cx| {
-                this.follow_lines(&code, path, cx)
+            cx.subscribe(&code, |this, code, event, cx| match event {
+                DiffEvent::Rereading => this.hold_lines(cx),
+                DiffEvent::Read { path } => this.follow_lines(&code, path, cx),
             })
             .detach();
             self.code = Some(code);
@@ -968,7 +971,7 @@ impl PullRequestSurface {
             return;
         };
         let text = state.read(cx).value().to_string();
-        if text.trim().is_empty() || self.is_adrift(&editing) {
+        if text.trim().is_empty() || !self.is_in_place(&editing) {
             return;
         }
         let action = match &editing {
@@ -1144,6 +1147,13 @@ impl PullRequestSurface {
     fn is_adrift(&self, editing: &Editing) -> bool {
         matches!(editing, Editing::Line(place)
             if self.lines.get(place).is_some_and(|draft| draft.adrift))
+    }
+
+    /// Whether a comment on a line would go where its code is now: not while the diff is read
+    /// again, nor once the line is gone.
+    fn is_in_place(&self, editing: &Editing) -> bool {
+        !matches!(editing, Editing::Line(place)
+            if self.lines.get(place).is_some_and(|draft| draft.adrift || draft.held))
     }
 
     fn is_blank(&self, editing: &Editing, cx: &App) -> bool {

@@ -113,12 +113,14 @@ pub enum Found {
     Unread,
 }
 
-/// A file's diff was read, for the first time or again.
-pub struct DiffRead {
-    pub path: String,
+pub enum DiffEvent {
+    /// Every diff is being read again, and shows as it was meanwhile.
+    Rereading,
+    /// A file's diff was read, for the first time or again.
+    Read { path: String },
 }
 
-impl EventEmitter<DiffRead> for ChangedFiles {}
+impl EventEmitter<DiffEvent> for ChangedFiles {}
 
 /// Each line of one side of a diff, by its number, with its neighbors.
 fn quoted(lines: &[DiffLine], side: DiffSide) -> Vec<(u32, Quoted)> {
@@ -320,6 +322,8 @@ pub struct ChangedFiles {
     positions: HashMap<String, usize>,
     open: HashSet<String>,
     diffs: HashMap<String, FileDiffState>,
+    /// The files whose diff shows as it was, while it is read again.
+    outdated: HashSet<String>,
     rows: Vec<Row>,
     list: ListState,
     generation: usize,
@@ -381,6 +385,7 @@ impl ChangedFiles {
             positions: HashMap::new(),
             open: HashSet::new(),
             diffs: HashMap::new(),
+            outdated: HashSet::new(),
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             generation: 0,
@@ -422,6 +427,11 @@ impl ChangedFiles {
             FileDiffState::Ready { lines, .. } => Some(lines),
             _ => None,
         }
+    }
+
+    /// Whether the lines that show of a file are those of its latest diff.
+    pub fn is_current(&self, path: &str) -> bool {
+        !self.outdated.contains(path) && self.lines_of(path).is_some()
     }
 
     /// What the diff says at `place`.
@@ -470,6 +480,9 @@ impl ChangedFiles {
     /// Reads the files again, and the diffs that are open, keeping what shows meanwhile.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.outdated = self.diffs.keys().cloned().collect();
+        cx.emit(DiffEvent::Rereading);
+        cx.notify();
         let generation = self.generation;
         let (engine, thread_id, source) = (
             self.engine.clone(),
@@ -573,12 +586,13 @@ impl ChangedFiles {
                     Err(()) => FileDiffState::Failed,
                 };
                 this.diffs.insert(path.clone(), state);
+                this.outdated.remove(&path);
                 this.widths.remove(&path);
                 this.rebuild(cx);
                 if let Some(range) = this.file_rows(&path) {
                     this.list.remeasure_items(range);
                 }
-                cx.emit(DiffRead { path });
+                cx.emit(DiffEvent::Read { path });
             })
             .ok();
         })
@@ -588,6 +602,7 @@ impl ChangedFiles {
     pub fn toggle(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.open.remove(path) {
             self.diffs.remove(path);
+            self.outdated.remove(path);
             self.widths.remove(path);
             self.scroll_x.remove(path);
         } else if let Files::Ready(files) = &self.files
@@ -617,8 +632,9 @@ impl ChangedFiles {
             truncated: false,
         };
         self.diffs = HashMap::from([(path.to_owned(), ready)]);
+        self.outdated.clear();
         self.rebuild(cx);
-        cx.emit(DiffRead {
+        cx.emit(DiffEvent::Read {
             path: path.to_owned(),
         });
     }
