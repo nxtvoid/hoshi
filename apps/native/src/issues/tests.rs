@@ -80,7 +80,9 @@ impl IssueTracker for FakeTracker {
             name: "Ana Lee".into(),
         })
     }
-    fn forget_credentials(&self) {}
+    fn renewed(self: Arc<Self>) -> Arc<dyn IssueTracker> {
+        self
+    }
     fn projects(&self) -> Result<Vec<String>, ForgeError> {
         Ok(vec!["SHOP".into()])
     }
@@ -374,6 +376,22 @@ fn an_issue_is_edited_and_its_comments_answered_edited_and_deleted(cx: &mut Test
     click(cx, "issue-edit-title");
     cx.simulate_keystrokes("secondary-a");
     cx.simulate_input("Login works");
+    *tracker.refuses.lock().unwrap() = true;
+    cx.simulate_keystrokes("enter escape");
+    let refused = |cx: &mut VisualTestContext| {
+        cx.read(|cx| issues.read(cx).shown("SHOP-142").error.is_some())
+    };
+    wait_until(cx, "the title is refused", refused);
+    *tracker.refuses.lock().unwrap() = false;
+    let before = tracker.acted.lock().unwrap().len();
+    click(cx, "issue-comment-box");
+    redraw(cx);
+    assert_eq!(
+        tracker.acted.lock().unwrap().len(),
+        before,
+        "it isn't resent"
+    );
+    click(cx, "issue-title");
     cx.simulate_keystrokes("enter");
     let retitle = IssueAction::Edit {
         title: Some("Login works".into()),
@@ -459,7 +477,7 @@ fn what_is_written_in_the_tracker_shows_without_asking_for_it(cx: &mut TestAppCo
         "it stays put"
     );
 
-    let kept = ImageSource::from(engine.issue_file(&picture()));
+    let kept = ImageSource::from(engine.issue_file(&issue("SHOP-142"), &picture()));
     wait_until(cx, "the picture is drawn", |cx| {
         cx.read(|cx| kept.is_asset_cached(cx))
     });
@@ -499,7 +517,11 @@ fn what_the_account_before_read_is_let_go_however_late_it_arrives(cx: &mut TestA
         issues.told(1, other.clone(), cx);
     });
     assert_eq!(read(cx), Some(current));
-    issues.update(cx, |issues, cx| issues.told(2, other.clone(), cx));
+    issues.update(cx, |issues, cx| {
+        issues.told(2, other.clone(), cx);
+        issues.connected(1, None, cx);
+        assert!(issues.account().is_some(), "an older answer came last");
+    });
     assert_eq!(read(cx), Some(other));
 }
 
@@ -636,6 +658,7 @@ fn picking_an_issue_starts_its_thread_once_with_the_ask_written(cx: &mut TestApp
         });
         cx.simulate_input("x");
         cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("tab");
         redraw(cx);
         let idle = |cx: &mut VisualTestContext| {
             cx.read(|cx| {

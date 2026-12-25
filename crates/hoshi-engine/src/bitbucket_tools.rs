@@ -439,7 +439,11 @@ fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String
         && !same_commit(read, &head)
     {
         if action == (PullRequestAction::SetApproved { approved: true }) {
-            act(&PullRequestAction::SetApproved { approved: false })?;
+            act(&PullRequestAction::SetApproved { approved: false }).map_err(|error| {
+                format!(
+                    "a push moved the head to {head} meanwhile, and taking the approval back failed, so the pull request stays approved with commits nobody read: tell the user ({error})"
+                )
+            })?;
             return Err(format!(
                 "a push moved the head to {head} meanwhile, so the approval was taken back: read what changed, then call again with it"
             ));

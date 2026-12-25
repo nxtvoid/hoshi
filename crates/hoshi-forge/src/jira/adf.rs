@@ -351,10 +351,16 @@ fn table(node: &Value) -> String {
 
 /// Whether [`from_markdown`] would lose part of `document` as [`to_markdown`] reads it.
 pub fn is_lossy(document: &Value) -> bool {
+    loses(document, false)
+}
+
+/// `nested` as in [`to_blocks`], which then writes less.
+fn loses(document: &Value, nested: bool) -> bool {
     let writable = match kind(document) {
-        "" | "doc" | "paragraph" | "text" | "heading" | "bulletList" | "orderedList"
-        | "listItem" | "codeBlock" | "blockquote" | "rule" | "hardBreak" | "table" | "tableRow"
-        | "taskItem" => true,
+        "" | "doc" | "paragraph" | "text" | "bulletList" | "orderedList" | "listItem"
+        | "codeBlock" | "hardBreak" | "tableRow" | "taskItem" => true,
+        "heading" | "blockquote" | "rule" | "table" => !nested,
+        "taskList" if nested => false,
         "taskList" => children(document)
             .iter()
             .all(|child| kind(child) == "taskItem"),
@@ -382,7 +388,11 @@ pub fn is_lossy(document: &Value) -> bool {
                 .iter()
                 .all(|cell| (kind(cell) == "tableHeader") == (index == 0))
         });
-    !writable || !marks_kept || !heads_first || children(document).iter().any(is_lossy)
+    let nested = nested || matches!(kind(document), "listItem" | "blockquote");
+    !writable
+        || !marks_kept
+        || !heads_first
+        || children(document).iter().any(|child| loses(child, nested))
 }
 
 /// The document Jira keeps for `text`, in Markdown.
@@ -749,6 +759,27 @@ mod tests {
         assert!(is_lossy(&document));
         assert_eq!(to_markdown(&Value::Null), "");
         assert!(!is_lossy(&Value::Null));
+        let inside = |outer: &str, block: Value| {
+            let item = json!({ "type": outer, "content": [paragraph(words("One", &[])), block] });
+            match outer {
+                "listItem" => json!({ "type": "bulletList", "content": [item] }),
+                _ => item,
+            }
+        };
+        let blocks = [
+            "- [x] done",
+            "# Title",
+            "> quote",
+            "---",
+            "| a |\n| --- |\n| 1 |",
+        ];
+        for text in blocks {
+            let block = from_markdown(text)["content"][0].clone();
+            assert!(!is_lossy(&block), "{text}");
+            for outer in ["listItem", "blockquote"] {
+                assert!(is_lossy(&inside(outer, block.clone())), "{text} in {outer}");
+            }
+        }
     }
 
     #[test]

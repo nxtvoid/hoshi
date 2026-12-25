@@ -43,6 +43,8 @@ pub(crate) struct Issues {
     /// Counts the changes made from here, so a read they overtook is made again.
     changes: u64,
     files: PathBuf,
+    /// Held while the account changes, so the one stored last is the one that stays.
+    changing: Arc<Mutex<()>>,
     /// Held while a picture downloads, so two reads of an issue don't both bring it.
     bringing: Arc<Mutex<()>>,
     missed: Arc<Missed>,
@@ -57,6 +59,7 @@ impl Issues {
             account: 0,
             changes: 0,
             files,
+            changing: Arc::default(),
             bringing: Arc::default(),
             missed: Arc::default(),
         }
@@ -81,8 +84,17 @@ impl Issues {
     }
 }
 
-/// Where an attachment goes, whether it is there yet or not.
-pub(crate) fn file_of(folder: &Path, attachment: &IssueAttachment) -> PathBuf {
+/// The site an issue is on, which gives the ids of what it has their meaning.
+pub(crate) fn site_of(issue: &Issue) -> &str {
+    issue
+        .url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default()
+}
+
+/// Where an attachment of an issue on `site` goes, whether it is there yet or not.
+pub(crate) fn file_of(folder: &Path, site: &str, attachment: &IssueAttachment) -> PathBuf {
     let plain = |text: &str| -> Vec<char> {
         text.chars()
             .map(|c| match c {
@@ -91,13 +103,14 @@ pub(crate) fn file_of(folder: &Path, attachment: &IssueAttachment) -> PathBuf {
             })
             .collect()
     };
+    let site: String = plain(site).into_iter().collect();
     let id: String = plain(&attachment.id).into_iter().collect();
     let name = plain(&attachment.name);
     // The end has the extension.
     let name: String = name[name.len().saturating_sub(FILE_NAME_CHARS)..]
         .iter()
         .collect();
-    folder.join(format!("{id}-{}", name.trim_end_matches('.')))
+    folder.join(format!("{site}-{id}-{}", name.trim_end_matches('.')))
 }
 
 fn is_picture(attachment: &IssueAttachment) -> bool {
@@ -131,10 +144,11 @@ pub(crate) fn sweep(folder: &Path) {
 pub(crate) fn bring(
     tracker: &dyn IssueTracker,
     folder: &Path,
+    site: &str,
     attachment: &IssueAttachment,
     limit: u64,
 ) -> Result<PathBuf, ForgeError> {
-    let path = file_of(folder, attachment);
+    let path = file_of(folder, site, attachment);
     bring_to(path, folder, || tracker.attachment(&attachment.id, limit))
 }
 
@@ -208,14 +222,9 @@ fn bring_icons<'a>(
 
 /// `issue` with the picture of its kind at its file, or without one until it is there.
 fn with_icon(mut issue: Issue, folder: &Path) -> Issue {
-    let site = issue
-        .url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default();
-    issue.kind_icon = issue
-        .kind_icon
-        .map(|id| icon_file(folder, site, &id))
+    let icon = issue.kind_icon.take();
+    issue.kind_icon = icon
+        .map(|id| icon_file(folder, site_of(&issue), &id))
         .filter(|path| path.is_file())
         .map(|path| path.to_string_lossy().into_owned());
     issue
@@ -239,8 +248,9 @@ fn link_to(path: &Path) -> String {
 
 /// `detail` with its pictures pointing at the files brought so far.
 pub(crate) fn placed(mut detail: IssueDetail, folder: &Path) -> IssueDetail {
+    let site = site_of(&detail.issue).to_owned();
     let at = |attachment: &IssueAttachment| {
-        let path = Some(file_of(folder, attachment))
+        let path = Some(file_of(folder, &site, attachment))
             .filter(|path| is_picture(attachment) && path.is_file())?;
         Some(link_to(&path))
     };
@@ -298,7 +308,12 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, read: Read) -> IssueDetail {
         let state = lock(&shared);
         (
             state.issues.files.clone(),
-            state.issues.tracker.clone(),
+            // Another account's would bring other files under the same ids.
+            state
+                .issues
+                .tracker
+                .clone()
+                .filter(|_| state.issues.account == account),
             state.issues.bringing.clone(),
             state.issues.missed.clone(),
         )
@@ -310,9 +325,10 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, read: Read) -> IssueDetail {
         .cloned()
         .collect();
     let shown = placed(detail.clone(), &folder);
+    let site = site_of(&detail.issue).to_owned();
     let missing = pictures
         .iter()
-        .any(|each| !file_of(&folder, each).is_file())
+        .any(|each| !file_of(&folder, &site, each).is_file())
         || shown.issue.kind_icon.is_none() && detail.issue.kind_icon.is_some();
     {
         let state = lock(&shared);
@@ -330,11 +346,12 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, read: Read) -> IssueDetail {
             bring_icons(&*tracker, &folder, &missed, [&detail.issue]);
             for attachment in &pictures {
                 let _one = crate::hold(&bringing);
-                let path = file_of(&folder, attachment);
+                let path = file_of(&folder, &site, attachment);
                 if missed_lately(&missed, &path) {
                     continue;
                 }
-                if let Err(error) = bring(&*tracker, &folder, attachment, SHOWN_PICTURE_BYTES) {
+                let brought = bring(&*tracker, &folder, &site, attachment, SHOWN_PICTURE_BYTES);
+                if let Err(error) = brought {
                     crate::hold(&missed).insert(path, Instant::now());
                     eprintln!("hoshi: didn't bring an issue's picture: {error:?}");
                 }
@@ -503,16 +520,11 @@ impl Engine {
     /// The account issues are read with, `None` when none is connected, and its number: each
     /// one connected since hoshi started has a higher one.
     pub fn issue_account(&self) -> (u64, Option<TrackerAccount>) {
-        loop {
-            let (number, tracker) = {
-                let issues = &lock(&self.state).issues;
-                (issues.account, issues.tracker.clone())
-            };
-            let account = tracker.and_then(|tracker| tracker.account());
-            if lock(&self.state).issues.account == number {
-                return (number, account);
-            }
-        }
+        let (number, tracker) = {
+            let issues = &lock(&self.state).issues;
+            (issues.account, issues.tracker.clone())
+        };
+        (number, tracker.and_then(|tracker| tracker.account()))
     }
 
     /// Checks the token with the site, then keeps it in the system's credential store.
@@ -538,10 +550,16 @@ impl Engine {
     }
 
     pub(crate) fn issue_account_changed(&self) {
-        let mut state = lock(&self.state);
-        if let Some(tracker) = &state.issues.tracker {
-            tracker.forget_credentials();
+        let changing = lock(&self.state).issues.changing.clone();
+        let _one = crate::hold(&changing);
+        let tracker = lock(&self.state).issues.tracker.clone();
+        let tracker = tracker.map(|tracker| tracker.renewed());
+        // The credential store can be slow, and the state is asked for the account while held.
+        if let Some(tracker) = &tracker {
+            tracker.account();
         }
+        let mut state = lock(&self.state);
+        state.issues.tracker = tracker;
         state.issues.account += 1;
         state.issues.read.clear();
         crate::hold(&state.issues.missed).clear();
@@ -561,9 +579,10 @@ impl Engine {
             .map_err(forge_error)
     }
 
-    /// Where an attachment is kept once brought.
-    pub fn issue_file(&self, attachment: &IssueAttachment) -> PathBuf {
-        file_of(&lock(&self.state).issue_files(), attachment)
+    /// Where an attachment of an issue is kept once brought.
+    pub fn issue_file(&self, issue: &Issue, attachment: &IssueAttachment) -> PathBuf {
+        let folder = lock(&self.state).issue_files();
+        file_of(&folder, site_of(issue), attachment)
     }
 
     /// Changes an issue and gives it as it is after; `None` when the tracker took the change

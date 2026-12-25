@@ -161,12 +161,16 @@ impl GitHub {
             }),
             PullRequestAction::DiscardReview { comments } => {
                 pending().and_then(|review| match review {
+                    Some(review) if !review.body.trim().is_empty() => Err(ForgeError::Conflict(
+                        "the review has a summary written on GitHub: discard it there".into(),
+                    )),
                     Some(review)
-                        if review
-                            .comments
-                            .nodes
-                            .iter()
-                            .any(|each| !comments.contains(&each.id)) =>
+                        if review.comments.total_count as usize > review.comments.nodes.len()
+                            || review
+                                .comments
+                                .nodes
+                                .iter()
+                                .any(|each| !comments.contains(&each.id)) =>
                     {
                         Err(ForgeError::Conflict(
                             "the review has comments written since: look at it again".into(),
@@ -418,8 +422,10 @@ mod tests {
         written["data"]["repository"]["pullRequest"]["reviews"]["nodes"][0]["body"] =
             json!("Summary");
         let written = written.to_string();
-        let (done, inputs) = sent(&written, &comment(false));
-        assert!(matches!(done, Err(ForgeError::Conflict(_))));
-        assert!(inputs.is_empty());
+        for action in [comment(false), discard(&[])] {
+            let (done, inputs) = sent(&written, &action);
+            assert!(matches!(done, Err(ForgeError::Conflict(_))));
+            assert!(inputs.is_empty());
+        }
     }
 }

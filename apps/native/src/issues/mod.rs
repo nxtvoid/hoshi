@@ -112,6 +112,8 @@ pub struct Issues {
     account: Option<TrackerAccount>,
     /// The engine's number for that account; see [`Engine::issue_account`].
     account_number: u64,
+    /// Looks up the open thread's issue; another look takes its place.
+    look_up: Option<Task<()>>,
     /// The open thread, as its issue was last looked up.
     followed: Option<Followed>,
     /// Each thread's issue, by thread id, once looked up.
@@ -129,6 +131,7 @@ impl Issues {
             engine,
             account: None,
             account_number: 0,
+            look_up: None,
             followed: None,
             keys: HashMap::new(),
             issues: HashMap::new(),
@@ -179,21 +182,26 @@ impl Issues {
             let (number, account) = cx
                 .background_spawn(async move { engine.issue_account() })
                 .await;
-            this.update(cx, |this, cx| {
-                if this.account != account {
-                    this.keys.clear();
-                    this.issues.clear();
-                    this.drafts.clear();
-                    this.generation += 1;
-                }
-                this.account = account;
-                this.account_number = number;
-                this.look_up(cx);
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.connected(number, account, cx))
+                .ok();
         })
         .detach();
+    }
+
+    fn connected(&mut self, number: u64, account: Option<TrackerAccount>, cx: &mut Context<Self>) {
+        if number < self.account_number {
+            return;
+        }
+        if self.account != account {
+            self.keys.clear();
+            self.issues.clear();
+            self.drafts.clear();
+            self.generation += 1;
+        }
+        self.account = account;
+        self.account_number = number;
+        self.look_up(cx);
+        cx.notify();
     }
 
     /// Keeps up with the open thread, whose issue can change with its branch.
@@ -218,19 +226,17 @@ impl Issues {
     }
 
     fn look_up(&mut self, cx: &mut Context<Self>) {
+        self.look_up = None;
         let Some(followed) = self.followed.clone().filter(|_| self.account.is_some()) else {
             return;
         };
         let engine = self.engine.clone();
-        cx.spawn(async move |this, cx| {
+        self.look_up = Some(cx.spawn(async move |this, cx| {
             let id = followed.thread_id.clone();
             let found = cx
                 .background_spawn(async move { engine.thread_issue(&id) })
                 .await;
             this.update(cx, |this, cx| {
-                if this.followed.as_ref() != Some(&followed) || this.account.is_none() {
-                    return;
-                }
                 match found {
                     Ok(Some(key)) => {
                         this.keys.insert(followed.thread_id, key.clone());
@@ -244,8 +250,7 @@ impl Issues {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     /// Reads the issue, unless it was in the last minute and `fresh` isn't asked.

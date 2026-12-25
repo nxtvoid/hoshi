@@ -1035,6 +1035,37 @@ fn a_comment_being_written_follows_its_line_when_the_diff_changes(cx: &mut TestA
     redraw(&mut h.cx);
     assert_eq!(actions(&forge).last(), Some(&said("Why?", 2)));
     assert!(h.cx.debug_bounds("line-adrift").is_none());
+
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_line(at(1), window, cx);
+        surface.type_into(&Editing::Line(at(1)), "Still true", window, cx);
+    });
+    let gone = "@@ -1,1 +1,1 @@\n-old\n+new";
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("src/panel.rs", gone, cx)
+    });
+    redraw(&mut h.cx);
+    let moved = DiffPlace {
+        path: "src/panel.rs".into(),
+        ..at(1)
+    };
+    let sent = actions(&forge).len();
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.send_text(Editing::Line(at(1)), false, window, cx);
+        surface.start_line(moved.clone(), window, cx);
+        surface.send_text(Editing::Line(moved.clone()), false, window, cx);
+    });
+    redraw(&mut h.cx);
+    let expected = PullRequestAction::CommentOnLine {
+        place: moved,
+        body: "Still true".into(),
+        pending: false,
+    };
+    assert_eq!(
+        actions(&forge)[sent..],
+        [expected],
+        "its file left the diff"
+    );
 }
 
 #[gpui_kit::test]

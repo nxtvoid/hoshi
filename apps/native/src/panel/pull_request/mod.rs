@@ -669,6 +669,7 @@ impl PullRequestSurface {
             cx.observe(&code, |_, _, cx| cx.notify()).detach();
             cx.subscribe(&code, |this, code, event, cx| match event {
                 DiffEvent::Rereading => this.hold_lines(cx),
+                DiffEvent::Listed => this.let_go_of_lines(&code, cx),
                 DiffEvent::Read { path } => this.follow_lines(&code, path, cx),
             })
             .detach();

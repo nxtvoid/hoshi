@@ -98,7 +98,9 @@ impl IssueTracker for FakeTracker {
             name: "Ana Lee".into(),
         })
     }
-    fn forget_credentials(&self) {}
+    fn renewed(self: Arc<Self>) -> Arc<dyn IssueTracker> {
+        self
+    }
     fn projects(&self) -> Result<Vec<String>, ForgeError> {
         Ok(vec!["SHOP".into()])
     }
@@ -420,8 +422,10 @@ fn an_attachments_id_never_leaves_the_folder() {
     for id in ["../up", "..\\up", "C:\\up", "/up"] {
         let mut attachment = detail("SHOP-142").attachments.remove(0);
         attachment.id = id.into();
-        let file = crate::issues::file_of(&folder, &attachment);
+        let file = crate::issues::file_of(&folder, "acme.atlassian.net", &attachment);
         assert_eq!(file.parent(), Some(folder.as_path()), "{id}");
+        let other = crate::issues::file_of(&folder, "other.atlassian.net", &attachment);
+        assert_ne!(file, other, "each site numbers its own");
     }
 }
 

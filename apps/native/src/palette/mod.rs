@@ -303,8 +303,13 @@ impl Palette {
         None
     }
 
+    /// What is listed answers the query before.
+    fn is_outdated(&self) -> bool {
+        self.mode == Mode::Issues && self.issues.searching
+    }
+
     fn enter(&mut self, held: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == Mode::Issues && self.issues.searching {
+        if self.is_outdated() {
             return;
         }
         let submits = self.frame(cx).submits;
@@ -317,6 +322,9 @@ impl Palette {
     }
 
     fn tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_outdated() {
+            return;
+        }
         match self.highlighted(cx) {
             Some(entry) => self.run(entry, window, cx),
             None => self.complete_tab(window, cx),

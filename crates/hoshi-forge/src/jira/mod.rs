@@ -14,8 +14,7 @@ use model::{RawComments, RawIssue, RawKind, RawUser};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Where a token with its own scopes is taken, instead of at the site.
@@ -160,8 +159,9 @@ enum Method {
 pub trait IssueTracker: Send + Sync {
     /// Who hoshi is connected as; `None` when no one is.
     fn account(&self) -> Option<TrackerAccount>;
-    /// Reads the stored credentials again on the next call.
-    fn forget_credentials(&self);
+    /// One that reads the stored credentials again and knows nothing this one read. This one
+    /// ends what it was doing as who it was.
+    fn renewed(self: Arc<Self>) -> Arc<dyn IssueTracker>;
     /// The keys of the projects the account sees, to tell an issue's key from other words.
     fn projects(&self) -> Result<Vec<String>, ForgeError>;
     /// The open issues matching `query`, by key, page or words; the account's own, latest
@@ -182,18 +182,15 @@ pub trait IssueTracker: Send + Sync {
     fn kind_icon(&self, id: &str) -> Result<Vec<u8>, ForgeError>;
 }
 
-type CredentialSource = Box<dyn Fn() -> Option<JiraCredentials> + Send + Sync>;
+type CredentialSource = Arc<dyn Fn() -> Option<JiraCredentials> + Send + Sync>;
 
 pub struct Jira {
     /// Takes the place of the site, so tests can answer from a local server.
     pub(crate) api: Option<String>,
     agent: ureq::Agent,
     source: CredentialSource,
-    /// `None` until read from `source`.
+    /// `None` until read from `source`. Never those of another account; see [`Self::renewed`].
     credentials: Mutex<Option<Option<JiraCredentials>>>,
-    /// Counts the times the credentials were forgotten, so nothing the account before read
-    /// is kept for the next one.
-    connection: AtomicU64,
     /// The site's field for sprints, which each one numbers its own way.
     sprint_field: Mutex<Option<Option<String>>>,
     projects: Mutex<Option<(Instant, Vec<String>)>>,
@@ -250,28 +247,19 @@ impl Jira {
             .max_idle_age(Duration::from_secs(90))
             .build()
             .into();
+        Self::with(None, agent, Arc::new(source))
+    }
+
+    fn with(api: Option<String>, agent: ureq::Agent, source: CredentialSource) -> Self {
         Self {
-            api: None,
+            api,
             agent,
-            source: Box::new(source),
+            source,
             credentials: Mutex::new(None),
-            connection: AtomicU64::new(0),
             sprint_field: Mutex::new(None),
             projects: Mutex::new(None),
             me: Mutex::new(None),
             media: Mutex::default(),
-        }
-    }
-
-    fn connection(&self) -> u64 {
-        self.connection.load(Ordering::SeqCst)
-    }
-
-    /// Keeps in `cache` what was asked for at `connection`, unless it is another one now.
-    fn keep<T>(&self, cache: &Mutex<T>, connection: u64, put: impl FnOnce(&mut T)) {
-        let mut cache = lock(cache);
-        if self.connection() == connection {
-            put(&mut cache);
         }
     }
 
@@ -280,6 +268,17 @@ impl Jira {
             .get_or_insert_with(|| (self.source)())
             .clone()
             .ok_or(ForgeError::Unauthorized)
+    }
+
+    /// Jira refused the token, which may have been replaced since it was read.
+    fn read_token_again(&self) {
+        let stored = (self.source)();
+        let mut credentials = lock(&self.credentials);
+        if let Some(Some(refused)) = &*credentials {
+            let same =
+                |now: &JiraCredentials| (&now.site, &now.email) == (&refused.site, &refused.email);
+            *credentials = Some(stored.filter(same));
+        }
     }
 
     /// Checks `credentials` with the site and fills in what it says of them. A token with
@@ -363,7 +362,6 @@ impl Jira {
         if let Some(known) = lock(&self.media).get(attachment) {
             return Some(known.clone());
         }
-        let connection = self.connection();
         let path = format!("/rest/api/3/attachment/content/{}", encoded(attachment));
         let (url, authorization) = self.address(&path).ok()?;
         let answer = self
@@ -379,9 +377,7 @@ impl Jira {
         let target = answer.headers().get("location")?.to_str().ok()?;
         let (_, rest) = target.split_once("/file/")?;
         let id = rest.split(['/', '?']).next()?.to_owned();
-        self.keep(&self.media, connection, |media| {
-            media.insert(attachment.to_owned(), id.clone());
-        });
+        lock(&self.media).insert(attachment.to_owned(), id.clone());
         Some(id)
     }
 
@@ -429,7 +425,7 @@ impl Jira {
         match status {
             200..=299 => Ok(bytes),
             401 => {
-                *lock(&self.credentials) = None;
+                self.read_token_again();
                 Err(ForgeError::Unauthorized)
             }
             403 => Err(ForgeError::Forbidden {
@@ -460,7 +456,6 @@ impl Jira {
         if let Some(known) = &*lock(&self.sprint_field) {
             return known.clone();
         }
-        let connection = self.connection();
         let fields: Vec<Field> = self.get("/rest/api/3/field").ok()?;
         let found = fields
             .into_iter()
@@ -472,9 +467,7 @@ impl Jira {
                 custom == Some(SPRINT_FIELD)
             })
             .map(|field| field.id);
-        self.keep(&self.sprint_field, connection, |field| {
-            *field = Some(found.clone())
-        });
+        *lock(&self.sprint_field) = Some(found.clone());
         found
     }
 
@@ -553,17 +546,12 @@ impl IssueTracker for Jira {
         self.credentials().ok().map(|each| each.account())
     }
 
-    fn forget_credentials(&self) {
-        {
-            // In one step, so no one asks as the account before and counts as the next.
-            let mut credentials = lock(&self.credentials);
-            self.connection.fetch_add(1, Ordering::SeqCst);
-            *credentials = None;
-        }
-        *lock(&self.sprint_field) = None;
-        *lock(&self.projects) = None;
-        *lock(&self.me) = None;
-        lock(&self.media).clear();
+    fn renewed(self: Arc<Self>) -> Arc<dyn IssueTracker> {
+        Arc::new(Self::with(
+            self.api.clone(),
+            self.agent.clone(),
+            self.source.clone(),
+        ))
     }
 
     fn projects(&self) -> Result<Vec<String>, ForgeError> {
@@ -583,7 +571,6 @@ impl IssueTracker for Jira {
         {
             return Ok(projects.clone());
         }
-        let connection = self.connection();
         let mut projects = Vec::new();
         for page in 0..PROJECT_PAGES {
             let start = page * PAGE;
@@ -596,9 +583,7 @@ impl IssueTracker for Jira {
                 break;
             }
         }
-        self.keep(&self.projects, connection, |known| {
-            *known = Some((Instant::now(), projects.clone()))
-        });
+        *lock(&self.projects) = Some((Instant::now(), projects.clone()));
         Ok(projects)
     }
 
@@ -711,9 +696,8 @@ impl IssueTracker for Jira {
         if let Some(me) = &*lock(&self.me) {
             return Ok(me.clone());
         }
-        let connection = self.connection();
         let me = self.get::<RawUser>("/rest/api/3/myself")?.person();
-        self.keep(&self.me, connection, |known| *known = Some(me.clone()));
+        *lock(&self.me) = Some(me.clone());
         Ok(me)
     }
 

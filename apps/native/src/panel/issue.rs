@@ -52,6 +52,8 @@ pub struct IssueSurface {
     to_customer: bool,
     newest_first: bool,
     title: Option<(Entity<InputState>, Subscription)>,
+    /// The title the tracker didn't take, which only goes again when asked to.
+    refused_title: Option<String>,
     writings: HashMap<Writing, (Entity<TextareaState>, Subscription)>,
     scroll: ScrollHandle,
     /// The box just opened or refused, until it is scrolled into view.
@@ -129,6 +131,7 @@ impl IssueSurface {
             to_customer: false,
             newest_first,
             title: None,
+            refused_title: None,
             writings: HashMap::new(),
             scroll: ScrollHandle::new(),
             opened: Rc::default(),
@@ -228,7 +231,7 @@ impl IssueSurface {
             if !attachment.mime_type.starts_with("image/") {
                 continue;
             }
-            let source = ImageSource::from(engine.issue_file(attachment));
+            let source = ImageSource::from(engine.issue_file(&detail.issue, attachment));
             if let ImageSource::Resource(resource) = &source
                 && let Some(Ok(image)) = cx.fetch_asset::<ImgResourceLoader>(resource)
             {
@@ -353,8 +356,10 @@ impl IssueSurface {
             Some(writing) if submit => self.save(writing, window, cx),
             Some(writing) => self.cancel(&writing, cx),
             None if titled && escape => {
-                self.title = None;
-                cx.notify();
+                if !self.shown(cx).changing {
+                    self.title = None;
+                    cx.notify();
+                }
             }
             None => return false,
         }
@@ -465,9 +470,12 @@ impl IssueSurface {
     ) -> (Entity<InputState>, Subscription) {
         let state = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let events = cx.subscribe_in(&state, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.save_title(window, cx);
+            match event {
+                InputEvent::PressEnter { .. } => this.refused_title = None,
+                InputEvent::Blur => {}
+                _ => return,
             }
+            this.save_title(window, cx);
         });
         (state, events)
     }
@@ -488,11 +496,16 @@ impl IssueSurface {
             cx.notify();
             return;
         }
+        if self.refused_title.as_ref() == Some(&title) {
+            return;
+        }
         let action = IssueAction::Edit {
-            title: Some(title),
+            title: Some(title.clone()),
             description: None,
         };
-        self.act(key, action, window, cx, |_| {});
+        self.act(key, action, window, cx, |this| {
+            this.refused_title = Some(title);
+        });
     }
 
     fn delete_comment(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {

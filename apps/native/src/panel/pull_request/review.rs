@@ -146,6 +146,18 @@ impl PullRequestSurface {
         cx.notify();
     }
 
+    /// Leaves the comments being written on files that are no longer in the diff to be moved
+    /// to another line.
+    pub(super) fn let_go_of_lines(&mut self, code: &Entity<ChangedFiles>, cx: &mut Context<Self>) {
+        for (place, draft) in &mut self.lines {
+            if !code.read(cx).has(&place.path) {
+                draft.adrift = true;
+                draft.held = false;
+            }
+        }
+        cx.notify();
+    }
+
     /// Keeps the comments being written on `path` with their code, now that its diff was read
     /// again.
     pub(super) fn follow_lines(
@@ -176,7 +188,7 @@ impl PullRequestSurface {
             };
             moved |= to != place || adrift != draft.adrift || draft.held;
             draft.adrift = adrift;
-            draft.held = false;
+            draft.held = !code.read(cx).is_current(path);
             if !adrift && let Some(code) = code.read(cx).quote(&to) {
                 draft.code = Some(code);
             }

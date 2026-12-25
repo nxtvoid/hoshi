@@ -125,7 +125,9 @@ fn key(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<String,
     };
     let named = match parse_issue_url(asked) {
         Some((host, key)) => {
-            let site = lock(shared).issues.account().map(|account| account.site);
+            let tracker = lock(shared).issue_tracker().ok();
+            let account = tracker.and_then(|tracker| tracker.account());
+            let site = account.map(|account| account.site);
             if site.as_ref().is_some_and(|site| *site != host) {
                 return Err(format!(
                     "{asked} is on another site than the one hoshi is connected to, {}",
@@ -199,6 +201,11 @@ fn shown(shared: &Mutex<State>, detail: IssueDetail) -> Value {
         let state = lock(shared);
         (state.issue_tracker().ok(), state.issue_files())
     };
+    let site = issues::site_of(&detail.issue);
+    let tracker = tracker.filter(|tracker| {
+        let account = tracker.account();
+        account.is_some_and(|account| account.site == site)
+    });
     let brought: Vec<Option<String>> = std::thread::scope(|scope| {
         let reads: Vec<_> = detail
             .attachments
@@ -211,7 +218,7 @@ fn shown(shared: &Mutex<State>, detail: IssueDetail) -> Value {
                     let path = tracker
                         .filter(|_| attachment.bytes <= FILE_BYTES)
                         .and_then(|tracker| {
-                            issues::bring(tracker, folder, attachment, FILE_BYTES).ok()
+                            issues::bring(tracker, folder, site, attachment, FILE_BYTES).ok()
                         })?;
                     Some(path.to_string_lossy().into_owned())
                 })

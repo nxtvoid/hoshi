@@ -434,34 +434,24 @@ fn links_written_like_a_picture_stay_and_hide_none() {
 }
 
 #[test]
-fn what_the_account_before_was_told_is_not_kept_for_the_next() {
+fn another_account_starts_anew_and_leaves_the_one_before_as_it_was() {
     let api = FakeApi::start([]);
-    let jira = api.jira();
-    let asked_at = jira.connection();
-    jira.forget_credentials();
-    jira.keep(&jira.projects, asked_at, |projects| {
-        *projects = Some((Instant::now(), vec!["OLD".into()]))
-    });
-    assert_eq!(*lock(&jira.projects), None);
-    let asked_at = jira.connection();
-    jira.keep(&jira.projects, asked_at, |projects| {
-        *projects = Some((Instant::now(), vec!["SHOP".into()]))
-    });
-    assert_eq!(jira.projects(), Ok(vec!["SHOP".to_owned()]));
-}
+    let site = Arc::new(Mutex::new("acme"));
+    let stored = site.clone();
+    let mut jira =
+        Jira::new(move || JiraCredentials::new(*lock(&stored), "ana@example.com", "token"));
+    jira.api = Some(api.url.clone());
+    let jira = Arc::new(jira);
+    *lock(&jira.projects) = Some((Instant::now(), vec!["SHOP".into()]));
+    let on = |tracker: &dyn IssueTracker| tracker.account().map(|account| account.site);
+    assert_eq!(on(&*jira).as_deref(), Some("acme.atlassian.net"));
 
-#[test]
-fn a_connection_counts_as_another_only_once_its_credentials_are_gone() {
-    let api = FakeApi::start([]);
-    let jira = api.jira();
-    let asked_at = jira.connection();
-    std::thread::scope(|scope| {
-        let credentials = lock(&jira.credentials);
-        let forgetting = scope.spawn(|| jira.forget_credentials());
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(jira.connection(), asked_at);
-        drop(credentials);
-        forgetting.join().unwrap();
-    });
-    assert_ne!(jira.connection(), asked_at);
+    *lock(&site) = "other";
+    let next = jira.clone().renewed();
+    assert_eq!(on(&*next).as_deref(), Some("other.atlassian.net"));
+    assert!(next.projects().is_err(), "it asks for its own");
+    assert_eq!(jira.projects(), Ok(vec!["SHOP".to_owned()]));
+    api.answer("GET /rest/api/3/myself", 401, "");
+    assert_eq!(jira.me(), Err(ForgeError::Unauthorized));
+    assert_eq!(on(&*jira), None, "it never becomes the other account");
 }

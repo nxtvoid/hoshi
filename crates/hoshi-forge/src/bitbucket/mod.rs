@@ -203,7 +203,8 @@ struct SentReview {
     /// The comment each pending one was published as, and what it said then.
     comments: HashMap<u64, (u64, String)>,
     tasks: HashSet<u64>,
-    words: Option<String>,
+    /// The comment with the review's own words, and what it says.
+    words: Option<(u64, String)>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -685,32 +686,73 @@ impl Bitbucket {
                 }
                 finished.push(comment.id);
             }
-            // Replies go before what they answer, which Bitbucket keeps while it has them.
-            for id in finished.iter().rev() {
+            // Replies go before what they answer, which stays while any of them does.
+            let mut left: HashSet<u64> = pending
+                .iter()
+                .map(|each| each.id)
+                .filter(|id| !finished.contains(id))
+                .collect();
+            for id in finished.into_iter().rev() {
                 let answered = pending.iter().any(|each| {
-                    !finished.contains(&each.id)
-                        && each.parent.as_ref().is_some_and(|parent| parent.id == *id)
+                    left.contains(&each.id)
+                        && each.parent.as_ref().is_some_and(|parent| parent.id == id)
                 });
-                if !answered {
-                    let deleted = self.delete_comment(path, *id);
-                    published = published.and(deleted);
+                let deleted = match answered {
+                    true => Ok(()),
+                    false => self.delete_comment(path, id),
+                };
+                if answered || deleted.is_err() {
+                    left.insert(id);
                 }
+                published = published.and(deleted);
             }
             published?;
         }
-        let post = |path: &str, body: Option<Value>| {
-            self.request(Method::Post, path, body.as_ref()).map(drop)
-        };
-        if !body.trim().is_empty() && sent.words.as_deref() != Some(body) {
-            let words = json!({ "content": { "raw": body } });
-            post(&format!("{path}/comments"), Some(words))?;
-            sent.words = Some(body.to_owned());
+        let post = |path: &str| self.request(Method::Post, path, None).map(drop);
+        if !body.trim().is_empty() {
+            self.say(path, body, &mut sent.words)?;
         }
         match verdict {
             ReviewVerdict::Comment => Ok(()),
-            ReviewVerdict::Approve => post(&format!("{path}/approve"), None),
-            ReviewVerdict::RequestChanges => post(&format!("{path}/request-changes"), None),
+            ReviewVerdict::Approve => post(&format!("{path}/approve")),
+            ReviewVerdict::RequestChanges => post(&format!("{path}/request-changes")),
         }
+    }
+
+    /// Publishes a review's own words, or corrects them if a try before did.
+    fn say(
+        &self,
+        path: &str,
+        body: &str,
+        said: &mut Option<(u64, String)>,
+    ) -> Result<(), ForgeError> {
+        let words = json!({ "content": { "raw": body } });
+        if let Some((id, before)) = said {
+            if before == body {
+                return Ok(());
+            }
+            match self.request(Method::Put, &format!("{path}/comments/{id}"), Some(&words)) {
+                Err(ForgeError::NotFound) => {}
+                answer => {
+                    answer?;
+                    *before = body.to_owned();
+                    return Ok(());
+                }
+            }
+        }
+        *said = Some((self.post_comment(path, &words)?, body.to_owned()));
+        Ok(())
+    }
+
+    fn post_comment(&self, path: &str, comment: &Value) -> Result<u64, ForgeError> {
+        #[derive(Deserialize)]
+        struct Posted {
+            id: u64,
+        }
+        let answer = self.request(Method::Post, &format!("{path}/comments"), Some(comment))?;
+        serde_json::from_str::<Posted>(&answer)
+            .map(|posted| posted.id)
+            .map_err(|error| ForgeError::Unexpected(error.to_string()))
     }
 
     /// Posts a pending comment and its tasks again for everyone, but for what `sent` or
@@ -723,10 +765,6 @@ impl Bitbucket {
         tasks: &[RawTask],
         sent: &mut SentReview,
     ) -> Result<(), ForgeError> {
-        #[derive(Deserialize)]
-        struct Posted {
-            id: u64,
-        }
         let parent = comment.parent.as_ref().map(|parent| {
             let published = sent.comments.get(&parent.id);
             published.map_or(parent.id, |(posted, _)| *posted)
@@ -755,13 +793,10 @@ impl Bitbucket {
                 } else if let Some(inline) = &comment.inline {
                     again["inline"] = inline.to_json();
                 }
-                let answer =
-                    self.request(Method::Post, &format!("{path}/comments"), Some(&again))?;
-                let posted: Posted = serde_json::from_str(&answer)
-                    .map_err(|error| ForgeError::Unexpected(error.to_string()))?;
+                let posted = self.post_comment(path, &again)?;
                 let said = comment.content.raw.clone();
-                sent.comments.insert(comment.id, (posted.id, said));
-                posted.id
+                sent.comments.insert(comment.id, (posted, said));
+                posted
             }
         };
         let on = |task: &RawTask| task.comment.as_ref().map(|on| on.id);
@@ -1217,7 +1252,21 @@ impl Forge for Bitbucket {
             Plan::DiscardReview { comments } => self.discard_review(repository, number, &comments),
             Plan::Unsupported(reason) => Err(ForgeError::Rejected(reason.to_owned())),
         };
-        lock(&self.extras).remove(&(repository.owner.clone(), repository.name.clone(), number));
+        let key = (repository.owner.clone(), repository.name.clone(), number);
+        let ends_review = matches!(
+            action,
+            PullRequestAction::DiscardReview { .. }
+                | PullRequestAction::SetApproved { approved: true }
+        );
+        // The next review may say the same, and has to say it again.
+        if ends_review && result.is_ok() {
+            for ((_, on), sent) in lock(&self.unfinished).iter_mut() {
+                if *on == key {
+                    sent.words = None;
+                }
+            }
+        }
+        lock(&self.extras).remove(&key);
         result
     }
 
@@ -1532,6 +1581,83 @@ mod tests {
         assert_eq!(submit(), Ok(()));
         assert_eq!(texts(&api).len(), 3, "nothing is said twice");
         assert_eq!(sent(&api, &format!("POST {PULL_REQUEST}/tasks")).len(), 2);
+    }
+
+    #[test]
+    fn a_comment_stays_while_a_reply_down_its_thread_does() {
+        let (api, bitbucket) = half_sent_review();
+        let pending = |id: u32, said: &str, parent: Option<u32>| {
+            json!({ "id": id, "content": { "raw": said }, "pending": true,
+                "created_on": format!("2026-11-07T10:{id:02}:00+00:00"),
+                "parent": parent.map(|id| json!({ "id": id })) })
+        };
+        let values = json!({ "values": [
+            pending(7, "Why?", None), pending(9, "Reply", Some(7)), pending(10, "Again", Some(9)),
+        ] });
+        api.answer(
+            &format!("GET {PULL_REQUEST}/comments?pagelen=50"),
+            200,
+            &values.to_string(),
+        );
+        api.answer(&format!("GET {PULL_REQUEST}/tasks?pagelen=50"), 200, &{
+            let task = json!({ "id": 5, "content": { "raw": "Test it" }, "state": "UNRESOLVED",
+                "comment": { "id": 10 }, "created_on": "2026-11-07T10:01:00+00:00",
+                "pending": true });
+            json!({ "values": [task] }).to_string()
+        });
+        api.answer(&format!("POST {PULL_REQUEST}/tasks"), 500, "{}");
+        let action = PullRequestAction::SubmitReview {
+            verdict: ReviewVerdict::Comment,
+            body: String::new(),
+        };
+        let done = bitbucket.act(&crate::fake::repository(), 3, "3", &action);
+        assert!(done.is_err(), "the last one's task is refused");
+        assert_eq!(
+            sent(&api, &format!("POST {PULL_REQUEST}/comments")).len(),
+            3
+        );
+        assert!(
+            !api.requests()
+                .iter()
+                .any(|(asked, _)| asked.starts_with("DELETE"))
+        );
+    }
+
+    #[test]
+    fn a_reviews_own_words_are_corrected_and_not_taken_for_the_next_ones() {
+        let (api, bitbucket) = half_sent_review();
+        api.answer(
+            &format!("GET {PULL_REQUEST}/comments?pagelen=50"),
+            200,
+            r#"{"values":[]}"#,
+        );
+        let act =
+            |action: &PullRequestAction| bitbucket.act(&crate::fake::repository(), 3, "3", action);
+        let submit = |body: &str| {
+            act(&PullRequestAction::SubmitReview {
+                verdict: ReviewVerdict::Approve,
+                body: body.into(),
+            })
+        };
+        let posted = || sent(&api, &format!("POST {PULL_REQUEST}/comments")).len();
+        let approve = format!("POST {PULL_REQUEST}/approve");
+        api.answer(&approve, 500, "{}");
+        api.answer(&format!("PUT {PULL_REQUEST}/comments/20"), 200, "{}");
+        assert!(submit("Good").is_err());
+        assert!(submit("Good, but slow").is_err());
+        assert_eq!(posted(), 1);
+        assert_eq!(
+            sent(&api, &format!("PUT {PULL_REQUEST}/comments/20")),
+            [json!({ "content": { "raw": "Good, but slow" } })]
+        );
+
+        api.answer(&approve, 200, "{}");
+        assert_eq!(
+            act(&PullRequestAction::SetApproved { approved: true }),
+            Ok(())
+        );
+        assert_eq!(submit("Good, but slow"), Ok(()));
+        assert_eq!(posted(), 2, "it is another review");
     }
 
     #[test]

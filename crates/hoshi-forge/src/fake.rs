@@ -18,7 +18,7 @@ type Answers = Arc<Mutex<HashMap<String, (u16, String)>>>;
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
 
 pub struct FakeApi {
-    url: String,
+    pub url: String,
     answers: Answers,
     first: Answers,
     requests: Requests,

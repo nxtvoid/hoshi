@@ -116,6 +116,8 @@ pub enum Found {
 pub enum DiffEvent {
     /// Every diff is being read again, and shows as it was meanwhile.
     Rereading,
+    /// The files are known again; the diffs of those that show come after.
+    Listed,
     /// A file's diff was read, for the first time or again.
     Read { path: String },
 }
@@ -429,6 +431,10 @@ impl ChangedFiles {
         }
     }
 
+    pub fn has(&self, path: &str) -> bool {
+        self.positions.contains_key(path)
+    }
+
     /// Whether the lines that show of a file are those of its latest diff.
     pub fn is_current(&self, path: &str) -> bool {
         !self.outdated.contains(path) && self.lines_of(path).is_some()
@@ -539,6 +545,7 @@ impl ChangedFiles {
             .cloned()
             .collect();
         self.files = Files::Ready(files);
+        cx.emit(DiffEvent::Listed);
         for file in open {
             self.load_diff(file, cx);
         }
@@ -633,6 +640,7 @@ impl ChangedFiles {
         };
         self.diffs = HashMap::from([(path.to_owned(), ready)]);
         self.outdated.clear();
+        cx.emit(DiffEvent::Listed);
         self.rebuild(cx);
         cx.emit(DiffEvent::Read {
             path: path.to_owned(),
