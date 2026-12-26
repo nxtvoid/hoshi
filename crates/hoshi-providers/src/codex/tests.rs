@@ -920,7 +920,7 @@ fn a_completed_turn_samples_what_the_user_may_write_next() {
     let after = PromptSuggestions::AfterTurn;
 
     let (turn, outputs) = ended(TurnOutcome::Completed);
-    turn.suggest_prompt(&asking("fix it", after), |method, params| {
+    turn.suggest_prompt("u1", &asking("fix it", after), |method, params| {
         assert_eq!(method, "thread/sample");
         assert_eq!(params["threadId"], "t");
         assert_eq!(params["expectedTurnId"], "u1");
@@ -934,7 +934,7 @@ fn a_completed_turn_samples_what_the_user_may_write_next() {
     );
 
     lock(&outputs).clear();
-    turn.suggest_prompt(&asking("fix it", after), |_, _| {
+    turn.suggest_prompt("u1", &asking("fix it", after), |_, _| {
         *lock(&turn.completed) = Some("u2".into());
         Ok(json!({ "text": "now add tests" }))
     });
@@ -944,9 +944,39 @@ fn a_completed_turn_samples_what_the_user_may_write_next() {
     );
 
     let never = |_: &str, _: Value| -> Result<Value, RpcError> { panic!("not worth a sample") };
-    turn.suggest_prompt(&asking("fix it", PromptSuggestions::NotNow), never);
-    turn.suggest_prompt(&asking("fix it", PromptSuggestions::Off), never);
-    turn.suggest_prompt(&asking("/compact", after), never);
+    turn.suggest_prompt("u1", &asking("fix it", PromptSuggestions::NotNow), never);
+    turn.suggest_prompt("u1", &asking("fix it", PromptSuggestions::Off), never);
+    turn.suggest_prompt("u1", &asking("/compact", after), never);
     let (stopped, _) = ended(TurnOutcome::Interrupted);
-    stopped.suggest_prompt(&asking("fix it", after), never);
+    stopped.suggest_prompt("u1", &asking("fix it", after), never);
+}
+
+#[test]
+fn a_turn_overtaken_by_the_next_one_as_it_ends_samples_nothing() {
+    let slot: Arc<Mutex<Option<Arc<Turn>>>> = Arc::default();
+    let next = slot.clone();
+    let turn = Arc::new(Turn::new(
+        Box::new(move |output| {
+            if matches!(output, ProviderOutput::TurnCompleted { .. })
+                && let Some(turn) = lock(&next).as_ref()
+            {
+                *lock(&turn.completed) = Some("u2".into());
+            }
+        }),
+        Arc::default(),
+    ));
+    turn.opened("t".into());
+    *lock(&turn.completed) = Some("u1".into());
+    *lock(&slot) = Some(turn.clone());
+    let request = TurnRequest {
+        prompt: "fix it".into(),
+        prompt_suggestions: PromptSuggestions::AfterTurn,
+        attachments: Vec::new(),
+        ..request()
+    };
+
+    turn.end_and_suggest(TurnOutcome::Completed, &request, |_, _| {
+        panic!("the next turn's own to sample")
+    });
+    lock(&slot).take();
 }

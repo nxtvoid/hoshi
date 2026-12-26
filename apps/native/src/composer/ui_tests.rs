@@ -2969,3 +2969,20 @@ fn an_offered_prompt_takes_the_editors_line_at_another_interface_size(cx: &mut T
     let lines = (height(&mut h) - empty) / line;
     assert!(lines >= 1. && lines.fract() == 0., "{lines} lines more");
 }
+
+#[gpui_kit::test]
+fn an_offered_prompt_goes_as_soon_as_the_setting_is_off(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-off");
+    offer(&mut h, "now add tests");
+    assert!(shows(&mut h, "offered-prompt"));
+
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.settings.general.suggest_next_prompt = false;
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+
+    assert!(!shows(&mut h, "offered-prompt"));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(value(&mut h), "");
+}

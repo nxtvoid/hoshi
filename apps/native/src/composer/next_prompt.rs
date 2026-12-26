@@ -14,7 +14,8 @@ impl Composer {
         let workspace = self.workspace.read(cx);
         let thread_id = workspace.open_thread_id(cx)?;
         let offered = workspace.prompt_suggestions.get(&thread_id)?.clone();
-        let free = self.trigger.is_none()
+        let free = workspace.settings.general.suggest_next_prompt
+            && self.trigger.is_none()
             && self.editor.read(cx).is_empty(cx)
             && self.attached(cx).is_empty()
             && !self.working(cx)

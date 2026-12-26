@@ -541,8 +541,7 @@ impl ProviderAdapter for CodexAdapter {
         let worker = turn.clone();
         thread::spawn(move || {
             let outcome = worker.run(&connection, &request, &catalog);
-            worker.end(outcome);
-            worker.suggest_prompt(&request, |method, params| {
+            worker.end_and_suggest(outcome, &request, |method, params| {
                 connection.call(method, params, SUGGESTION_TIMEOUT)
             });
         });

@@ -9,15 +9,24 @@ const AUTOMATIC: [&str; 2] = ["delegated task ", "update on pull request #"];
 /// Characters a prediction may take, well over the 20 words asked for.
 const LONGEST: usize = 300;
 
-/// The prediction on one line, as the composer can offer it; `None` when it isn't worth
-/// offering. A model asked to reply with nothing may still send a lone dash or ellipsis.
+/// The prediction on one line and without a list's marker, which the composer would number
+/// again; `None` when it isn't worth offering. A model asked to reply with nothing may still send a lone dash or ellipsis.
 pub(crate) fn offerable(prediction: &str) -> Option<String> {
-    let text = prediction.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words = prediction.split_whitespace().peekable();
+    words.next_if(|word| is_list_marker(word));
+    let text = words.collect::<Vec<_>>().join(" ");
     let lower = text.to_lowercase();
     let worth = text.chars().any(char::is_alphanumeric)
         && text.chars().count() <= LONGEST
         && !AUTOMATIC.iter().any(|opening| lower.starts_with(opening));
     worth.then_some(text)
+}
+
+fn is_list_marker(word: &str) -> bool {
+    matches!(word, "-" | "*")
+        || word.strip_suffix('.').is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 #[cfg(test)]
@@ -35,6 +44,10 @@ mod tests {
             offerable("Add tests\n\n  and commit").as_deref(),
             Some("Add tests and commit")
         );
+        for listed in ["2. Add tests", "- Add tests", "* Add tests"] {
+            assert_eq!(offerable(listed).as_deref(), Some("Add tests"), "{listed}");
+        }
+        assert_eq!(offerable("2 works").as_deref(), Some("2 works"));
         assert!(offerable(&"a".repeat(300)).is_some());
         assert_eq!(offerable(&"a".repeat(301)), None);
         for nothing in [

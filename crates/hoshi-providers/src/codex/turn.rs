@@ -183,21 +183,37 @@ impl Turn {
         self.shut_down_unless_kept();
     }
 
-    /// Samples what the user may write next off the thread as the turn left it. Best effort:
-    /// an older Codex has no `thread/sample`, and one asked for a turn that is no longer the
+    /// Ends the turn `request` asked for, then samples what the user may write next. The
+    /// thread's next turn can run in the same server as soon as this one is told to have ended.
+    pub(super) fn end_and_suggest(
+        &self,
+        outcome: TurnOutcome,
+        request: &TurnRequest,
+        call: impl FnOnce(&str, Value) -> Result<Value, RpcError>,
+    ) {
+        let completed = lock(&self.completed).clone();
+        self.end(outcome);
+        if let Some(turn) = completed {
+            self.suggest_prompt(&turn, request, call);
+        }
+    }
+
+    /// Samples what the user may write next off the thread as `turn` left it. Best effort: an
+    /// older Codex has no `thread/sample`, and one asked for a turn that is no longer the
     /// latest fails.
     pub(super) fn suggest_prompt(
         &self,
+        turn: &str,
         request: &TurnRequest,
         call: impl FnOnce(&str, Value) -> Result<Value, RpcError>,
     ) {
         if request.prompt_suggestions != PromptSuggestions::AfterTurn
             || hoshi_core::is_compact_message(&request.prompt, !request.attachments.is_empty())
-            || !self.kept()
+            || !self.kept_after(turn)
         {
             return;
         }
-        let (Some(thread), Some(turn)) = (self.thread_id(), lock(&self.completed).clone()) else {
+        let Some(thread) = self.thread_id() else {
             return;
         };
         let sampled = call(
@@ -217,14 +233,16 @@ impl Turn {
             return;
         };
         let mut sink = lock(&self.sink);
-        if self.kept() && lock(&self.completed).as_deref() == Some(turn.as_str()) {
+        if self.kept_after(turn) {
             sink(ProviderOutput::PromptSuggestion { text });
         }
     }
 
-    /// Its last turn completed and the server waits for the next one.
-    fn kept(&self) -> bool {
-        self.finished.load(Ordering::SeqCst) && self.lingering.load(Ordering::SeqCst)
+    /// `turn` is the last one, it completed and the server waits for the next.
+    fn kept_after(&self, turn: &str) -> bool {
+        self.finished.load(Ordering::SeqCst)
+            && self.lingering.load(Ordering::SeqCst)
+            && lock(&self.completed).as_deref() == Some(turn)
     }
 
     /// Ends the server of a turn that ended, unless it stays for the next one.
@@ -297,8 +315,7 @@ impl Turn {
         let catalog = self.retained_catalog(adapter_catalog);
         thread::spawn(move || {
             let outcome = turn.turns(&connection, &request, &catalog);
-            turn.end(outcome);
-            turn.suggest_prompt(&request, |method, params| {
+            turn.end_and_suggest(outcome, &request, |method, params| {
                 connection.call(method, params, SUGGESTION_TIMEOUT)
             });
         });
