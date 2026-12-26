@@ -2128,7 +2128,7 @@ fn only_a_resumed_session_waits_for_the_users_servers_unless_they_chose() {
 }
 
 #[test]
-fn a_switch_claude_code_refused_leaves_the_model_unsure() {
+fn a_turn_whose_model_claude_code_refused_fails() {
     let mut parser = ClaudeParser::new(None);
     feed(
         &mut parser,
@@ -2138,6 +2138,46 @@ fn a_switch_claude_code_refused_leaves_the_model_unsure() {
         ],
     );
     assert!(parser.queue.state().model_unsure);
+    let stop: Value = serde_json::from_str(&parser.take_replies()[0]).unwrap();
+    assert_eq!(stop["request"]["subtype"], "interrupt");
+
+    let ended = feed(
+        &mut parser,
+        &[json!({ "type": "result", "subtype": "error_during_execution", "is_error": true })],
+    );
+    assert_eq!(
+        completions(&ended),
+        [TurnOutcome::Failed {
+            reason: TurnFailure::ProviderError {
+                detail: "unknown model".into()
+            }
+        }]
+    );
+    assert!(parser.queue.state().closing);
+}
+
+#[test]
+fn a_refused_switch_keeps_the_commands_left_running() {
+    let mut parser = ClaudeParser::new(None);
+    leave_sleep_running(&mut parser);
+    parser.queue.state().turn_open = true;
+
+    let ended = feed(
+        &mut parser,
+        &[
+            json!({ "type": "control_response", "response": { "subtype": "error",
+                "request_id": "hoshi-model", "error": "unknown model" } }),
+            json!({ "type": "control_response", "response": { "subtype": "success",
+                "request_id": "hoshi-interrupt" } }),
+        ],
+    );
+
+    assert!(matches!(
+        completions(&ended)[..],
+        [TurnOutcome::Failed { .. }]
+    ));
+    let queue = parser.queue.state();
+    assert!(!queue.closing && !queue.interrupted && !queue.turn_open);
 }
 
 #[test]
