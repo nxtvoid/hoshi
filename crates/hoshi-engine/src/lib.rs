@@ -49,6 +49,7 @@ mod setup_files;
 mod source_control;
 mod state;
 mod stream_batch;
+mod suggestions;
 pub mod table;
 mod task_branch;
 mod terminal;
@@ -107,8 +108,9 @@ pub use hoshi_forge::{
 };
 pub use hoshi_providers::MCP_SERVER_NAME;
 use hoshi_providers::{
-    CodexSetup, Installation, PendingSignIn, ProviderAdapter, RunningTurn, TitleRequest,
-    TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater, codex_account, run_update,
+    CodexSetup, Installation, PendingSignIn, PromptSuggestions, ProviderAdapter, RunningTurn,
+    TitleRequest, TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater,
+    codex_account, run_update,
 };
 use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
 use html_pages::Pages;
@@ -146,6 +148,9 @@ pub enum Notification {
     ContextUsage(ThreadContextUsage),
     /// The thread's cached context usage is no longer known, as after compaction without counts.
     ContextUsageCleared(String),
+    /// What the thread's composer offers as the user's next message, or that it offers none
+    /// any more.
+    PromptSuggestion(ThreadPromptSuggestion),
     /// The commands a thread's agent runs in the background, during its turn or after it;
     /// empty once none is left.
     BackgroundTasks(ThreadBackgroundTasks),
@@ -188,6 +193,12 @@ pub enum Notification {
 }
 
 pub type Notify = Arc<dyn Fn(Notification) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadPromptSuggestion {
+    pub thread_id: String,
+    pub text: Option<String>,
+}
 
 /// The enabled providers' CLIs and accounts, by provider id, as last checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -325,6 +336,9 @@ struct State {
     /// Pull requests read for links in the transcript, with when they were read.
     linked_pull_requests: HashMap<(RepositoryRef, u32), (Instant, PullRequest)>,
     context_usages: HashMap<String, ContextUsage>,
+    suggests_prompts: bool,
+    /// The threads whose composer offers a suggested message.
+    suggested: HashSet<String>,
     thread_titles: ThreadTitleSettings,
     browser: BrowserSettings,
     subagent_effort: SubagentEffort,
@@ -461,6 +475,11 @@ struct QueuedMessage {
 }
 
 impl QueuedMessage {
+    /// The user wrote it, not an agent or hoshi in their place.
+    fn typed(&self) -> bool {
+        self.from_user && self.author == MessageAuthor::User
+    }
+
     /// Whether its turn moves `thread` to another provider.
     fn moves(&self, thread: &hoshi_core::Thread) -> bool {
         self.to
@@ -630,6 +649,7 @@ struct ParkedTurn {
     attachments: Vec<MessageAttachment>,
     /// What the turn was started on, which a choice made while it waits doesn't change.
     runs_on: RunsOn,
+    from_user: bool,
 }
 
 /// The model and its options a turn runs on.
@@ -708,6 +728,8 @@ struct Turn {
     background: Option<ThreadBackgroundTasks>,
     /// Started by `/compact`, which never compacts again once idle.
     compacting: bool,
+    /// What the user may write after it is worth suggesting.
+    suggests: bool,
     /// What it hands its agent first, until delivered.
     handoff: Option<handoffs::TurnHandoff>,
     /// It runs in a process kept for a delegated task that owed its answer: the run the
@@ -859,6 +881,8 @@ impl Engine {
             browsing: Weak::new(),
             subagent_effort: SubagentEffort::default(),
             titles_to_refine: HashSet::new(),
+            suggests_prompts: false,
+            suggested: HashSet::new(),
             recovery: recovery::Recovery::default(),
             merged_worktrees: merged_worktrees::MergedWorktrees::default(),
         };
@@ -1933,7 +1957,8 @@ fn slug(title: &str) -> String {
     }
 }
 
-/// Starts a turn on `runs_on`, or on what its thread is set to.
+/// Starts a turn on `runs_on`, or on what its thread is set to. `from_user` when the user
+/// wrote its prompt, not an agent or hoshi.
 fn start_turn(
     state: &mut State,
     thread_id: &str,
@@ -1941,6 +1966,7 @@ fn start_turn(
     prompt: String,
     attachments: Vec<MessageAttachment>,
     runs_on: Option<RunsOn>,
+    from_user: bool,
 ) {
     state.idle_compactions.remove(thread_id);
     let Some(provider) = state
@@ -1982,6 +2008,7 @@ fn start_turn(
             prompt,
             attachments,
             runs_on,
+            from_user,
         });
         state.refresh_keep_awake();
         return;
@@ -2044,6 +2071,8 @@ fn start_turn(
             state.browser.agent_access,
         )
     });
+    let compacting = hoshi_core::is_compact_message(&prompt, !attachments.is_empty());
+    let suggests = from_user && !compacting && state.suggests_prompts;
     let mut request = TurnRequest {
         cwd: cwd.to_owned(),
         prompt,
@@ -2067,6 +2096,11 @@ fn start_turn(
         instructions,
         subagent_effort: state.subagent_effort,
         environment: servers::agent_environment(thread_id),
+        prompt_suggestions: match (state.suggests_prompts, suggests) {
+            (_, true) => PromptSuggestions::AfterTurn,
+            (true, false) if depth == 0 => PromptSuggestions::NotNow,
+            _ => PromptSuggestions::Off,
+        },
     };
     if let Some((session, cursor)) = fork_from {
         request.resume_session_id = Some(session);
@@ -2078,8 +2112,6 @@ fn start_turn(
         plan: request.plan_mode,
     };
     let delivers_inline = request.handoff.is_some() && !adapter.injects_context();
-    let compacting =
-        hoshi_core::is_compact_message(&request.prompt, !request.attachments.is_empty());
     let resumed = request
         .resume_session_id
         .as_deref()
@@ -2106,6 +2138,7 @@ fn start_turn(
                 cursor: None,
                 background,
                 compacting,
+                suggests,
                 handoff,
                 owes_answer: lingering.owes_answer,
                 modes,
@@ -2151,6 +2184,7 @@ fn start_turn(
                 cursor: None,
                 background: None,
                 compacting,
+                suggests,
                 handoff,
                 owes_answer: false,
                 modes,

@@ -79,6 +79,17 @@ impl SettingsView {
                                     })),
                             ),
                     )
+                    .child(
+                        SettingsRow::new(m::suggest_next_prompt_setting())
+                            .description(m::suggest_next_prompt_setting_description())
+                            .control(
+                                Switch::new("settings-suggest-next-prompt")
+                                    .checked(settings.general.suggest_next_prompt)
+                                    .on_change(self.toggler(cx, |settings, on| {
+                                        settings.general.suggest_next_prompt = on
+                                    })),
+                            ),
+                    )
                     .into_any_element(),
                 self.new_threads(cx),
                 self.new_projects(cx),

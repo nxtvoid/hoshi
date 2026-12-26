@@ -151,6 +151,7 @@ pub fn retry_settled(
             | ProviderOutput::WorkingDirectory { .. }
             | ProviderOutput::ContextUsageCleared
             | ProviderOutput::UsageLimits(_)
+            | ProviderOutput::PromptSuggestion { .. }
             | ProviderOutput::BackgroundTasks { .. }
             | ProviderOutput::ConversationCursor { .. }
             | ProviderOutput::ContextHandoffDelivered { .. }
@@ -254,6 +255,7 @@ fn record_turn_output(
         | ProviderOutput::ContextUsage(_)
         | ProviderOutput::ContextUsageCleared
         | ProviderOutput::UsageLimits(_)
+        | ProviderOutput::PromptSuggestion { .. }
         | ProviderOutput::WorkingDirectory { .. }
         | ProviderOutput::BackgroundTasks { .. }
         | ProviderOutput::ConversationCursor { .. }

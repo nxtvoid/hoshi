@@ -155,6 +155,10 @@ pub enum ProviderOutput {
     /// The process a completed turn left running for its background commands ended; nothing
     /// more comes from it.
     ProcessEnded,
+    /// What the user may well write next, predicted after a turn completed.
+    PromptSuggestion {
+        text: String,
+    },
     /// The provider failed to reach the model and tries again: attempt `attempt` of
     /// `max_attempts`, the next in `retry_in_ms`. Holds until the run's next output.
     Retrying {

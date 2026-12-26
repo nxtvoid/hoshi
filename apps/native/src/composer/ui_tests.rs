@@ -2838,3 +2838,134 @@ fn a_delegated_tasks_images_go_where_they_are_dropped(cx: &mut TestAppContext) {
     assert_eq!(filled, ["41-1", "41-2", "42-1"]);
     assert_eq!(attached, 1, "the one without a slot goes to the message");
 }
+
+fn offer(h: &mut Harness, text: &str) {
+    let (thread_id, text) = (h.thread_id.clone(), text.to_owned());
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        workspace.prompt_suggestions.insert(thread_id, text.into());
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn tab_right_or_a_click_writes_the_offered_prompt_without_sending_it(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-accept");
+    offer(&mut h, "now add tests");
+
+    for key in ["tab", "right"] {
+        assert!(shows(&mut h, "offered-prompt"));
+        h.cx.simulate_keystrokes(key);
+        h.cx.run_until_parked();
+        assert_eq!(value(&mut h), "now add tests", "{key}");
+        assert!(!shows(&mut h, "offered-prompt"));
+
+        h.composer.update_in(&mut h.cx, |composer, window, cx| {
+            composer.set_text("", window, cx)
+        });
+        h.cx.run_until_parked();
+    }
+
+    let accept = h.cx.debug_bounds("offered-prompt-accept").unwrap();
+    h.cx.simulate_click(accept.center(), gpui_kit::Modifiers::none());
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "now add tests");
+    h.cx.simulate_input("!");
+    assert_eq!(value(&mut h), "now add tests!", "the caret goes to its end");
+    assert!(user_messages(&mut h).is_empty());
+}
+
+#[gpui_kit::test]
+fn typing_hides_the_offered_prompt_and_escape_drops_it(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-escape");
+    offer(&mut h, "now add tests");
+
+    h.cx.simulate_input("n");
+    h.cx.run_until_parked();
+    assert!(!shows(&mut h, "offered-prompt"));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(value(&mut h), "n");
+
+    h.composer.update_in(&mut h.cx, |composer, window, cx| {
+        composer.set_text("", window, cx);
+        composer.focus(window, cx);
+    });
+    h.cx.run_until_parked();
+    assert!(shows(&mut h, "offered-prompt"));
+    h.cx.simulate_keystrokes("escape");
+    h.cx.run_until_parked();
+    assert!(!shows(&mut h, "offered-prompt"));
+    h.cx.simulate_keystrokes("tab");
+    assert_eq!(value(&mut h), "");
+}
+
+#[gpui_kit::test]
+fn an_offered_prompt_gives_way_to_a_pending_question(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-question");
+    offer(&mut h, "now add tests");
+    ask(
+        &mut h,
+        "q",
+        ItemContent::Questions {
+            questions: vec![question(&["Yes", "No"])],
+            status: RequestStatus::Pending,
+            answers: None,
+            answer_attachments: Vec::new(),
+        },
+    );
+    h.cx.run_until_parked();
+    assert!(!shows(&mut h, "offered-prompt"));
+}
+
+#[gpui_kit::test]
+fn a_long_offered_prompt_wraps_and_the_composer_grows_with_it(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-long");
+    let height = |h: &mut Harness| {
+        h.composer
+            .read_with(&h.cx, |composer, _| composer.editor_scroll.bounds())
+            .size
+            .height
+    };
+    let empty = height(&mut h);
+    offer(&mut h, "now add tests");
+    redraw(&mut h);
+    assert_eq!(height(&mut h), empty);
+
+    offer(&mut h, &"now add tests for the empty cart ".repeat(5));
+    redraw(&mut h);
+    assert!(height(&mut h) > empty);
+    assert!(!h.composer.read_with(&h.cx, |composer, _| composer.tall));
+
+    h.cx.simulate_keystrokes("escape");
+    redraw(&mut h);
+    assert_eq!(height(&mut h), empty);
+}
+
+#[gpui_kit::test]
+fn an_offered_prompt_takes_the_editors_line_at_another_interface_size(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-size");
+    let height = |h: &mut Harness| {
+        redraw(h);
+        h.composer
+            .read_with(&h.cx, |composer, _| composer.editor_scroll.bounds())
+            .size
+            .height
+    };
+    let normal = height(&mut h);
+    h.cx.update(|_, cx| {
+        hoshi_ui::theme::set_fonts(
+            hoshi_ui::theme::Fonts {
+                size: px(20.),
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let empty = height(&mut h);
+    assert!(empty > normal);
+
+    let line = px(20. * 1.25);
+    offer(&mut h, &"now add tests for the empty cart ".repeat(5));
+    let lines = (height(&mut h) - empty) / line;
+    assert!(lines >= 1. && lines.fract() == 0., "{lines} lines more");
+}

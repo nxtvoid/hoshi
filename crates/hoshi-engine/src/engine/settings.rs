@@ -37,6 +37,16 @@ impl Engine {
         lock(&self.state).recovery.continue_after_restart = on;
     }
 
+    /// Whether a thread's composer offers what the user may well write next. An agent process
+    /// running now without it keeps going so: the thread has suggestions from its next one.
+    pub fn set_suggest_next_prompt(&self, on: bool) {
+        let mut state = lock(&self.state);
+        state.suggests_prompts = on;
+        if !on {
+            state.withdraw_all_suggestions();
+        }
+    }
+
     /// Whether the computer stays awake while any agent works, and for a minute after.
     pub fn set_keep_awake(&self, on: bool) {
         lock(&self.state).keep_awake.set_enabled(on);

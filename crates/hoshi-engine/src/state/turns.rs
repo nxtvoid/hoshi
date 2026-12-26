@@ -186,6 +186,7 @@ impl State {
                 }
                 return;
             }
+            ProviderOutput::PromptSuggestion { .. } => return,
             ProviderOutput::WorkingDirectory { path } => {
                 self.follow_session(thread_id, turn_id, &path);
                 return;
@@ -293,6 +294,7 @@ impl State {
                 && ended_turn.as_ref().is_some_and(|turn| !turn.compacting);
             let workspace = ended_turn.and_then(|mut turn| {
                 let workspace = turn.workspace.take();
+                turn.suggests &= ended == Some(TurnOutcome::Completed);
                 self.keep_between_turns(thread_id, turn);
                 workspace
             });
@@ -462,6 +464,7 @@ impl State {
                 turn.prompt,
                 turn.attachments,
                 Some(turn.runs_on),
+                turn.from_user,
             );
         }
         self.refresh_keep_awake();
@@ -521,6 +524,7 @@ impl State {
         self.pending_worktree_checks.remove(thread_id);
         self.continuations.remove(thread_id);
         self.recovery.forget(thread_id);
+        self.withdraw_suggestion(thread_id);
         if let Some(folder) = self.chat_folder(thread_id) {
             let _ = std::fs::remove_dir_all(folder);
         }

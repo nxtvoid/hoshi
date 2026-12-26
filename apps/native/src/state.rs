@@ -193,6 +193,8 @@ pub struct Workspace {
     pub worktree_setups: HashMap<String, hoshi_core::WorktreeSetupRun>,
     /// How full each thread's context window was after its last model call.
     pub context_usages: HashMap<String, hoshi_core::ContextUsage>,
+    /// What each thread's composer offers as the user's next message.
+    pub prompt_suggestions: HashMap<String, SharedString>,
     /// The message each thread holds until its conversation is compacted.
     pub held_messages: HashMap<String, hoshi_core::HeldMessage>,
     /// Each thread's queued messages and whether it can be resumed, as the engine last told;
@@ -378,6 +380,7 @@ impl Workspace {
             sending_drafts: HashMap::new(),
             worktree_setups,
             context_usages,
+            prompt_suggestions: HashMap::new(),
             held_messages,
             queues: HashMap::new(),
             drafts_home: None,
@@ -666,6 +669,15 @@ impl Workspace {
                     cx.notify();
                 }
             }
+            Notification::PromptSuggestion(update) => {
+                match update.text {
+                    Some(text) => self
+                        .prompt_suggestions
+                        .insert(update.thread_id, text.into()),
+                    None => self.prompt_suggestions.remove(&update.thread_id),
+                };
+                cx.notify();
+            }
             Notification::HeldMessage(update) => {
                 match update.message {
                     Some(held) => self.held_messages.insert(update.thread_id, held),
@@ -711,6 +723,15 @@ impl Workspace {
                 self.worktree_setups.insert(run.thread_id.clone(), run);
                 cx.notify();
             }
+        }
+    }
+
+    /// The open thread's composer stops offering a message, until its next turn.
+    pub fn dismiss_prompt_suggestion(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread_id) = self.open_thread_id(cx)
+            && self.prompt_suggestions.remove(&thread_id).is_some()
+        {
+            cx.notify();
         }
     }
 

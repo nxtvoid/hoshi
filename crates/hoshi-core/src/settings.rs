@@ -83,6 +83,8 @@ pub struct GeneralSettings {
     /// The computer does not sleep while an agent works, and for a minute after; its display
     /// may still turn off.
     pub keep_awake_while_agents_work: bool,
+    /// After a turn, the empty composer offers what the user may well write next.
+    pub suggest_next_prompt: bool,
 }
 
 impl Default for GeneralSettings {
@@ -100,6 +102,7 @@ impl Default for GeneralSettings {
             snooze_presets: default_snooze_presets(),
             delete_merged_worktrees: false,
             keep_awake_while_agents_work: true,
+            suggest_next_prompt: true,
         }
     }
 }

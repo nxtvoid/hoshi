@@ -34,6 +34,7 @@ fn a_real_turn_streams_a_reply_and_resumes_its_session() {
             instructions: None,
             subagent_effort: SubagentEffort::Thread,
             environment: Vec::new(),
+            prompt_suggestions: Default::default(),
         };
         let sink = Box::new(move |output| {
             let _ = sender.send(output);
@@ -99,6 +100,7 @@ fn a_message_sent_as_the_turn_starts_doesnt_take_the_place_of_its_prompt() {
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     };
     let sink = Box::new(move |output| {
         let _ = sender.send(output);
@@ -203,6 +205,7 @@ fn a_real_turn_sees_an_attached_image() {
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     };
     let _turn = adapter
         .start_turn(
@@ -328,6 +331,7 @@ fn a_real_turn_reads_an_attached_pdf_and_a_file_by_its_path() {
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     };
     let _turn = adapter
         .start_turn(
@@ -398,6 +402,7 @@ fn run_answering(
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     };
     let sink = Box::new(move |output| {
         let _ = sender.send(output);
@@ -632,6 +637,7 @@ fn a_stopped_subagent_ends_and_the_turn_goes_on() {
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     };
     let sink = Box::new(move |output| {
         let _ = sender.send(output);
@@ -749,6 +755,7 @@ fn run_acting(
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     };
     let sink = Box::new(move |output| {
         let _ = sender.send(output);
@@ -860,6 +867,7 @@ fn a_message_is_answered_at_once_while_a_subagent_keeps_working() {
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     };
     let sink = Box::new(move |output| {
         let _ = sender.send(output);
@@ -982,6 +990,7 @@ fn watched_request(cwd: &std::path::Path, prompt: &str, session: Option<String>)
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     }
 }
 

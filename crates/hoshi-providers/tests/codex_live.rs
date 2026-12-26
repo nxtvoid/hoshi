@@ -55,6 +55,7 @@ fn request(cwd: &str, prompt: &str, resume: Option<String>) -> TurnRequest {
         instructions: Some("End every answer with the word over.".into()),
         subagent_effort: SubagentEffort::default(),
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     }
 }
 

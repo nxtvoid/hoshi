@@ -31,9 +31,9 @@ use crate::process::{ProcessTurn, Stdin, spawn_turn};
 use crate::version::{Version, parse_version};
 use crate::{
     CommitMessage, CommitMessageRequest, DEFERRED_TOOLS, GeneratedTitle, Installation,
-    MCP_SERVER_NAME, McpServer, OutputSink, ProviderAdapter, PullRequestText,
-    PullRequestTextRequest, RunningTurn, TitleRequest, TurnAttachment, TurnRequest, same_folder,
-    truncate, truncate_json,
+    MCP_SERVER_NAME, McpServer, OutputSink, PromptSuggestions, ProviderAdapter, PullRequestText,
+    PullRequestTextRequest, RunningTurn, TitleRequest, TurnAttachment, TurnRequest,
+    prompt_suggestion, same_folder, truncate, truncate_json,
 };
 use hoshi_core::{
     AccessMode, BackgroundTask, BankedResetSpend, ContextUsage, Effort, ProviderAccountStatus,
@@ -58,6 +58,7 @@ use subagents::Subagents;
 use tool_search::ToolSearch;
 use workflow::Workflows;
 
+const PROMPT_SUGGESTIONS_VERSION: Version = (2, 1, 269);
 const TOOL_INPUT_MAX_CHARS: usize = 2_000;
 const TOOL_OUTPUT_MAX_CHARS: usize = 8_000;
 
@@ -120,7 +121,7 @@ impl ClaudeCodeAdapter {
         if self.stale.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.refresh_version();
         }
-        *self.version.lock().unwrap_or_else(|e| e.into_inner())
+        self.known_version()
     }
 
     fn refresh_version(&self) {
@@ -147,6 +148,11 @@ impl ClaudeCodeAdapter {
             Duration::from_secs(5),
             64 * 1024,
         )?)
+    }
+
+    /// The version last read, without running the CLI for it.
+    fn known_version(&self) -> Option<Version> {
+        *self.version.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn version_text(&self) -> Option<String> {
@@ -326,6 +332,10 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         if request.access_mode == AccessMode::FullAccess {
             command.arg("--allow-dangerously-skip-permissions");
         }
+        command.args(suggestion_argument(
+            request.prompt_suggestions,
+            self.known_version(),
+        ));
         command.args(["--model", &turn_model.slug]);
         if let Some(effort) = &turn_model.effort {
             command.args(["--effort", effort]);
@@ -394,6 +404,16 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             resuming,
         }))
     }
+}
+
+/// Has the CLI predict the user's next message after each turn. A version that doesn't take
+/// the flag would not start with it, so one not known yet goes without.
+fn suggestion_argument(
+    suggestions: PromptSuggestions,
+    version: Option<Version>,
+) -> Option<&'static str> {
+    let takes_it = version.is_some_and(|version| version >= PROMPT_SUGGESTIONS_VERSION);
+    (suggestions != PromptSuggestions::Off && takes_it).then_some("--prompt-suggestions")
 }
 
 fn unix_millis() -> u64 {

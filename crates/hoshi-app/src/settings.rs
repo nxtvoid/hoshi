@@ -433,6 +433,7 @@ mod tests {
                 ],
                 delete_merged_worktrees: true,
                 keep_awake_while_agents_work: false,
+                suggest_next_prompt: false,
             },
             browser: BrowserSettings {
                 agent_access: false,

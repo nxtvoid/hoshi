@@ -26,6 +26,7 @@ fn request(cwd: &str, prompt: &str, resume: Option<String>) -> TurnRequest {
         instructions: None,
         subagent_effort: SubagentEffort::default(),
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     }
 }
 
