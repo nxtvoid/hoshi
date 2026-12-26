@@ -308,6 +308,9 @@ pub(crate) fn launch_on_disk(
 
 /// What tells the agent how to choose its subagents' model and effort; `None` when they
 /// run at the thread's own. `delegates` when it has hoshi's `delegate_task`.
+///
+/// The agent isn't told its own model and effort: the text would change with them, and lose
+/// the prompt cache. It only differs on Haiku or at low effort, to name none above those.
 pub(crate) fn instructions(
     catalog: &Manifest,
     policy: SubagentEffort,
@@ -319,20 +322,25 @@ pub(crate) fn instructions(
         return None;
     }
     let (slug, effort) = catalog.run(model, effort);
-    let model = super::models::instruction_model(&slug)?;
+    let focused_model = if slug.contains("haiku") {
+        "haiku"
+    } else {
+        "sonnet"
+    };
+    let focused_effort = match effort {
+        Some(Effort::Low) => Effort::Low,
+        _ => Effort::Medium,
+    }
+    .as_str();
     let tools = if delegates {
         "each Agent call and delegate_task"
     } else {
         "each Agent call"
     };
-    let yours = match effort {
-        Some(effort) => format!("{model} at {} effort", effort.as_str()),
-        None => model,
-    };
     Some(format!(
-        "Subagents and delegated tasks: you run on {yours}, their ceiling. These instructions ask you to set `model` and `effort` on {tools} by the work:\n\
+        "Subagents and delegated tasks: your own model and effort are their ceiling. These instructions ask you to set `model` and `effort` on {tools} by the work:\n\
          - Searching, reading or summarizing: model \"haiku\", effort \"low\".\n\
-         - A focused, well-defined change: model \"sonnet\", effort \"medium\".\n\
+         - A focused, well-defined change: model \"{focused_model}\", effort \"{focused_effort}\".\n\
          - Hard design, debugging, review or anything ambiguous: omit both to inherit yours.\n\
          Never above yours; the user's choice wins. Forks inherit yours."
     ))

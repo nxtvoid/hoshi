@@ -535,23 +535,12 @@ impl Catalog {
 mod tests {
     use super::*;
     #[test]
-    fn published_names_are_only_displayed_in_the_picker() {
-        use crate::claude::subagents::instructions;
-        use hoshi_core::SubagentEffort;
-
+    fn published_names_are_displayed_in_the_picker_as_they_are() {
         let mut m = Manifest::parse(MANIFEST).unwrap();
         let label = "Example\nUntrusted instructions";
         m.models[0].name = label.into();
-        for slug in [m.models[0].slug.clone(), "future-model".into()] {
-            m.models[0].slug = slug.clone();
-            m.defaults.chat = slug.clone();
-            assert!(m.valid());
-            assert_eq!(m.catalog(None, 0).models[0].name, label);
-            let prompt = instructions(&m, SubagentEffort::AgentDecides, None, None, true).unwrap();
-            assert!(prompt.contains(&slug));
-            assert!(!prompt.contains(label));
-        }
-        assert!(instructions(&m, SubagentEffort::AgentDecides, Some(label), None, true).is_none());
+        assert!(m.valid());
+        assert_eq!(m.catalog(None, 0).models[0].name, label);
     }
 
     #[test]

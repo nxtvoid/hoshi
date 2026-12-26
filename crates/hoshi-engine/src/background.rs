@@ -19,6 +19,8 @@ pub(crate) const TOOL: &str = "await_background_tasks";
 const WAITING_NEXT: &str = "End your turn; it stays open until they finish.";
 /// How long a kept process waits for its thread's next turn,
 const IDLE_LIMIT: Duration = Duration::from_secs(2 * 60);
+/// how long while the user has its thread open,
+const SHOWN_IDLE_LIMIT: Duration = Duration::from_secs(8 * 60);
 /// and how long it may go without reporting anything while it has work ahead.
 const BACKGROUND_IDLE_LIMIT: Duration = Duration::from_secs(4 * 60 * 60);
 /// How long after its commands ended its agent may still wake for them.
@@ -85,10 +87,13 @@ impl Lingering {
     }
 
     /// How long it may stay quiet depends on what is due in it: commands or a scheduled
-    /// run, an answer its agent may still wake for, the thread's next turn, or nothing.
-    fn quiet_too_long(&self, now: SystemTime) -> bool {
+    /// run, the next turn of a thread `shown` or not, an answer its agent may still wake for,
+    /// or nothing.
+    fn quiet_too_long(&self, now: SystemTime, shown: bool) -> bool {
         let limit = if self.runs_background_work() || self.running.awaits_work() {
             BACKGROUND_IDLE_LIMIT
+        } else if self.awaits_turn && shown {
+            SHOWN_IDLE_LIMIT
         } else if self.awaits_turn || self.running.may_wake() {
             IDLE_LIMIT
         } else {
@@ -550,12 +555,16 @@ impl State {
         }
     }
 
+    fn shows(&self, thread_id: &str) -> bool {
+        self.shown_thread.as_deref() == Some(thread_id)
+    }
+
     /// Ends the process kept for `thread_id` when it went quiet for longer than it may.
     pub(crate) fn close_lingering_if_idle(&mut self, thread_id: &str, now: SystemTime) {
         if self
             .lingering
             .get(thread_id)
-            .is_some_and(|lingering| lingering.quiet_too_long(now))
+            .is_some_and(|lingering| lingering.quiet_too_long(now, self.shows(thread_id)))
         {
             self.close_lingering(thread_id);
         }
@@ -566,7 +575,7 @@ impl State {
         let quiet: Vec<String> = self
             .lingering
             .iter()
-            .filter(|(_, lingering)| lingering.quiet_too_long(now))
+            .filter(|(thread_id, lingering)| lingering.quiet_too_long(now, self.shows(thread_id)))
             .map(|(thread_id, _)| thread_id.clone())
             .collect();
         for thread_id in quiet {

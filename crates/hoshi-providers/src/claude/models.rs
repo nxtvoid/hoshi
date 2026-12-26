@@ -140,17 +140,6 @@ pub(crate) fn manifest() -> Arc<Manifest> {
         .clone()
 }
 
-pub(super) fn instruction_model(slug: &str) -> Option<String> {
-    if !catalog::valid_id(slug) {
-        return None;
-    }
-    let bundle = manifest();
-    Some(match bundle.models.iter().find(|m| m.slug == slug) {
-        Some(model) => format!("{} ({slug})", model.name),
-        None => slug.to_owned(),
-    })
-}
-
 impl Manifest {
     fn parse(text: &str) -> serde_json::Result<Self> {
         serde_json::from_str(text)

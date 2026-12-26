@@ -328,6 +328,12 @@ impl Engine {
         lock(&self.state).streamed = thread_ids;
     }
 
+    /// The thread the UI shows, `None` for none: its agent process waits longer for its next
+    /// turn.
+    pub fn show_thread(&self, thread_id: Option<String>) {
+        lock(&self.state).shown_thread = thread_id;
+    }
+
     /// Ends the agent processes kept between turns, and the commands running in them, as
     /// when the app quits.
     pub fn close_lingering_agents(&self) {
