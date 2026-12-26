@@ -46,7 +46,7 @@ const SCREENCAST_STAGED_NAV_WINDOW: Duration = Duration::from_secs(8);
 const SCREENCAST_BURST_WINDOW: Duration = Duration::from_millis(400);
 const SCREENCAST_SETTLE_FRAME_TTL: Duration = Duration::from_secs(2);
 const SETTLE_WAKE_SLICE: Duration = Duration::from_millis(50);
-const MAX_SETTLE_TIMEOUT_RETRIES: usize = 4;
+const MAX_SETTLE_RETRIES: usize = 4;
 const MAX_SCALE: f64 = 3.0;
 const METRICS_RECOVERY_COOLDOWN: Duration = Duration::from_millis(250);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1207,7 +1207,7 @@ fn schedule_screencast_settle_stages(
         let mut wait = delays[0];
         let mut stop_confirmed = false;
         let mut stop_may_have_sent = false;
-        let mut timeout_retries = 0usize;
+        let mut retries = 0usize;
         let reset_for_nav = |state: &mut Viewport,
                              observed_nav_gen: &mut u64,
                              delays: &mut &'static [Duration],
@@ -1321,7 +1321,7 @@ fn schedule_screencast_settle_stages(
                     .and_then(|d| lock(&d).as_ref().map(Dialog::says))
             };
             if dialog_reason().is_some() {
-                timeout_retries = 0;
+                retries = 0;
                 wait = retry_poll;
                 continue;
             }
@@ -1410,15 +1410,15 @@ fn schedule_screencast_settle_stages(
                     drop(metrics_guard);
                     if dialog_reason().is_some() || stop_dialog_cancelled.load(Ordering::Acquire) {
                         drop(_screencast_guard);
-                        timeout_retries = 0;
+                        retries = 0;
                         wait = retry_poll;
                         continue;
                     }
                     if error.contains("didn't answer") {
-                        timeout_retries += 1;
-                        if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
+                        retries += 1;
+                        if retries <= MAX_SETTLE_RETRIES {
                             drop(_screencast_guard);
-                            wait = Duration::from_millis(100 << (timeout_retries - 1))
+                            wait = Duration::from_millis(100 << (retries - 1))
                                 .min(Duration::from_millis(800));
                             continue;
                         }
@@ -1488,7 +1488,7 @@ fn schedule_screencast_settle_stages(
                 drop(_screencast_guard);
                 stop_confirmed = false;
                 stop_may_have_sent = false;
-                timeout_retries = 0;
+                retries = 0;
                 let mut state = lock(&viewport_arc);
                 if !state.streaming || state.stream_epoch != epoch {
                     return;
@@ -1546,16 +1546,17 @@ fn schedule_screencast_settle_stages(
             drop(metrics_guard);
             if dialog_reason().is_some() || start_dialog_cancelled.load(Ordering::Acquire) {
                 drop(_screencast_guard);
-                timeout_retries = 0;
+                retries = 0;
                 wait = retry_poll;
                 continue;
             }
-            if error.contains("didn't answer") {
-                timeout_retries += 1;
-                if timeout_retries <= MAX_SETTLE_TIMEOUT_RETRIES {
+            // During a renderer swap the old page can be inactive before frameNavigated arrives.
+            if error.contains("didn't answer") || error == "Not attached to an active page" {
+                retries += 1;
+                if retries <= MAX_SETTLE_RETRIES {
                     drop(_screencast_guard);
-                    wait = Duration::from_millis(100 << (timeout_retries - 1))
-                        .min(Duration::from_millis(800));
+                    wait =
+                        Duration::from_millis(100 << (retries - 1)).min(Duration::from_millis(800));
                     continue;
                 }
             }
@@ -3650,6 +3651,99 @@ mod tests {
 
         drop(connection);
         let _ = server.join();
+    }
+
+    #[test]
+    fn screencast_settle_resumes_after_start_hits_an_inactive_page_during_navigation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let mut methods = Vec::new();
+            let mut inactive = true;
+            while let Ok(tungstenite::Message::Text(text)) = socket.read() {
+                let call: Value = serde_json::from_str(&text).unwrap();
+                let method = call["method"].as_str().unwrap();
+                methods.push(method.to_owned());
+                let swapping = method == "Page.startScreencast" && inactive;
+                let reply = if swapping {
+                    json!({
+                        "id": call["id"],
+                        "error": {"message": "Not attached to an active page"}
+                    })
+                } else {
+                    json!({"id": call["id"], "result": {}})
+                };
+                socket
+                    .send(tungstenite::Message::text(reply.to_string()))
+                    .unwrap();
+                if swapping {
+                    inactive = false;
+                    let navigation = json!({"method": "Page.frameNavigated", "sessionId": "s"});
+                    socket
+                        .send(tungstenite::Message::text(navigation.to_string()))
+                        .unwrap();
+                }
+            }
+            methods
+        });
+
+        let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
+        let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
+        let nav_viewport = viewport.clone();
+        connection.add_listener(move |event, seq| {
+            if event.method == "Page.frameNavigated" {
+                let mut state = lock(&nav_viewport);
+                state.note_navigation(seq, true);
+                assert!(state.arm_navigation_settle(Instant::now()).is_none());
+            }
+            true
+        });
+        let plan = {
+            let mut state = lock(&viewport);
+            state.start_stream();
+            state.record_good_frame(Instant::now(), 1, true).unwrap()
+        };
+        let metrics_lock = Arc::new(TimedLock::new());
+        let screencast_lock = Arc::new(TimedLock::new());
+        schedule_screencast_settle_stages(
+            SettleContext {
+                connection: &connection,
+                session: "s",
+                screencast_lock: &Arc::downgrade(&screencast_lock),
+                metrics_lock: &Arc::downgrade(&metrics_lock),
+                screen: &Weak::new(),
+                viewport: &viewport,
+                dialog: &Weak::new(),
+            },
+            plan,
+            SettleConfig {
+                burst_delays: &[Duration::ZERO],
+                nav_delays: &[Duration::ZERO; 2],
+                call_timeout: RECOVERY_TIMEOUT,
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&viewport).settle_pending {
+            assert!(Instant::now() < deadline, "settle did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(connection);
+        let methods = server.join().unwrap();
+        assert!(lock(&viewport).streaming, "{methods:?}");
+        assert_eq!(
+            methods,
+            [
+                "Page.stopScreencast",
+                "Page.startScreencast",
+                "Page.startScreencast",
+                "Page.stopScreencast",
+                "Page.startScreencast",
+                "Page.stopScreencast",
+                "Page.startScreencast",
+            ]
+        );
     }
 
     #[test]
