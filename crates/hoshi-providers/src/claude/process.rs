@@ -327,15 +327,19 @@ pub(super) fn ended_process(outcome: TurnOutcome, timed_out: Option<String>) -> 
 
 /// Asks the process to stop, and kills it after `grace` if it still runs then.
 pub(super) fn ask_to_stop(process: &LiveProcess, grace: Duration) {
-    let request = json!({
+    kill_after(process.clone(), grace);
+    if !process.stdin().write_line(&interrupt_request()) {
+        process.interrupt();
+    }
+}
+
+pub(super) fn interrupt_request() -> String {
+    json!({
         "type": "control_request",
         "request_id": INTERRUPT_REQUEST_ID,
         "request": { "subtype": "interrupt" },
-    });
-    kill_after(process.clone(), grace);
-    if !process.stdin().write_line(&request.to_string()) {
-        process.interrupt();
-    }
+    })
+    .to_string()
 }
 
 /// Kills `process` after `grace` if it still runs then, stdin closed or not.

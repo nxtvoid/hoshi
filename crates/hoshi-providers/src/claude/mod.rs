@@ -46,6 +46,7 @@ use prompt::MediaBudget;
 use requests::{Access, Grants, Requests};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -315,6 +316,10 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             .arg("--replay-user-messages")
             // `-p` leaves the task list tools out unless asked for.
             .env("CLAUDE_CODE_ENABLE_TODO_TOOLS", "1")
+            .envs(mcp_wait(
+                request.resume_session_id.is_some(),
+                std::env::var_os(MCP_NONBLOCKING).as_deref(),
+            ))
             .envs(request.environment.iter().map(|(key, value)| (key, value)))
             .args(["--permission-mode", access.permission_mode()]);
         // Also lets an accepted plan hand the session back to full access.

@@ -208,16 +208,14 @@ fn without_a_turn_model_nothing_is_known() {
     assert_eq!(subagents.started(None, "toolu_1", &json!({})), None);
 }
 
+fn told(model: Option<&str>, effort: Option<Effort>, delegates: bool) -> String {
+    let policy = SubagentEffort::AgentDecides;
+    instructions(&manifest(), policy, model, effort, delegates).unwrap()
+}
+
 #[test]
 fn the_subagent_instructions_match_their_budget() {
-    let told = instructions(
-        &manifest(),
-        SubagentEffort::AgentDecides,
-        Some("opus"),
-        Some(Effort::Medium),
-        true,
-    )
-    .unwrap();
+    let told = told(Some("opus"), Some(Effort::Medium), true);
     let budget: serde_json::Value =
         serde_json::from_str(include_str!("../../../../../agent-context-budget.json")).unwrap();
     assert_eq!(
@@ -229,42 +227,28 @@ fn the_subagent_instructions_match_their_budget() {
 
 #[test]
 fn the_agent_is_told_to_choose_only_when_it_decides() {
-    assert_eq!(
-        instructions(
-            &manifest(),
-            SubagentEffort::Thread,
-            Some("opus"),
-            Some(Effort::Max),
-            true
-        ),
-        None
-    );
-    let told = instructions(
-        &manifest(),
-        SubagentEffort::AgentDecides,
-        Some("opus"),
-        Some(Effort::Max),
-        true,
-    )
-    .unwrap();
+    let policy = SubagentEffort::Thread;
+    assert_eq!(instructions(&manifest(), policy, None, None, true), None);
+    assert!(told(None, None, true).contains("delegate_task"));
+    assert!(!told(None, None, false).contains("delegate_task"));
+}
+
+#[test]
+fn what_the_agent_is_told_differs_only_on_haiku_or_at_low_effort() {
+    let medium = told(Some("opus"), Some(Effort::Medium), true);
     assert!(
-        told.contains("Claude Opus 5.6 (claude-opus-5-6) at max effort"),
-        "{told}"
+        medium.contains("model \"sonnet\", effort \"medium\""),
+        "{medium}"
     );
-    assert!(told.contains("delegate_task"));
-    let alone = instructions(&manifest(), SubagentEffort::AgentDecides, None, None, false).unwrap();
-    assert!(alone.contains("at medium effort"), "{alone}");
-    assert!(!alone.contains("delegate_task"));
-    let no_levels = instructions(
-        &manifest(),
-        SubagentEffort::AgentDecides,
-        Some("haiku-4.5"),
-        None,
-        false,
-    )
-    .unwrap();
-    assert!(
-        no_levels.contains("Claude Haiku 4.5 (claude-haiku-4-5),"),
-        "{no_levels}"
-    );
+    for effort in [Effort::High, Effort::Xhigh, Effort::Max] {
+        assert_eq!(told(Some("opus"), Some(effort), true), medium);
+    }
+    assert_eq!(told(Some("sonnet"), Some(Effort::Medium), true), medium);
+    let low = told(Some("opus"), Some(Effort::Low), true);
+    assert!(low.contains("model \"sonnet\", effort \"low\""), "{low}");
+    assert!(!low.contains("medium"), "{low}");
+    for haiku in ["haiku", "haiku-4.5"] {
+        let told = told(Some(haiku), Some(Effort::Medium), true);
+        assert!(!told.contains("sonnet"), "{told}");
+    }
 }

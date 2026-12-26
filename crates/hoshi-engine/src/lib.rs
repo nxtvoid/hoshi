@@ -423,6 +423,8 @@ struct State {
     viewers: HashMap<ForgeKind, String>,
     /// The threads whose transcripts the UI holds, the only ones whose text streams to it.
     streamed: Vec<String>,
+    /// The thread the UI shows.
+    shown_thread: Option<String>,
     recovery: recovery::Recovery,
     merged_worktrees: merged_worktrees::MergedWorktrees,
 }
@@ -850,6 +852,7 @@ impl Engine {
             watch_reads: HashMap::new(),
             pending_wakes: HashMap::new(),
             streamed: Vec::new(),
+            shown_thread: None,
             viewers: HashMap::new(),
             thread_titles: ThreadTitleSettings::default(),
             browser: BrowserSettings::default(),

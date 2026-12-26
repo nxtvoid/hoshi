@@ -97,6 +97,8 @@ pub struct ClaudeParser {
     pub(super) up: bool,
     /// The process is resuming an existing session rather than starting fresh.
     pub(super) resuming: bool,
+    /// Why Claude Code refused the model or effort the turn asked for.
+    pub(super) refused_switch: Option<String>,
     pub(super) workflows: Workflows,
 }
 
@@ -221,7 +223,7 @@ impl ClaudeParser {
                     Some(INTERRUPT_REQUEST_ID) => return self.interrupt_answered(),
                     Some(MODEL_REQUEST_ID | FLAGS_REQUEST_ID) => {
                         if response["subtype"] == "error" {
-                            self.queue.state().model_unsure = true;
+                            self.switch_refused(response["error"].as_str());
                         }
                         return Vec::new();
                     }
@@ -992,6 +994,15 @@ impl ClaudeParser {
         queue: &mut QueueState,
         outcome: TurnOutcome,
     ) -> Vec<ProviderOutput> {
+        let outcome = match self.refused_switch.take() {
+            Some(detail) => {
+                queue.interrupted = false;
+                TurnOutcome::Failed {
+                    reason: TurnFailure::ProviderError { detail },
+                }
+            }
+            None => outcome,
+        };
         let lingers = !queue.interrupted
             && (outcome == TurnOutcome::Completed
                 || !self.background_commands.is_empty()
@@ -1517,6 +1528,20 @@ impl ClaudeParser {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Claude Code would answer the message on the model and effort it had: stops it, and the
+    /// turn fails.
+    pub(super) fn switch_refused(&mut self, error: Option<&str>) {
+        let mut queue = self.queue.state();
+        queue.model_unsure = true;
+        if !queue.turn_open {
+            return;
+        }
+        queue.interrupted = true;
+        drop(queue);
+        self.refused_switch = Some(error.unwrap_or("the model was refused").to_owned());
+        self.replies.push(interrupt_request());
     }
 
     /// Claude Code agreed to stop. A run going on ends with its result; with none, the turn

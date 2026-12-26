@@ -374,10 +374,7 @@ fn the_agent_is_told_how_to_choose_its_subagents_only_when_it_decides() {
     };
     let told = system_prompt(&manifest(), &decides, None, ToolSearch::Deferred).unwrap();
     assert!(told.starts_with("hoshi's own\n"), "{told}");
-    assert!(
-        told.contains("Claude Opus 5.5 (claude-opus-5-5) at high effort"),
-        "{told}"
-    );
+    assert!(told.contains("each Agent call"), "{told}");
     assert!(!told.contains("delegate_task"));
     let launch = Launch {
         model: turn_model(&manifest(), &decides, None),
@@ -2091,7 +2088,47 @@ fn a_turn_on_another_model_or_effort_switches_the_process_in_place() {
 }
 
 #[test]
-fn a_switch_claude_code_refused_leaves_the_model_unsure() {
+fn an_agent_that_chooses_its_subagents_effort_switches_its_own_in_place() {
+    let turn = |effort| TurnRequest {
+        effort: Some(effort),
+        subagent_effort: SubagentEffort::AgentDecides,
+        ..request("/repo", "hi")
+    };
+    let high = turn(Effort::High);
+    let launch = Launch {
+        model: turn_model(&manifest(), &high, None),
+        instructions: system_prompt(&manifest(), &high, None, ToolSearch::Deferred),
+        ..launch("/repo")
+    };
+    assert!(launch.instructions.is_some());
+    let mut queue = QueueState {
+        turn_open: false,
+        ..QueueState::default()
+    };
+    let lines = next_turn(&launch, None, Some("s1"), &mut queue, &turn(Effort::Max)).unwrap();
+    let switch: Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(switch["request"]["settings"]["effortLevel"], "max");
+
+    queue.turn_open = false;
+    assert_eq!(
+        next_turn(&launch, None, Some("s1"), &mut queue, &turn(Effort::Low)),
+        Err(Misfit::Instructions)
+    );
+}
+
+#[test]
+fn only_a_resumed_session_waits_for_the_users_servers_unless_they_chose() {
+    assert_eq!(
+        mcp_wait(true, None),
+        Some(("MCP_CONNECTION_NONBLOCKING", "0"))
+    );
+    assert!(mcp_wait(true, Some("".as_ref())).is_some());
+    assert_eq!(mcp_wait(true, Some("1".as_ref())), None);
+    assert_eq!(mcp_wait(false, None), None);
+}
+
+#[test]
+fn a_turn_whose_model_claude_code_refused_fails() {
     let mut parser = ClaudeParser::new(None);
     feed(
         &mut parser,
@@ -2101,6 +2138,46 @@ fn a_switch_claude_code_refused_leaves_the_model_unsure() {
         ],
     );
     assert!(parser.queue.state().model_unsure);
+    let stop: Value = serde_json::from_str(&parser.take_replies()[0]).unwrap();
+    assert_eq!(stop["request"]["subtype"], "interrupt");
+
+    let ended = feed(
+        &mut parser,
+        &[json!({ "type": "result", "subtype": "error_during_execution", "is_error": true })],
+    );
+    assert_eq!(
+        completions(&ended),
+        [TurnOutcome::Failed {
+            reason: TurnFailure::ProviderError {
+                detail: "unknown model".into()
+            }
+        }]
+    );
+    assert!(parser.queue.state().closing);
+}
+
+#[test]
+fn a_refused_switch_keeps_the_commands_left_running() {
+    let mut parser = ClaudeParser::new(None);
+    leave_sleep_running(&mut parser);
+    parser.queue.state().turn_open = true;
+
+    let ended = feed(
+        &mut parser,
+        &[
+            json!({ "type": "control_response", "response": { "subtype": "error",
+                "request_id": "hoshi-model", "error": "unknown model" } }),
+            json!({ "type": "control_response", "response": { "subtype": "success",
+                "request_id": "hoshi-interrupt" } }),
+        ],
+    );
+
+    assert!(matches!(
+        completions(&ended)[..],
+        [TurnOutcome::Failed { .. }]
+    ));
+    let queue = parser.queue.state();
+    assert!(!queue.closing && !queue.interrupted && !queue.turn_open);
 }
 
 #[test]

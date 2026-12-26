@@ -1271,6 +1271,7 @@ impl Workspace {
     }
 
     /// Streams the text of every transcript held, the open one and the recent ones.
+    /// Tells the engine which one is open.
     fn stream_held(&self, cx: &App) {
         let ids = self
             .open
@@ -1279,6 +1280,7 @@ impl Workspace {
             .map(|held| held.read(cx).thread_id.clone())
             .collect();
         self.engine.stream_threads(ids);
+        self.engine.show_thread(self.open_thread_id(cx));
     }
 
     /// Whether `thread` is the open transcript or one of the recent ones, kept up to date.

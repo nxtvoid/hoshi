@@ -9189,6 +9189,37 @@ fn archiving_or_deleting_a_thread_ends_the_process_its_turn_kept() {
 }
 
 #[test]
+fn the_process_of_the_open_thread_waits_longer_for_its_next_turn() {
+    let (harness, process) = leave_process_waiting("kept-process-open");
+    let now = SystemTime::now();
+    let end_idle = |minutes: u64| {
+        lock(&harness.engine.state).close_idle_lingering(now + Duration::from_secs(minutes * 60));
+        *process.closed.lock().unwrap()
+    };
+
+    harness.engine.show_thread(Some("t".into()));
+    assert!(!end_idle(7));
+    assert!(end_idle(9));
+
+    for (name, next) in [("other", Some("other".to_owned())), ("draft", None)] {
+        let (harness, process) = leave_process_waiting(&format!("kept-process-left-{name}"));
+        harness.engine.show_thread(Some("t".into()));
+        harness.engine.show_thread(next);
+        let later = SystemTime::now() + Duration::from_secs(3 * 60);
+        lock(&harness.engine.state).close_idle_lingering(later);
+        assert!(*process.closed.lock().unwrap(), "{name}");
+    }
+
+    let (harness, process) = leave_process_waiting("kept-process-answered");
+    harness.engine.show_thread(Some("t".into()));
+    let mut state = lock(&harness.engine.state);
+    state.lingering.get_mut("t").unwrap().awaits_turn = false;
+    state.close_idle_lingering(SystemTime::now() + Duration::from_secs(10));
+    drop(state);
+    assert!(*process.closed.lock().unwrap(), "no next turn is due in it");
+}
+
+#[test]
 fn a_kept_process_that_stays_quiet_too_long_is_ended() {
     let (harness, process) = leave_dev_server_running("kept-process-quiet");
     let now = SystemTime::now();

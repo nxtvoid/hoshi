@@ -287,6 +287,18 @@ impl ClaudeTurn {
     }
 }
 
+pub(super) const MCP_NONBLOCKING: &str = "MCP_CONNECTION_NONBLOCKING";
+
+/// Makes a resumed session wait for the user's MCP servers: its first request would go out
+/// before they connect, and Claude Code would tell the agent they disconnected. `own` is
+/// what the user set themselves, which stays; Claude Code takes an empty one as unset.
+pub(super) fn mcp_wait(
+    resuming: bool,
+    own: Option<&OsStr>,
+) -> Option<(&'static str, &'static str)> {
+    (resuming && own.is_none_or(OsStr::is_empty)).then_some((MCP_NONBLOCKING, "0"))
+}
+
 /// An hour for the user to answer a card, and some slack, as t3code gives its tools.
 pub(super) const MCP_TOOL_TIMEOUT_MS: u64 = 65 * 60 * 1000;
 
