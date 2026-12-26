@@ -66,6 +66,7 @@ pub fn open(
         let files = cx
             .background_spawn(async move { engine.thread_diff_files(&id, DiffScope::Uncommitted) })
             .await
+            .map(|changes| changes.files)
             .unwrap_or_default();
         reader
             .update(cx, |form, cx| {

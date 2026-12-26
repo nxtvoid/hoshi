@@ -7,13 +7,19 @@ use gpui_kit::*;
 use hoshi_core::{
     CommandError, DiffFile, DiffFileStatus, DiffPlace, DiffScope, DiffSide, FileDiff,
 };
-use hoshi_engine::Engine;
+use hoshi_engine::{Changes, Engine};
 use hoshi_ui::assets::file_icon;
 use hoshi_ui::prelude::*;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a read takes before placeholders stand in for what it reads, so that a quick one
+/// doesn't flash them.
+const SLOW_READ: Duration = Duration::from_millis(150);
 
 /// Where a list of changed files comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,15 +30,17 @@ pub enum Source {
 }
 
 impl Source {
-    fn files(
-        &self,
-        engine: &Engine,
-        thread_id: &str,
-    ) -> Result<Vec<DiffFile>, Option<CommandError>> {
+    fn files(&self, engine: &Engine, thread_id: &str) -> Result<Changes, Option<CommandError>> {
         match self {
             Self::Thread(scope) => engine.thread_diff_files(thread_id, *scope).map_err(Some),
             Self::Turn(turn_id) => engine.turn_diff_files(thread_id, turn_id).map_err(Some),
-            Self::PullRequest => engine.pull_request_files(thread_id).ok_or(None),
+            Self::PullRequest => engine
+                .pull_request_files(thread_id)
+                .map(|files| Changes {
+                    base: String::new(),
+                    files,
+                })
+                .ok_or(None),
         }
     }
 
@@ -41,15 +49,16 @@ impl Source {
         &self,
         engine: &Engine,
         thread_id: &str,
+        base: &str,
         file: &DiffFile,
     ) -> Result<Option<FileDiff>, ()> {
         match self {
-            Self::Thread(scope) => engine
-                .thread_file_diff(thread_id, *scope, file)
+            Self::Thread(_) => engine
+                .thread_file_diff(thread_id, base, file)
                 .map(Some)
                 .map_err(drop),
             Self::Turn(turn_id) => engine
-                .turn_file_diff(thread_id, turn_id, file)
+                .turn_file_diff(thread_id, turn_id, base, file)
                 .map(Some)
                 .map_err(drop),
             Self::PullRequest => Ok(engine.pull_request_file_diff(thread_id, &file.path)),
@@ -64,6 +73,8 @@ pub enum Files {
 }
 
 pub enum FileDiffState {
+    /// Read for the first time, and slow to come.
+    Loading,
     Ready {
         lines: Rc<Vec<DiffLine>>,
         truncated: bool,
@@ -93,6 +104,7 @@ pub enum RowKind {
     File,
     Line(usize),
     Remark(DiffPlace, Remark),
+    Loading,
     Note(Note),
 }
 
@@ -270,6 +282,7 @@ pub fn build_rows(
         }
         match diffs.get(&file.path) {
             None => {}
+            Some(FileDiffState::Loading) => rows.push(row(RowKind::Loading)),
             Some(FileDiffState::Failed) => rows.push(row(RowKind::Note(Note::Failed))),
             Some(FileDiffState::Unavailable) => {
                 rows.push(row(RowKind::Note(Note::Unavailable)));
@@ -314,6 +327,23 @@ pub fn totals(files: &[DiffFile]) -> (u32, u32) {
     })
 }
 
+/// What reading a file's diff gave.
+enum DiffRead {
+    /// The diff that already shows.
+    Same,
+    Lines(Arc<FileDiff>, Vec<DiffLine>),
+    Unavailable,
+    Failed,
+}
+
+/// A file's diff being read.
+struct Reading {
+    /// Whether it changed meanwhile, so it is read once more afterwards.
+    again: bool,
+    _task: Task<()>,
+    _slow: Option<Task<()>>,
+}
+
 /// Changed files that each open to their diff, loaded only when opened. One virtual list for
 /// every file, so long diffs only build the lines in view.
 pub struct ChangedFiles {
@@ -321,14 +351,28 @@ pub struct ChangedFiles {
     thread_id: String,
     source: Source,
     files: Files,
+    /// What the files were compared with.
+    base: String,
     positions: HashMap<String, usize>,
     open: HashSet<String>,
+    /// The diffs read, also of files closed since, which show them again while they are read.
     diffs: HashMap<String, FileDiffState>,
+    /// The text of each diff that shows its lines, to tell whether another read changed it.
+    texts: HashMap<String, Arc<FileDiff>>,
     /// The files whose diff shows as it was, while it is read again.
     outdated: HashSet<String>,
     rows: Vec<Row>,
     list: ListState,
-    generation: usize,
+    /// How many times the files were asked to be read again.
+    asked: usize,
+    /// The files being read, one read at a time: asked again meanwhile, they are read once
+    /// more afterwards, so a slow read always gets to show.
+    listing: Option<Task<()>>,
+    relist: bool,
+    /// Whether the first list is slow to come; the task waits to tell.
+    slow_list: bool,
+    slow_list_wait: Option<Task<()>>,
+    reading: HashMap<String, Reading>,
     /// Opened and scrolled into view when the files arrive.
     focus_path: Option<String>,
     /// How far each open file's diff is scrolled sideways when lines don't wrap.
@@ -340,6 +384,9 @@ pub struct ChangedFiles {
     /// The list's width when it last drew; the list can't be asked while it builds rows.
     viewport: Pixels,
     remarks: Option<Remarks>,
+    /// How long each read takes before it begins, on the test's clock.
+    #[cfg(test)]
+    pub read_delay: Duration,
 }
 
 /// What a sideways scrollbar thumb drags.
@@ -384,19 +431,28 @@ impl ChangedFiles {
             thread_id,
             source,
             files: Files::Loading,
+            base: String::new(),
             positions: HashMap::new(),
             open: HashSet::new(),
             diffs: HashMap::new(),
+            texts: HashMap::new(),
             outdated: HashSet::new(),
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
-            generation: 0,
+            asked: 0,
+            listing: None,
+            relist: false,
+            slow_list: false,
+            slow_list_wait: None,
+            reading: HashMap::new(),
             focus_path,
             scroll_x: HashMap::new(),
             widths: HashMap::new(),
             thumb: None,
             viewport: px(0.),
             remarks: None,
+            #[cfg(test)]
+            read_delay: Duration::ZERO,
         };
         this.reload(cx);
         this
@@ -476,6 +532,10 @@ impl ChangedFiles {
         self.positions.clear();
         self.open.clear();
         self.diffs.clear();
+        self.texts.clear();
+        self.listing = None;
+        self.slow_list = false;
+        self.reading.clear();
         self.scroll_x.clear();
         self.widths.clear();
         self.rows.clear();
@@ -485,43 +545,69 @@ impl ChangedFiles {
 
     /// Reads the files again, and the diffs that are open, keeping what shows meanwhile.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
+        self.asked += 1;
         self.outdated = self.diffs.keys().cloned().collect();
         cx.emit(DiffEvent::Rereading);
         cx.notify();
-        let generation = self.generation;
+        if self.listing.is_some() {
+            self.relist = true;
+        } else {
+            self.list_files(cx);
+        }
+    }
+
+    fn list_files(&mut self, cx: &mut Context<Self>) {
+        self.relist = false;
+        self.slow_list_wait = matches!(self.files, Files::Loading).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SLOW_READ).await;
+                this.update(cx, |this, cx| {
+                    this.slow_list = true;
+                    cx.notify();
+                })
+                .ok();
+            })
+        });
         let (engine, thread_id, source) = (
             self.engine.clone(),
             self.thread_id.clone(),
             self.source.clone(),
         );
-        cx.spawn(async move |this, cx| {
-            let files = cx
+        #[cfg(test)]
+        let delay = self.read_delay;
+        self.listing = Some(cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            cx.background_executor().timer(delay).await;
+            let changes = cx
                 .background_spawn(async move { source.files(&engine, &thread_id) })
                 .await;
             this.update(cx, |this, cx| {
-                if this.generation == generation {
-                    this.receive_files(files, cx);
+                this.listing = None;
+                if this.relist {
+                    this.list_files(cx);
                 }
+                this.receive_files(changes, cx);
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     fn receive_files(
         &mut self,
-        files: Result<Vec<DiffFile>, Option<CommandError>>,
+        changes: Result<Changes, Option<CommandError>>,
         cx: &mut Context<Self>,
     ) {
-        let files = match files {
-            Ok(files) => files,
+        self.slow_list_wait = None;
+        let Changes { base, files } = match changes {
+            Ok(changes) => changes,
+            Err(_) if self.listing.is_some() && matches!(self.files, Files::Ready(_)) => return,
             Err(error) => {
                 self.files = Files::Failed(error);
                 self.rebuild(cx);
                 return;
             }
         };
+        self.base = base;
         self.positions = files
             .iter()
             .enumerate()
@@ -529,25 +615,26 @@ impl ChangedFiles {
             .collect();
         let focus = self
             .focus_path
-            .take()
+            .take_if(|path| self.positions.contains_key(path) || self.listing.is_none())
             .filter(|path| self.positions.contains_key(path));
         if let Some(path) = &focus {
             self.open.insert(path.clone());
         }
-        self.open.retain(|path| self.positions.contains_key(path));
-        self.diffs
-            .retain(|path, _| self.positions.contains_key(path));
-        self.scroll_x
-            .retain(|path, _| self.positions.contains_key(path));
-        let open: Vec<DiffFile> = files
-            .iter()
-            .filter(|file| self.open.contains(&file.path))
-            .cloned()
-            .collect();
         self.files = Files::Ready(files);
-        cx.emit(DiffEvent::Listed);
-        for file in open {
-            self.load_diff(file, cx);
+        // A file missing from a list that is being read again may be back in the next one.
+        if self.listing.is_none() {
+            let listed = |path: &String| self.positions.contains_key(path);
+            self.open.retain(listed);
+            self.diffs.retain(|path, _| listed(path));
+            self.texts.retain(|path, _| listed(path));
+            self.outdated.retain(listed);
+            self.widths.retain(|path, _| listed(path));
+            self.scroll_x.retain(|path, _| listed(path));
+            self.reading.retain(|path, _| listed(path));
+            cx.emit(DiffEvent::Listed);
+        }
+        for path in self.open.clone() {
+            self.read_again(path, cx);
         }
         self.rebuild(cx);
         if let Some(path) = focus
@@ -560,63 +647,169 @@ impl ChangedFiles {
         }
     }
 
-    fn load_diff(&mut self, file: DiffFile, cx: &mut Context<Self>) {
-        let generation = self.generation;
-        let (engine, thread_id, source) = (
+    /// Reads a file's diff, after the read of it under way if there is one.
+    fn read_again(&mut self, path: String, cx: &mut Context<Self>) {
+        match self.reading.get_mut(&path) {
+            Some(reading) => reading.again = true,
+            None => self.read_diff(path, cx),
+        }
+    }
+
+    fn read_diff(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(file) = self.file(&path).cloned() else {
+            return;
+        };
+        let (engine, thread_id, source, base) = (
             self.engine.clone(),
             self.thread_id.clone(),
             self.source.clone(),
+            self.base.clone(),
         );
-        let path = file.path.clone();
-        cx.spawn(async move |this, cx| {
-            let diff = cx
+        let shown = self.texts.get(&path).cloned();
+        let first = shown.is_none();
+        // A pull request's diffs come from the last list read.
+        let asked = self.listing.is_none().then_some(self.asked);
+        #[cfg(test)]
+        let delay = self.read_delay;
+        let read_path = path.clone();
+        let task = cx.spawn(async move |this, cx| {
+            #[cfg(test)]
+            cx.background_executor().timer(delay).await;
+            let (mut read, plain) = cx
                 .background_spawn(async move {
-                    source.diff(&engine, &thread_id, &file).map(|diff| {
-                        diff.map(|diff| {
-                            let mut lines = parse_unified_diff(&diff.text);
-                            highlight_diff(&file.path, &mut lines);
-                            (lines, diff.truncated)
-                        })
-                    })
+                    let read = match source.diff(&engine, &thread_id, &base, &file) {
+                        Ok(Some(diff)) if shown.as_deref() == Some(&diff) => DiffRead::Same,
+                        Ok(Some(diff)) => {
+                            let lines = parse_unified_diff(&diff.text);
+                            DiffRead::Lines(Arc::new(diff), lines)
+                        }
+                        Ok(None) => DiffRead::Unavailable,
+                        Err(()) => DiffRead::Failed,
+                    };
+                    let plain = match &read {
+                        DiffRead::Lines(diff, lines) if first => {
+                            Some(DiffRead::Lines(diff.clone(), lines.clone()))
+                        }
+                        _ => None,
+                    };
+                    (read, plain)
                 })
                 .await;
+            if let DiffRead::Lines(diff, mut lines) = read {
+                if let Some(plain) = plain {
+                    this.update(cx, |this, cx| this.receive_diff(&path, plain, asked, cx))
+                        .ok();
+                }
+                let colored = path.clone();
+                lines = cx
+                    .background_spawn(async move {
+                        highlight_diff(&colored, &mut lines);
+                        lines
+                    })
+                    .await;
+                read = DiffRead::Lines(diff, lines);
+            }
             this.update(cx, |this, cx| {
-                if this.generation != generation || !this.open.contains(&path) {
-                    return;
+                match read {
+                    DiffRead::Lines(_, lines) if first => this.color(&path, lines, cx),
+                    read => this.receive_diff(&path, read, asked, cx),
                 }
-                let state = match diff {
-                    Ok(Some((lines, truncated))) => FileDiffState::Ready {
-                        lines: Rc::new(lines),
-                        truncated,
-                    },
-                    Ok(None) => FileDiffState::Unavailable,
-                    Err(()) => FileDiffState::Failed,
-                };
-                this.diffs.insert(path.clone(), state);
-                this.outdated.remove(&path);
-                this.widths.remove(&path);
-                this.rebuild(cx);
-                if let Some(range) = this.file_rows(&path) {
-                    this.list.remeasure_items(range);
+                let again = this
+                    .reading
+                    .remove(&path)
+                    .is_some_and(|reading| reading.again);
+                if again && this.open.contains(&path) {
+                    this.read_diff(path, cx);
                 }
-                cx.emit(DiffEvent::Read { path });
             })
             .ok();
-        })
-        .detach();
+        });
+        let slow = (!self.diffs.contains_key(&read_path)).then(|| {
+            let path = read_path.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SLOW_READ).await;
+                this.update(cx, |this, cx| {
+                    if let Entry::Vacant(diff) = this.diffs.entry(path) {
+                        diff.insert(FileDiffState::Loading);
+                        this.rebuild(cx);
+                    }
+                })
+                .ok();
+            })
+        });
+        self.reading.insert(
+            read_path,
+            Reading {
+                again: false,
+                _task: task,
+                _slow: slow,
+            },
+        );
+    }
+
+    /// Shows what was read of a file's diff; `asked` is which ask it answers, if any.
+    fn receive_diff(
+        &mut self,
+        path: &str,
+        read: DiffRead,
+        asked: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if asked == Some(self.asked) {
+            self.outdated.remove(path);
+        } else {
+            self.outdated.insert(path.to_owned());
+        }
+        let state = match read {
+            DiffRead::Same => None,
+            DiffRead::Lines(diff, lines) => {
+                let truncated = diff.truncated;
+                self.texts.insert(path.to_owned(), diff);
+                Some(FileDiffState::Ready {
+                    lines: Rc::new(lines),
+                    truncated,
+                })
+            }
+            DiffRead::Unavailable => Some(FileDiffState::Unavailable),
+            DiffRead::Failed => Some(FileDiffState::Failed),
+        };
+        if let Some(state) = state {
+            if !matches!(state, FileDiffState::Ready { .. }) {
+                self.texts.remove(path);
+            }
+            self.diffs.insert(path.to_owned(), state);
+            self.widths.remove(path);
+            self.rebuild(cx);
+            if let Some(range) = self.file_rows(path) {
+                self.list.remeasure_items(range);
+            }
+        }
+        cx.emit(DiffEvent::Read {
+            path: path.to_owned(),
+        });
+    }
+
+    /// Puts the syntax colors on a diff that shows without them.
+    fn color(&mut self, path: &str, colored: Vec<DiffLine>, cx: &mut Context<Self>) {
+        if let Some(FileDiffState::Ready { lines, .. }) = self.diffs.get_mut(path) {
+            *lines = Rc::new(colored);
+            cx.notify();
+        }
+    }
+
+    fn file(&self, path: &str) -> Option<&DiffFile> {
+        let Files::Ready(files) = &self.files else {
+            return None;
+        };
+        files.get(*self.positions.get(path)?)
     }
 
     pub fn toggle(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.open.remove(path) {
-            self.diffs.remove(path);
-            self.outdated.remove(path);
-            self.widths.remove(path);
             self.scroll_x.remove(path);
-        } else if let Files::Ready(files) = &self.files
-            && let Some(file) = files.iter().find(|file| file.path == path).cloned()
-        {
+        } else if self.file(path).is_some() {
             self.open.insert(path.to_owned());
-            self.load_diff(file, cx);
+            self.read_again(path.to_owned(), cx);
         }
         self.rebuild(cx);
     }
@@ -624,7 +817,8 @@ impl ChangedFiles {
     /// Shows one open file with this `git diff`, as if it had been read.
     #[cfg(test)]
     pub fn show_diff(&mut self, path: &str, diff: &str, cx: &mut Context<Self>) {
-        self.generation += 1;
+        self.listing = None;
+        self.reading.clear();
         self.positions = HashMap::from([(path.to_owned(), 0)]);
         self.open = HashSet::from([path.to_owned()]);
         self.files = Files::Ready(vec![DiffFile {
@@ -639,12 +833,24 @@ impl ChangedFiles {
             truncated: false,
         };
         self.diffs = HashMap::from([(path.to_owned(), ready)]);
+        self.texts.clear();
         self.outdated.clear();
         cx.emit(DiffEvent::Listed);
         self.rebuild(cx);
         cx.emit(DiffEvent::Read {
             path: path.to_owned(),
         });
+    }
+
+    /// Shows an open file with this `git diff`, as if a reload had overtaken its read.
+    #[cfg(test)]
+    pub fn show_superseded_diff(&mut self, path: &str, diff: &str, cx: &mut Context<Self>) {
+        let read = FileDiff {
+            text: diff.to_owned(),
+            truncated: false,
+        };
+        let lines = parse_unified_diff(diff);
+        self.receive_diff(path, DiffRead::Lines(Arc::new(read), lines), None, cx);
     }
 
     #[cfg(test)]
@@ -944,6 +1150,16 @@ impl ChangedFiles {
                     .child(draw(place, remark, window, cx))
                     .into_any_element()
             }
+            RowKind::Loading => {
+                let selector = format!("diff-loading-{}", row.path);
+                placeholders(&DIFF_PLACEHOLDERS, |bar| bar.pl(px(28.)).pr_3(), &colors)
+                    .debug_selector(move || selector)
+                    .pt_1()
+                    .pb_3()
+                    .gap_2()
+                    .with_loop(hoshi_ui::looping(PULSE), pulse)
+                    .into_any_element()
+            }
             RowKind::Note(note) => panel_message(
                 match note {
                     Note::Failed => m::diff_load_failed(),
@@ -1065,19 +1281,57 @@ impl ChangedFiles {
     }
 }
 
+const DIFF_PLACEHOLDERS: [f32; 3] = [0.72, 0.54, 0.64];
+const LIST_PLACEHOLDERS: [f32; 3] = [0.62, 0.48, 0.7];
+const PULSE: Duration = Duration::from_secs(2);
+
+fn pulse(placeholders: Div, delta: f32) -> Div {
+    placeholders.opacity(1. - 0.5 * (delta * std::f32::consts::PI).sin())
+}
+
+/// Bars of these widths, each in a row that `row` lays out.
+fn placeholders(widths: &[f32], row: impl Fn(Div) -> Div, colors: &Colors) -> Div {
+    div().flex().flex_col().children(widths.iter().map(|width| {
+        row(div()).child(
+            div()
+                .h_2()
+                .w(relative(*width))
+                .rounded_sm()
+                .bg(colors.muted),
+        )
+    }))
+}
+
+/// Stands in for the files until the first list comes.
+fn list_placeholder(colors: &Colors) -> AnyElement {
+    let row = |row: Div| {
+        row.flex()
+            .items_center()
+            .gap_1p5()
+            .h_8()
+            .px_2()
+            .border_b_1()
+            .border_color(colors.border.opacity(0.6))
+            .child(div().size_3().flex_none().rounded_sm().bg(colors.muted))
+    };
+    placeholders(&LIST_PLACEHOLDERS, row, colors)
+        .debug_selector(|| "changed-files-loading".into())
+        .with_loop(hoshi_ui::looping(PULSE), pulse)
+        .into_any_element()
+}
+
 impl Render for ChangedFiles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport = self.list.viewport_bounds().size.width;
         let colors = cx.hoshi().clone();
+        let message = |text| Some(panel_message(text, &colors).into_any_element());
         let body = match &self.files {
-            Files::Loading => None,
+            Files::Loading => self.slow_list.then(|| list_placeholder(&colors)),
             Files::Failed(Some(CommandError::NotAGitRepository { .. })) => {
-                Some(panel_message(m::diff_not_a_repository(), &colors))
+                message(m::diff_not_a_repository())
             }
-            Files::Failed(_) => Some(panel_message(m::diff_load_failed(), &colors)),
-            Files::Ready(files) if files.is_empty() => {
-                Some(panel_message(m::no_changes(), &colors))
-            }
+            Files::Failed(_) => message(m::diff_load_failed()),
+            Files::Ready(files) if files.is_empty() => message(m::no_changes()),
             Files::Ready(_) => None,
         };
         let ready = matches!(&self.files, Files::Ready(files) if !files.is_empty());

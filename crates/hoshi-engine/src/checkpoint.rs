@@ -1,3 +1,4 @@
+use crate::diff::Changes;
 use crate::{diff, git};
 use hoshi_core::{DiffFile, FileDiff};
 use std::collections::HashMap;
@@ -232,23 +233,28 @@ fn diff_tree(dir: &str, from: &str, to: &str) -> Result<Vec<DiffFile>, String> {
 /// The files the turn changed between its two checkpoints. What a checkout, pull or reset
 /// brought meanwhile is left out: the files are counted from the commit it arrived at, and
 /// only those that also differ from how the turn found them.
-pub fn changes(dir: &str, from: &str, to: &str) -> Result<Vec<DiffFile>, String> {
+pub fn changes(dir: &str, from: &str, to: &str) -> Result<Changes, String> {
     let since = diff_tree(dir, from, to)?;
     let Some(arrived) = moved_to(dir, from, to) else {
-        return Ok(since);
+        return Ok(Changes {
+            base: from.to_owned(),
+            files: since,
+        });
     };
     let changed: std::collections::HashSet<String> =
         since.into_iter().map(|file| file.path).collect();
-    Ok(diff_tree(dir, &arrived, to)?
+    let files = diff_tree(dir, &arrived, to)?
         .into_iter()
         .filter(|file| changed.contains(&file.path))
-        .collect())
+        .collect();
+    Ok(Changes {
+        base: arrived,
+        files,
+    })
 }
 
-/// The unified diff of one file listed by [`changes`].
-pub fn file_diff(dir: &str, from: &str, to: &str, file: &DiffFile) -> Result<FileDiff, String> {
-    let arrived = moved_to(dir, from, to);
-    let from = arrived.as_deref().unwrap_or(from);
+/// The unified diff of one file listed by [`changes`], from the base it was listed with.
+pub fn file_diff(dir: &str, base: &str, to: &str, file: &DiffFile) -> Result<FileDiff, String> {
     let mut args = vec![
         "diff-tree",
         "-r",
@@ -256,7 +262,7 @@ pub fn file_diff(dir: &str, from: &str, to: &str, file: &DiffFile) -> Result<Fil
         "--no-color",
         "--no-ext-diff",
         "-M",
-        from,
+        base,
         to,
         "--",
     ];
@@ -411,6 +417,7 @@ mod tests {
 
         let files: Vec<_> = changes(&dir, &before, &after)
             .unwrap()
+            .files
             .into_iter()
             .map(|file| (file.path, file.status, file.additions, file.deletions))
             .collect();
@@ -427,7 +434,7 @@ mod tests {
                 ("new.txt".into(), DiffFileStatus::Added, Some(2), Some(0)),
             ]
         );
-        let kept = changes(&dir, &before, &after).unwrap().remove(1);
+        let kept = changes(&dir, &before, &after).unwrap().files.remove(1);
         assert!(
             file_diff(&dir, &before, &after, &kept)
                 .unwrap()
@@ -499,7 +506,7 @@ agent
         git::stdout(&dir, &["commit", "-m", "by the agent"]).unwrap();
         capture(&dir, &after).unwrap();
 
-        let files = changes(&dir, &before, &after).unwrap();
+        let Changes { base, files } = changes(&dir, &before, &after).unwrap();
         let listed: Vec<_> = files
             .iter()
             .map(|file| (file.path.as_str(), file.additions))
@@ -509,7 +516,7 @@ agent
             [("committed.txt", Some(1)), ("shared.txt", Some(1))]
         );
         let shared = files.into_iter().nth(1).unwrap();
-        let patch = file_diff(&dir, &before, &after, &shared).unwrap().text;
+        let patch = file_diff(&dir, &base, &after, &shared).unwrap().text;
         assert!(patch.contains("+agent"));
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -534,6 +541,7 @@ agent
 
         let paths: Vec<_> = changes(&dir, &before, &after)
             .unwrap()
+            .files
             .into_iter()
             .map(|file| file.path)
             .collect();

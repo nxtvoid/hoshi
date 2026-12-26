@@ -772,6 +772,242 @@ fn without_word_wrap_a_long_diff_scrolls_sideways(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn a_slow_read_still_shows_while_the_agent_keeps_changing_files(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "slow-reads", 0);
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Diff, cx)
+    });
+    wait_until(&mut h, "the changed file", |cx| {
+        cx.debug_bounds("changed-file-notes.txt").is_some()
+    });
+    let files = diff_files(&h);
+    files.update(&mut h.cx, |files, cx| {
+        files.read_delay = Duration::from_secs(3);
+        files.show(
+            super::changes::Source::Thread(hoshi_core::DiffScope::Branch),
+            None,
+            cx,
+        );
+    });
+    let work = |h: &mut Harness, seconds: usize| {
+        for _ in 0..seconds {
+            files.update(&mut h.cx, |files, cx| files.reload(cx));
+            advance(h, Duration::from_secs(1));
+        }
+    };
+
+    work(&mut h, 4);
+    assert_eq!(rows(&h), 1, "the list shows");
+
+    click(&mut h, "changed-file-notes.txt");
+    work(&mut h, 4);
+    assert!(rows(&h) > 4, "the file's lines show: {} rows", rows(&h));
+}
+
+#[gpui_kit::test]
+fn a_file_opened_again_shows_its_lines_at_once_then_what_changed(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "reopened", 0);
+    open_notes(&mut h, 6);
+    let shown = rows(&h);
+    let files = diff_files(&h);
+    files.update(&mut h.cx, |files, _| {
+        files.read_delay = Duration::from_secs(3)
+    });
+    click(&mut h, "changed-file-notes.txt");
+    assert_eq!(rows(&h), 1);
+    std::fs::write(
+        h.dir.join("project").join("notes.txt"),
+        "one\nthree\nfour\nfive\nsix\n",
+    )
+    .unwrap();
+
+    click(&mut h, "changed-file-notes.txt");
+    assert_eq!(rows(&h), shown, "the lines read before show meanwhile");
+
+    advance(&mut h, Duration::from_secs(3));
+    wait_for_rows(&mut h, shown + 2);
+}
+
+/// The diff of a repository with one changed file, once listed, whose reads then take a second.
+fn slow_diff(
+    cx: &mut TestAppContext,
+    name: &str,
+) -> (Harness, Entity<super::changes::ChangedFiles>) {
+    let mut h = harness(cx, name, 0);
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Diff, cx)
+    });
+    wait_until(&mut h, "the changed file", |cx| {
+        cx.debug_bounds("changed-file-notes.txt").is_some()
+    });
+    let files = diff_files(&h);
+    files.update(&mut h.cx, |files, _| {
+        files.read_delay = Duration::from_secs(1)
+    });
+    (h, files)
+}
+
+#[gpui_kit::test]
+fn a_diff_read_before_the_last_reload_shows_but_is_not_current(cx: &mut TestAppContext) {
+    let (mut h, files) = slow_diff(cx, "superseded-diff");
+    let current = |h: &Harness| files.read_with(&h.cx, |files, _| files.is_current("notes.txt"));
+    click(&mut h, "changed-file-notes.txt");
+    advance(&mut h, Duration::from_millis(100));
+    files.update(&mut h.cx, |files, cx| files.reload(cx));
+
+    advance(&mut h, Duration::from_millis(950));
+    assert!(rows(&h) > 4, "what was read shows");
+    assert!(!current(&h));
+
+    advance(&mut h, Duration::from_secs(1));
+    advance(&mut h, Duration::from_secs(1));
+    assert!(current(&h));
+}
+
+#[gpui_kit::test]
+fn a_file_opened_again_during_an_old_read_is_read_once_more(cx: &mut TestAppContext) {
+    let (mut h, files) = slow_diff(cx, "reopened-while-reading");
+    files.update(&mut h.cx, |files, _| {
+        files.read_delay = Duration::from_secs(5)
+    });
+    click(&mut h, "changed-file-notes.txt");
+    files.update(&mut h.cx, |files, _| {
+        files.read_delay = Duration::from_secs(1)
+    });
+    click(&mut h, "changed-file-notes.txt");
+    files.update(&mut h.cx, |files, cx| files.reload(cx));
+    advance(&mut h, Duration::from_secs(2));
+
+    click(&mut h, "changed-file-notes.txt");
+    advance(&mut h, Duration::from_secs(4));
+    advance(&mut h, Duration::from_secs(2));
+
+    assert!(files.read_with(&h.cx, |files, _| files.is_current("notes.txt")));
+}
+
+#[gpui_kit::test]
+fn a_file_to_show_that_is_not_listed_yet_opens_with_the_next_list(cx: &mut TestAppContext) {
+    use super::changes::Source;
+    let (mut h, files) = slow_diff(cx, "focus-later");
+    files.update(&mut h.cx, |files, cx| {
+        let source = Source::Thread(hoshi_core::DiffScope::Branch);
+        files.show(source, Some("later.txt".into()), cx);
+        files.reload(cx);
+    });
+    advance(&mut h, Duration::from_secs(1));
+    assert_eq!(rows(&h), 1);
+    std::fs::write(h.dir.join("project").join("later.txt"), "one\n").unwrap();
+
+    advance(&mut h, Duration::from_secs(1));
+    advance(&mut h, Duration::from_secs(1));
+
+    assert_eq!(rows(&h), 4, "both files, and the lines of the one to show");
+}
+
+#[gpui_kit::test]
+fn an_open_file_missing_from_a_list_being_read_again_stays_open(cx: &mut TestAppContext) {
+    let (mut h, files) = slow_diff(cx, "missing-meanwhile");
+    click(&mut h, "changed-file-notes.txt");
+    advance(&mut h, Duration::from_secs(1));
+    let shown = rows(&h);
+    assert!(shown > 4);
+    let project = h.dir.join("project");
+    git(&project, &["commit", "-qam", "notes"]);
+    files.update(&mut h.cx, |files, cx| {
+        files.reload(cx);
+        files.reload(cx);
+    });
+    advance(&mut h, Duration::from_secs(1));
+    assert_eq!(rows(&h), 0);
+
+    git(&project, &["reset", "-q", "--soft", "HEAD~1"]);
+    advance(&mut h, Duration::from_secs(1));
+    assert_eq!(rows(&h), shown);
+}
+
+#[gpui_kit::test]
+fn a_failed_list_shows_only_when_no_other_read_follows(cx: &mut TestAppContext) {
+    use super::changes::Files;
+    let (mut h, files) = slow_diff(cx, "failed-list");
+    let failed =
+        |h: &Harness| files.read_with(&h.cx, |files, _| matches!(files.files(), Files::Failed(_)));
+    let git = h.dir.join("project").join(".git");
+    std::fs::rename(git.join("HEAD"), git.join("HEAD.away")).unwrap();
+    files.update(&mut h.cx, |files, cx| {
+        files.reload(cx);
+        files.reload(cx);
+    });
+
+    advance(&mut h, Duration::from_secs(1));
+    assert!(!failed(&h), "the list stays while it is read once more");
+    advance(&mut h, Duration::from_secs(1));
+    assert!(failed(&h));
+
+    std::fs::rename(git.join("HEAD.away"), git.join("HEAD")).unwrap();
+    files.update(&mut h.cx, |files, cx| files.reload(cx));
+    advance(&mut h, Duration::from_secs(1));
+    assert!(!failed(&h));
+    assert_eq!(rows(&h), 1);
+}
+
+#[gpui_kit::test]
+fn placeholders_stand_in_only_for_reads_slow_to_come(cx: &mut TestAppContext) {
+    use super::changes::Source;
+    let mut h = harness(cx, "placeholders", 0);
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Diff, cx)
+    });
+    wait_until(&mut h, "the changed file", |cx| {
+        cx.debug_bounds("changed-file-notes.txt").is_some()
+    });
+    let files = diff_files(&h);
+    files.update(&mut h.cx, |files, cx| {
+        files.read_delay = Duration::from_secs(1);
+        files.show(Source::Thread(hoshi_core::DiffScope::Branch), None, cx);
+    });
+    advance(&mut h, Duration::from_millis(100));
+    assert!(h.cx.debug_bounds("changed-files-loading").is_none());
+    advance(&mut h, Duration::from_millis(100));
+    assert!(h.cx.debug_bounds("changed-files-loading").is_some());
+    advance(&mut h, Duration::from_secs(1));
+    assert!(h.cx.debug_bounds("changed-files-loading").is_none());
+
+    click(&mut h, "changed-file-notes.txt");
+    advance(&mut h, Duration::from_millis(100));
+    assert!(h.cx.debug_bounds("diff-loading-notes.txt").is_none());
+    advance(&mut h, Duration::from_millis(100));
+    assert!(h.cx.debug_bounds("diff-loading-notes.txt").is_some());
+    advance(&mut h, Duration::from_secs(1));
+    assert!(h.cx.debug_bounds("diff-loading-notes.txt").is_none());
+    wait_for_rows(&mut h, 6);
+}
+
+#[gpui_kit::test]
+fn a_read_of_what_showed_before_does_not_land_on_another_list(cx: &mut TestAppContext) {
+    use super::changes::{Files, Source};
+    let mut h = harness(cx, "switched", 0);
+    open_notes(&mut h, 6);
+    let files = diff_files(&h);
+    files.update(&mut h.cx, |files, cx| {
+        files.read_delay = Duration::from_secs(3);
+        files.reload(cx);
+    });
+    advance(&mut h, Duration::from_secs(1));
+    files.update(&mut h.cx, |files, cx| {
+        files.show(Source::Turn("missing".into()), None, cx)
+    });
+
+    advance(&mut h, Duration::from_secs(2));
+    files.read_with(&h.cx, |files, _| {
+        assert!(matches!(files.files(), Files::Loading))
+    });
+    advance(&mut h, Duration::from_secs(1));
+    files.read_with(&h.cx, |files, _| {
+        assert!(matches!(files.files(), Files::Failed(_)))
+    });
+}
+
 /// The forge as far as the panel's actions go: it records each change.
 #[derive(Default)]
 struct FakeForge {
@@ -1066,6 +1302,55 @@ fn a_comment_being_written_follows_its_line_when_the_diff_changes(cx: &mut TestA
         [expected],
         "its file left the diff"
     );
+}
+
+#[gpui_kit::test]
+fn a_comment_being_written_keeps_its_line_through_a_superseded_diff(cx: &mut TestAppContext) {
+    use super::pull_request::{Editing, Tab};
+    use hoshi_core::{DiffPlace, DiffSide, PullRequestAction};
+    let mut h = harness(cx, "pr-superseded", 0);
+    let forge = Arc::new(FakeForge::default());
+    let surface = pull_request_surface(&mut h, forge.clone());
+    surface.update(&mut h.cx, |surface, cx| surface.select(Tab::Code, cx));
+    h.cx.run_until_parked();
+    let files = surface.read_with(&h.cx, |surface, _| surface.changed_files().unwrap());
+    let place = DiffPlace {
+        path: "src/other.rs".into(),
+        line: 2,
+        side: DiffSide::New,
+    };
+    let both = "@@ -1,2 +1,6 @@\n {\n+run();\n }\n+[\n+run();\n+]";
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("src/other.rs", both, cx)
+    });
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_line(place.clone(), window, cx);
+        surface.type_into(&Editing::Line(place.clone()), "Why?", window, cx);
+    });
+
+    files.update(&mut h.cx, |files, cx| {
+        let moved = "@@ -1,2 +1,5 @@\n {\n }\n+[\n+run();\n+]";
+        files.show_superseded_diff("src/other.rs", moved, cx)
+    });
+    let send = |h: &mut Harness| {
+        surface.update_in(&mut h.cx, |surface, window, cx| {
+            surface.send_text(Editing::Line(place.clone()), false, window, cx);
+        });
+        redraw(&mut h.cx);
+    };
+    send(&mut h);
+    assert_eq!(actions(&forge), [], "not against an old diff");
+
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("src/other.rs", both, cx)
+    });
+    send(&mut h);
+    let expected = PullRequestAction::CommentOnLine {
+        place: place.clone(),
+        body: "Why?".into(),
+        pending: false,
+    };
+    assert_eq!(actions(&forge), [expected]);
 }
 
 #[gpui_kit::test]

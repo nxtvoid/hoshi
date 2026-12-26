@@ -1,24 +1,35 @@
 use crate::*;
 
+/// Why git couldn't read the changes in `cwd`.
+fn unreadable(cwd: String, detail: String) -> CommandError {
+    if git::is_repository(&cwd) {
+        CommandError::Internal { detail }
+    } else {
+        CommandError::NotAGitRepository { path: cwd }
+    }
+}
+
 impl Engine {
     /// The files a thread changed, compared as `scope` says.
     pub fn thread_diff_files(
         &self,
         thread_id: &str,
         scope: DiffScope,
-    ) -> Result<Vec<DiffFile>, CommandError> {
-        let cwd = self.repository_cwd(thread_id)?;
-        diff::files(&cwd, scope).map_err(|detail| CommandError::Internal { detail })
+    ) -> Result<Changes, CommandError> {
+        let cwd = self.thread_cwd(thread_id)?;
+        diff::files(&cwd, scope).map_err(|detail| unreadable(cwd, detail))
     }
 
+    /// How one file listed by [`Self::thread_diff_files`] changed since the `base` it was
+    /// listed with.
     pub fn thread_file_diff(
         &self,
         thread_id: &str,
-        scope: DiffScope,
+        base: &str,
         file: &DiffFile,
     ) -> Result<FileDiff, CommandError> {
-        let cwd = self.repository_cwd(thread_id)?;
-        diff::file(&cwd, scope, file).map_err(|detail| CommandError::Internal { detail })
+        let cwd = self.thread_cwd(thread_id)?;
+        diff::file(&cwd, base, file).map_err(|detail| CommandError::Internal { detail })
     }
 
     /// Takes the thread back to before `message_id`: the transcript from there on goes,
@@ -96,29 +107,25 @@ impl Engine {
     }
 
     /// The files a finished turn changed, read from its checkpoints.
-    pub fn turn_diff_files(
-        &self,
-        thread_id: &str,
-        turn_id: &str,
-    ) -> Result<Vec<DiffFile>, CommandError> {
-        let cwd = self.repository_cwd(thread_id)?;
+    pub fn turn_diff_files(&self, thread_id: &str, turn_id: &str) -> Result<Changes, CommandError> {
+        let cwd = self.thread_cwd(thread_id)?;
         let before = checkpoint::reference(thread_id, turn_id, Moment::Before);
         let after = checkpoint::reference(thread_id, turn_id, Moment::After);
-        checkpoint::changes(&cwd, &before, &after)
-            .map_err(|detail| CommandError::Internal { detail })
+        checkpoint::changes(&cwd, &before, &after).map_err(|detail| unreadable(cwd, detail))
     }
 
-    /// How one file listed in a turn's changes changed during that turn.
+    /// How one file listed by [`Self::turn_diff_files`] changed during that turn, since the
+    /// `base` it was listed with.
     pub fn turn_file_diff(
         &self,
         thread_id: &str,
         turn_id: &str,
+        base: &str,
         file: &DiffFile,
     ) -> Result<FileDiff, CommandError> {
-        let cwd = self.repository_cwd(thread_id)?;
-        let before = checkpoint::reference(thread_id, turn_id, Moment::Before);
+        let cwd = self.thread_cwd(thread_id)?;
         let after = checkpoint::reference(thread_id, turn_id, Moment::After);
-        checkpoint::file_diff(&cwd, &before, &after, file)
+        checkpoint::file_diff(&cwd, base, &after, file)
             .map_err(|detail| CommandError::Internal { detail })
     }
 
@@ -129,9 +136,9 @@ impl Engine {
 
     /// What the thread's working tree changed and has not committed.
     pub fn thread_changes(&self, thread_id: &str) -> Result<ChangesSummary, CommandError> {
-        let cwd = self.repository_cwd(thread_id)?;
-        let files = diff::files(&cwd, DiffScope::Uncommitted)
-            .map_err(|detail| CommandError::Internal { detail })?;
+        let files = self
+            .thread_diff_files(thread_id, DiffScope::Uncommitted)?
+            .files;
         Ok(ChangesSummary {
             files: files.len() as u32,
             additions: files.iter().filter_map(|file| file.additions).sum(),
@@ -226,12 +233,16 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn repository_cwd(&self, thread_id: &str) -> Result<String, CommandError> {
-        let cwd = lock(&self.state)
+    fn thread_cwd(&self, thread_id: &str) -> Result<String, CommandError> {
+        lock(&self.state)
             .cwd(thread_id)
             .ok_or_else(|| CommandError::ThreadNotFound {
                 thread_id: thread_id.to_owned(),
-            })?;
+            })
+    }
+
+    pub(crate) fn repository_cwd(&self, thread_id: &str) -> Result<String, CommandError> {
+        let cwd = self.thread_cwd(thread_id)?;
         if !git::is_repository(&cwd) {
             return Err(CommandError::NotAGitRepository { path: cwd });
         }

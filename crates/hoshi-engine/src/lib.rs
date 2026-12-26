@@ -71,6 +71,7 @@ use browser::tools::Browsing;
 use checkpoint::{Checkpointer, Moment};
 use chrono::{SecondsFormat, Utc};
 pub use delegation::task_said;
+pub use diff::Changes;
 use hoshi_core::{
     BankedResetFailure, BankedResetSpend, HeldMessage, ModelChoice, StartupPhase,
     ThreadHeldMessage, ThreadStartup,
@@ -1037,7 +1038,7 @@ fn changes_since_arrival(
         let arrived = checkpoint::reference(thread_id, turn_id, Moment::Arrived(arrivals));
         checkpoint::rename(folder, &arrived, &before)?;
     }
-    checkpoint::changes(folder, &before, &after)
+    checkpoint::changes(folder, &before, &after).map(|changes| changes.files)
 }
 
 /// [`Engine::release_worktree`], also for [`merged_worktrees`]' sweeps.
