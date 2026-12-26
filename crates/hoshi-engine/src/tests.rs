@@ -7098,7 +7098,10 @@ fn a_worktree_the_agent_adds_beside_the_project_and_works_in_becomes_the_thread_
     assert_eq!(attached, (expected.clone(), Some("fix/1234".into())));
     let files = turn_changes(&harness);
     assert_eq!(paths_of(&files), ["fix.txt"]);
-    assert_eq!(harness.engine.turn_diff_files("t", "m1").unwrap(), files);
+    assert_eq!(
+        harness.engine.turn_diff_files("t", "m1").unwrap().files,
+        files
+    );
     assert!(harness.thread("t").worktree_adopted);
 
     harness.engine.rewind_thread("t", "m1", true).unwrap();
@@ -7592,8 +7595,12 @@ fn a_finished_turn_lists_the_files_it_changed_and_shows_their_diff() {
         .map(|file| (file.path.as_str(), file.additions))
         .collect();
     assert_eq!(summary, [("notes.txt", Some(2))]);
-    assert_eq!(harness.engine.turn_diff_files("t", "m1").unwrap(), files);
-    let diff = harness.engine.turn_file_diff("t", "m1", &files[0]).unwrap();
+    let changes = harness.engine.turn_diff_files("t", "m1").unwrap();
+    assert_eq!(changes.files, files);
+    let diff = harness
+        .engine
+        .turn_file_diff("t", "m1", &changes.base, &files[0])
+        .unwrap();
     assert!(diff.text.contains("+two"));
 }
 
@@ -8244,6 +8251,16 @@ fn a_worktree_needs_a_git_repository() {
         .unwrap_err();
 
     assert!(matches!(error, CommandError::NotAGitRepository { .. }));
+}
+
+#[test]
+fn changes_outside_a_git_repository_say_there_is_none() {
+    let harness = Harness::in_memory("no-git-changes", Vec::new());
+
+    for scope in [DiffScope::Uncommitted, DiffScope::Branch] {
+        let error = harness.engine.thread_diff_files("t", scope).unwrap_err();
+        assert!(matches!(error, CommandError::NotAGitRepository { .. }));
+    }
 }
 
 /// One agent process the test speaks for, kept after its turns while it says so.

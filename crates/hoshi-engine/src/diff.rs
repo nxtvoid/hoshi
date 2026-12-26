@@ -17,28 +17,47 @@ const DEFAULT_BRANCHES: [&str; 4] = ["origin/main", "origin/master", "main", "ma
 /// How long the default branch of a repository is trusted before it is looked up again.
 const DEFAULT_BRANCH_TTL: Duration = Duration::from_secs(300);
 
+/// Changed files, and the commit or tree they were compared with, for reading their diffs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    pub base: String,
+    pub files: Vec<DiffFile>,
+}
+
 static DEFAULT_BRANCHES_SEEN: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
 
 /// Every changed file of the working tree at `dir`, sorted by path.
 ///
 /// Plumbing (`diff-index`) rather than `git diff`, which rewrites the index to refresh it
 /// and so races the agent's own `git add` for `index.lock`.
-pub fn files(dir: &str, scope: DiffScope) -> Result<Vec<DiffFile>, String> {
-    let base = base(dir, scope)?;
-    let (changes, untracked) = thread::scope(|threads| {
-        let untracked = threads
-            .spawn(|| git::stdout(dir, &["ls-files", "--others", "--exclude-standard", "-z"]));
-        let changes = git::stdout(
+pub fn files(dir: &str, scope: DiffScope) -> Result<Changes, String> {
+    let compare = |base: String| {
+        let output = git::stdout(
             dir,
             &["diff-index", "-M", "--raw", "--numstat", "-z", &base, "--"],
-        );
+        )?;
+        Ok::<_, String>((base, parse_changes(&output)))
+    };
+    // Each git process takes a while to start on Windows, so the base is only looked into when
+    // comparing with the likely one fails.
+    let (likely, untracked) = thread::scope(|threads| {
+        let untracked = threads
+            .spawn(|| git::stdout(dir, &["ls-files", "--others", "--exclude-standard", "-z"]));
+        let likely = match scope {
+            DiffScope::Uncommitted => Some("HEAD".to_owned()),
+            DiffScope::Branch => likely_merge_base(dir),
+        }
+        .and_then(|base| compare(base).ok());
         let untracked = untracked
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (changes, untracked)
+        (likely, untracked)
     });
-    let mut files = parse_changes(&changes?);
     let untracked = untracked?;
+    let (base, mut files) = match likely {
+        Some(compared) => compared,
+        None => compare(base(dir, scope)?)?,
+    };
     files.extend(
         untracked
             .split('\0')
@@ -52,11 +71,11 @@ pub fn files(dir: &str, scope: DiffScope) -> Result<Vec<DiffFile>, String> {
             }),
     );
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+    Ok(Changes { base, files })
 }
 
-/// The unified diff of one file listed by [`files`].
-pub fn file(dir: &str, scope: DiffScope, file: &DiffFile) -> Result<FileDiff, String> {
+/// The unified diff of one file listed by [`files`], against the base it was listed with.
+pub fn file(dir: &str, base: &str, file: &DiffFile) -> Result<FileDiff, String> {
     let text = if file.status == DiffFileStatus::Untracked {
         git::stdout_allowing_differences(
             dir,
@@ -70,14 +89,13 @@ pub fn file(dir: &str, scope: DiffScope, file: &DiffFile) -> Result<FileDiff, St
             ],
         )?
     } else {
-        let base = base(dir, scope)?;
         let mut args = vec![
             "diff-index",
             "--patch",
             "--no-color",
             "--no-ext-diff",
             "-M",
-            base.as_str(),
+            base,
             "--",
         ];
         if let Some(old_path) = &file.old_path {
@@ -105,6 +123,25 @@ fn base(dir: &str, scope: DiffScope) -> Result<String, String> {
             Ok(merge_base.trim().to_owned())
         }
     }
+}
+
+/// What [`base`] gives a branch, taking the one it was made from to still exist here.
+fn likely_merge_base(dir: &str) -> Option<String> {
+    let (branch, recorded) = thread::scope(|threads| {
+        let recorded = threads.spawn(|| git::branches_config(dir, git::BASE_CONFIG));
+        let branch = git::current_branch(dir);
+        let recorded = recorded
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (branch, recorded)
+    });
+    let base = match branch.and_then(|branch| recorded.get(&branch).cloned()) {
+        Some(base) => base,
+        None => default_branch(dir).ok()?,
+    };
+    git::stdout(dir, &["merge-base", "HEAD", &base])
+        .ok()
+        .map(|commit| commit.trim().to_owned())
 }
 
 /// The branch hoshi made the checked-out branch from, as it still exists here.
@@ -371,6 +408,7 @@ mod tests {
         let paths = || {
             files(&dir, DiffScope::Branch)
                 .unwrap()
+                .files
                 .into_iter()
                 .map(|file| file.path)
                 .collect::<Vec<_>>()
@@ -380,6 +418,58 @@ mod tests {
         git::set_branch_config(&dir, "feature", git::BASE_CONFIG, "dev").unwrap();
 
         assert_eq!(paths(), ["feature.txt"]);
+
+        git::stdout(&dir, &["update-ref", "refs/remotes/origin/dev", "dev"]).unwrap();
+        git::stdout(&dir, &["branch", "-D", "dev"]).unwrap();
+
+        assert_eq!(paths(), ["feature.txt"], "only origin has the base now");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_file_of_a_branch_shows_its_changes_since_the_base_it_was_listed_with() {
+        let repo = git::tests::temp_repository("diff-file-base");
+        let dir = repo.to_string_lossy().into_owned();
+        let commit = |text: &str| {
+            std::fs::write(repo.join("notes.txt"), text).unwrap();
+            git::stdout(&dir, &["add", "."]).unwrap();
+            git::stdout(&dir, &["commit", "-m", "notes"]).unwrap();
+        };
+        commit("one\n");
+        git::stdout(&dir, &["switch", "-c", "feature"]).unwrap();
+        commit("one\ntwo\n");
+        std::fs::write(repo.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let added = |scope| {
+            let changes = files(&dir, scope).unwrap();
+            let diff = file(&dir, &changes.base, &changes.files[0]).unwrap();
+            let added = |line: &&str| line.starts_with('+') && !line.starts_with("+++");
+            diff.text
+                .lines()
+                .filter(added)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(added(DiffScope::Uncommitted), ["+three"]);
+        assert_eq!(added(DiffScope::Branch), ["+two", "+three"]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn before_the_first_commit_what_is_staged_counts_as_added() {
+        let repo = std::env::temp_dir().join(format!("hoshi-diff-unborn-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let dir = repo.to_string_lossy().into_owned();
+        git::init(&dir).unwrap();
+        std::fs::write(repo.join("first.txt"), "one\n").unwrap();
+        git::stdout(&dir, &["add", "."]).unwrap();
+
+        let changes = files(&dir, DiffScope::Uncommitted).unwrap();
+
+        assert_eq!(changes.files[0].status, DiffFileStatus::Added);
+        let diff = file(&dir, &changes.base, &changes.files[0]).unwrap();
+        assert!(diff.text.contains("+one"));
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -396,7 +486,7 @@ mod tests {
         std::fs::write(repo.join("touched.txt"), "same\n").unwrap();
         std::fs::write(repo.join("new.txt"), "a\nb\nc").unwrap();
 
-        let files = files(&dir, DiffScope::Uncommitted).unwrap();
+        let Changes { base, files } = files(&dir, DiffScope::Uncommitted).unwrap();
 
         let summary: Vec<_> = files
             .iter()
@@ -409,9 +499,9 @@ mod tests {
                 ("tracked.txt", DiffFileStatus::Modified, Some(1)),
             ]
         );
-        let tracked = file(&dir, DiffScope::Uncommitted, &files[1]).unwrap();
+        let tracked = file(&dir, &base, &files[1]).unwrap();
         assert!(tracked.text.contains("+two"));
-        let untracked = file(&dir, DiffScope::Uncommitted, &files[0]).unwrap();
+        let untracked = file(&dir, &base, &files[0]).unwrap();
         assert!(untracked.text.contains("+c"));
         let _ = std::fs::remove_dir_all(&repo);
     }

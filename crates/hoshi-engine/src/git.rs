@@ -439,6 +439,22 @@ pub fn branch_config(dir: &str, branch: &str, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// `branch.<branch>.<key>` of every branch that has it set.
+pub fn branches_config(dir: &str, key: &str) -> HashMap<String, String> {
+    let pattern = format!(r"^branch\..*\.{key}$");
+    let output = stdout(dir, &["config", "-z", "--get-regexp", &pattern]).unwrap_or_default();
+    output
+        .split('\0')
+        .filter_map(|entry| {
+            let (name, value) = entry.split_once('\n')?;
+            let branch = name.strip_prefix("branch.")?.strip_suffix(key)?;
+            let branch = branch.strip_suffix('.')?;
+            let value = value.trim();
+            (!value.is_empty()).then(|| (branch.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 pub fn set_branch_config(dir: &str, branch: &str, key: &str, value: &str) -> Result<(), String> {
     let name = format!("branch.{branch}.{key}");
     stdout(dir, &["config", &name, value]).map(|_| ())
