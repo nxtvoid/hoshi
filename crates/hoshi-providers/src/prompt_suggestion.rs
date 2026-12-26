@@ -9,12 +9,14 @@ const AUTOMATIC: [&str; 2] = ["delegated task ", "update on pull request #"];
 /// Characters a prediction may take, well over the 20 words asked for.
 const LONGEST: usize = 300;
 
-/// The prediction on one line and without a list's marker, which the composer would number
+/// The prediction on one line and without list markers, which the composer would number
 /// again; `None` when it isn't worth offering. A model asked to reply with nothing may still send a lone dash or ellipsis.
 pub(crate) fn offerable(prediction: &str) -> Option<String> {
-    let mut words = prediction.split_whitespace().peekable();
-    words.next_if(|word| is_list_marker(word));
-    let text = words.collect::<Vec<_>>().join(" ");
+    let text = prediction
+        .split_whitespace()
+        .skip_while(|word| is_list_marker(word))
+        .collect::<Vec<_>>()
+        .join(" ");
     let lower = text.to_lowercase();
     let worth = text.chars().any(char::is_alphanumeric)
         && text.chars().count() <= LONGEST
@@ -44,7 +46,12 @@ mod tests {
             offerable("Add tests\n\n  and commit").as_deref(),
             Some("Add tests and commit")
         );
-        for listed in ["2. Add tests", "- Add tests", "* Add tests"] {
+        for listed in [
+            "2. Add tests",
+            "- Add tests",
+            "* Add tests",
+            "- 2. Add tests",
+        ] {
             assert_eq!(offerable(listed).as_deref(), Some("Add tests"), "{listed}");
         }
         assert_eq!(offerable("2 works").as_deref(), Some("2 works"));
