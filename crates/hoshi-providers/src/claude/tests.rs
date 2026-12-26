@@ -846,6 +846,7 @@ fn request(cwd: &str, prompt: &str) -> TurnRequest {
         instructions: None,
         subagent_effort: SubagentEffort::Thread,
         environment: Vec::new(),
+        prompt_suggestions: Default::default(),
     }
 }
 
@@ -3181,4 +3182,52 @@ fn a_resumed_turn_outlasts_the_run_about_a_subagent_an_earlier_process_left() {
         ],
     );
     assert_eq!(completions(&answered), [TurnOutcome::Completed]);
+}
+
+#[test]
+fn suggestions_are_asked_only_of_a_cli_known_to_take_the_flag() {
+    let flag = Some("--prompt-suggestions");
+    let current = Some(PROMPT_SUGGESTIONS_VERSION);
+    assert_eq!(
+        suggestion_argument(PromptSuggestions::AfterTurn, current),
+        flag
+    );
+    assert_eq!(
+        suggestion_argument(PromptSuggestions::NotNow, current),
+        flag
+    );
+    assert_eq!(suggestion_argument(PromptSuggestions::Off, current), None);
+    assert_eq!(
+        suggestion_argument(PromptSuggestions::AfterTurn, Some((2, 1, 268))),
+        None
+    );
+    assert_eq!(
+        suggestion_argument(PromptSuggestions::AfterTurn, None),
+        None
+    );
+}
+
+#[test]
+fn a_suggestion_after_the_result_is_reported_and_wakes_nothing() {
+    let mut parser = ClaudeParser::new(None);
+    let suggestion = |text: &str| json!({ "type": "prompt_suggestion", "suggestion": text, "uuid": "u9", "session_id": "s1" });
+
+    let outputs = feed(
+        &mut parser,
+        &[
+            json!({ "type": "result", "subtype": "success", "result": "Done" }),
+            suggestion("now add tests"),
+            suggestion("…"),
+        ],
+    );
+
+    assert_eq!(completions(&outputs), [TurnOutcome::Completed]);
+    assert_eq!(
+        outputs.last(),
+        Some(&ProviderOutput::PromptSuggestion {
+            text: "now add tests".into()
+        })
+    );
+    assert!(!outputs.contains(&ProviderOutput::Woke));
+    assert!(only_waits_for_a_turn(&parser));
 }

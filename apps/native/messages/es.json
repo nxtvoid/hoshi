@@ -2364,6 +2364,8 @@
   "settings_interrupted_threads": "Hilos interrumpidos",
   "continue_after_restart_setting": "Continuar tras reiniciar",
   "continue_after_restart_setting_description": "Los hilos que estaban trabajando cuando hoshi se cerró o falló siguen donde quedaron.",
+  "suggest_next_prompt_setting": "Sugerir el próximo mensaje",
+  "suggest_next_prompt_setting_description": "Al terminar un turno, el cuadro de mensaje vacío muestra lo que podrías escribir después. Tab lo escribe, Esc lo oculta. Funciona con Claude Code y Codex, y consume algo de tu plan.",
   "resume_after_usage_limit_setting": "Reanudar tras los límites de uso",
   "resume_after_usage_limit_setting_description": "Los hilos detenidos por un límite de uso siguen cuando se restablece.",
   "inactive_after_no_pull_request_description": "Los hilos sin actividad y sin pull request pasan a Inactivos después de este tiempo",

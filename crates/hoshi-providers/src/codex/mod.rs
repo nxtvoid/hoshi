@@ -16,8 +16,8 @@ use crate::updater::find_program;
 use crate::version::{Version, parse_version};
 use crate::{
     CommitMessage, CommitMessageRequest, GeneratedTitle, Installation, McpServer, OutputSink,
-    ProviderAdapter, PullRequestText, PullRequestTextRequest, RunningTurn, TitleRequest,
-    TurnAttachment, TurnRequest, attachments, titles, writing,
+    PromptSuggestions, ProviderAdapter, PullRequestText, PullRequestTextRequest, RunningTurn,
+    TitleRequest, TurnAttachment, TurnRequest, attachments, prompt_suggestion, titles, writing,
 };
 use catalog::ULTRA_EFFORT;
 use hoshi_core::{
@@ -52,6 +52,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const STEER_TIMEOUT: Duration = Duration::from_secs(15);
 const TITLE_TIMEOUT: Duration = Duration::from_secs(90);
 const WRITING_TIMEOUT: Duration = Duration::from_secs(120);
+const SUGGESTION_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long an interrupted turn may take to stop before its server is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const STDERR_TAIL_BYTES: usize = 2_000;
@@ -540,7 +541,9 @@ impl ProviderAdapter for CodexAdapter {
         let worker = turn.clone();
         thread::spawn(move || {
             let outcome = worker.run(&connection, &request, &catalog);
-            worker.end(outcome);
+            worker.end_and_suggest(outcome, &request, |method, params| {
+                connection.call(method, params, SUGGESTION_TIMEOUT)
+            });
         });
         Ok(Box::new(CodexTurn {
             turn,
@@ -659,6 +662,7 @@ fn copy(request: &TurnRequest) -> TurnRequest {
         instructions: request.instructions.clone(),
         subagent_effort: request.subagent_effort,
         environment: request.environment.clone(),
+        prompt_suggestions: request.prompt_suggestions,
     }
 }
 

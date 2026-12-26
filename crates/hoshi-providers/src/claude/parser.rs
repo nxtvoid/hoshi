@@ -466,6 +466,12 @@ impl ClaudeParser {
                 outputs.extend(self.changed_task_list(&value["message"]));
                 outputs
             }
+            Some("prompt_suggestion") => value["suggestion"]
+                .as_str()
+                .and_then(prompt_suggestion::offerable)
+                .map(|text| ProviderOutput::PromptSuggestion { text })
+                .into_iter()
+                .collect(),
             Some("rate_limit_event") => {
                 self.signals.rate_limit_event(&value["rate_limit_info"]);
                 usage::rate_limit_event(&value["rate_limit_info"])

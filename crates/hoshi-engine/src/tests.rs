@@ -156,6 +156,8 @@ struct Harness {
     startups: Receiver<hoshi_core::ThreadStartup>,
     /// The background commands the app was told of.
     backgrounds: Receiver<ThreadBackgroundTasks>,
+    /// What the composers were told to offer, or to stop offering.
+    suggestions: Receiver<ThreadPromptSuggestion>,
     root: String,
     data_dir: PathBuf,
 }
@@ -964,6 +966,7 @@ impl Harness {
         let (sender, events) = mpsc::channel();
         let (startup, startups) = mpsc::channel();
         let (background, backgrounds) = mpsc::channel();
+        let (suggestion, suggestions) = mpsc::channel();
         let notify: Notify = Arc::new(move |notification| match notification {
             Notification::Event(envelope) => {
                 let _ = sender.send(envelope.event);
@@ -973,6 +976,9 @@ impl Harness {
             }
             Notification::BackgroundTasks(update) => {
                 let _ = background.send(update);
+            }
+            Notification::PromptSuggestion(update) => {
+                let _ = suggestion.send(update);
             }
             _ => {}
         });
@@ -1004,6 +1010,7 @@ impl Harness {
             events,
             startups,
             backgrounds,
+            suggestions,
             root,
             data_dir,
         };
@@ -3403,6 +3410,7 @@ fn a_task_that_wakes_for_a_command_it_left_running_answers_again() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            suggests: false,
             awaits_turn: false,
         },
     );
@@ -3480,6 +3488,7 @@ fn a_message_to_a_task_that_takes_in_its_agent_waking_answers_again() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            suggests: false,
             awaits_turn: false,
         },
     );
@@ -3555,6 +3564,7 @@ fn task_awaits_a_command(name: &str) -> (Harness, Arc<FakeAdapter>, String) {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            suggests: false,
             awaits_turn: false,
         },
     );
@@ -3668,6 +3678,7 @@ fn task_left_a_command_running(
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            suggests: false,
             awaits_turn: false,
         },
     );
@@ -4143,6 +4154,7 @@ fn cancelling_a_task_that_answered_stops_the_commands_it_left_running() {
                 access: AccessMode::AcceptEdits,
                 plan: false,
             },
+            suggests: false,
             awaits_turn: false,
         },
     );
@@ -4457,6 +4469,7 @@ fn a_task_a_restart_cut_short_answers_once_the_user_has_it_finish() {
         events,
         startups: mpsc::channel().1,
         backgrounds: mpsc::channel().1,
+        suggestions: mpsc::channel().1,
         root: String::new(),
         data_dir,
     };
@@ -8274,6 +8287,8 @@ struct KeptProcess {
     /// Whether a next turn may run in it.
     takes_turns: Mutex<bool>,
     continued: Mutex<Vec<String>>,
+    /// What each turn asked of suggestions.
+    suggesting: Mutex<Vec<PromptSuggestions>>,
     /// The folder each next turn asked to run in.
     continued_in: Mutex<Vec<String>>,
     stopped: Mutex<Vec<String>>,
@@ -8334,6 +8349,11 @@ impl RunningTurn for KeptTurn {
             .unwrap()
             .push(request.prompt.clone());
         self.0
+            .suggesting
+            .lock()
+            .unwrap()
+            .push(request.prompt_suggestions);
+        self.0
             .continued_in
             .lock()
             .unwrap()
@@ -8361,9 +8381,14 @@ impl ProviderAdapter for KeptAdapter {
 
     fn start_turn(
         &self,
-        _request: TurnRequest,
+        request: TurnRequest,
         sink: OutputSink,
     ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        self.0
+            .suggesting
+            .lock()
+            .unwrap()
+            .push(request.prompt_suggestions);
         *self.0.spawned.lock().unwrap() += 1;
         *self.0.sink.lock().unwrap() = Some(sink);
         Ok(Box::new(KeptTurn(self.0.clone())))
@@ -9788,4 +9813,191 @@ fn a_change_shows_before_the_forge_answers_reaches_it_in_order_and_a_refusal_und
     shown("the forge's read agrees", &|detail| {
         resolved(detail) && detail.review_threads[0].comments.len() == 2
     });
+}
+
+/// Thread `t`'s agent process, kept after each turn, with suggestions on.
+fn suggesting(name: &str) -> (Harness, Arc<KeptProcess>) {
+    let harness = Harness::in_memory(name, Vec::new());
+    let process = Arc::new(KeptProcess {
+        takes_turns: Mutex::new(true),
+        lingers: Mutex::new(true),
+        ..KeptProcess::default()
+    });
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    harness.engine.set_suggest_next_prompt(true);
+    (harness, process)
+}
+
+fn suggest(process: &KeptProcess, text: &str) {
+    process.report(ProviderOutput::PromptSuggestion { text: text.into() });
+}
+
+fn complete(harness: &Harness, process: &KeptProcess) {
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Completed,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+}
+
+fn told(harness: &Harness) -> Vec<Option<String>> {
+    harness
+        .suggestions
+        .try_iter()
+        .map(|update| {
+            assert_eq!(update.thread_id, "t");
+            update.text
+        })
+        .collect()
+}
+
+#[test]
+fn a_suggestion_is_offered_after_the_users_turn_until_the_next_one_starts() {
+    let (harness, process) = suggesting("suggest");
+    harness.send("t", "m1", "fix the cart");
+    suggest(&process, "too early");
+    assert_eq!(told(&harness), []);
+
+    complete(&harness, &process);
+    suggest(&process, "now add tests");
+    assert_eq!(told(&harness), [Some("now add tests".into())]);
+
+    harness.send("t", "m2", "now add tests");
+    assert_eq!(told(&harness), [None]);
+    assert_eq!(
+        *process.suggesting.lock().unwrap(),
+        [PromptSuggestions::AfterTurn; 2]
+    );
+}
+
+#[test]
+fn turns_the_user_did_not_write_and_compactions_suggest_nothing() {
+    let (harness, process) = suggesting("suggest-others");
+    harness
+        .engine
+        .dispatch(Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: "m1".into(),
+            text: "count the files".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::Agent,
+        })
+        .unwrap();
+    complete(&harness, &process);
+    suggest(&process, "now the folders");
+
+    harness.send("t", "m2", "/compact");
+    complete(&harness, &process);
+    suggest(&process, "go on");
+
+    assert_eq!(told(&harness), []);
+    assert_eq!(
+        *process.suggesting.lock().unwrap(),
+        [PromptSuggestions::NotNow; 2]
+    );
+}
+
+#[test]
+fn turning_suggestions_off_withdraws_the_one_offered_and_asks_for_no_more() {
+    let (harness, process) = suggesting("suggest-off");
+    harness.send("t", "m1", "fix the cart");
+    complete(&harness, &process);
+    suggest(&process, "now add tests");
+
+    harness.engine.set_suggest_next_prompt(false);
+    suggest(&process, "and commit it");
+    assert_eq!(told(&harness), [Some("now add tests".into()), None]);
+
+    harness.send("t", "m2", "commit it");
+    assert_eq!(
+        process.suggesting.lock().unwrap().last(),
+        Some(&PromptSuggestions::Off)
+    );
+}
+
+#[test]
+fn a_turn_that_did_not_complete_suggests_nothing() {
+    let (harness, process) = suggesting("suggest-interrupted");
+    harness.send("t", "m1", "fix the cart");
+    process.report(ProviderOutput::TurnCompleted {
+        outcome: TurnOutcome::Interrupted,
+    });
+    assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Interrupted);
+
+    assert!(
+        lock(&harness.engine.state).lingering.contains_key("t"),
+        "its process stays"
+    );
+    suggest(&process, "now add tests");
+    assert_eq!(told(&harness), []);
+}
+
+#[test]
+fn a_late_suggestion_is_dropped_once_the_next_turn_waits_to_start() {
+    let (harness, process) = suggesting("suggest-parked");
+    harness.send("t", "m1", "fix the cart");
+    complete(&harness, &process);
+    assert!(lock(&harness.engine.state).begin_update(DEFAULT_PROVIDER));
+
+    harness.send("t", "m2", "now add tests");
+    suggest(&process, "now add tests");
+    stop(&harness);
+    suggest(&process, "and commit it");
+
+    assert_eq!(told(&harness), []);
+}
+
+#[test]
+fn a_suggestion_is_no_sign_of_life_of_its_process() {
+    let (harness, process) = suggesting("suggest-heard");
+    harness.send("t", "m1", "fix the cart");
+    complete(&harness, &process);
+    let heard = || lock(&harness.engine.state).lingering["t"].heard_at;
+    let before = heard();
+    thread::sleep(Duration::from_millis(20));
+
+    suggest(&process, "now add tests");
+
+    assert_eq!(told(&harness), [Some("now add tests".into())]);
+    assert_eq!(heard(), before);
+}
+
+#[test]
+fn a_suggestion_goes_with_its_thread_its_project_and_a_rewind() {
+    let gone_after = |name: &str, command: Command| {
+        let (harness, process) = suggesting(name);
+        harness.send("t", "m1", "fix the cart");
+        complete(&harness, &process);
+        suggest(&process, "now add tests");
+
+        harness.engine.dispatch(command).unwrap();
+
+        assert_eq!(
+            told(&harness),
+            [Some("now add tests".into()), None],
+            "{name}"
+        );
+        assert!(lock(&harness.engine.state).suggested.is_empty(), "{name}");
+    };
+    gone_after(
+        "suggest-deleted",
+        Command::ThreadDelete {
+            thread_id: "t".into(),
+        },
+    );
+    gone_after(
+        "suggest-project",
+        Command::ProjectRemove {
+            project_id: "p".into(),
+        },
+    );
+    gone_after(
+        "suggest-rewound",
+        Command::ThreadRewind {
+            thread_id: "t".into(),
+            message_id: "m1".into(),
+            rewind: hoshi_core::Rewind::Start,
+        },
+    );
 }

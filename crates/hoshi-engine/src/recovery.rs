@@ -575,7 +575,7 @@ impl State {
             let excess = continuations.len().saturating_sub(MAX_CONTINUATION_CHAIN);
             continuations.drain(..excess);
             self.save_recovery(&thread_id);
-            start_turn(self, &thread_id, &turn_id, text, Vec::new(), None);
+            start_turn(self, &thread_id, &turn_id, text, Vec::new(), None, false);
         }
     }
 
@@ -1322,6 +1322,7 @@ impl State {
                 LIMIT_RESET_PROMPT.to_owned(),
                 Vec::new(),
                 None,
+                false,
             );
         }
     }

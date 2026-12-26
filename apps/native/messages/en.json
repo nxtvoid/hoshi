@@ -2364,6 +2364,8 @@
   "settings_interrupted_threads": "Interrupted threads",
   "continue_after_restart_setting": "Continue after restarts",
   "continue_after_restart_setting_description": "Threads that were working when hoshi closed or crashed go on where they left off.",
+  "suggest_next_prompt_setting": "Suggest the next message",
+  "suggest_next_prompt_setting_description": "After a turn, the empty composer shows what you might write next. Tab writes it, Esc hides it. Works with Claude Code and Codex, and uses some of your plan.",
   "resume_after_usage_limit_setting": "Resume after usage limits",
   "resume_after_usage_limit_setting_description": "Threads stopped by a usage limit go on once it resets.",
   "inactive_after_no_pull_request_description": "Idle threads without a pull request move to Inactive after this long",

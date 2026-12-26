@@ -51,6 +51,8 @@ pub(crate) struct Lingering {
     pub heard_at: SystemTime,
     /// The modes its last turn started in.
     pub modes: Modes,
+    /// What the user may write after its last turn is worth suggesting.
+    pub suggests: bool,
     /// Its thread may get a next turn from the user, which it waits for; not so a delegated
     /// task that answered.
     pub awaits_turn: bool,
@@ -294,7 +296,9 @@ impl State {
     }
 
     fn receive_between_turns(&mut self, thread_id: &str, output: ProviderOutput) {
-        if let Some(lingering) = self.lingering.get_mut(thread_id) {
+        if !matches!(output, ProviderOutput::PromptSuggestion { .. })
+            && let Some(lingering) = self.lingering.get_mut(thread_id)
+        {
             lingering.heard_at = SystemTime::now();
         }
         match output {
@@ -325,6 +329,7 @@ impl State {
             ProviderOutput::ContextUsageCleared => {
                 self.clear_context_usage_for(thread_id);
             }
+            ProviderOutput::PromptSuggestion { text } => self.suggest_prompt(thread_id, text),
             output @ (ProviderOutput::CompactionFinished { .. }
             | ProviderOutput::CompactionFailed { .. }) => {
                 if let Some(turn_id) = self
@@ -401,6 +406,7 @@ impl State {
                 cursor: None,
                 background,
                 compacting: false,
+                suggests: false,
                 handoff: None,
                 owes_answer: false,
                 modes: lingering.modes,
@@ -422,6 +428,7 @@ impl State {
             running,
             background,
             modes,
+            suggests,
             ..
         } = turn;
         if !running.lingers() {
@@ -442,6 +449,7 @@ impl State {
             ended: false,
             heard_at: SystemTime::now(),
             modes,
+            suggests,
             awaits_turn: !owes_answer || plans,
         };
         if !shown || (!lingering.awaits_turn && !lingering.has_work_ahead()) {

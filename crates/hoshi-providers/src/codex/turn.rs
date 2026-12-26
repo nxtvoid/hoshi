@@ -31,6 +31,8 @@ pub(super) struct Turn {
     /// The turn completed and the server stays, for the thread's next turn and the commands
     /// it left running.
     pub(super) lingering: AtomicBool,
+    /// The thread's latest completed turn, by Codex's id.
+    pub(super) completed: Mutex<Option<String>>,
     /// Until the server is shut down.
     pub(super) server: Mutex<Option<Arc<Server>>>,
     startup: Mutex<Startup>,
@@ -90,6 +92,7 @@ impl Turn {
             catalog: Mutex::default(),
             early: Mutex::default(),
             lingering: AtomicBool::new(false),
+            completed: Mutex::default(),
             server: Mutex::default(),
             startup: Mutex::new(Startup {
                 resuming: false,
@@ -180,6 +183,68 @@ impl Turn {
         self.shut_down_unless_kept();
     }
 
+    /// Ends the turn `request` asked for, then samples what the user may write next. The
+    /// thread's next turn can run in the same server as soon as this one is told to have ended.
+    pub(super) fn end_and_suggest(
+        &self,
+        outcome: TurnOutcome,
+        request: &TurnRequest,
+        call: impl FnOnce(&str, Value) -> Result<Value, RpcError>,
+    ) {
+        let completed = lock(&self.completed).clone();
+        self.end(outcome);
+        if let Some(turn) = completed {
+            self.suggest_prompt(&turn, request, call);
+        }
+    }
+
+    /// Samples what the user may write next off the thread as `turn` left it. Best effort: an
+    /// older Codex has no `thread/sample`, and one asked for a turn that is no longer the
+    /// latest fails.
+    pub(super) fn suggest_prompt(
+        &self,
+        turn: &str,
+        request: &TurnRequest,
+        call: impl FnOnce(&str, Value) -> Result<Value, RpcError>,
+    ) {
+        if request.prompt_suggestions != PromptSuggestions::AfterTurn
+            || hoshi_core::is_compact_message(&request.prompt, !request.attachments.is_empty())
+            || !self.kept_after(turn)
+        {
+            return;
+        }
+        let Some(thread) = self.thread_id() else {
+            return;
+        };
+        let sampled = call(
+            "thread/sample",
+            json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "turnTrigger": "automation",
+                "prompt": prompt_suggestion::INSTRUCTION,
+                "effort": Effort::Low.as_str(),
+            }),
+        );
+        let Some(text) = sampled
+            .ok()
+            .and_then(|answer| prompt_suggestion::offerable(answer["text"].as_str()?))
+        else {
+            return;
+        };
+        let mut sink = lock(&self.sink);
+        if self.kept_after(turn) {
+            sink(ProviderOutput::PromptSuggestion { text });
+        }
+    }
+
+    /// `turn` is the last one, it completed and the server waits for the next.
+    fn kept_after(&self, turn: &str) -> bool {
+        self.finished.load(Ordering::SeqCst)
+            && self.lingering.load(Ordering::SeqCst)
+            && lock(&self.completed).as_deref() == Some(turn)
+    }
+
     /// Ends the server of a turn that ended, unless it stays for the next one.
     pub(super) fn shut_down_unless_kept(&self) {
         let mut slot = lock(&self.server);
@@ -250,7 +315,9 @@ impl Turn {
         let catalog = self.retained_catalog(adapter_catalog);
         thread::spawn(move || {
             let outcome = turn.turns(&connection, &request, &catalog);
-            turn.end(outcome);
+            turn.end_and_suggest(outcome, &request, |method, params| {
+                connection.call(method, params, SUGGESTION_TIMEOUT)
+            });
         });
         true
     }
@@ -744,6 +811,7 @@ impl Turn {
                 }
             };
             lock(&self.retry).take();
+            *lock(&self.completed) = turn["id"].as_str().map(str::to_owned);
             if let Some(cursor) = turn["id"].as_str() {
                 self.emit(vec![ProviderOutput::ConversationCursor {
                     cursor: cursor.to_owned(),

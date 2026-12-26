@@ -24,6 +24,7 @@ fn request() -> TurnRequest {
         instructions: None,
         subagent_effort: SubagentEffort::default(),
         environment: vec![("HOSHI_THREAD_ID".into(), "thread-1".into())],
+        prompt_suggestions: Default::default(),
     }
 }
 
@@ -897,4 +898,89 @@ fn an_invalidated_catalog_load_retries_instead_of_returning_empty() {
             .and_then(|cached| cached.models.default_model.as_deref()),
         Some("gpt-6.3-astra")
     );
+}
+
+#[test]
+fn a_completed_turn_samples_what_the_user_may_write_next() {
+    let asking = |prompt: &str, prompt_suggestions| TurnRequest {
+        prompt: prompt.into(),
+        prompt_suggestions,
+        attachments: Vec::new(),
+        ..request()
+    };
+    let ended = |outcome| {
+        let (sink, outputs) = recorded();
+        let turn = Turn::new(sink, Arc::default());
+        turn.opened("t".into());
+        *lock(&turn.completed) = Some("u1".into());
+        turn.end(outcome);
+        lock(&outputs).clear();
+        (turn, outputs)
+    };
+    let after = PromptSuggestions::AfterTurn;
+
+    let (turn, outputs) = ended(TurnOutcome::Completed);
+    turn.suggest_prompt("u1", &asking("fix it", after), |method, params| {
+        assert_eq!(method, "thread/sample");
+        assert_eq!(params["threadId"], "t");
+        assert_eq!(params["expectedTurnId"], "u1");
+        assert_eq!(params["turnTrigger"], "automation");
+        assert_eq!(params["effort"], "low");
+        assert_eq!(params["prompt"], crate::prompt_suggestion::INSTRUCTION);
+        Ok(json!({ "text": " now add tests " }))
+    });
+    assert_eq!(
+        *lock(&outputs),
+        [ProviderOutput::PromptSuggestion {
+            text: "now add tests".into()
+        }]
+    );
+
+    lock(&outputs).clear();
+    turn.suggest_prompt("u1", &asking("fix it", after), |_, _| {
+        *lock(&turn.completed) = Some("u2".into());
+        Ok(json!({ "text": "now add tests" }))
+    });
+    assert!(
+        lock(&outputs).is_empty(),
+        "another turn completed meanwhile"
+    );
+
+    let never = |_: &str, _: Value| -> Result<Value, RpcError> { panic!("not worth a sample") };
+    let (turn, _) = ended(TurnOutcome::Completed);
+    turn.suggest_prompt("u1", &asking("fix it", PromptSuggestions::NotNow), never);
+    turn.suggest_prompt("u1", &asking("fix it", PromptSuggestions::Off), never);
+    turn.suggest_prompt("u1", &asking("/compact", after), never);
+    let (stopped, _) = ended(TurnOutcome::Interrupted);
+    stopped.suggest_prompt("u1", &asking("fix it", after), never);
+}
+
+#[test]
+fn a_turn_overtaken_by_the_next_one_as_it_ends_samples_nothing() {
+    let slot: Arc<Mutex<Option<Arc<Turn>>>> = Arc::default();
+    let next = slot.clone();
+    let turn = Arc::new(Turn::new(
+        Box::new(move |output| {
+            if matches!(output, ProviderOutput::TurnCompleted { .. })
+                && let Some(turn) = lock(&next).as_ref()
+            {
+                *lock(&turn.completed) = Some("u2".into());
+            }
+        }),
+        Arc::default(),
+    ));
+    turn.opened("t".into());
+    *lock(&turn.completed) = Some("u1".into());
+    *lock(&slot) = Some(turn.clone());
+    let request = TurnRequest {
+        prompt: "fix it".into(),
+        prompt_suggestions: PromptSuggestions::AfterTurn,
+        attachments: Vec::new(),
+        ..request()
+    };
+
+    turn.end_and_suggest(TurnOutcome::Completed, &request, |_, _| {
+        panic!("the next turn's own to sample")
+    });
+    lock(&slot).take();
 }

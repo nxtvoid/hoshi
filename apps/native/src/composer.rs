@@ -19,6 +19,7 @@ mod image_request;
 mod model_mentions;
 pub(crate) use model_mentions::written_model_at;
 mod model_picker;
+mod next_prompt;
 mod notices;
 mod planning_note;
 mod queue;
@@ -615,7 +616,8 @@ impl Composer {
         let plain = !(modifiers.control || modifiers.alt || modifiers.platform);
         if plain
             && (self.suggestion_key(keystroke, window, cx)
-                || self.request_key(keystroke, window, cx))
+                || self.request_key(keystroke, window, cx)
+                || self.offered_prompt_key(keystroke, window, cx))
         {
             return true;
         }
@@ -847,6 +849,7 @@ impl Composer {
         &mut self,
         request: Option<&ThreadItem>,
         steers: bool,
+        offered: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -857,6 +860,7 @@ impl Composer {
             Some(ItemContent::Questions { .. }) => m::request_question_placeholder(),
             Some(ItemContent::ProposedPlan { .. }) => m::request_plan_placeholder(),
             _ if steers => m::composer_steer_placeholder(),
+            _ if offered => String::new(),
             _ => m::composer_placeholder(),
         }
         .into();
@@ -878,7 +882,8 @@ impl Render for Composer {
             .flatten();
         let working = self.working(cx);
         let steers = working && !self.switches_provider(cx);
-        self.sync_placeholder(request.as_ref(), steers, window, cx);
+        let offered = self.offered_prompt(cx);
+        self.sync_placeholder(request.as_ref(), steers, offered.is_some(), window, cx);
         let shown = request
             .as_ref()
             .or(delegated.as_ref().map(|(request, _)| request));
@@ -1005,6 +1010,8 @@ impl Render for Composer {
             editor.set_min_height(min_height);
         });
         let measured = cx.weak_entity();
+        let offers = offered.is_some();
+        let offered = offered.map(|text| self.render_offered_prompt(&text, inset_y, cx));
         let editor = div()
             .id("composer-editor")
             .relative()
@@ -1023,10 +1030,19 @@ impl Render for Composer {
                     .max_h(px(240.))
                     .overflow_y_scroll()
                     .track_scroll(&self.editor_scroll)
-                    .child(self.editor.clone()),
+                    .map(|this| match offered {
+                        Some(offered) => this.child(
+                            div()
+                                .relative()
+                                .min_h(min_height)
+                                .child(div().absolute().inset_0().child(self.editor.clone()))
+                                .child(offered),
+                        ),
+                        None => this.child(self.editor.clone()),
+                    }),
             )
             .child(self.caret_follower(cx))
-            .when(!stacked, |this| {
+            .when(!stacked && !offers, |this| {
                 this.child(
                     canvas(
                         move |bounds, _, cx| {

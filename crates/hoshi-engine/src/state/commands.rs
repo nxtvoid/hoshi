@@ -359,6 +359,7 @@ impl State {
         }
         self.close_lingering_after(events);
         self.recovery_after(events);
+        self.withdraw_suggestions_after(events);
         Ok(())
     }
 
@@ -775,10 +776,19 @@ impl State {
                     thread_id, turn_id, ..
                 } => {
                     let started = message.take();
+                    let from_user = started.as_ref().is_some_and(QueuedMessage::typed);
                     let (prompt, attachments) = started
                         .map(|message| (message.text, message.attachments))
                         .unwrap_or_default();
-                    start_turn(self, thread_id, turn_id, prompt, attachments, None);
+                    start_turn(
+                        self,
+                        thread_id,
+                        turn_id,
+                        prompt,
+                        attachments,
+                        None,
+                        from_user,
+                    );
                 }
                 Event::ThreadCreated { thread } if thread.worktree_path.is_none() => {
                     refresh_branches(self.this.clone(), vec![thread.id.clone()]);

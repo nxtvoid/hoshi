@@ -14,6 +14,7 @@ mod jsonrpc;
 pub mod mcp_bridge;
 mod packages;
 mod process;
+mod prompt_suggestion;
 mod release;
 pub mod sign_in_link;
 mod titles;
@@ -76,6 +77,19 @@ pub struct TurnRequest {
     pub subagent_effort: SubagentEffort,
     /// Set on the agent's process, so everything it starts inherits them.
     pub environment: Vec<(String, String)>,
+    pub prompt_suggestions: PromptSuggestions,
+}
+
+/// Whether the provider predicts what the user writes next, reported as
+/// `ProviderOutput::PromptSuggestion` once the turn completed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptSuggestions {
+    #[default]
+    Off,
+    /// Later turns of the thread may ask for one; this one, which the user did not write,
+    /// needs none.
+    NotNow,
+    AfterTurn,
 }
 
 impl TurnRequest {
@@ -651,6 +665,7 @@ mod tests {
             instructions: None,
             subagent_effort: SubagentEffort::Thread,
             environment: Vec::new(),
+            prompt_suggestions: Default::default(),
         };
 
         let inline = request.with_inline_handoff();

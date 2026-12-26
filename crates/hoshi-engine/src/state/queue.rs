@@ -386,6 +386,7 @@ impl State {
             .model
             .thread(thread_id)
             .is_some_and(|thread| message.moves(thread));
+        let from_user = message.typed();
         let picked = self.shown_choice(thread_id);
         if let (true, Some(sent_on)) = (moves, message.sent_on) {
             self.choose(thread_id, *sent_on)?;
@@ -416,6 +417,7 @@ impl State {
             message.text,
             message.attachments,
             runs_on,
+            from_user,
         );
         Ok(())
     }

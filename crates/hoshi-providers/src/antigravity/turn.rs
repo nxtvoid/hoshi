@@ -1878,6 +1878,7 @@ mod tests {
             instructions: None,
             subagent_effort: hoshi_core::SubagentEffort::default(),
             environment: Vec::new(),
+            prompt_suggestions: Default::default(),
         }
     }
 
