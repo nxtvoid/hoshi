@@ -4,7 +4,13 @@
 pub(crate) const INSTRUCTION: &str = "Predict the human user's next message in their own words and language, under 20 words. Never mimic automatic notifications. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools.";
 
 /// How the messages hoshi writes in the user's place open, which a prediction can imitate.
-const AUTOMATIC: [&str; 2] = ["delegated task ", "update on pull request #"];
+const AUTOMATIC: [&str; 5] = [
+    "delegated task ",
+    "update on pull request #",
+    "note: hoshi restarted",
+    "note: the usage limit cut",
+    "note: the user's stop",
+];
 
 /// Characters a prediction may take, well over the 20 words asked for.
 const LONGEST: usize = 300;
@@ -55,6 +61,7 @@ mod tests {
             assert_eq!(offerable(listed).as_deref(), Some("Add tests"), "{listed}");
         }
         assert_eq!(offerable("2 works").as_deref(), Some("2 works"));
+        assert!(offerable("Note: the total is wrong").is_some());
         assert!(offerable(&"a".repeat(300)).is_some());
         assert_eq!(offerable(&"a".repeat(301)), None);
         for nothing in [
@@ -64,6 +71,9 @@ mod tests {
             "...",
             "Delegated task c (Audit) [completed]:\nDone",
             "Update on pull request #12 (Fix the cart), which hoshi is watching for you:",
+            "Note: hoshi restarted, and this background work was cancelled before it finished.",
+            "Note: the usage limit cut these subagents short before they finished.",
+            "Note: the user's Stop also stopped these delegated tasks before they answered.",
         ] {
             assert_eq!(offerable(nothing), None, "{nothing:?}");
         }

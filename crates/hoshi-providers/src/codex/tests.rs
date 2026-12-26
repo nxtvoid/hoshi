@@ -924,6 +924,9 @@ fn a_completed_turn_samples_what_the_user_may_write_next() {
         assert_eq!(method, "thread/sample");
         assert_eq!(params["threadId"], "t");
         assert_eq!(params["expectedTurnId"], "u1");
+        assert_eq!(params["turnTrigger"], "automation");
+        assert_eq!(params["effort"], "low");
+        assert_eq!(params["prompt"], crate::prompt_suggestion::INSTRUCTION);
         Ok(json!({ "text": " now add tests " }))
     });
     assert_eq!(
@@ -944,6 +947,7 @@ fn a_completed_turn_samples_what_the_user_may_write_next() {
     );
 
     let never = |_: &str, _: Value| -> Result<Value, RpcError> { panic!("not worth a sample") };
+    let (turn, _) = ended(TurnOutcome::Completed);
     turn.suggest_prompt("u1", &asking("fix it", PromptSuggestions::NotNow), never);
     turn.suggest_prompt("u1", &asking("fix it", PromptSuggestions::Off), never);
     turn.suggest_prompt("u1", &asking("/compact", after), never);
