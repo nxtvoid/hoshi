@@ -906,6 +906,27 @@ fn a_file_to_show_that_is_not_listed_yet_opens_with_the_next_list(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn an_open_file_missing_from_a_list_being_read_again_stays_open(cx: &mut TestAppContext) {
+    let (mut h, files) = slow_diff(cx, "missing-meanwhile");
+    click(&mut h, "changed-file-notes.txt");
+    advance(&mut h, Duration::from_secs(1));
+    let shown = rows(&h);
+    assert!(shown > 4);
+    let project = h.dir.join("project");
+    git(&project, &["commit", "-qam", "notes"]);
+    files.update(&mut h.cx, |files, cx| {
+        files.reload(cx);
+        files.reload(cx);
+    });
+    advance(&mut h, Duration::from_secs(1));
+    assert_eq!(rows(&h), 0);
+
+    git(&project, &["reset", "-q", "--soft", "HEAD~1"]);
+    advance(&mut h, Duration::from_secs(1));
+    assert_eq!(rows(&h), shown);
+}
+
+#[gpui_kit::test]
 fn a_failed_list_shows_only_when_no_other_read_follows(cx: &mut TestAppContext) {
     use super::changes::Files;
     let (mut h, files) = slow_diff(cx, "failed-list");
@@ -1281,6 +1302,55 @@ fn a_comment_being_written_follows_its_line_when_the_diff_changes(cx: &mut TestA
         [expected],
         "its file left the diff"
     );
+}
+
+#[gpui_kit::test]
+fn a_comment_being_written_keeps_its_line_through_a_superseded_diff(cx: &mut TestAppContext) {
+    use super::pull_request::{Editing, Tab};
+    use hoshi_core::{DiffPlace, DiffSide, PullRequestAction};
+    let mut h = harness(cx, "pr-superseded", 0);
+    let forge = Arc::new(FakeForge::default());
+    let surface = pull_request_surface(&mut h, forge.clone());
+    surface.update(&mut h.cx, |surface, cx| surface.select(Tab::Code, cx));
+    h.cx.run_until_parked();
+    let files = surface.read_with(&h.cx, |surface, _| surface.changed_files().unwrap());
+    let place = DiffPlace {
+        path: "src/other.rs".into(),
+        line: 2,
+        side: DiffSide::New,
+    };
+    let both = "@@ -1,2 +1,6 @@\n {\n+run();\n }\n+[\n+run();\n+]";
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("src/other.rs", both, cx)
+    });
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_line(place.clone(), window, cx);
+        surface.type_into(&Editing::Line(place.clone()), "Why?", window, cx);
+    });
+
+    files.update(&mut h.cx, |files, cx| {
+        let moved = "@@ -1,2 +1,5 @@\n {\n }\n+[\n+run();\n+]";
+        files.show_superseded_diff("src/other.rs", moved, cx)
+    });
+    let send = |h: &mut Harness| {
+        surface.update_in(&mut h.cx, |surface, window, cx| {
+            surface.send_text(Editing::Line(place.clone()), false, window, cx);
+        });
+        redraw(&mut h.cx);
+    };
+    send(&mut h);
+    assert_eq!(actions(&forge), [], "not against an old diff");
+
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("src/other.rs", both, cx)
+    });
+    send(&mut h);
+    let expected = PullRequestAction::CommentOnLine {
+        place: place.clone(),
+        body: "Why?".into(),
+        pending: false,
+    };
+    assert_eq!(actions(&forge), [expected]);
 }
 
 #[gpui_kit::test]

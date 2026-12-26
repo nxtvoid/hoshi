@@ -39,15 +39,23 @@ pub fn files(dir: &str, scope: DiffScope) -> Result<Changes, String> {
         Ok::<_, String>((base, parse_changes(&output)))
     };
     // Each git process takes a while to start on Windows, so the base is only looked into when
-    // comparing with the likely one fails.
+    // comparing with the likely one fails, and the commit of HEAD is asked for meanwhile.
     let (likely, untracked) = thread::scope(|threads| {
         let untracked = threads
             .spawn(|| git::stdout(dir, &["ls-files", "--others", "--exclude-standard", "-z"]));
         let likely = match scope {
-            DiffScope::Uncommitted => Some("HEAD".to_owned()),
-            DiffScope::Branch => likely_merge_base(dir),
-        }
-        .and_then(|base| compare(base).ok());
+            DiffScope::Uncommitted => {
+                let head = threads.spawn(|| base(dir, scope));
+                let compared = compare("HEAD".to_owned());
+                let head = head
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                compared
+                    .and_then(|(_, files)| head.map(|head| (head, files)))
+                    .ok()
+            }
+            DiffScope::Branch => likely_merge_base(dir).and_then(|base| compare(base).ok()),
+        };
         let untracked = untracked
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -453,6 +461,26 @@ mod tests {
 
         assert_eq!(added(DiffScope::Uncommitted), ["+three"]);
         assert_eq!(added(DiffScope::Branch), ["+two", "+three"]);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_listed_file_keeps_its_changes_when_they_are_committed_before_it_is_read() {
+        let repo = git::tests::temp_repository("diff-committed-meanwhile");
+        let dir = repo.to_string_lossy().into_owned();
+        let commit = || {
+            git::stdout(&dir, &["add", "."]).unwrap();
+            git::stdout(&dir, &["commit", "-m", "notes"]).unwrap();
+        };
+        std::fs::write(repo.join("notes.txt"), "one\n").unwrap();
+        commit();
+        std::fs::write(repo.join("notes.txt"), "one\ntwo\n").unwrap();
+
+        let changes = files(&dir, DiffScope::Uncommitted).unwrap();
+        commit();
+        let diff = file(&dir, &changes.base, &changes.files[0]).unwrap();
+
+        assert!(diff.text.ends_with("+two\n"), "{:?}", diff.text);
         let _ = std::fs::remove_dir_all(&repo);
     }
 

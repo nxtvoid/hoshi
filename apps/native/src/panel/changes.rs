@@ -620,16 +620,17 @@ impl ChangedFiles {
         if let Some(path) = &focus {
             self.open.insert(path.clone());
         }
-        self.open.retain(|path| self.positions.contains_key(path));
-        let listed = |path: &String| self.positions.contains_key(path);
-        self.diffs.retain(|path, _| listed(path));
-        self.texts.retain(|path, _| listed(path));
-        self.outdated.retain(|path| listed(path));
-        self.widths.retain(|path, _| listed(path));
-        self.scroll_x.retain(|path, _| listed(path));
-        self.reading.retain(|path, _| listed(path));
         self.files = Files::Ready(files);
+        // A file missing from a list that is being read again may be back in the next one.
         if self.listing.is_none() {
+            let listed = |path: &String| self.positions.contains_key(path);
+            self.open.retain(listed);
+            self.diffs.retain(|path, _| listed(path));
+            self.texts.retain(|path, _| listed(path));
+            self.outdated.retain(listed);
+            self.widths.retain(|path, _| listed(path));
+            self.scroll_x.retain(|path, _| listed(path));
+            self.reading.retain(|path, _| listed(path));
             cx.emit(DiffEvent::Listed);
         }
         for path in self.open.clone() {
@@ -839,6 +840,17 @@ impl ChangedFiles {
         cx.emit(DiffEvent::Read {
             path: path.to_owned(),
         });
+    }
+
+    /// Shows an open file with this `git diff`, as if a reload had overtaken its read.
+    #[cfg(test)]
+    pub fn show_superseded_diff(&mut self, path: &str, diff: &str, cx: &mut Context<Self>) {
+        let read = FileDiff {
+            text: diff.to_owned(),
+            truncated: false,
+        };
+        let lines = parse_unified_diff(diff);
+        self.receive_diff(path, DiffRead::Lines(Arc::new(read), lines), None, cx);
     }
 
     #[cfg(test)]

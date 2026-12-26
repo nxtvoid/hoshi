@@ -159,13 +159,20 @@ impl PullRequestSurface {
     }
 
     /// Keeps the comments being written on `path` with their code, now that its diff was read
-    /// again.
+    /// again. A diff that is already outdated says nothing of where that code is.
     pub(super) fn follow_lines(
         &mut self,
         code: &Entity<ChangedFiles>,
         path: &str,
         cx: &mut Context<Self>,
     ) {
+        if !code.read(cx).is_current(path) {
+            for (place, draft) in &mut self.lines {
+                draft.held |= place.path == path;
+            }
+            cx.notify();
+            return;
+        }
         let mut written: Vec<(DiffPlace, LineDraft, Found)> = self
             .lines
             .extract_if(|place, _| place.path == path)
@@ -188,7 +195,7 @@ impl PullRequestSurface {
             };
             moved |= to != place || adrift != draft.adrift || draft.held;
             draft.adrift = adrift;
-            draft.held = !code.read(cx).is_current(path);
+            draft.held = false;
             if !adrift && let Some(code) = code.read(cx).quote(&to) {
                 draft.code = Some(code);
             }
