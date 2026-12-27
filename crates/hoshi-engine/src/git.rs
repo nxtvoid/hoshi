@@ -618,7 +618,18 @@ pub fn slow_stdout(dir: &str, args: &[&str]) -> Result<String, String> {
 
 /// Runs a slow git command and returns its raw output so callers can inspect both streams.
 pub fn slow_output(dir: &str, args: &[&str]) -> Result<Output, String> {
-    execute(command(dir, args), Pace::Slow, None).map_err(|error| error.to_string())
+    slow_output_with_env(dir, args, &[])
+}
+
+/// Like [`slow_output`], with extra environment variables.
+pub fn slow_output_with_env(
+    dir: &str,
+    args: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+) -> Result<Output, String> {
+    let mut command = command(dir, args);
+    command.envs(env.iter().copied());
+    execute(command, Pace::Slow, None).map_err(|error| error.to_string())
 }
 
 /// For commands that copy or download a whole tree, which may take minutes.

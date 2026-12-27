@@ -224,37 +224,39 @@ pub fn push(dir: &str, branch: &str) -> Result<bool, PushFailure> {
     )
 }
 
-/// Pushes `branch` directly to a verified push `url` via an ephemeral remote whose explicit
-/// `pushurl` bypasses `url.*.pushInsteadOf` rewrites, and verifies the porcelain `To <url>`
-/// destination matches `expected`. Returns `true` when commits or refs were actually pushed.
+/// Pushes `branch` to the verified `url` and nowhere else, whatever `url.*.insteadOf` and
+/// `url.*.pushInsteadOf` rules git reads when it starts. Git rewrites a URL once, by the rule
+/// with the longest match, and a rule in a config file wins a tie against one on the command
+/// line. So it is handed a random alias no config can name, with rules that turn the whole of
+/// it into `url`. The alias is an `https` URL, as Git LFS refuses other names, on a host that
+/// never resolves. Returns `true` when commits or refs were actually pushed.
 pub(crate) fn push_to_url(
     dir: &str,
     url: &str,
     expected: &RepositoryRef,
     branch: &str,
 ) -> Result<bool, PushFailure> {
-    static NEXT_PUSH_REMOTE: AtomicU64 = AtomicU64::new(0);
-    let remote = format!(
-        "hoshi-verified-push-{}-{}",
-        std::process::id(),
-        NEXT_PUSH_REMOTE.fetch_add(1, Ordering::Relaxed)
-    );
-    let url_cfg = format!("remote.{remote}.url={url}");
-    let pushurl_cfg = format!("remote.{remote}.pushurl={url}");
+    const ALIAS_ENV: &str = "HOSHI_PUSH_ALIAS";
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|error| PushFailure::Other(error.to_string()))?;
+    let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+    let alias = format!("https://hoshi-push-{nonce}.invalid/");
+    // Unlike `-c`, `--config-env` takes a key with `=` in it, as a URL may have.
+    let fetch_rule = format!("--config-env=url.{url}.insteadOf={ALIAS_ENV}");
+    let push_rule = format!("--config-env=url.{url}.pushInsteadOf={ALIAS_ENV}");
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let output = git::slow_output(
+    let output = git::slow_output_with_env(
         dir,
         &[
-            "-c",
-            &url_cfg,
-            "-c",
-            &pushurl_cfg,
+            &fetch_rule,
+            &push_rule,
             "push",
             "--porcelain",
             "--",
-            &remote,
+            &alias,
             &refspec,
         ],
+        &[(ALIAS_ENV, OsStr::new(&alias))],
     )
     .map_err(PushFailure::Other)?;
     parse_push_output(
@@ -265,8 +267,8 @@ pub(crate) fn push_to_url(
     )
 }
 
-/// Resolves `origin`'s effective push URL and verifies that both fetch and push destinations
-/// match `expected`.
+/// The URL `origin` pushes to, with git's rewrites applied, once both its fetch and push
+/// destinations are known to be `expected`. Only [`push_to_url`] reaches it as is.
 pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> Option<String> {
     let fetch_url = git::read_origin_url(dir).ok().flatten()?;
     let fetch_repo = hoshi_forge::parse_remote(&fetch_url)?;
@@ -283,13 +285,7 @@ pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> O
             return None;
         }
     }
-    let chosen = push_urls.into_iter().next()?;
-    let effective = git::stdout(dir, &["ls-remote", "--get-url", &chosen]).ok()?;
-    let effective_repo = hoshi_forge::parse_remote(effective.trim())?;
-    if !pull_request_link::same_repository(&effective_repo, expected) {
-        return None;
-    }
-    Some(chosen)
+    push_urls.into_iter().next()
 }
 
 /// Updates `refs/remotes/origin/<branch>` and upstream tracking after a URL-bound push when

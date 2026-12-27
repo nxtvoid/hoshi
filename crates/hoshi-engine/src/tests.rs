@@ -5889,6 +5889,8 @@ struct FakeBitbucket {
     /// The head someone pushes as soon as the next change is made.
     pushed: Mutex<Option<String>>,
     head: Mutex<Option<String>>,
+    /// Runs once, when a branch's pull request is next looked up.
+    on_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeBitbucket {
@@ -5928,6 +5930,9 @@ impl Forge for FakeBitbucket {
         _: &RepositoryRef,
         branch: &str,
     ) -> Result<Option<PullRequest>, ForgeError> {
+        if let Some(run) = self.on_lookup.lock().unwrap().take() {
+            run();
+        }
         Ok(self
             .opened
             .lock()
@@ -6870,6 +6875,118 @@ fn pull_request_publishing_ignores_pushinsteadof_when_origin_has_explicit_pushur
         &serde_json::json!({ "title": "Fix tool", "description": "Done" }),
     )
     .unwrap();
+    assert_eq!(
+        git::branch_tip(&real_remote_dir, "fix/tool").as_deref(),
+        Some(tool_tip.as_str())
+    );
+    assert!(git::branch_tip(&wrong_remote_dir, "fix/tool").is_none());
+    assert_eq!(forge.opened_in.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn pull_request_publishing_ignores_url_rewrites_added_after_the_destination_is_verified() {
+    const VERIFIED: &str = "ssh://git@bitbucket.org/acme/a.git";
+    let real_remote = scratch_dir("engine-late-rewrite-real");
+    let real_remote_dir = real_remote.to_string_lossy().into_owned();
+    git_in(&real_remote_dir, &["init", "--bare"]);
+    let wrong_remote = scratch_dir("engine-late-rewrite-wrong");
+    let wrong_remote_dir = wrong_remote.to_string_lossy().into_owned();
+    git_in(&wrong_remote_dir, &["init", "--bare"]);
+    let real_target = real_remote_dir.replace('\\', "/");
+    let wrong_rules = format!("url.{}", wrong_remote_dir.replace('\\', "/"));
+
+    let repo = git::tests::temp_repository("engine-late-rewrite");
+    let repo_dir = repo.to_string_lossy().into_owned();
+    git_in(&repo_dir, &["remote", "add", "origin", "acme:a.git"]);
+    for (key, value) in [
+        ("url.ssh://git@bitbucket.org/acme/.insteadOf", "acme:"),
+        (
+            "core.sshCommand",
+            &format!("sh -c 'exec git-receive-pack \"{real_target}\"' _"),
+        ),
+    ] {
+        git_in(&repo_dir, &["config", key, value]);
+    }
+    git_in(&repo_dir, &["switch", "-c", "fix/action"]);
+    git_in(&repo_dir, &["commit", "--allow-empty", "-m", "fix: action"]);
+    let action_tip = git_in(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let harness = Harness::new(
+        "late-rewrite",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(FakeBitbucket::default());
+    harness.engine.set_forges(vec![forge.clone()]);
+    wait_until(|| {
+        lock(&harness.engine.state)
+            .repositories
+            .get("p")
+            .is_some_and(|repo| repo.name == "a")
+    });
+    let redirect = {
+        let root = harness.root.clone();
+        let wrong_rules = wrong_rules.clone();
+        move || {
+            for rule in ["insteadOf", "pushInsteadOf"] {
+                for prefix in [VERIFIED, "ssh://", "https://"] {
+                    let key = format!("{wrong_rules}.{rule}");
+                    git_in(&root, &["config", "--add", &key, prefix]);
+                }
+            }
+        }
+    };
+    let redirected = || {
+        git_in(&harness.root, &["ls-remote", "--get-url", VERIFIED])
+            == wrong_remote_dir.replace('\\', "/")
+    };
+
+    let on_push = redirect.clone();
+    lock(&harness.engine.state).notify = Arc::new(move |notification| {
+        if let Notification::GitActionProgress(progress) = notification
+            && progress.phase == hoshi_core::GitActionPhase::Pushing
+        {
+            on_push();
+        }
+    });
+    let result = harness
+        .engine
+        .run_git_action(
+            "t",
+            &GitActionRequest {
+                action: GitAction::CreatePullRequest,
+                message: None,
+                paths: None,
+                new_branch: false,
+                draft: false,
+            },
+        )
+        .unwrap();
+    assert!(redirected());
+    assert_eq!(result.pushed.as_deref(), Some("fix/action"));
+    assert_eq!(
+        git::branch_tip(&real_remote_dir, "fix/action").as_deref(),
+        Some(action_tip.as_str())
+    );
+    assert!(git::branch_tip(&wrong_remote_dir, "fix/action").is_none());
+
+    git_in(&harness.root, &["config", "--remove-section", &wrong_rules]);
+    git_in(&harness.root, &["switch", "-c", "fix/tool"]);
+    git_in(
+        &harness.root,
+        &["commit", "--allow-empty", "-m", "fix: tool"],
+    );
+    let tool_tip = git_in(&harness.root, &["rev-parse", "HEAD"]);
+    assert!(!redirected());
+    *forge.on_lookup.lock().unwrap() = Some(Box::new(redirect));
+    pull_request_tool::create_pull_request(
+        &Arc::downgrade(&harness.engine.state),
+        "t",
+        &serde_json::json!({ "title": "Fix tool", "description": "Done" }),
+    )
+    .unwrap();
+    assert!(redirected());
     assert_eq!(
         git::branch_tip(&real_remote_dir, "fix/tool").as_deref(),
         Some(tool_tip.as_str())
