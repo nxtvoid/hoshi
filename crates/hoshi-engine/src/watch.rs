@@ -120,7 +120,8 @@ impl GitWatcher {
     }
 
     /// Events name the real path, as macOS gives `/private/var` for `/var`.
-    pub fn watch(&self, project_id: &str, git_dir: PathBuf) {
+    /// Returns `true` when the folder is actively watched for `project_id`.
+    pub fn watch(&self, project_id: &str, git_dir: PathBuf) -> bool {
         let git_dir = dunce::canonicalize(&git_dir).unwrap_or(git_dir);
         lock_dirs(&self.git_dirs).insert(project_id.to_owned(), git_dir.clone());
         let mut watching = hold(&self.watching);
@@ -145,6 +146,9 @@ impl GitWatcher {
         drop(watching);
         if active && lock_dirs(&self.git_dirs).get(project_id) == Some(&git_dir) {
             hold(&self.registered).insert(project_id.to_owned());
+            true
+        } else {
+            false
         }
     }
 

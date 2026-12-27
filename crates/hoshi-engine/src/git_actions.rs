@@ -147,15 +147,7 @@ impl Engine {
             if !status.has_remote {
                 return Err(CommandError::NoRemote { thread_id: owned() });
             }
-            if !status.has_upstream || status.ahead > 0 {
-                progress(GitActionPhase::Pushing);
-                source_control::push(&cwd, &branch).map_err(|failure| match failure {
-                    PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
-                    PushFailure::Other(detail) => CommandError::GitFailed { detail },
-                })?;
-                result.pushed = Some(branch.clone());
-            }
-            if opens {
+            let expected_target = if opens {
                 refresh_thread_origin(&self.state, thread_id);
                 let (forge, repository) = {
                     let state = lock(&self.state);
@@ -176,6 +168,40 @@ impl Engine {
                     }
                     Ok(None) | Err(_) => return Err(CommandError::ForgeUnavailable),
                 }
+                Some((forge, repository))
+            } else {
+                None
+            };
+            if !status.has_upstream || status.ahead > 0 {
+                progress(GitActionPhase::Pushing);
+                source_control::push(&cwd, &branch).map_err(|failure| match failure {
+                    PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
+                    PushFailure::Other(detail) => CommandError::GitFailed { detail },
+                })?;
+                result.pushed = Some(branch.clone());
+            }
+            if let Some((forge, repository)) = expected_target {
+                let verify_target = || -> Result<(), CommandError> {
+                    refresh_thread_origin(&self.state, thread_id);
+                    let still_matches = {
+                        let state = lock(&self.state);
+                        !state.has_origin_failure_for_thread(thread_id)
+                            && state.project_forge(thread_id).is_some_and(|(_, current)| {
+                                pull_request_link::same_repository(&current, &repository)
+                            })
+                    };
+                    let checkout_matches = match git::read_origin_url(&cwd) {
+                        Ok(Some(url)) => hoshi_forge::parse_remote(&url).is_none_or(|actual| {
+                            pull_request_link::same_repository(&actual, &repository)
+                        }),
+                        Ok(None) | Err(_) => false,
+                    };
+                    if !still_matches || !checkout_matches {
+                        return Err(CommandError::ForgeUnavailable);
+                    }
+                    Ok(())
+                };
+                verify_target()?;
                 let existing = forge
                     .pull_request_for_branch(&repository, &branch)
                     .map_err(forge_error)?
@@ -213,23 +239,7 @@ impl Engine {
                             (text.title, text.body)
                         });
                         progress(GitActionPhase::CreatingPullRequest);
-                        refresh_thread_origin(&self.state, thread_id);
-                        let still_matches = {
-                            let state = lock(&self.state);
-                            !state.has_origin_failure_for_thread(thread_id)
-                                && state.project_forge(thread_id).is_some_and(|(_, current)| {
-                                    pull_request_link::same_repository(&current, &repository)
-                                })
-                        };
-                        let checkout_matches = match git::read_origin_url(&cwd) {
-                            Ok(Some(url)) => hoshi_forge::parse_remote(&url).is_none_or(|actual| {
-                                pull_request_link::same_repository(&actual, &repository)
-                            }),
-                            Ok(None) | Err(_) => false,
-                        };
-                        if !still_matches || !checkout_matches {
-                            return Err(CommandError::ForgeUnavailable);
-                        }
+                        verify_target()?;
                         let created = forge
                             .create_pull_request(
                                 &repository,

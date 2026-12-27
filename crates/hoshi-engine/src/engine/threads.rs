@@ -184,7 +184,12 @@ impl Engine {
                 ..
             } => return self.create_worktree_thread(command),
             Command::MessageSend { .. } => match self.restore_before_sending(command)? {
-                Some(command) => command,
+                Some(command) => {
+                    if let Command::MessageSend { thread_id, .. } = &command {
+                        refresh_thread_origin(&self.state, thread_id);
+                    }
+                    command
+                }
                 None => return Ok(()),
             },
             other => other,

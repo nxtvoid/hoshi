@@ -6215,8 +6215,9 @@ fn stale_origin_snapshot_is_rejected_even_on_first_read() {
 
     {
         let mut state = lock(&harness.engine.state);
+        let generation = state.next_origin_generation();
         assert_eq!(
-            state.record_origin_read("p", stale, false),
+            state.record_origin_read("p", generation, stale, false),
             state::OriginRecord::Stale
         );
         assert!(!state.origins_read.contains_key("p"));
@@ -6515,8 +6516,9 @@ fn removing_project_while_origin_read_is_in_flight_leaves_no_stale_state() {
         })
         .unwrap();
     let mut state = lock(&harness.engine.state);
+    let generation = state.next_origin_generation();
     assert_eq!(
-        state.record_origin_read("p", snapshot, false),
+        state.record_origin_read("p", generation, snapshot, false),
         state::OriginRecord::Ignored
     );
     assert!(!state.origins_read.contains_key("p"));
@@ -6751,16 +6753,139 @@ fn pending_pr_wake_is_dropped_when_origin_changes_before_turn_ends() {
     finish(&harness.adapter, 0, TurnOutcome::Completed);
     assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
 
-    assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
-    assert_eq!(
+    wait_until(|| {
+        let state = lock(&harness.engine.state);
+        !state.pending_wakes.contains_key("t")
+            && state
+                .repositories
+                .get("p")
+                .is_some_and(|repo| repo.name == "new")
+    });
+    assert_eq!(harness.adapter.requests.lock().unwrap().len(), 1);
+    assert!(harness.thread("t").active_turn_id.is_none());
+}
+
+#[test]
+fn superseded_origin_failure_is_discarded_and_expired_failure_retries() {
+    let repo = git::tests::temp_repository("engine-origin-failure-order");
+    git_in(
+        &repo.to_string_lossy(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://bitbucket.org/acme/shop.git",
+        ],
+    );
+    let harness = Harness::new(
+        "origin-failure-order",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    wait_until(|| lock(&harness.engine.state).origins_read.contains_key("p"));
+    lock(&harness.engine.state).watcher = None;
+
+    let (older_gen, newer_gen) = {
+        let mut state = lock(&harness.engine.state);
+        (
+            state.next_origin_generation(),
+            state.next_origin_generation(),
+        )
+    };
+    let snapshot = state::read_origin_snapshot(&harness.root, None).unwrap();
+    {
+        let mut state = lock(&harness.engine.state);
+        assert_eq!(
+            state.record_origin_read("p", newer_gen, snapshot, true),
+            state::OriginRecord::Updated
+        );
+        state.record_origin_failure(
+            "p",
+            older_gen,
+            state::OriginFailure::for_root(&harness.root, None),
+        );
+        assert!(!state.has_origin_failure_for_thread("t"));
+    }
+
+    // An expired failure still triggers a real retry even when the cached snapshot is fresh.
+    {
+        let mut state = lock(&harness.engine.state);
+        let generation = state.next_origin_generation();
+        state.record_origin_failure(
+            "p",
+            generation,
+            state::OriginFailure::expired(&harness.root, None),
+        );
+        assert!(state.has_origin_failure_for_thread("t"));
+    }
+    refresh_project_origin(&harness.engine.state, "p", false);
+    assert!(!lock(&harness.engine.state).has_origin_failure_for_thread("t"));
+}
+
+#[test]
+fn older_forced_origin_read_cannot_overwrite_newer_forced_read() {
+    let repo = git::tests::temp_repository("engine-origin-forced-order");
+    let config_path = repo.join(".git").join("config");
+    git_in(
+        &repo.to_string_lossy(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://bitbucket.org/acme/aaaa.git",
+        ],
+    );
+    let harness = Harness::new(
+        "origin-forced-order",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    wait_until(|| {
         lock(&harness.engine.state)
             .repositories
             .get("p")
-            .map(|repo| repo.name.as_str()),
-        Some("new")
+            .is_some_and(|repo| repo.name == "aaaa")
+    });
+    lock(&harness.engine.state).watcher = None;
+
+    let modified = std::fs::metadata(&config_path).unwrap().modified().unwrap();
+    let older_gen = lock(&harness.engine.state).next_origin_generation();
+    let older_snapshot = state::read_origin_snapshot(&harness.root, None).unwrap();
+
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let updated = config.replace("aaaa.git", "bbbb.git");
+    assert_eq!(config.len(), updated.len());
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&config_path)
+        .unwrap();
+    std::io::Write::write_all(&mut &file, updated.as_bytes()).unwrap();
+    file.set_modified(modified).unwrap();
+    drop(file);
+
+    let newer_gen = lock(&harness.engine.state).next_origin_generation();
+    let newer_snapshot = state::read_origin_snapshot(&harness.root, None).unwrap();
+
+    let mut state = lock(&harness.engine.state);
+    assert_eq!(
+        state.record_origin_read("p", newer_gen, newer_snapshot, true),
+        state::OriginRecord::Updated
     );
-    assert_eq!(harness.adapter.requests.lock().unwrap().len(), 1);
-    assert!(harness.thread("t").active_turn_id.is_none());
+    assert_eq!(
+        state.repositories.get("p").map(|repo| repo.name.as_str()),
+        Some("bbbb")
+    );
+    assert_eq!(
+        state.record_origin_read("p", older_gen, older_snapshot, true),
+        state::OriginRecord::Fresh
+    );
+    assert_eq!(
+        state.repositories.get("p").map(|repo| repo.name.as_str()),
+        Some("bbbb")
+    );
 }
 
 #[test]

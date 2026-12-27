@@ -323,6 +323,9 @@ struct State {
     origins_read: HashMap<String, state::OriginRead>,
     /// Recent failed origin discovery attempts, so a broken config is not probed on every call.
     origin_failures: HashMap<String, state::OriginFailure>,
+    /// Generation of the latest recorded origin snapshot per project.
+    origin_generations: HashMap<String, u64>,
+    next_origin_read: u64,
     /// The branch each project's root folder is on, as last read.
     root_branches: HashMap<String, Option<String>>,
     /// In-flight off-lock forge checks for root branch switches, keyed by thread id.
@@ -837,6 +840,8 @@ impl Engine {
             repositories: HashMap::new(),
             origins_read: HashMap::new(),
             origin_failures: HashMap::new(),
+            origin_generations: HashMap::new(),
+            next_origin_read: 0,
             root_branches: HashMap::new(),
             branch_checks: HashMap::new(),
             next_branch_check: 0,
@@ -1574,8 +1579,8 @@ pub(crate) fn refresh_thread_origin(shared: &Mutex<State>, thread_id: &str) {
 
 pub(crate) fn refresh_project_origin(shared: &Mutex<State>, project_id: &str, force: bool) {
     for attempt in 0..2 {
-        let (root, existing, failure) = {
-            let state = lock(shared);
+        let (root, existing, failure, generation) = {
+            let mut state = lock(shared);
             let Some(root) = state
                 .model
                 .project(project_id)
@@ -1583,14 +1588,17 @@ pub(crate) fn refresh_project_origin(shared: &Mutex<State>, project_id: &str, fo
             else {
                 return;
             };
-            (
-                root,
-                state.origins_read.get(project_id).cloned(),
-                state.origin_failures.get(project_id).cloned(),
-            )
+            let existing = state.origins_read.get(project_id).cloned();
+            let failure = state.origin_failures.get(project_id).cloned();
+            let generation = state.next_origin_generation();
+            (root, existing, failure, generation)
         };
         let force_now = force && attempt == 0;
-        if !force_now && existing.as_ref().is_some_and(|entry| entry.is_fresh(&root)) {
+        let has_failure = failure.is_some();
+        if !force_now
+            && !has_failure
+            && existing.as_ref().is_some_and(|entry| entry.is_fresh(&root))
+        {
             return;
         }
         if !force_now && failure.as_ref().is_some_and(|entry| entry.is_active(&root)) {
@@ -1599,18 +1607,28 @@ pub(crate) fn refresh_project_origin(shared: &Mutex<State>, project_id: &str, fo
         let known_config = existing.and_then(|entry| entry.config);
         let Some(read) = state::read_origin_snapshot(&root, known_config.clone()) else {
             let failure = state::OriginFailure::for_root(&root, known_config);
-            let mut state = lock(shared);
-            if state.model.project(project_id).is_some() {
-                state.origin_failures.insert(project_id.to_owned(), failure);
-            }
+            lock(shared).record_origin_failure(project_id, generation, failure);
             return;
         };
-        if lock(shared).record_origin_read(project_id, read, force_now)
+        if lock(shared).record_origin_read(project_id, generation, read, force_now)
             != state::OriginRecord::Stale
         {
             return;
         }
     }
+}
+
+pub(crate) fn deliver_pending_wakes_after_origin_refresh(
+    state: Weak<Mutex<State>>,
+    thread_id: String,
+) {
+    thread::spawn(move || {
+        let Some(shared) = state.upgrade() else {
+            return;
+        };
+        refresh_thread_origin(&shared, &thread_id);
+        lock(&shared).deliver_pending_wakes(&thread_id);
+    });
 }
 
 /// Registers a project's `.git` directory with the platform watcher off the `State` lock.
@@ -1629,7 +1647,9 @@ pub(crate) fn watch_project_dir(state: Weak<Mutex<State>>, project_id: String, g
         let Some(watcher) = watcher else {
             return;
         };
-        watcher.watch(&project_id, git_dir);
+        if !watcher.watch(&project_id, git_dir) {
+            return;
+        }
         if lock(&shared).model.project(&project_id).is_none() {
             watcher.unwatch(&project_id);
             return;
@@ -1680,20 +1700,18 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
             let Some(shared) = state.upgrade() else {
                 return;
             };
+            let generation = lock(&shared).next_origin_generation();
             let git_dir = match git::read_common_dir(&root) {
                 Ok(Some(git_dir)) => git_dir,
                 Ok(None) => {
                     if let Some(read) = state::read_origin_snapshot(&root, None) {
-                        lock(&shared).record_origin_read(&project_id, read, false);
+                        lock(&shared).record_origin_read(&project_id, generation, read, false);
                     }
                     continue;
                 }
                 Err(_) => {
                     let failure = state::OriginFailure::for_root(&root, None);
-                    let mut state = lock(&shared);
-                    if state.model.project(&project_id).is_some() {
-                        state.origin_failures.insert(project_id, failure);
-                    }
+                    lock(&shared).record_origin_failure(&project_id, generation, failure);
                     continue;
                 }
             };
@@ -1706,9 +1724,10 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
                 state.watcher.clone()
             };
             if let Some(watcher) = &watcher {
-                watcher.watch(&project_id, git_dir);
+                let _ = watcher.watch(&project_id, git_dir);
             }
             for _ in 0..2 {
+                let generation = lock(&shared).next_origin_generation();
                 let read = state::read_origin_snapshot(&root, Some(config.clone()));
                 let mut state = lock(&shared);
                 if state.model.project(&project_id).is_none() {
@@ -1719,10 +1738,11 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
                 }
                 let Some(read) = read else {
                     let failure = state::OriginFailure::for_root(&root, Some(config));
-                    state.origin_failures.insert(project_id, failure);
+                    state.record_origin_failure(&project_id, generation, failure);
                     break;
                 };
-                if state.record_origin_read(&project_id, read, false) != state::OriginRecord::Stale
+                if state.record_origin_read(&project_id, generation, read, false)
+                    != state::OriginRecord::Stale
                 {
                     break;
                 }
@@ -2182,7 +2202,22 @@ fn start_turn(
         Some(prepared) => (prepared.fork_from, prepared.context, Some(prepared.handoff)),
         None => (None, None, None),
     };
-    state.read_origin(thread_id);
+    let project_for_origin = state
+        .model
+        .thread(thread_id)
+        .and_then(|thread| thread.project_id.clone());
+    if let Some(project_id) = project_for_origin {
+        if !state.origins_read.contains_key(&project_id) {
+            state.read_project_origin(&project_id);
+        } else if state.origin_is_stale(thread_id) {
+            let this = state.this.clone();
+            thread::spawn(move || {
+                if let Some(shared) = this.upgrade() {
+                    refresh_project_origin(&shared, &project_id, false);
+                }
+            });
+        }
+    }
     let Some(thread) = state.model.thread(thread_id) else {
         return;
     };

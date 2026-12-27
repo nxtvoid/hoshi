@@ -804,6 +804,7 @@ impl State {
                     self.repositories.remove(project_id);
                     self.origins_read.remove(project_id);
                     self.origin_failures.remove(project_id);
+                    self.origin_generations.remove(project_id);
                     self.root_branches.remove(project_id);
                 }
                 Event::ThreadDeleted { thread_id } => self.forget_thread(thread_id),

@@ -65,6 +65,13 @@ impl OriginFailure {
             (None, _) => nearest_git_config(root).is_none(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn expired(root: &str, known_config: Option<PathBuf>) -> Self {
+        let mut failure = Self::for_root(root, known_config);
+        failure.failed_at = Instant::now() - ORIGIN_FAILURE_BACKOFF - Duration::from_secs(1);
+        failure
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,8 +170,36 @@ impl State {
         }
     }
 
+    pub(crate) fn next_origin_generation(&mut self) -> u64 {
+        self.next_origin_read += 1;
+        self.next_origin_read
+    }
+
+    pub(crate) fn origin_is_stale(&self, thread_id: &str) -> bool {
+        let Some(project) = self
+            .model
+            .thread(thread_id)
+            .and_then(|thread| thread.project_id.as_deref())
+        else {
+            return false;
+        };
+        let Some(root) = self
+            .model
+            .project(project)
+            .map(|project| project.workspace_root.as_str())
+        else {
+            return false;
+        };
+        self.origin_failures.contains_key(project)
+            || !self
+                .origins_read
+                .get(project)
+                .is_some_and(|existing| existing.is_fresh(root))
+    }
+
     /// Reads the `origin` of the thread's project when it has not been read yet or its git
     /// config changed since, so turns and forge tools agree on its forge.
+    #[cfg(test)]
     pub(crate) fn read_origin(&mut self, thread_id: &str) {
         let Some(project) = self
             .model
@@ -185,10 +220,12 @@ impl State {
             return;
         };
         for _ in 0..2 {
-            if self
-                .origins_read
-                .get(project)
-                .is_some_and(|existing| existing.is_fresh(&root))
+            let has_failure = self.origin_failures.contains_key(project);
+            if !has_failure
+                && self
+                    .origins_read
+                    .get(project)
+                    .is_some_and(|existing| existing.is_fresh(&root))
             {
                 return;
             }
@@ -199,18 +236,20 @@ impl State {
             {
                 return;
             }
+            let generation = self.next_origin_generation();
             let known_config = self
                 .origins_read
                 .get(project)
                 .and_then(|existing| existing.config.clone());
             let Some(read) = read_origin_snapshot(&root, known_config.clone()) else {
-                self.origin_failures.insert(
-                    project.to_owned(),
+                self.record_origin_failure(
+                    project,
+                    generation,
                     OriginFailure::for_root(&root, known_config),
                 );
                 return;
             };
-            if self.record_origin_read(project, read, false) != OriginRecord::Stale {
+            if self.record_origin_read(project, generation, read, false) != OriginRecord::Stale {
                 return;
             }
         }
@@ -223,9 +262,29 @@ impl State {
             .is_some_and(|project| self.origin_failures.contains_key(project))
     }
 
+    pub(crate) fn record_origin_failure(
+        &mut self,
+        project: &str,
+        generation: u64,
+        failure: OriginFailure,
+    ) {
+        if self.model.project(project).is_none() {
+            return;
+        }
+        if self
+            .origin_generations
+            .get(project)
+            .is_some_and(|&recorded| recorded > generation)
+        {
+            return;
+        }
+        self.origin_failures.insert(project.to_owned(), failure);
+    }
+
     pub(crate) fn record_origin_read(
         &mut self,
         project: &str,
+        generation: u64,
         read: OriginRead,
         force: bool,
     ) -> OriginRecord {
@@ -236,7 +295,16 @@ impl State {
         else {
             return OriginRecord::Ignored;
         };
+        if self
+            .origin_generations
+            .get(project)
+            .is_some_and(|&recorded| recorded > generation)
+        {
+            return OriginRecord::Fresh;
+        }
+        let has_failure = self.origin_failures.contains_key(project);
         if !force
+            && !has_failure
             && self
                 .origins_read
                 .get(project)
@@ -247,6 +315,8 @@ impl State {
         if !read.is_fresh(&root) {
             return OriginRecord::Stale;
         }
+        self.origin_generations
+            .insert(project.to_owned(), generation);
         self.origin_failures.remove(project);
         if let Some(git_dir) = read.config.as_deref().and_then(Path::parent)
             && self

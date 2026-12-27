@@ -580,7 +580,7 @@ impl PullRequestSurface {
             .get(&self.thread_id)
             .copied()
             .unwrap_or(0);
-        if self.editor_url != url || self.detail_revision != detail_revision {
+        if self.editor_url != url {
             self.editor_url = url;
             self.detail_revision = detail_revision;
             self.editor_generation += 1;
@@ -599,10 +599,12 @@ impl PullRequestSurface {
             self.in_flight = InFlight::default();
             self.error = None;
             self.copied = None;
-        } else if version == self.version {
+        } else if version == self.version && detail_revision == self.detail_revision {
             self.place_remarks(cx);
             cx.notify();
             return;
+        } else {
+            self.detail_revision = detail_revision;
         }
         self.version = version;
         self.place_remarks(cx);
