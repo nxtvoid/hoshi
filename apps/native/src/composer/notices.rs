@@ -239,7 +239,13 @@ impl Composer {
     }
 
     fn read_pull_request_detail(&self, thread_id: String, cx: &mut Context<Self>) {
-        let engine = self.workspace.read(cx).engine.clone();
+        let workspace_ref = self.workspace.read(cx);
+        let engine = workspace_ref.engine.clone();
+        let detail_revision = workspace_ref
+            .pull_request_detail_revisions
+            .get(&thread_id)
+            .copied()
+            .unwrap_or(0);
         let workspace = self.workspace.downgrade();
         cx.spawn(async move |_, cx| {
             let read = thread_id.clone();
@@ -255,6 +261,12 @@ impl Composer {
                         .pull_requests
                         .get(&thread_id)
                         .is_none_or(|pr| pr.url != url)
+                        || workspace
+                            .pull_request_detail_revisions
+                            .get(&thread_id)
+                            .copied()
+                            .unwrap_or(0)
+                            != detail_revision
                     {
                         return;
                     }

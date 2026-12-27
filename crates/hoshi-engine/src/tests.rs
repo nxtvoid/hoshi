@@ -6527,6 +6527,9 @@ fn removing_project_while_origin_read_is_in_flight_leaves_no_stale_state() {
 
 #[test]
 fn native_git_action_refreshes_changed_origin_before_creating_pull_request() {
+    let new_remote = scratch_dir("engine-git-action-new-remote");
+    let new_remote_dir = new_remote.to_string_lossy().into_owned();
+    git_in(&new_remote_dir, &["init", "--bare"]);
     let repo = git::tests::temp_repository("engine-git-action-origin-change");
     let repo_dir = repo.to_string_lossy().into_owned();
     git_in(
@@ -6541,6 +6544,7 @@ fn native_git_action_refreshes_changed_origin_before_creating_pull_request() {
     git_in(&repo_dir, &["switch", "-c", "fix/login"]);
     git_in(&repo_dir, &["commit", "--allow-empty", "-m", "fix: login"]);
     let tip = git_in(&repo_dir, &["rev-parse", "HEAD"]);
+    // Simulate a stale remote-tracking ref from the old repository so status reports ahead == 0.
     git_in(
         &repo_dir,
         &["update-ref", "refs/remotes/origin/fix/login", &tip],
@@ -6567,6 +6571,15 @@ fn native_git_action_refreshes_changed_origin_before_creating_pull_request() {
     });
     lock(&harness.engine.state).watcher = None;
 
+    let push_target = new_remote_dir.replace('\\', "/");
+    git_in(
+        &harness.root,
+        &[
+            "config",
+            &format!("url.{push_target}.pushInsteadOf"),
+            "https://bitbucket.org/acme/new.git",
+        ],
+    );
     git_in(
         &harness.root,
         &[
@@ -6593,6 +6606,10 @@ fn native_git_action_refreshes_changed_origin_before_creating_pull_request() {
     let opened_in = forge.opened_in.lock().unwrap();
     assert_eq!(opened_in.len(), 1);
     assert_eq!(opened_in[0].name, "new");
+    assert_eq!(
+        git::branch_tip(&new_remote_dir, "fix/login").as_deref(),
+        Some(tip.as_str())
+    );
 }
 
 #[test]

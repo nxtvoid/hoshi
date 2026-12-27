@@ -172,7 +172,7 @@ impl Engine {
             } else {
                 None
             };
-            if !status.has_upstream || status.ahead > 0 {
+            if opens || !status.has_upstream || status.ahead > 0 {
                 progress(GitActionPhase::Pushing);
                 source_control::push(&cwd, &branch).map_err(|failure| match failure {
                     PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
