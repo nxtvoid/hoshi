@@ -248,7 +248,7 @@ pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> O
                 }
             }
             None => {
-                if fetch_repo.is_some() && !Path::new(push_url).exists() {
+                if fetch_repo.is_some() || push_url != &fetch_url {
                     return None;
                 }
             }

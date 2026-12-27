@@ -6576,8 +6576,8 @@ fn native_git_action_refreshes_changed_origin_before_creating_pull_request() {
         &harness.root,
         &[
             "config",
-            &format!("url.{push_target}.pushInsteadOf"),
-            "https://bitbucket.org/acme/new.git",
+            "core.sshCommand",
+            &format!("sh -c 'exec git-receive-pack \"{push_target}\"' _"),
         ],
     );
     git_in(
@@ -6586,7 +6586,7 @@ fn native_git_action_refreshes_changed_origin_before_creating_pull_request() {
             "remote",
             "set-url",
             "origin",
-            "https://bitbucket.org/acme/new.git",
+            "ssh://git@bitbucket.org/acme/new.git",
         ],
     );
     harness
@@ -6675,6 +6675,36 @@ fn pull_request_publishing_rejects_mismatched_origin_pushurl() {
     )
     .unwrap_err();
     assert!(err.contains("push destination"), "{err}");
+    assert!(forge.opened_in.lock().unwrap().is_empty());
+
+    let local_push = scratch_dir("engine-mismatched-local-pushurl");
+    let local_push_dir = local_push.to_string_lossy().into_owned();
+    git_in(&local_push_dir, &["init", "--bare"]);
+    git_in(
+        &harness.root,
+        &["remote", "set-url", "--push", "origin", &local_push_dir],
+    );
+    assert!(matches!(
+        harness.engine.run_git_action(
+            "t",
+            &GitActionRequest {
+                action: GitAction::CreatePullRequest,
+                message: None,
+                paths: None,
+                new_branch: false,
+                draft: false,
+            },
+        ),
+        Err(CommandError::ForgeUnavailable)
+    ));
+    let err = pull_request_tool::create_pull_request(
+        &state,
+        "t",
+        &serde_json::json!({ "title": "Fix", "description": "Done" }),
+    )
+    .unwrap_err();
+    assert!(err.contains("push destination"), "{err}");
+    assert!(git::branch_tip(&local_push_dir, "fix/login").is_none());
     assert!(forge.opened_in.lock().unwrap().is_empty());
 }
 
