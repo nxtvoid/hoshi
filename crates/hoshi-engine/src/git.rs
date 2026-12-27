@@ -587,10 +587,14 @@ pub fn slow_stdout(dir: &str, args: &[&str]) -> Result<String, String> {
     slow(dir, args)
 }
 
+/// Runs a slow git command and returns its raw output so callers can inspect both streams.
+pub fn slow_output(dir: &str, args: &[&str]) -> Result<Output, String> {
+    execute(command(dir, args), Pace::Slow, None).map_err(|error| error.to_string())
+}
+
 /// For commands that copy or download a whole tree, which may take minutes.
 fn slow(dir: &str, args: &[&str]) -> Result<String, String> {
-    let output =
-        execute(command(dir, args), Pace::Slow, None).map_err(|error| error.to_string())?;
+    let output = slow_output(dir, args)?;
     printed(output, &[0])
 }
 

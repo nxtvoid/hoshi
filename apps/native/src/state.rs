@@ -1350,11 +1350,44 @@ impl Workspace {
         }
     }
 
-    /// The stop failed, so the turn runs on as before.
+    /// Unmark stopping if the stop failed.
     pub fn unmark_stopping(&mut self, thread_id: &str, cx: &mut Context<Self>) {
         if self.stopping.remove(thread_id).is_some() {
             cx.notify();
         }
+    }
+
+    pub(crate) fn apply_cached_pull_request_detail(
+        &mut self,
+        thread_id: &str,
+        url: &str,
+        detail_revision: u64,
+        detail: hoshi_core::PullRequestDetail,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .pull_requests
+            .get(thread_id)
+            .is_none_or(|pr| pr.url != url)
+            || self
+                .pull_request_detail_revisions
+                .get(thread_id)
+                .copied()
+                .unwrap_or(0)
+                != detail_revision
+        {
+            return false;
+        }
+        let shown = self
+            .pull_request_details
+            .entry(thread_id.to_owned())
+            .or_default();
+        if shown.is_none() {
+            *shown = Some(detail);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /// Whether the thread's turn ended but its agent awaits commands it left running.

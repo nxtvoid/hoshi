@@ -26,17 +26,22 @@ pub struct Notices {
 #[derive(Default)]
 struct ReviewNotice {
     url: String,
+    detail_revision: u64,
     addressed: Option<u32>,
     detail_asked: bool,
 }
 
 impl ReviewNotice {
-    fn select(&mut self, url: &str) {
+    fn select(&mut self, url: &str, detail_revision: u64) {
         if self.url != url {
             *self = Self {
                 url: url.into(),
+                detail_revision,
                 ..Self::default()
             };
+        } else if self.detail_revision != detail_revision {
+            self.detail_revision = detail_revision;
+            self.detail_asked = false;
         }
     }
 }
@@ -193,8 +198,13 @@ impl Composer {
             return None;
         }
         let workspace = self.workspace.read(cx);
+        let detail_revision = workspace
+            .pull_request_detail_revisions
+            .get(&thread.id)
+            .copied()
+            .unwrap_or(0);
         let review = self.notices.reviews.entry(thread.id.clone()).or_default();
-        review.select(&pull_request.url);
+        review.select(&pull_request.url, detail_revision);
         let count = waiting_comments(
             pull_request.state,
             crate::sections::comments_to_address(pull_request, &workspace.logins),
@@ -257,24 +267,13 @@ impl Composer {
             };
             workspace
                 .update(cx, |workspace, cx| {
-                    if workspace
-                        .pull_requests
-                        .get(&thread_id)
-                        .is_none_or(|pr| pr.url != url)
-                        || workspace
-                            .pull_request_detail_revisions
-                            .get(&thread_id)
-                            .copied()
-                            .unwrap_or(0)
-                            != detail_revision
-                    {
-                        return;
-                    }
-                    let shown = workspace.pull_request_details.entry(thread_id).or_default();
-                    if shown.is_none() {
-                        *shown = Some(detail);
-                        cx.notify();
-                    }
+                    workspace.apply_cached_pull_request_detail(
+                        &thread_id,
+                        &url,
+                        detail_revision,
+                        detail,
+                        cx,
+                    );
                 })
                 .ok();
         })
@@ -343,12 +342,20 @@ mod tests {
     fn switching_prs_resets_review_notices_even_for_equal_counts() {
         let mut review = super::ReviewNotice {
             url: "first".into(),
+            detail_revision: 0,
             addressed: Some(2),
             detail_asked: true,
         };
-        review.select("first");
+        review.select("first", 0);
         assert_eq!(waiting_comments(Open, 2, review.addressed), None);
-        review.select("second");
+        assert!(review.detail_asked);
+
+        review.select("first", 1);
+        assert_eq!(waiting_comments(Open, 2, review.addressed), None);
+        assert!(!review.detail_asked);
+
+        review.detail_asked = true;
+        review.select("second", 1);
         assert_eq!(waiting_comments(Open, 2, review.addressed), Some(2));
         assert!(!review.detail_asked);
     }

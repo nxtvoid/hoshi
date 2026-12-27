@@ -22,10 +22,11 @@ fn config_stamp(path: &Path) -> Option<ConfigStamp> {
     })
 }
 
-fn has_git_in_ancestors(root: &str) -> bool {
-    Path::new(root)
-        .ancestors()
-        .any(|dir| dir.join(".git").exists())
+fn has_git_marker_in_ancestors(root: &str) -> bool {
+    Path::new(root).ancestors().any(|dir| {
+        let dot_git = dir.join(".git");
+        dot_git.is_file() || dot_git.join("HEAD").is_file() || dot_git.join("config").is_file()
+    })
 }
 
 fn nearest_git_config(root: &str) -> Option<PathBuf> {
@@ -94,7 +95,7 @@ impl OriginRead {
         match (&self.config, self.stamp) {
             (Some(config), Some(stamp)) => config_stamp(config) == Some(stamp),
             (Some(_), None) => false,
-            (None, _) => !has_git_in_ancestors(root),
+            (None, _) => !has_git_marker_in_ancestors(root),
         }
     }
 }
@@ -403,6 +404,22 @@ impl State {
             return false;
         }
         self.invalidate_repository_threads(project, previous.is_some(), Some(&repository));
+        if previous.is_none() {
+            let matching_links: Vec<String> = self
+                .model
+                .threads()
+                .filter(|thread| thread.project_id.as_deref() == Some(project))
+                .filter(|thread| {
+                    self.pull_request_links.contains_key(&thread.id)
+                        && self.link_matches(&thread.id, &repository)
+                })
+                .map(|thread| thread.id.clone())
+                .collect();
+            for id in matching_links {
+                self.pull_request_cache.forget(&id);
+                (self.notify)(Notification::PullRequestDetailCleared(id));
+            }
+        }
         true
     }
 
@@ -418,6 +435,7 @@ impl State {
         had_previous: bool,
         repository: Option<&RepositoryRef>,
     ) {
+        let expected_watch_repo = repository.map(pull_request_watch::repository_key);
         let affected = self
             .model
             .threads()
@@ -429,7 +447,9 @@ impl State {
                             Some(pr) => parse_pull_request_url(&pr.url).is_some_and(|(repo, _)| {
                                 !pull_request_link::same_repository(&repo, repository)
                             }),
-                            None => self.watches.contains_key(&thread.id),
+                            None => self.watches.get(&thread.id).is_some_and(|watch| {
+                                watch.repository.as_deref() != expected_watch_repo.as_deref()
+                            }),
                         }
                     })
             })

@@ -198,26 +198,42 @@ pub fn create_branch(dir: &str, branch: &str) -> Result<(), String> {
     git::stdout(dir, &["switch", "-c", branch]).map(|_| ())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum PushFailure {
     /// The remote has commits the branch lacks.
     Behind,
     Other(String),
 }
 
-/// Pushes `branch` to origin and tracks it there.
-pub fn push(dir: &str, branch: &str) -> Result<(), PushFailure> {
-    git::slow_stdout(dir, &["push", "--set-upstream", "origin", branch])
-        .map(|_| ())
-        .map_err(|detail| {
-            let behind = ["non-fast-forward", "fetch first", "[rejected]"]
-                .iter()
-                .any(|sign| detail.contains(sign));
-            if behind {
-                PushFailure::Behind
-            } else {
-                PushFailure::Other(detail)
-            }
-        })
+/// Pushes `branch` to `origin` and tracks it there. Returns `true` when commits or refs were
+/// actually pushed, and `false` when the remote was already up to date.
+pub fn push(dir: &str, branch: &str) -> Result<bool, PushFailure> {
+    let output = git::slow_output(
+        dir,
+        &["push", "--porcelain", "--set-upstream", "origin", branch],
+    )
+    .map_err(PushFailure::Other)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let behind = ["non-fast-forward", "fetch first", "[rejected]"]
+            .iter()
+            .any(|sign| stdout.contains(sign) || stderr.contains(sign));
+        return Err(if behind {
+            PushFailure::Behind
+        } else if stderr.is_empty() {
+            PushFailure::Other(stdout.trim().to_owned())
+        } else {
+            PushFailure::Other(stderr)
+        });
+    }
+    let updated = stdout.lines().any(|line| {
+        matches!(
+            line.as_bytes().get(..2),
+            Some([b' ' | b'+' | b'*' | b'-', b'\t'])
+        )
+    });
+    Ok(updated)
 }
 
 /// Brings in the upstream's commits when that needs no merge.
@@ -358,7 +374,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(push(&dir, "feature").is_ok());
+        assert_eq!(push(&dir, "feature"), Ok(true));
+        assert_eq!(push(&dir, "feature"), Ok(false));
 
         let after = status(&dir).unwrap();
         assert!(after.has_upstream && after.has_changes);
@@ -373,7 +390,21 @@ mod tests {
         assert!(range.commits.contains("feat: add a"));
         assert!(range.patch.contains("+one"));
         assert_eq!(recent_subjects(&dir)[0], "feat: add a");
-        for dir in [repo, origin] {
+
+        let other = origin.with_extension("other");
+        let _ = std::fs::remove_dir_all(&other);
+        git::clone(&origin_dir, &other).unwrap();
+        let other_dir = other.to_string_lossy().into_owned();
+        for (key, value) in [("user.email", "hoshi@example.com"), ("user.name", "hoshi")] {
+            git::stdout(&other_dir, &["config", key, value]).unwrap();
+        }
+        git::stdout(&other_dir, &["checkout", "feature"]).unwrap();
+        std::fs::write(other.join("a.txt"), "remote\n").unwrap();
+        commit(&other_dir, Some(&["a.txt".to_owned()]), "feat: remote", "").unwrap();
+        assert_eq!(push(&other_dir, "feature"), Ok(true));
+        assert_eq!(push(&dir, "feature"), Err(PushFailure::Behind));
+
+        for dir in [other, repo, origin] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }

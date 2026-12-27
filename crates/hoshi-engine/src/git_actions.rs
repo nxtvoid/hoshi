@@ -174,11 +174,12 @@ impl Engine {
             };
             if opens || !status.has_upstream || status.ahead > 0 {
                 progress(GitActionPhase::Pushing);
-                source_control::push(&cwd, &branch).map_err(|failure| match failure {
+                if source_control::push(&cwd, &branch).map_err(|failure| match failure {
                     PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
                     PushFailure::Other(detail) => CommandError::GitFailed { detail },
-                })?;
-                result.pushed = Some(branch.clone());
+                })? {
+                    result.pushed = Some(branch.clone());
+                }
             }
             if let Some((forge, repository)) = expected_target {
                 let verify_target = || -> Result<(), CommandError> {

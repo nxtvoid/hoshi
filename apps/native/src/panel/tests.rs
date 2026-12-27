@@ -1159,6 +1159,71 @@ fn drafts_survive_refresh_but_cannot_be_saved_to_another_pr(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn detail_cleared_preserves_unsent_drafts_on_same_url_and_clears_error_on_return(
+    cx: &mut TestAppContext,
+) {
+    use super::pull_request::Editing;
+    let mut h = harness(cx, "pr-detail-cleared-drafts", 0);
+    let forge = Arc::new(FakeForge::default());
+    let surface = pull_request_surface(&mut h, forge);
+    let reply = Editing::Reply("r1".into());
+    surface.update_in(&mut h.cx, |surface, window, cx| {
+        surface.start_body(window, cx);
+        surface.type_into(&Editing::Body, "Draft body", window, cx);
+        surface.start_reply("r1".into(), window, cx);
+        surface.type_into(&reply, "Draft reply", window, cx);
+    });
+
+    (h.notify)(hoshi_engine::Notification::PullRequestDetailCleared(
+        "t".into(),
+    ));
+    redraw(&mut h.cx);
+    h.workspace.read_with(&h.cx, |workspace, _| {
+        assert_eq!(workspace.pull_request_detail_revisions.get("t"), Some(&1));
+        assert!(!workspace.pull_request_details.contains_key("t"));
+    });
+    assert!(surface.read_with(&h.cx, |s, _| s.is_editing(&Editing::Body)
+        && s.is_editing(&reply)));
+
+    let url = pull_request().url;
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        assert!(!workspace.apply_cached_pull_request_detail("t", &url, 0, detail(), cx));
+        assert!(!workspace.pull_request_details.contains_key("t"));
+    });
+
+    (h.notify)(hoshi_engine::Notification::PullRequestDetail(
+        hoshi_core::ThreadPullRequestDetail {
+            thread_id: "t".into(),
+            detail: None,
+        },
+    ));
+    redraw(&mut h.cx);
+    h.workspace.read_with(&h.cx, |workspace, _| {
+        assert_eq!(workspace.pull_request_details.get("t"), Some(&None));
+    });
+
+    (h.notify)(hoshi_engine::Notification::PullRequestDetailCleared(
+        "t".into(),
+    ));
+    redraw(&mut h.cx);
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        assert_eq!(workspace.pull_request_detail_revisions.get("t"), Some(&2));
+        assert!(!workspace.pull_request_details.contains_key("t"));
+        assert!(!workspace.apply_cached_pull_request_detail("t", &url, 1, detail(), cx));
+        assert!(workspace.apply_cached_pull_request_detail("t", &url, 2, detail(), cx));
+        assert!(
+            workspace
+                .pull_request_details
+                .get("t")
+                .and_then(Option::as_ref)
+                .is_some()
+        );
+    });
+    assert!(surface.read_with(&h.cx, |s, _| s.is_editing(&Editing::Body)
+        && s.is_editing(&reply)));
+}
+
+#[gpui_kit::test]
 fn a_reply_goes_to_its_review_thread_and_a_refusal_shows_the_forges_words(cx: &mut TestAppContext) {
     use super::pull_request::Editing;
     use hoshi_core::PullRequestAction;

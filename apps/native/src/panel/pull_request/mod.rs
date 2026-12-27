@@ -638,24 +638,13 @@ impl PullRequestSurface {
             };
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| {
-                    if workspace
-                        .pull_requests
-                        .get(&thread_id)
-                        .is_none_or(|pr| pr.url != url)
-                        || workspace
-                            .pull_request_detail_revisions
-                            .get(&thread_id)
-                            .copied()
-                            .unwrap_or(0)
-                            != detail_revision
-                    {
-                        return;
-                    }
-                    let shown = workspace.pull_request_details.entry(thread_id).or_default();
-                    if shown.is_none() {
-                        *shown = Some(detail);
-                        cx.notify();
-                    }
+                    workspace.apply_cached_pull_request_detail(
+                        &thread_id,
+                        &url,
+                        detail_revision,
+                        detail,
+                        cx,
+                    );
                 });
             })
             .ok();

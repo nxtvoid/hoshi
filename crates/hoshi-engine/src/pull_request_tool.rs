@@ -118,7 +118,7 @@ pub(crate) fn create_pull_request(
     if let Some(existing) = open_pull_request(forge.as_ref(), &repository, &branch)? {
         return Err(already_open(&existing, &branch));
     }
-    source_control::push(&cwd, &branch).map_err(|failure| match failure {
+    let pushed = source_control::push(&cwd, &branch).map_err(|failure| match failure {
         PushFailure::Behind => format!(
             "pushing {branch} was refused: origin/{branch} has commits this branch lacks. Pull or rebase onto it, then call again"
         ),
@@ -126,7 +126,6 @@ pub(crate) fn create_pull_request(
             format!("pushing {branch} failed; push it, then call again. git said: {detail}")
         }
     })?;
-    let pushed = true;
     verify_publish_target(&shared, caller, &cwd, &repository)?;
     let request = NewPullRequest {
         head: branch.clone(),

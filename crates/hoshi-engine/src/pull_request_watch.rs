@@ -9,6 +9,7 @@ use hoshi_core::{
     PullRequestUpdate, PullRequestWatch, TimelineItem, record_pull_request_watch,
     send_pull_request_update,
 };
+use hoshi_forge::RepositoryRef;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,16 @@ pub(crate) fn start(number: u32, ended: Option<&PullRequestWatch>, now: &str) ->
     }
 }
 
+pub(crate) fn repository_key(repo: &RepositoryRef) -> String {
+    format!(
+        "{:?}:{}/{}/{}",
+        repo.forge,
+        repo.host.to_ascii_lowercase(),
+        repo.owner.to_ascii_lowercase(),
+        repo.name.to_ascii_lowercase()
+    )
+}
+
 /// A watch from before hoshi saved what it told: what is there now counts as told, and
 /// comments since `since` don't.
 fn resumed(
@@ -92,6 +103,7 @@ fn resumed(
 ) -> PullRequestWatch {
     PullRequestWatch {
         number: pull_request.number,
+        repository: None,
         head_sha: pull_request.head_sha.clone(),
         failed_checks: failing(detail),
         passed: all_passed(detail),
@@ -334,6 +346,7 @@ pub(crate) fn evaluate(
     let wakes = if progress { 0 } else { watch.wakes } + u32::from(comments_only);
     let next = PullRequestWatch {
         number,
+        repository: watch.repository.clone(),
         head_sha,
         failed_checks,
         passed,
@@ -443,7 +456,15 @@ impl State {
         }
     }
 
-    fn save_watch(&mut self, thread_id: &str, watch: PullRequestWatch) {
+    fn save_watch(&mut self, thread_id: &str, mut watch: PullRequestWatch) {
+        if watch.repository.is_none() {
+            watch.repository = self
+                .model
+                .thread(thread_id)
+                .and_then(|thread| thread.project_id.as_deref())
+                .and_then(|project| self.repositories.get(project))
+                .map(repository_key);
+        }
         if let Err(error) = self.store.save_pull_request_watch(thread_id, &watch) {
             eprintln!("hoshi: failed to save what a pull request watch told: {error}");
         }
