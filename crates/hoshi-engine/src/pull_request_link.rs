@@ -209,7 +209,10 @@ impl State {
         let changed =
             pr.as_ref().map(|pr| &pr.url) != self.pull_requests.get(caller).map(|pr| &pr.url);
         if watching && (pr.is_none() || changed) {
-            return Err(CommandError::PullRequestWatched);
+            if !self.link_is_elsewhere(caller) {
+                return Err(CommandError::PullRequestWatched);
+            }
+            self.stop_watching(caller);
         }
         let update = ThreadPullRequest {
             thread_id: caller.to_owned(),

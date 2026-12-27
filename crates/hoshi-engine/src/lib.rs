@@ -319,6 +319,9 @@ struct State {
     forges: HashMap<ForgeKind, Arc<dyn Forge>>,
     /// The forge repository of each project whose `origin` a forge serves.
     repositories: HashMap<String, RepositoryRef>,
+    /// The repository each thread's agent last knew its pull requests in, once it read one or
+    /// `origin` moved.
+    agent_repositories: HashMap<String, RepositoryRef>,
     /// The projects whose `origin` was read, with the `.git/config` stamp at that read.
     origins_read: HashMap<String, state::OriginRead>,
     /// Recent failed origin discovery attempts, so a broken config is not probed on every call.
@@ -840,6 +843,7 @@ impl Engine {
             sync_wake: None,
             forges: HashMap::new(),
             repositories: HashMap::new(),
+            agent_repositories: HashMap::new(),
             origins_read: HashMap::new(),
             origin_failures: HashMap::new(),
             origin_generations: HashMap::new(),

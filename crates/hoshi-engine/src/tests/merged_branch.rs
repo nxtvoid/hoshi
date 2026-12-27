@@ -1229,7 +1229,7 @@ fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
         assert!(state.due_pull_request_jobs().is_empty());
         assert!(state.pull_request_target_of("t").is_none());
         assert!(state.project_forge("t").is_some());
-        assert!(!state.model.thread("t").unwrap().watching_pull_request);
+        assert!(state.model.thread("t").unwrap().watching_pull_request);
     }
     lock(&harness.engine.state)
         .unwatch_pull_request("t")

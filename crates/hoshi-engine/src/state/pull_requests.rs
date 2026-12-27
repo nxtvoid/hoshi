@@ -403,6 +403,9 @@ impl State {
         {
             return false;
         }
+        if let Some(previous) = &previous {
+            self.remember_agent_repository(project, previous);
+        }
         self.invalidate_repository_threads(project, previous.is_some(), Some(&repository));
         if previous.is_none() {
             let matching_links: Vec<String> = self
@@ -424,9 +427,25 @@ impl State {
     }
 
     pub(crate) fn clear_repository(&mut self, project: &str) -> bool {
-        let removed = self.repositories.remove(project).is_some();
+        let removed = self.repositories.remove(project);
+        if let Some(removed) = &removed {
+            self.remember_agent_repository(project, removed);
+        }
         self.invalidate_repository_threads(project, true, None);
-        removed
+        removed.is_some()
+    }
+
+    /// Notes that the agents of `project` knew `repository` before `origin` moved.
+    fn remember_agent_repository(&mut self, project: &str, repository: &RepositoryRef) {
+        for thread in self
+            .model
+            .threads()
+            .filter(|thread| thread.project_id.as_deref() == Some(project))
+        {
+            self.agent_repositories
+                .entry(thread.id.clone())
+                .or_insert_with(|| repository.clone());
+        }
     }
 
     fn invalidate_repository_threads(
@@ -458,6 +477,8 @@ impl State {
         self.invalidate_threads(affected, repository);
     }
 
+    /// Drops what threads kept of the previous repository. An explicit link stays, and with it
+    /// its watch: nothing is read for it until `origin` is back on its repository.
     fn invalidate_threads(
         &mut self,
         affected: Vec<(String, bool)>,
@@ -467,28 +488,34 @@ impl State {
             self.link_requests.remove(&id);
             self.branch_checks.remove(&id);
             self.pull_request_cache.forget(&id);
-            self.pending_wakes.remove(&id);
             self.reused_branches.remove(&id);
-            if watching {
-                self.stop_watching(&id);
-            }
-            let had_watch = self.watches.remove(&id).is_some();
             self.watch_reads.remove(&id);
-            let linked = self.pull_request_links.contains_key(&id);
-            let cached = self.pull_requests.get(&id);
-            if (cached.is_some() || (had_watch && !linked))
-                && let Err(error) = self
-                    .store
-                    .replace_pull_request_link(&id, cached.filter(|_| linked))
+            if let Some((known, _)) = self
+                .pull_requests
+                .get(&id)
+                .and_then(|pr| parse_pull_request_url(&pr.url))
             {
-                eprintln!("hoshi: failed to clear previous repository state: {error}");
+                self.agent_repositories.entry(id.clone()).or_insert(known);
             }
-            if linked {
+            if self.pull_request_links.contains_key(&id) {
                 (self.notify)(Notification::PullRequestDetailCleared(id.clone()));
                 if repository.is_some() {
                     self.pull_requests.check_soon(&id);
                 }
-            } else if cached.is_some() {
+                continue;
+            }
+            self.pending_wakes.remove(&id);
+            if watching {
+                self.stop_watching(&id);
+            }
+            let had_watch = self.watches.remove(&id).is_some();
+            let cached = self.pull_requests.get(&id).is_some();
+            if (cached || had_watch)
+                && let Err(error) = self.store.replace_pull_request_link(&id, None)
+            {
+                eprintln!("hoshi: failed to clear previous repository state: {error}");
+            }
+            if cached {
                 self.pull_requests.forget(&id);
                 (self.notify)(Notification::PullRequest(ThreadPullRequest {
                     thread_id: id,
@@ -498,6 +525,16 @@ impl State {
                 self.pull_requests.forget(&id);
             }
         }
+    }
+
+    /// Whether the thread's explicit link is to a repository `origin` isn't on now.
+    pub(crate) fn link_is_elsewhere(&self, thread_id: &str) -> bool {
+        self.pull_request_links.contains_key(thread_id)
+            && self
+                .model
+                .thread(thread_id)
+                .and_then(|thread| self.repositories.get(thread.project_id.as_ref()?))
+                .is_none_or(|repository| !self.link_matches(thread_id, repository))
     }
 
     fn link_matches(&self, id: &str, repository: &RepositoryRef) -> bool {

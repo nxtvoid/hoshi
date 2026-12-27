@@ -1,6 +1,7 @@
 //! What agents of threads on Bitbucket read and do on pull requests and their Pipelines, with
 //! the user's stored credentials, which they never see. On GitHub, agents use `gh`.
 
+use crate::pull_request_link::same_repository;
 use crate::pull_request_tool::{agent_error, text};
 use crate::{State, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
@@ -116,6 +117,13 @@ impl Target {
     }
 }
 
+fn full_name(repository: &RepositoryRef) -> String {
+    format!(
+        "{}/{}/{}",
+        repository.host, repository.owner, repository.name
+    )
+}
+
 fn target(
     shared: &Mutex<State>,
     caller: &str,
@@ -135,6 +143,16 @@ fn target(
             .pull_request_target_of(caller)
             .filter(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
             .ok_or("this thread's repository isn't on Bitbucket: use the forge's own CLI, such as `gh`")?;
+        if write
+            && let Some(known) = state.agent_repositories.get(caller)
+            && !same_repository(known, &repository)
+        {
+            return Err(format!(
+                "nothing was done: the project's `origin` moved from {} to {}, so numbers and ids you had may name something else. Read the pull request there with pull_request_read, check it is the one you mean, then call again",
+                full_name(known),
+                full_name(&repository)
+            ));
+        }
         (
             forge,
             repository,
@@ -180,7 +198,14 @@ pub(crate) fn call(
 ) -> Result<Value, String> {
     let shared = weak.upgrade().ok_or("hoshi is closing")?;
     match tool {
-        READ => read(&target(&shared, caller, arguments, false)?, arguments),
+        READ => {
+            let target = target(&shared, caller, arguments, false)?;
+            let answer = read(&target, arguments)?;
+            lock(&shared)
+                .agent_repositories
+                .insert(caller.to_owned(), target.repository);
+            Ok(answer)
+        }
         ACT => {
             let action = Asked::from(arguments)?;
             allow(&lock(&shared), caller, &action)?;

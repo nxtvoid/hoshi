@@ -6485,9 +6485,12 @@ fn startup_without_origin_clears_persisted_unlinked_pr_and_watch_while_keeping_l
     {
         let state = lock(&restarted.state);
         assert!(state.pull_requests.get("t1").is_none());
+        assert_eq!(state.agent_repositories["t1"].name, "shop");
         assert_eq!(state.pull_request_links.get("t2"), Some(&12));
-        assert!(state.watches.is_empty());
-        assert!(state.store.pull_request_watches().unwrap().is_empty());
+        assert_eq!(state.watches.keys().collect::<Vec<_>>(), ["t2"]);
+        let saved = state.store.pull_request_watches().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].0, "t2");
     }
     assert!(cleared_prs.lock().unwrap().contains(&"t1".to_owned()));
     assert!(cleared_details.lock().unwrap().contains(&"t2".to_owned()));
@@ -7729,6 +7732,162 @@ fn startup_keeps_watch_only_thread_when_saved_repository_matches() {
     let state = lock(&restarted.state);
     assert!(state.watches.contains_key("same"));
     assert!(!state.watches.contains_key("other"));
+}
+
+/// A thread on Bitbucket's `acme/shop` with full access, and a way to move its `origin`.
+fn bitbucket_harness(name: &str) -> (Harness, Arc<FakeBitbucket>) {
+    let repo = git::tests::temp_repository(&format!("engine-{name}"));
+    let url = "https://bitbucket.org/acme/shop.git";
+    let dir = repo.to_string_lossy().into_owned();
+    git_in(&dir, &["remote", "add", "origin", url]);
+    let harness = Harness::new(name, repo, Store::open_in_memory().unwrap(), Vec::new());
+    wait_until(|| {
+        lock(&harness.engine.state)
+            .repositories
+            .get("p")
+            .is_some_and(|repo| repo.name == "shop")
+    });
+    lock(&harness.engine.state).watcher = None;
+    harness
+        .engine
+        .dispatch(Command::ThreadAccessSet {
+            thread_id: "t".into(),
+            access_mode: hoshi_core::AccessMode::FullAccess,
+            plan_mode: false,
+        })
+        .unwrap();
+    let forge = Arc::new(FakeBitbucket::default());
+    forge
+        .opened
+        .lock()
+        .unwrap()
+        .push(hoshi_forge::NewPullRequest {
+            head: "fix/login".into(),
+            base: "main".into(),
+            title: "Fix the login".into(),
+            body: String::new(),
+            draft: false,
+        });
+    harness.engine.set_forges(vec![forge.clone()]);
+    (harness, forge)
+}
+
+fn move_origin(harness: &Harness, repository: &str) {
+    let url = format!("https://bitbucket.org/acme/{repository}.git");
+    git_in(&harness.root, &["remote", "set-url", "origin", &url]);
+    refresh_project_origin(&harness.engine.state, "p", false);
+}
+
+#[test]
+fn an_agent_writes_to_a_moved_origin_only_once_it_reads_there() {
+    let (harness, forge) = bitbucket_harness("moved-origin-writes");
+    *forge.detail.lock().unwrap() = Some(PullRequestDetail {
+        supports: hoshi_core::PullRequestSupport::github(),
+        forge_id: "12".into(),
+        repository: "acme/shop".into(),
+        mergeability: hoshi_core::Mergeability::Mergeable,
+        merge_methods: vec![hoshi_core::MergeMethod::Squash],
+        can_edit: true,
+        body: "Done.".into(),
+        changed_files: 1,
+        reviewers: Vec::new(),
+        voters: Vec::new(),
+        labels: Vec::new(),
+        checks: Vec::new(),
+        review_threads: Vec::new(),
+        tasks: Vec::new(),
+        pending_comments: Vec::new(),
+        merge_blockers: Vec::new(),
+        timeline: Vec::new(),
+    });
+    let weak = Arc::downgrade(&harness.engine.state);
+    let call = |tool: &str, mut arguments: serde_json::Value| {
+        arguments["number"] = serde_json::json!(12);
+        bitbucket_tools::call(&weak, "t", tool, &arguments)
+    };
+    let comment = || {
+        call(
+            "pull_request_act",
+            serde_json::json!({ "action": "comment", "body": "Hi" }),
+        )
+    };
+    let refused = || {
+        for (tool, arguments) in [
+            (
+                "pull_request_act",
+                serde_json::json!({ "action": "comment", "body": "Hi" }),
+            ),
+            (
+                "pull_request_act",
+                serde_json::json!({ "action": "edit", "title": "New" }),
+            ),
+            (
+                "pull_request_act",
+                serde_json::json!({ "action": "approve", "head": "1234567890ab" }),
+            ),
+            (
+                "pull_request_act",
+                serde_json::json!({ "action": "merge", "head": "1234567890ab" }),
+            ),
+            ("pipeline_rerun", serde_json::json!({})),
+        ] {
+            let error = call(tool, arguments).unwrap_err();
+            assert!(error.contains("moved from"), "{error}");
+        }
+    };
+
+    move_origin(&harness, "store");
+    refused();
+    assert!(forge.acted.lock().unwrap().is_empty());
+
+    call("pull_request_read", serde_json::json!({})).unwrap();
+    comment().unwrap();
+    assert_eq!(forge.acted.lock().unwrap().len(), 1);
+
+    move_origin(&harness, "shop");
+    refused();
+    move_origin(&harness, "store");
+    comment().unwrap();
+    assert_eq!(forge.acted.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_linked_pull_request_stays_watched_while_origin_is_elsewhere() {
+    let (harness, _forge) = bitbucket_harness("watched-link-detour");
+    let url = "https://bitbucket.org/acme/shop/pull-requests/12";
+    harness
+        .engine
+        .set_pull_request_link("t", Some(url))
+        .unwrap();
+    lock(&harness.engine.state).watch_pull_request("t").unwrap();
+    let told = lock(&harness.engine.state).watches["t"].clone();
+    let due = || {
+        let mut state = lock(&harness.engine.state);
+        state.pull_requests.check_soon("t");
+        state.due_pull_request_jobs().len()
+    };
+
+    move_origin(&harness, "store");
+    assert!(harness.thread("t").watching_pull_request);
+    assert_eq!(due(), 0);
+
+    move_origin(&harness, "shop");
+    assert!(harness.thread("t").watching_pull_request);
+    {
+        let state = lock(&harness.engine.state);
+        assert_eq!(state.watches["t"].number, told.number);
+        assert_eq!(state.watches["t"].repository, told.repository);
+        assert_eq!(state.store.pull_request_watches().unwrap().len(), 1);
+    }
+    assert!(matches!(
+        harness.engine.set_pull_request_link("t", None),
+        Err(CommandError::PullRequestWatched)
+    ));
+
+    move_origin(&harness, "store");
+    harness.engine.set_pull_request_link("t", None).unwrap();
+    assert!(!harness.thread("t").watching_pull_request);
+    assert!(!harness.engine.has_pull_request_link("t"));
 }
 
 #[test]
