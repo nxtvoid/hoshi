@@ -33,7 +33,13 @@ pub(crate) fn ask_within(
     request: Value,
     timeout: Duration,
 ) -> Option<Value> {
-    ask_command(stream_command(binary, cwd), request_id, request, timeout)
+    ask_command(
+        stream_command(binary, cwd),
+        request_id,
+        request,
+        timeout,
+        EXIT_GRACE,
+    )
 }
 
 pub(super) fn machine_init(binary: &Path, id: &'static str) -> Option<Value> {
@@ -51,6 +57,7 @@ pub(super) fn machine_init(binary: &Path, id: &'static str) -> Option<Value> {
         id,
         json!({"subtype":"initialize"}),
         Duration::from_secs(25),
+        EXIT_GRACE,
     )
 }
 
@@ -70,6 +77,7 @@ fn ask_command(
     request_id: &'static str,
     request: Value,
     timeout: Duration,
+    exit_grace: Duration,
 ) -> Option<Value> {
     command
         .stdin(Stdio::piped())
@@ -99,7 +107,7 @@ fn ask_command(
         let _ = io::copy(&mut reader, &mut io::sink());
     });
     let answer = receiver.recv_timeout(timeout).ok().flatten();
-    thread::spawn(move || let_exit(child));
+    thread::spawn(move || end_within(child, exit_grace, KILL_GRACE));
     answer
 }
 
@@ -160,6 +168,7 @@ mod tests {
     use std::path::PathBuf;
 
     const CONTROL_DIR: &str = "HOSHI_TEST_CONTROL_DIR";
+    const SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[test]
     fn a_cli_that_exits_on_its_own_is_not_signalled() {
@@ -197,7 +206,7 @@ mod tests {
     }
 
     fn wait_for(path: &Path) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + SIGNAL_TIMEOUT;
         while !path.try_exists().unwrap() {
             if Instant::now() >= deadline {
                 return false;
@@ -240,7 +249,13 @@ mod tests {
         ]);
         command.env(CONTROL_DIR, &dir);
 
-        let answer = ask_command(command, "hoshi-test", json!({}), TIMEOUT);
+        let answer = ask_command(
+            command,
+            "hoshi-test",
+            json!({}),
+            TIMEOUT,
+            SIGNAL_TIMEOUT * 2,
+        );
         assert_eq!(answer, Some(json!({ "ok": true })));
 
         fs::create_dir(&dir).unwrap();
