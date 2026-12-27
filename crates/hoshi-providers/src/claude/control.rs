@@ -33,7 +33,13 @@ pub(crate) fn ask_within(
     request: Value,
     timeout: Duration,
 ) -> Option<Value> {
-    ask_command(stream_command(binary, cwd), request_id, request, timeout)
+    ask_command(
+        stream_command(binary, cwd),
+        request_id,
+        request,
+        timeout,
+        EXIT_GRACE,
+    )
 }
 
 pub(super) fn machine_init(binary: &Path, id: &'static str) -> Option<Value> {
@@ -51,6 +57,7 @@ pub(super) fn machine_init(binary: &Path, id: &'static str) -> Option<Value> {
         id,
         json!({"subtype":"initialize"}),
         Duration::from_secs(25),
+        EXIT_GRACE,
     )
 }
 
@@ -70,6 +77,7 @@ fn ask_command(
     request_id: &'static str,
     request: Value,
     timeout: Duration,
+    exit_grace: Duration,
 ) -> Option<Value> {
     command
         .stdin(Stdio::piped())
@@ -99,7 +107,7 @@ fn ask_command(
         let _ = io::copy(&mut reader, &mut io::sink());
     });
     let answer = receiver.recv_timeout(timeout).ok().flatten();
-    thread::spawn(move || let_exit(child));
+    thread::spawn(move || end_within(child, exit_grace, KILL_GRACE));
     answer
 }
 
@@ -156,6 +164,11 @@ pub(crate) fn response(line: &str, request_id: &str) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::agent_processes::tests::long_running;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const CONTROL_DIR: &str = "HOSHI_TEST_CONTROL_DIR";
+    const SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[test]
     fn a_cli_that_exits_on_its_own_is_not_signalled() {
@@ -192,53 +205,67 @@ mod tests {
         }
     }
 
-    /// A CLI that answers, then writes more than a pipe holds before it exits.
-    fn chatty_cli(marker: &Path) -> Command {
+    fn wait_for(path: &Path) -> bool {
+        let deadline = Instant::now() + SIGNAL_TIMEOUT;
+        while !path.try_exists().unwrap() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// The child process the control test starts to write more than a pipe holds.
+    #[test]
+    fn chatty_cli() {
+        let Some(dir) = std::env::var_os(CONTROL_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let request: Value = serde_json::from_reader(io::stdin().lock()).unwrap();
         let answer = json!({
             "type": "control_response",
-            "response": { "subtype": "success", "request_id": "hoshi-test", "response": { "ok": true } },
+            "response": { "subtype": "success", "request_id": request["request_id"], "response": { "ok": true } },
         });
-        let mut command = if cfg!(windows) {
-            let mut command = Command::new("powershell");
-            command.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Console]::Out.WriteLine($env:ANSWER); [Console]::Out.Flush(); \
-                 Start-Sleep -Seconds 1; $line = 'x' * 100; \
-                 for ($i = 0; $i -lt 3000; $i++) { [Console]::Out.WriteLine($line) }; \
-                 [Console]::Out.Flush(); New-Item -ItemType File -Path $env:MARKER | Out-Null",
-            ]);
-            command
-        } else {
-            let mut command = Command::new("sh");
-            command.args([
-                "-c",
-                "read line; printf '%s\\n' \"$ANSWER\"; sleep 1; \
-                 i=0; while [ $i -lt 3000 ]; do printf '%0100d\\n' 0; i=$((i+1)); done; \
-                 touch \"$MARKER\"",
-            ]);
-            command
-        };
-        command
-            .env("ANSWER", answer.to_string())
-            .env("MARKER", marker);
-        command
+        let mut stdout = io::stdout().lock();
+        // The test harness can leave its banner on the same line.
+        writeln!(stdout, "\n{answer}").unwrap();
+        stdout.flush().unwrap();
+
+        assert!(wait_for(&dir), "caller did not receive the answer");
+        stdout.write_all(&vec![b'x'; 1024 * 1024]).unwrap();
+        stdout.flush().unwrap();
+        fs::File::create_new(dir.join("done")).unwrap();
     }
 
     #[test]
     fn the_answer_comes_back_at_once_and_the_cli_still_finishes_writing() {
-        let marker = std::env::temp_dir().join(format!("hoshi-control-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("hoshi-control-{}", uuid::Uuid::new_v4()));
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "claude::control::tests::chatty_cli",
+            "--test-threads=1",
+        ]);
+        command.env(CONTROL_DIR, &dir);
 
-        let answer = ask_command(chatty_cli(&marker), "hoshi-test", json!({}), TIMEOUT);
-
+        let answer = ask_command(
+            command,
+            "hoshi-test",
+            json!({}),
+            TIMEOUT,
+            SIGNAL_TIMEOUT * 2,
+        );
         assert_eq!(answer, Some(json!({ "ok": true })));
-        assert!(!marker.exists(), "answered before the CLI ended");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !marker.exists() && Instant::now() < deadline {
-            thread::sleep(EXIT_POLL);
-        }
-        assert!(marker.exists(), "the CLI was cut off before it ended");
-        let _ = std::fs::remove_file(marker);
+
+        fs::create_dir(&dir).unwrap();
+        let done = dir.join("done");
+        let finished = wait_for(&done);
+        let _ = fs::remove_file(done);
+        let _ = fs::remove_dir(dir);
+        assert!(
+            finished,
+            "no completion marker after releasing the CLI to write"
+        );
     }
 }
