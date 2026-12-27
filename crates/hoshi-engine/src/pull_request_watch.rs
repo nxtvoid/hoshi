@@ -468,6 +468,7 @@ impl State {
         if busy
             || self.limit_holds(thread_id)
             || self.pending_worktree_checks.contains_key(thread_id)
+            || self.pending_origin_wakes.contains_key(thread_id)
         {
             self.hold_wakes_if_held(thread_id);
             self.pending_wakes
@@ -503,6 +504,7 @@ impl State {
         if !idle
             || self.wakes_held(thread_id)
             || self.pending_worktree_checks.contains_key(thread_id)
+            || self.pending_origin_wakes.contains_key(thread_id)
         {
             return;
         }

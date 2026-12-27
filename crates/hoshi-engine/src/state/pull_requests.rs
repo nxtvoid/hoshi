@@ -278,7 +278,18 @@ impl State {
         {
             return;
         }
+        self.origin_generations
+            .insert(project.to_owned(), generation);
         self.origin_failures.insert(project.to_owned(), failure);
+    }
+
+    pub(crate) fn finish_pending_origin_wake(&mut self, thread_id: &str) {
+        if let Some(count) = self.pending_origin_wakes.get_mut(thread_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending_origin_wakes.remove(thread_id);
+            }
+        }
     }
 
     pub(crate) fn record_origin_read(

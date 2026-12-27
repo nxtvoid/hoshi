@@ -323,6 +323,8 @@ struct State {
     origins_read: HashMap<String, state::OriginRead>,
     /// Recent failed origin discovery attempts, so a broken config is not probed on every call.
     origin_failures: HashMap<String, state::OriginFailure>,
+    /// Threads waiting for an off-lock origin refresh before delivering pending pull request wakes.
+    pending_origin_wakes: HashMap<String, usize>,
     /// Generation of the latest recorded origin snapshot per project.
     origin_generations: HashMap<String, u64>,
     next_origin_read: u64,
@@ -841,6 +843,7 @@ impl Engine {
             origins_read: HashMap::new(),
             origin_failures: HashMap::new(),
             origin_generations: HashMap::new(),
+            pending_origin_wakes: HashMap::new(),
             next_origin_read: 0,
             root_branches: HashMap::new(),
             branch_checks: HashMap::new(),
@@ -1627,7 +1630,9 @@ pub(crate) fn deliver_pending_wakes_after_origin_refresh(
             return;
         };
         refresh_thread_origin(&shared, &thread_id);
-        lock(&shared).deliver_pending_wakes(&thread_id);
+        let mut state = lock(&shared);
+        state.finish_pending_origin_wake(&thread_id);
+        state.deliver_pending_wakes(&thread_id);
     });
 }
 

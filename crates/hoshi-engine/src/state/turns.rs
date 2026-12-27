@@ -331,6 +331,10 @@ impl State {
             self.send_after_compaction(thread_id);
             self.start_next_queued(thread_id);
             if self.pending_wakes.contains_key(thread_id) && self.origin_is_stale(thread_id) {
+                *self
+                    .pending_origin_wakes
+                    .entry(thread_id.to_owned())
+                    .or_default() += 1;
                 deliver_pending_wakes_after_origin_refresh(self.this.clone(), thread_id.to_owned());
             } else {
                 self.deliver_pending_wakes(thread_id);
@@ -524,6 +528,7 @@ impl State {
         self.watches.remove(thread_id);
         self.watch_reads.remove(thread_id);
         self.pending_wakes.remove(thread_id);
+        self.pending_origin_wakes.remove(thread_id);
         self.titles_to_refine.remove(thread_id);
         self.session_moves.remove(thread_id);
         self.worktree_retries.remove(thread_id);

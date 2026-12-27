@@ -6808,6 +6808,30 @@ fn superseded_origin_failure_is_discarded_and_expired_failure_retries() {
         assert!(!state.has_origin_failure_for_thread("t"));
     }
 
+    // An older successful read cannot clear a newer recorded failure.
+    let (stale_success_gen, newer_failure_gen) = {
+        let mut state = lock(&harness.engine.state);
+        (
+            state.next_origin_generation(),
+            state.next_origin_generation(),
+        )
+    };
+    let stale_success = state::read_origin_snapshot(&harness.root, None).unwrap();
+    {
+        let mut state = lock(&harness.engine.state);
+        state.record_origin_failure(
+            "p",
+            newer_failure_gen,
+            state::OriginFailure::for_root(&harness.root, None),
+        );
+        assert!(state.has_origin_failure_for_thread("t"));
+        assert_eq!(
+            state.record_origin_read("p", stale_success_gen, stale_success, true),
+            state::OriginRecord::Fresh
+        );
+        assert!(state.has_origin_failure_for_thread("t"));
+    }
+
     // An expired failure still triggers a real retry even when the cached snapshot is fresh.
     {
         let mut state = lock(&harness.engine.state);
@@ -6821,6 +6845,145 @@ fn superseded_origin_failure_is_discarded_and_expired_failure_retries() {
     }
     refresh_project_origin(&harness.engine.state, "p", false);
     assert!(!lock(&harness.engine.state).has_origin_failure_for_thread("t"));
+}
+
+#[test]
+fn pending_origin_refresh_holds_worktree_completion_and_new_watch_wakes() {
+    let repo = git::tests::temp_repository("engine-wake-origin-hold");
+    git_in(
+        &repo.to_string_lossy(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://bitbucket.org/acme/old.git",
+        ],
+    );
+    let harness = Harness::new(
+        "wake-origin-hold",
+        repo,
+        Store::open_in_memory().unwrap(),
+        completed_turn(),
+    );
+    wait_until(|| {
+        lock(&harness.engine.state)
+            .repositories
+            .get("p")
+            .is_some_and(|repo| repo.name == "old")
+    });
+    lock(&harness.engine.state).watcher = None;
+
+    let pr = FakeBitbucket::pull_request(&hoshi_forge::NewPullRequest {
+        head: "fix/login".into(),
+        base: "main".into(),
+        title: "Work".into(),
+        body: String::new(),
+        draft: false,
+    });
+    let detail = |state: hoshi_core::ChecksState| PullRequestDetail {
+        supports: hoshi_core::PullRequestSupport::github(),
+        forge_id: "12".into(),
+        repository: "acme/old".into(),
+        mergeability: hoshi_core::Mergeability::Mergeable,
+        merge_methods: Vec::new(),
+        can_edit: true,
+        body: String::new(),
+        changed_files: 1,
+        reviewers: Vec::new(),
+        voters: Vec::new(),
+        labels: Vec::new(),
+        checks: vec![hoshi_core::PullRequestCheck {
+            name: "lint".into(),
+            state,
+            url: None,
+        }],
+        review_threads: Vec::new(),
+        tasks: Vec::new(),
+        pending_comments: Vec::new(),
+        merge_blockers: Vec::new(),
+        timeline: Vec::new(),
+    };
+    {
+        let mut state = lock(&harness.engine.state);
+        state.pull_requests.record(
+            "t",
+            ForgeKind::Bitbucket,
+            Ok(Some(pr.clone())),
+            false,
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+        state.watch_pull_request("t").unwrap();
+        state.observe_watch(
+            "t",
+            ForgeKind::Bitbucket,
+            &pr,
+            &detail(hoshi_core::ChecksState::Pending),
+            Some("ana".into()),
+        );
+        state.pending_worktree_checks.insert(
+            "t".into(),
+            PendingWorktreeCheck {
+                turn_id: "turn-1".into(),
+                compacts_when_idle: false,
+                held: Vec::new(),
+            },
+        );
+        state.pending_origin_wakes.insert("t".into(), 1);
+        state.pending_wakes.insert(
+            "t".into(),
+            vec![Wake {
+                update: hoshi_core::PullRequestUpdate {
+                    number: 12,
+                    ..Default::default()
+                },
+                text: "old pending wake".into(),
+            }],
+        );
+    }
+
+    git_in(
+        &harness.root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://bitbucket.org/acme/new.git",
+        ],
+    );
+
+    // 1. Worktree check finishing during the delayed origin refresh must not deliver the wake.
+    lock(&harness.engine.state).finish_pending_worktree_check("t", "turn-1");
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
+    assert!(lock(&harness.engine.state).pending_wakes.contains_key("t"));
+
+    // 2. A new watch update arriving during the delayed origin refresh must also be held, not bypass.
+    lock(&harness.engine.state).observe_watch(
+        "t",
+        ForgeKind::Bitbucket,
+        &pr,
+        &detail(hoshi_core::ChecksState::Failing),
+        Some("ana".into()),
+    );
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
+    assert_eq!(lock(&harness.engine.state).pending_wakes["t"].len(), 2);
+
+    // 3. Once the origin refresh completes, stale wakes from the old repository are dropped.
+    refresh_thread_origin(&harness.engine.state, "t");
+    {
+        let mut state = lock(&harness.engine.state);
+        state.finish_pending_origin_wake("t");
+        state.deliver_pending_wakes("t");
+    }
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
+    assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
+    assert_eq!(
+        lock(&harness.engine.state)
+            .repositories
+            .get("p")
+            .map(|repo| repo.name.as_str()),
+        Some("new")
+    );
 }
 
 #[test]
