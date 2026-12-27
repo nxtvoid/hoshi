@@ -34,7 +34,7 @@ impl Engine {
         if opens {
             refresh_thread_origin(&self.state, thread_id);
         }
-        let (cwd, adapter, notify) = {
+        let (cwd, adapter, asked_repository, notify) = {
             let state = lock(&self.state);
             let thread =
                 state
@@ -54,6 +54,9 @@ impl Engine {
             (
                 state.cwd(thread_id),
                 state.adapter.clone(),
+                state
+                    .project_forge(thread_id)
+                    .map(|(_, repository)| repository),
                 state.notify.clone(),
             )
         };
@@ -156,11 +159,16 @@ impl Engine {
                     }
                     state
                         .project_forge(thread_id)
+                        .filter(|(_, repository)| {
+                            asked_repository.as_ref().is_some_and(|asked| {
+                                pull_request_link::same_repository(asked, repository)
+                            })
+                        })
                         .ok_or(CommandError::ForgeUnavailable)?
                 };
-                let push_url = source_control::verified_origin_push_url(&cwd, &repository)
+                let push_target = source_control::verified_push_target(&cwd, &repository)
                     .ok_or(CommandError::ForgeUnavailable)?;
-                Some((forge, repository, push_url))
+                Some((forge, repository, push_target))
             } else {
                 None
             };
@@ -176,9 +184,9 @@ impl Engine {
                     result.pushed = Some(branch.clone());
                 }
             }
-            if let Some((forge, repository, push_url)) = expected_target {
+            if let Some((forge, repository, push_target)) = expected_target {
                 progress(GitActionPhase::Pushing);
-                let pushed = source_control::push_to_url(&cwd, &push_url, &repository, &branch)
+                let pushed = source_control::push_to(&cwd, &push_target, &repository, &branch)
                     .map_err(refused)?;
                 if pushed.updated {
                     result.pushed = Some(branch.clone());
@@ -192,9 +200,8 @@ impl Engine {
                                 pull_request_link::same_repository(&current, &repository)
                             })
                     };
-                    let checkout_matches =
-                        source_control::verified_origin_push_url(&cwd, &repository).as_deref()
-                            == Some(push_url.as_str());
+                    let checkout_matches = source_control::verified_push_target(&cwd, &repository)
+                        .is_some_and(|target| target.url == push_target.url);
                     if !still_matches || !checkout_matches {
                         return Err(CommandError::ForgeUnavailable);
                     }

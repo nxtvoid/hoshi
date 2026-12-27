@@ -895,7 +895,7 @@ impl State {
     }
 
     /// The user stopped the thread: what waits in its queue, and what queues next, waits for
-    /// them, and a usage limit's resumption no longer starts it. `false` when it runs no turn
+    /// them, as does news of its pull request, and a usage limit's resumption no longer starts it. `false` when it runs no turn
     /// and waits for nothing, so there is nothing to stop.
     pub(crate) fn hold_for_stop(&mut self, thread_id: &str) -> bool {
         let Some(thread) = self.model.thread(thread_id) else {
@@ -906,7 +906,11 @@ impl State {
             || self
                 .queued
                 .get(thread_id)
-                .is_some_and(|queued| !queued.is_empty());
+                .is_some_and(|queued| !queued.is_empty())
+            || self
+                .pending_wakes
+                .get(thread_id)
+                .is_some_and(|wakes| !wakes.is_empty());
         if running.is_none() && !waiting {
             return false;
         }

@@ -480,7 +480,8 @@ impl State {
         }
     }
 
-    /// Starts the thread's turn with the update, or keeps it until the running turn ends.
+    /// Starts the thread's turn with the update, or keeps it until the running turn ends and
+    /// `origin` is where the pull request is.
     fn deliver_wake(&mut self, thread_id: &str, wake: Wake) {
         let busy = self
             .model
@@ -490,6 +491,7 @@ impl State {
             || self.limit_holds(thread_id)
             || self.pending_worktree_checks.contains_key(thread_id)
             || self.pending_origin_wakes.contains_key(thread_id)
+            || self.link_is_elsewhere(thread_id)
         {
             self.hold_wakes_if_held(thread_id);
             self.pending_wakes
@@ -526,6 +528,7 @@ impl State {
             || self.wakes_held(thread_id)
             || self.pending_worktree_checks.contains_key(thread_id)
             || self.pending_origin_wakes.contains_key(thread_id)
+            || self.link_is_elsewhere(thread_id)
         {
             return;
         }

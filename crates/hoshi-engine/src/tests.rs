@@ -7055,6 +7055,20 @@ fn pull_request_publishing_keeps_origin_settings_and_records_the_commit_it_pushe
             .is_some_and(|repo| repo.name == "a")
     });
     let seen = Path::new(&harness.root).join("seen.txt");
+    let change_settings = {
+        let root = harness.root.clone();
+        move |endpoint: &str| {
+            git_in(&root, &["config", "remote.origin.lfspushurl", endpoint]);
+        }
+    };
+    let on_push = change_settings.clone();
+    lock(&harness.engine.state).notify = Arc::new(move |notification| {
+        if let Notification::GitActionProgress(progress) = notification
+            && progress.phase == hoshi_core::GitActionPhase::Pushing
+        {
+            on_push("https://lfs.example.com/moved");
+        }
+    });
     let start = |branch: &str| {
         let _ = std::fs::remove_file(&seen);
         git_in(&harness.root, &["switch", "-c", branch]);
@@ -7094,7 +7108,13 @@ fn pull_request_publishing_keeps_origin_settings_and_records_the_commit_it_pushe
         .unwrap();
     check("fix/action", &action_tip);
 
+    change_settings("https://lfs.example.com/push=1");
+    git_in(&harness.root, &["add", ".lfsconfig"]);
     let tool_tip = start("fix/tool");
+    std::fs::remove_file(Path::new(&harness.root).join(".lfsconfig")).unwrap();
+    *forge.on_lookup.lock().unwrap() = Some(Box::new(move || {
+        change_settings("https://lfs.example.com/moved")
+    }));
     pull_request_tool::create_pull_request(
         &Arc::downgrade(&harness.engine.state),
         "t",
@@ -7811,6 +7831,10 @@ fn an_agent_writes_to_a_moved_origin_only_once_it_reads_there() {
             serde_json::json!({ "action": "comment", "body": "Hi" }),
         )
     };
+    let create = || {
+        let arguments = serde_json::json!({ "title": "Fix", "description": "Done" });
+        pull_request_tool::create_pull_request(&weak, "t", &arguments)
+    };
     let refused = || {
         for (tool, arguments) in [
             (
@@ -7834,6 +7858,8 @@ fn an_agent_writes_to_a_moved_origin_only_once_it_reads_there() {
             let error = call(tool, arguments).unwrap_err();
             assert!(error.contains("moved from"), "{error}");
         }
+        let error = create().unwrap_err();
+        assert!(error.contains("moved from"), "{error}");
     };
 
     move_origin(&harness, "store");
@@ -7849,6 +7875,90 @@ fn an_agent_writes_to_a_moved_origin_only_once_it_reads_there() {
     move_origin(&harness, "store");
     comment().unwrap();
     assert_eq!(forge.acted.lock().unwrap().len(), 2);
+
+    move_origin(&harness, "market");
+    refused();
+    let nothing_there =
+        bitbucket_tools::call(&weak, "t", "pull_request_read", &serde_json::json!({})).unwrap_err();
+    assert!(nothing_there.contains("acme/market"), "{nothing_there}");
+    let error = create().unwrap_err();
+    assert!(error.contains("is the base branch"), "{error}");
+}
+
+#[test]
+fn a_git_action_never_publishes_to_an_origin_that_moved_after_it_started() {
+    let (harness, forge) = bitbucket_harness("moved-origin-action");
+    let remote = scratch_dir("engine-moved-origin-action-remote");
+    let remote_dir = remote.to_string_lossy().into_owned();
+    git_in(&remote_dir, &["init", "--bare"]);
+    let target = remote_dir.replace('\\', "/");
+    let ssh = format!("sh -c 'exec git-receive-pack \"{target}\"' _");
+    git_in(&harness.root, &["config", "core.sshCommand", &ssh]);
+    git_in(&harness.root, &["switch", "-c", "fix/moved"]);
+    std::fs::write(Path::new(&harness.root).join("new.txt"), "new").unwrap();
+    let root = harness.root.clone();
+    lock(&harness.engine.state).notify = Arc::new(move |notification| {
+        if let Notification::GitActionProgress(progress) = notification
+            && progress.phase == hoshi_core::GitActionPhase::Committing
+        {
+            let url = "ssh://git@bitbucket.org/acme/store.git";
+            git_in(&root, &["remote", "set-url", "origin", url]);
+        }
+    });
+
+    let result = harness.engine.run_git_action(
+        "t",
+        &GitActionRequest {
+            action: GitAction::CommitPushPullRequest,
+            message: Some("fix: moved".into()),
+            paths: None,
+            new_branch: false,
+            draft: false,
+        },
+    );
+
+    assert!(matches!(result, Err(CommandError::ForgeUnavailable)));
+    assert_eq!(lock(&harness.engine.state).repositories["p"].name, "store");
+    assert!(git::branch_tip(&remote_dir, "fix/moved").is_none());
+    assert!(forge.opened_in.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stop_holds_pull_request_news_that_waits_for_an_origin_refresh() {
+    let harness = Harness::in_memory("stop-pending-wake", Vec::new());
+    let adapter = adapter(None);
+    harness.engine.set_adapter(Some(adapter.clone()));
+    {
+        let mut state = lock(&harness.engine.state);
+        state.pending_origin_wakes.insert("t".into(), 1);
+        let wake = Wake {
+            update: hoshi_core::PullRequestUpdate {
+                number: 12,
+                ..Default::default()
+            },
+            text: "a check failed".into(),
+        };
+        state.pending_wakes.insert("t".into(), vec![wake]);
+    }
+
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+    {
+        let mut state = lock(&harness.engine.state);
+        state.finish_pending_origin_wake("t");
+        state.deliver_pending_wakes("t");
+    }
+    assert!(adapter.requests.lock().unwrap().is_empty());
+
+    harness.send("t", "m1", "go on");
+    assert_eq!(turn_started(&harness), "m1");
+    finish(&adapter, 0, TurnOutcome::Completed);
+    turn_started(&harness);
+    assert!(prompts(&adapter)[1].contains("a check failed"));
 }
 
 #[test]
@@ -7870,8 +7980,26 @@ fn a_linked_pull_request_stays_watched_while_origin_is_elsewhere() {
     move_origin(&harness, "store");
     assert!(harness.thread("t").watching_pull_request);
     assert_eq!(due(), 0);
+    {
+        let mut state = lock(&harness.engine.state);
+        let wake = Wake {
+            update: hoshi_core::PullRequestUpdate {
+                number: 12,
+                ..Default::default()
+            },
+            text: "a check failed".into(),
+        };
+        state.pending_wakes.insert("t".into(), vec![wake]);
+        state.deliver_pending_wakes("t");
+        assert!(state.pending_wakes.contains_key("t"));
+    }
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
 
     move_origin(&harness, "shop");
+    turn_started(&harness);
+    assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
+    finish(&harness.adapter, 0, TurnOutcome::Completed);
+    harness.wait_for_turn_end();
     assert!(harness.thread("t").watching_pull_request);
     {
         let state = lock(&harness.engine.state);

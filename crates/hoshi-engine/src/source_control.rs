@@ -224,7 +224,16 @@ pub fn push(dir: &str, branch: &str) -> Result<bool, PushFailure> {
     )
 }
 
-/// What [`push_to_url`] left on the remote.
+/// Where a push goes and how, read at once so neither follows a later change of `origin`.
+pub(crate) struct PushTarget {
+    /// The URL `origin` pushes to, with git's rewrites applied. Only [`push_to`] reaches it
+    /// as is.
+    pub url: String,
+    /// See [`origin_push_settings`].
+    settings: Vec<(String, String)>,
+}
+
+/// What [`push_to`] left on the remote.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Pushed {
     /// The commit the remote's branch is at.
@@ -233,15 +242,15 @@ pub(crate) struct Pushed {
     pub updated: bool,
 }
 
-/// Pushes `branch` to the verified `url` and nowhere else, whatever `url.*.insteadOf` and
+/// Pushes `branch` to the verified `target` and nowhere else, whatever `url.*.insteadOf` and
 /// `url.*.pushInsteadOf` rules git reads when it starts. Git rewrites a URL once, by the rule
 /// with the longest match, and a rule in a config file wins a tie against one on the command
 /// line. So it is handed a random alias no config can name, with rules that turn the whole of
-/// it into `url`. The alias is an `https` URL, as Git LFS refuses other names, on a host that
+/// it into its URL. The alias is an `https` URL, as Git LFS refuses other names, on a host that
 /// never resolves.
-pub(crate) fn push_to_url(
+pub(crate) fn push_to(
     dir: &str,
-    url: &str,
+    target: &PushTarget,
     expected: &RepositoryRef,
     branch: &str,
 ) -> Result<Pushed, PushFailure> {
@@ -251,6 +260,7 @@ pub(crate) fn push_to_url(
         .map_err(PushFailure::Other)?
         .trim()
         .to_owned();
+    let PushTarget { url, settings } = target;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|error| PushFailure::Other(error.to_string()))?;
     let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -258,8 +268,8 @@ pub(crate) fn push_to_url(
     // Unlike `-c`, `--config-env` takes a key with `=` in it, as a URL may have.
     let fetch_rule = format!("--config-env=url.{url}.insteadOf={ALIAS_ENV}");
     let push_rule = format!("--config-env=url.{url}.pushInsteadOf={ALIAS_ENV}");
-    let settings: Vec<String> = origin_push_settings(dir)
-        .into_iter()
+    let settings: Vec<String> = settings
+        .iter()
         .map(|(name, value)| format!("remote.{alias}.{name}={value}"))
         .collect();
     let refspec = format!("{tip}:{head}");
@@ -291,10 +301,19 @@ fn origin_push_settings(dir: &str) -> Vec<(String, String)> {
         args.extend(["--get-regexp", &pattern]);
         git::stdout(dir, &args).unwrap_or_default()
     };
-    let lfs_config = git::stdout(dir, &["rev-parse", "--show-toplevel"])
+    let file = git::stdout(dir, &["rev-parse", "--show-toplevel"])
         .map(|root| format!("{}/.lfsconfig", root.trim_end_matches(['\r', '\n'])))
-        .map(|path| read(&["--file", &path], "lfsurl"))
-        .unwrap_or_default();
+        .ok()
+        .filter(|path| Path::new(path).exists());
+    // As Git LFS looks for it: the file, else the index's, else the last commit's.
+    let lfs_config = match &file {
+        Some(path) => read(&["--file", path], "lfsurl"),
+        None => [":.lfsconfig", "HEAD:.lfsconfig"]
+            .into_iter()
+            .find(|blob| git::stdout(dir, &["rev-parse", "--verify", "--quiet", blob]).is_ok())
+            .map(|blob| read(&["--blob", blob], "lfsurl"))
+            .unwrap_or_default(),
+    };
     let config = read(&[], "lfsurl|lfspushurl|proxy|proxyauthmethod|receivepack");
     lfs_config
         .split('\0')
@@ -306,9 +325,11 @@ fn origin_push_settings(dir: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The URL `origin` pushes to, with git's rewrites applied, once both its fetch and push
-/// destinations are known to be `expected`. Only [`push_to_url`] reaches it as is.
-pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> Option<String> {
+/// Where `origin` pushes, once both its fetch and push destinations are known to be
+/// `expected`.
+pub(crate) fn verified_push_target(dir: &str, expected: &RepositoryRef) -> Option<PushTarget> {
+    // Before the URLs, so the settings of an `origin` that moves meanwhile are never kept.
+    let settings = origin_push_settings(dir);
     let fetch_url = git::read_origin_url(dir).ok().flatten()?;
     let fetch_repo = hoshi_forge::parse_remote(&fetch_url)?;
     if !pull_request_link::same_repository(&fetch_repo, expected) {
@@ -324,7 +345,8 @@ pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> O
             return None;
         }
     }
-    push_urls.into_iter().next()
+    let url = push_urls.into_iter().next()?;
+    Some(PushTarget { url, settings })
 }
 
 /// Records that `origin` has `branch` at `tip`, as pushing to it by name does. With

@@ -124,6 +124,22 @@ fn full_name(repository: &RepositoryRef) -> String {
     )
 }
 
+/// Refuses a write to a repository the thread's agent doesn't know `origin` moved to.
+pub(crate) fn refuse_moved_origin(
+    state: &State,
+    caller: &str,
+    repository: &RepositoryRef,
+) -> Result<(), String> {
+    match state.agent_repositories.get(caller) {
+        Some(known) if !same_repository(known, repository) => Err(format!(
+            "nothing was done: the project's `origin` moved from {} to {}, so numbers and ids you had may name something else. Call pull_request_read, check that is where you mean to act, then call again",
+            full_name(known),
+            full_name(repository)
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn target(
     shared: &Mutex<State>,
     caller: &str,
@@ -143,15 +159,8 @@ fn target(
             .pull_request_target_of(caller)
             .filter(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
             .ok_or("this thread's repository isn't on Bitbucket: use the forge's own CLI, such as `gh`")?;
-        if write
-            && let Some(known) = state.agent_repositories.get(caller)
-            && !same_repository(known, &repository)
-        {
-            return Err(format!(
-                "nothing was done: the project's `origin` moved from {} to {}, so numbers and ids you had may name something else. Read the pull request there with pull_request_read, check it is the one you mean, then call again",
-                full_name(known),
-                full_name(&repository)
-            ));
+        if write {
+            refuse_moved_origin(&state, caller, &repository)?;
         }
         (
             forge,
@@ -176,11 +185,23 @@ fn target(
             let branch = cwd
                 .and_then(|cwd| git::current_branch(&cwd))
                 .ok_or("this thread has no pull request: pass `number`")?;
-            forge
+            let found = forge
                 .pull_request_for_branch(&repository, &branch)
-                .map_err(|error| agent_error(&error, &repository))?
-                .ok_or_else(|| format!("{branch} has no pull request: pass `number`"))?
-                .number
+                .map_err(|error| agent_error(&error, &repository))?;
+            match found {
+                Some(found) => found.number,
+                None => {
+                    let name = full_name(&repository);
+                    if !write {
+                        lock(shared)
+                            .agent_repositories
+                            .insert(caller.to_owned(), repository);
+                    }
+                    return Err(format!(
+                        "{branch} has no pull request in {name}: pass `number`"
+                    ));
+                }
+            }
         }
     };
     Ok(Target {

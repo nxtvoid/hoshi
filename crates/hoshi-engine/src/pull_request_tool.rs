@@ -1,6 +1,7 @@
 //! `create_pull_request`: the agent of a thread on Bitbucket opens its branch's pull request
 //! with the user's stored credentials, which it never sees. On GitHub, agents use `gh`.
 
+use crate::bitbucket_tools::refuse_moved_origin;
 use crate::source_control::{self, PushFailure};
 use crate::{
     PullRequestJob, State, git, lock, pull_request_link, read_branches, refresh_thread_origin,
@@ -57,8 +58,8 @@ fn verify_publish_target(
                 .project_forge(caller)
                 .is_some_and(|(_, current)| pull_request_link::same_repository(&current, expected))
     };
-    let checkout_matches = source_control::verified_origin_push_url(cwd, expected).as_deref()
-        == Some(expected_push_url);
+    let checkout_matches = source_control::verified_push_target(cwd, expected)
+        .is_some_and(|target| target.url == expected_push_url);
     if !unchanged || !checkout_matches {
         return Err("the repository's `origin` changed while publishing: call again".into());
     }
@@ -90,7 +91,11 @@ pub(crate) fn create_pull_request(
                     .into(),
             );
         }
-        (state.cwd(caller), state.project_forge(caller))
+        let target = state.project_forge(caller);
+        if let Some((_, repository)) = &target {
+            refuse_moved_origin(&state, caller, repository)?;
+        }
+        (state.cwd(caller), target)
     };
     let cwd = cwd.ok_or("this thread no longer exists")?;
     let (forge, repository) = target
@@ -113,14 +118,14 @@ pub(crate) fn create_pull_request(
             "{branch} is the base branch: create a branch for the change, commit, then call again"
         ));
     }
-    let push_url = source_control::verified_origin_push_url(&cwd, &repository).ok_or(
+    let push_target = source_control::verified_push_target(&cwd, &repository).ok_or(
         "the repository's `origin` push destination doesn't match this Bitbucket repository",
     )?;
     if let Some(existing) = open_pull_request(forge.as_ref(), &repository, &branch)? {
         return Err(already_open(&existing, &branch));
     }
     let pushed =
-        source_control::push_to_url(&cwd, &push_url, &repository, &branch).map_err(|failure| {
+        source_control::push_to(&cwd, &push_target, &repository, &branch).map_err(|failure| {
             match failure {
                 PushFailure::Behind => format!(
                     "pushing {branch} was refused: origin/{branch} has commits this branch lacks. Pull or rebase onto it, then call again"
@@ -133,7 +138,7 @@ pub(crate) fn create_pull_request(
                 }
             }
         })?;
-    verify_publish_target(&shared, caller, &cwd, &repository, &push_url)?;
+    verify_publish_target(&shared, caller, &cwd, &repository, &push_target.url)?;
     let unpublished = !status.has_upstream || status.ahead > 0;
     source_control::record_origin_tracking(&cwd, &branch, &pushed.tip, unpublished);
     let request = NewPullRequest {

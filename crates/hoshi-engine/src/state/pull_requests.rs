@@ -423,6 +423,19 @@ impl State {
                 (self.notify)(Notification::PullRequestDetailCleared(id));
             }
         }
+        let waiting: Vec<String> = self
+            .pending_wakes
+            .keys()
+            .filter(|id| {
+                self.model
+                    .thread(id)
+                    .is_some_and(|thread| thread.project_id.as_deref() == Some(project))
+            })
+            .cloned()
+            .collect();
+        for id in waiting {
+            self.deliver_pending_wakes(&id);
+        }
         true
     }
 
