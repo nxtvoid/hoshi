@@ -499,6 +499,35 @@ pub fn read_origin_url(dir: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// Where `origin` pushes, as resolved by git (including `remote.origin.pushurl` and
+/// `url.*.pushInsteadOf`). `Ok(Vec::new())` when `origin` is absent.
+pub fn read_origin_push_urls(dir: &str) -> Result<Vec<String>, String> {
+    let mut command = command(dir, &["remote", "get-url", "--push", "--all", "origin"]);
+    command.env("LC_ALL", "C");
+    let output = execute(command, Pace::Quick, None).map_err(|error| error.to_string())?;
+    if output.status.success() {
+        let urls = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        return Ok(urls);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if output.status.code() == Some(2) || stderr.to_ascii_lowercase().contains("no such remote") {
+        return Ok(Vec::new());
+    }
+    if stderr.is_empty() {
+        Err(format!(
+            "git remote get-url --push --all origin failed with {}",
+            output.status
+        ))
+    } else {
+        Err(stderr)
+    }
+}
+
 /// Where `origin` points, as configured.
 pub fn origin_url(dir: &str) -> Option<String> {
     read_origin_url(dir).ok().flatten()

@@ -6613,6 +6613,72 @@ fn native_git_action_refreshes_changed_origin_before_creating_pull_request() {
 }
 
 #[test]
+fn pull_request_publishing_rejects_mismatched_origin_pushurl() {
+    let repo = git::tests::temp_repository("engine-mismatched-pushurl");
+    let repo_dir = repo.to_string_lossy().into_owned();
+    git_in(
+        &repo_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://bitbucket.org/acme/a.git",
+        ],
+    );
+    git_in(
+        &repo_dir,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://bitbucket.org/acme/b.git",
+        ],
+    );
+    git_in(&repo_dir, &["switch", "-c", "fix/login"]);
+    git_in(&repo_dir, &["commit", "--allow-empty", "-m", "fix: login"]);
+
+    let harness = Harness::new(
+        "mismatched-pushurl",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(FakeBitbucket::default());
+    harness.engine.set_forges(vec![forge.clone()]);
+    wait_until(|| {
+        lock(&harness.engine.state)
+            .repositories
+            .get("p")
+            .is_some_and(|repo| repo.name == "a")
+    });
+
+    assert!(matches!(
+        harness.engine.run_git_action(
+            "t",
+            &GitActionRequest {
+                action: GitAction::CreatePullRequest,
+                message: None,
+                paths: None,
+                new_branch: false,
+                draft: false,
+            },
+        ),
+        Err(CommandError::ForgeUnavailable)
+    ));
+
+    let state = Arc::downgrade(&harness.engine.state);
+    let err = pull_request_tool::create_pull_request(
+        &state,
+        "t",
+        &serde_json::json!({ "title": "Fix", "description": "Done" }),
+    )
+    .unwrap_err();
+    assert!(err.contains("push destination"), "{err}");
+    assert!(forge.opened_in.lock().unwrap().is_empty());
+}
+
+#[test]
 fn bitbucket_writes_fail_when_origin_config_is_corrupt_while_reads_stay_available() {
     let repo = git::tests::temp_repository("engine-bitbucket-corrupt-write");
     let config_path = repo.join(".git").join("config");

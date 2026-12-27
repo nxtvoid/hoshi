@@ -158,21 +158,29 @@ impl Engine {
                         .project_forge(thread_id)
                         .ok_or(CommandError::ForgeUnavailable)?
                 };
-                match git::read_origin_url(&cwd) {
-                    Ok(Some(url)) => {
-                        if let Some(checkout_repo) = hoshi_forge::parse_remote(&url)
-                            && !pull_request_link::same_repository(&checkout_repo, &repository)
-                        {
-                            return Err(CommandError::ForgeUnavailable);
-                        }
-                    }
-                    Ok(None) | Err(_) => return Err(CommandError::ForgeUnavailable),
-                }
-                Some((forge, repository))
+                let push_url = source_control::verified_origin_push_url(&cwd, &repository)
+                    .ok_or(CommandError::ForgeUnavailable)?;
+                Some((forge, repository, push_url))
             } else {
                 None
             };
-            if opens || !status.has_upstream || status.ahead > 0 {
+            let pushed_tip = git::stdout(
+                &cwd,
+                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+            )
+            .ok()
+            .map(|tip| tip.trim().to_owned());
+            if let Some((_, _, ref push_url)) = expected_target {
+                progress(GitActionPhase::Pushing);
+                if source_control::push_to_url(&cwd, push_url, &branch).map_err(|failure| {
+                    match failure {
+                        PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
+                        PushFailure::Other(detail) => CommandError::GitFailed { detail },
+                    }
+                })? {
+                    result.pushed = Some(branch.clone());
+                }
+            } else if !status.has_upstream || status.ahead > 0 {
                 progress(GitActionPhase::Pushing);
                 if source_control::push(&cwd, &branch).map_err(|failure| match failure {
                     PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
@@ -181,7 +189,7 @@ impl Engine {
                     result.pushed = Some(branch.clone());
                 }
             }
-            if let Some((forge, repository)) = expected_target {
+            if let Some((forge, repository, push_url)) = expected_target {
                 let verify_target = || -> Result<(), CommandError> {
                     refresh_thread_origin(&self.state, thread_id);
                     let still_matches = {
@@ -191,18 +199,16 @@ impl Engine {
                                 pull_request_link::same_repository(&current, &repository)
                             })
                     };
-                    let checkout_matches = match git::read_origin_url(&cwd) {
-                        Ok(Some(url)) => hoshi_forge::parse_remote(&url).is_none_or(|actual| {
-                            pull_request_link::same_repository(&actual, &repository)
-                        }),
-                        Ok(None) | Err(_) => false,
-                    };
+                    let checkout_matches =
+                        source_control::verified_origin_push_url(&cwd, &repository).as_deref()
+                            == Some(push_url.as_str());
                     if !still_matches || !checkout_matches {
                         return Err(CommandError::ForgeUnavailable);
                     }
                     Ok(())
                 };
                 verify_target()?;
+                source_control::record_origin_tracking(&cwd, &branch, pushed_tip.as_deref());
                 let existing = forge
                     .pull_request_for_branch(&repository, &branch)
                     .map_err(forge_error)?

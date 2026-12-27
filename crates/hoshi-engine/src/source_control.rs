@@ -1,7 +1,8 @@
 //! The git behind the thread's commit, push and pull request actions.
 
-use crate::{diff, git};
+use crate::{diff, git, pull_request_link};
 use hoshi_core::GitStatus;
+use hoshi_forge::RepositoryRef;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -213,19 +214,92 @@ pub fn push(dir: &str, branch: &str) -> Result<bool, PushFailure> {
         &["push", "--porcelain", "--set-upstream", "origin", branch],
     )
     .map_err(PushFailure::Other)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    parse_push_output(output.status.success(), &output.stdout, &output.stderr)
+}
+
+/// Pushes `branch` directly to a verified push `url` without re-resolving the mutable `origin`
+/// remote name. Returns `true` when commits or refs were actually pushed.
+pub fn push_to_url(dir: &str, url: &str, branch: &str) -> Result<bool, PushFailure> {
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let output = git::slow_output(dir, &["push", "--porcelain", "--", url, &refspec])
+        .map_err(PushFailure::Other)?;
+    parse_push_output(output.status.success(), &output.stdout, &output.stderr)
+}
+
+/// Resolves `origin`'s effective push URL and verifies that both fetch and push destinations
+/// match `expected`.
+pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> Option<String> {
+    let fetch_url = git::read_origin_url(dir).ok().flatten()?;
+    let fetch_repo = hoshi_forge::parse_remote(&fetch_url);
+    if let Some(actual) = &fetch_repo
+        && !pull_request_link::same_repository(actual, expected)
+    {
+        return None;
+    }
+    let push_urls = git::read_origin_push_urls(dir).ok()?;
+    if push_urls.is_empty() {
+        return None;
+    }
+    for push_url in &push_urls {
+        match hoshi_forge::parse_remote(push_url) {
+            Some(actual) => {
+                if !pull_request_link::same_repository(&actual, expected) {
+                    return None;
+                }
+            }
+            None => {
+                if fetch_repo.is_some() && !Path::new(push_url).exists() {
+                    return None;
+                }
+            }
+        }
+    }
+    push_urls.into_iter().next()
+}
+
+/// Updates `refs/remotes/origin/<branch>` and upstream tracking after a URL-bound push when
+/// `branch` is still at `pushed_tip`.
+pub(crate) fn record_origin_tracking(dir: &str, branch: &str, pushed_tip: Option<&str>) {
+    let local_ref = format!("refs/heads/{branch}");
+    if let Some(tip) = pushed_tip
+        && git::stdout(dir, &["rev-parse", "--verify", &local_ref])
+            .ok()
+            .is_some_and(|current| current.trim() == tip)
+    {
+        let remote_ref = format!("refs/remotes/origin/{branch}");
+        let _ = git::stdout(dir, &["update-ref", &remote_ref, tip]);
+    }
+    let _ = git::stdout(
+        dir,
+        &["config", &format!("branch.{branch}.remote"), "origin"],
+    );
+    let _ = git::stdout(
+        dir,
+        &["config", &format!("branch.{branch}.merge"), &local_ref],
+    );
+}
+
+fn parse_push_output(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<bool, PushFailure> {
+    let stdout = String::from_utf8_lossy(stdout);
+    if !success {
+        let stderr = String::from_utf8_lossy(stderr).trim().to_owned();
         let behind = ["non-fast-forward", "fetch first", "[rejected]"]
             .iter()
             .any(|sign| stdout.contains(sign) || stderr.contains(sign));
-        return Err(if behind {
-            PushFailure::Behind
-        } else if stderr.is_empty() {
-            PushFailure::Other(stdout.trim().to_owned())
-        } else {
-            PushFailure::Other(stderr)
-        });
+        if behind {
+            return Err(PushFailure::Behind);
+        }
+        let rejected: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.starts_with("!\t"))
+            .collect();
+        let detail = match (rejected.is_empty(), stderr.is_empty()) {
+            (true, true) => stdout.trim().to_owned(),
+            (true, false) => stderr,
+            (false, true) => rejected.join("\n"),
+            (false, false) => format!("{stderr}\n{}", rejected.join("\n")),
+        };
+        return Err(PushFailure::Other(detail));
     }
     let updated = stdout.lines().any(|line| {
         matches!(
@@ -407,5 +481,16 @@ mod tests {
         for dir in [other, repo, origin] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn porcelain_push_error_preserves_stdout_rejection_reason() {
+        let stdout = b"To https://example.com/acme/shop.git\n!\trefs/heads/feat:refs/heads/feat\t[remote rejected] (pre-receive hook declined)\nDone\n";
+        let stderr = b"error: failed to push some refs to 'https://example.com/acme/shop.git'\n";
+        let Err(PushFailure::Other(detail)) = parse_push_output(false, stdout, stderr) else {
+            panic!("expected PushFailure::Other");
+        };
+        assert!(detail.contains("pre-receive hook declined"), "{detail}");
+        assert!(detail.contains("failed to push some refs"), "{detail}");
     }
 }

@@ -47,6 +47,7 @@ fn verify_publish_target(
     caller: &str,
     cwd: &str,
     expected: &RepositoryRef,
+    expected_push_url: &str,
 ) -> Result<(), String> {
     refresh_thread_origin(shared, caller);
     let unchanged = {
@@ -56,11 +57,8 @@ fn verify_publish_target(
                 .project_forge(caller)
                 .is_some_and(|(_, current)| pull_request_link::same_repository(&current, expected))
     };
-    let checkout_matches = match git::read_origin_url(cwd) {
-        Ok(Some(url)) => hoshi_forge::parse_remote(&url)
-            .is_none_or(|actual| pull_request_link::same_repository(&actual, expected)),
-        Ok(None) | Err(_) => false,
-    };
+    let checkout_matches = source_control::verified_origin_push_url(cwd, expected).as_deref()
+        == Some(expected_push_url);
     if !unchanged || !checkout_matches {
         return Err("the repository's `origin` changed while publishing: call again".into());
     }
@@ -115,10 +113,19 @@ pub(crate) fn create_pull_request(
             "{branch} is the base branch: create a branch for the change, commit, then call again"
         ));
     }
+    let push_url = source_control::verified_origin_push_url(&cwd, &repository).ok_or(
+        "the repository's `origin` push destination doesn't match this Bitbucket repository",
+    )?;
     if let Some(existing) = open_pull_request(forge.as_ref(), &repository, &branch)? {
         return Err(already_open(&existing, &branch));
     }
-    let pushed = source_control::push(&cwd, &branch).map_err(|failure| match failure {
+    let pushed_tip = git::stdout(
+        &cwd,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .ok()
+    .map(|tip| tip.trim().to_owned());
+    let pushed = source_control::push_to_url(&cwd, &push_url, &branch).map_err(|failure| match failure {
         PushFailure::Behind => format!(
             "pushing {branch} was refused: origin/{branch} has commits this branch lacks. Pull or rebase onto it, then call again"
         ),
@@ -126,7 +133,8 @@ pub(crate) fn create_pull_request(
             format!("pushing {branch} failed; push it, then call again. git said: {detail}")
         }
     })?;
-    verify_publish_target(&shared, caller, &cwd, &repository)?;
+    verify_publish_target(&shared, caller, &cwd, &repository, &push_url)?;
+    source_control::record_origin_tracking(&cwd, &branch, pushed_tip.as_deref());
     let request = NewPullRequest {
         head: branch.clone(),
         base: base.clone(),
