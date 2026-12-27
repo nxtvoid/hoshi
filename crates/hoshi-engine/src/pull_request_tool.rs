@@ -125,14 +125,20 @@ pub(crate) fn create_pull_request(
     )
     .ok()
     .map(|tip| tip.trim().to_owned());
-    let pushed = source_control::push_to_url(&cwd, &push_url, &branch).map_err(|failure| match failure {
-        PushFailure::Behind => format!(
-            "pushing {branch} was refused: origin/{branch} has commits this branch lacks. Pull or rebase onto it, then call again"
-        ),
-        PushFailure::Other(detail) => {
-            format!("pushing {branch} failed; push it, then call again. git said: {detail}")
-        }
-    })?;
+    let pushed =
+        source_control::push_to_url(&cwd, &push_url, &repository, &branch).map_err(|failure| {
+            match failure {
+                PushFailure::Behind => format!(
+                    "pushing {branch} was refused: origin/{branch} has commits this branch lacks. Pull or rebase onto it, then call again"
+                ),
+                PushFailure::WrongDestination => {
+                    "the repository's `origin` changed while publishing: call again".into()
+                }
+                PushFailure::Other(detail) => {
+                    format!("pushing {branch} failed; push it, then call again. git said: {detail}")
+                }
+            }
+        })?;
     verify_publish_target(&shared, caller, &cwd, &repository, &push_url)?;
     source_control::record_origin_tracking(&cwd, &branch, pushed_tip.as_deref());
     let request = NewPullRequest {

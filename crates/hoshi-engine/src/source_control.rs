@@ -203,6 +203,8 @@ pub fn create_branch(dir: &str, branch: &str) -> Result<(), String> {
 pub enum PushFailure {
     /// The remote has commits the branch lacks.
     Behind,
+    /// Git reported a push destination that does not match the verified repository.
+    WrongDestination,
     Other(String),
 }
 
@@ -214,16 +216,53 @@ pub fn push(dir: &str, branch: &str) -> Result<bool, PushFailure> {
         &["push", "--porcelain", "--set-upstream", "origin", branch],
     )
     .map_err(PushFailure::Other)?;
-    parse_push_output(output.status.success(), &output.stdout, &output.stderr)
+    parse_push_output(
+        output.status.success(),
+        &output.stdout,
+        &output.stderr,
+        None,
+    )
 }
 
-/// Pushes `branch` directly to a verified push `url` without re-resolving the mutable `origin`
-/// remote name. Returns `true` when commits or refs were actually pushed.
-pub fn push_to_url(dir: &str, url: &str, branch: &str) -> Result<bool, PushFailure> {
+/// Pushes `branch` directly to a verified push `url` via an ephemeral remote whose explicit
+/// `pushurl` bypasses `url.*.pushInsteadOf` rewrites, and verifies the porcelain `To <url>`
+/// destination matches `expected`. Returns `true` when commits or refs were actually pushed.
+pub(crate) fn push_to_url(
+    dir: &str,
+    url: &str,
+    expected: &RepositoryRef,
+    branch: &str,
+) -> Result<bool, PushFailure> {
+    static NEXT_PUSH_REMOTE: AtomicU64 = AtomicU64::new(0);
+    let remote = format!(
+        "hoshi-verified-push-{}-{}",
+        std::process::id(),
+        NEXT_PUSH_REMOTE.fetch_add(1, Ordering::Relaxed)
+    );
+    let url_cfg = format!("remote.{remote}.url={url}");
+    let pushurl_cfg = format!("remote.{remote}.pushurl={url}");
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let output = git::slow_output(dir, &["push", "--porcelain", "--", url, &refspec])
-        .map_err(PushFailure::Other)?;
-    parse_push_output(output.status.success(), &output.stdout, &output.stderr)
+    let output = git::slow_output(
+        dir,
+        &[
+            "-c",
+            &url_cfg,
+            "-c",
+            &pushurl_cfg,
+            "push",
+            "--porcelain",
+            "--",
+            &remote,
+            &refspec,
+        ],
+    )
+    .map_err(PushFailure::Other)?;
+    parse_push_output(
+        output.status.success(),
+        &output.stdout,
+        &output.stderr,
+        Some(expected),
+    )
 }
 
 /// Resolves `origin`'s effective push URL and verifies that both fetch and push destinations
@@ -244,7 +283,13 @@ pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> O
             return None;
         }
     }
-    push_urls.into_iter().next()
+    let chosen = push_urls.into_iter().next()?;
+    let effective = git::stdout(dir, &["ls-remote", "--get-url", &chosen]).ok()?;
+    let effective_repo = hoshi_forge::parse_remote(effective.trim())?;
+    if !pull_request_link::same_repository(&effective_repo, expected) {
+        return None;
+    }
+    Some(chosen)
 }
 
 /// Updates `refs/remotes/origin/<branch>` and upstream tracking after a URL-bound push when
@@ -269,7 +314,12 @@ pub(crate) fn record_origin_tracking(dir: &str, branch: &str, pushed_tip: Option
     );
 }
 
-fn parse_push_output(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<bool, PushFailure> {
+fn parse_push_output(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    expected: Option<&RepositoryRef>,
+) -> Result<bool, PushFailure> {
     let stdout = String::from_utf8_lossy(stdout);
     if !success {
         let stderr = String::from_utf8_lossy(stderr).trim().to_owned();
@@ -290,6 +340,18 @@ fn parse_push_output(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<bool
             (false, false) => format!("{stderr}\n{}", rejected.join("\n")),
         };
         return Err(PushFailure::Other(detail));
+    }
+    if let Some(expected) = expected {
+        let destination = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("To "))
+            .map(str::trim);
+        let matches = destination
+            .and_then(hoshi_forge::parse_remote)
+            .is_some_and(|actual| pull_request_link::same_repository(&actual, expected));
+        if !matches {
+            return Err(PushFailure::WrongDestination);
+        }
     }
     let updated = stdout.lines().any(|line| {
         matches!(
@@ -477,7 +539,7 @@ mod tests {
     fn porcelain_push_error_preserves_stdout_rejection_reason() {
         let stdout = b"To https://example.com/acme/shop.git\n!\trefs/heads/feat:refs/heads/feat\t[remote rejected] (pre-receive hook declined)\nDone\n";
         let stderr = b"error: failed to push some refs to 'https://example.com/acme/shop.git'\n";
-        let Err(PushFailure::Other(detail)) = parse_push_output(false, stdout, stderr) else {
+        let Err(PushFailure::Other(detail)) = parse_push_output(false, stdout, stderr, None) else {
             panic!("expected PushFailure::Other");
         };
         assert!(detail.contains("pre-receive hook declined"), "{detail}");

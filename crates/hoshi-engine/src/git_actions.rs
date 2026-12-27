@@ -170,20 +170,22 @@ impl Engine {
             )
             .ok()
             .map(|tip| tip.trim().to_owned());
-            if let Some((_, _, ref push_url)) = expected_target {
+            if let Some((_, ref repository, ref push_url)) = expected_target {
                 progress(GitActionPhase::Pushing);
-                if source_control::push_to_url(&cwd, push_url, &branch).map_err(|failure| {
-                    match failure {
+                if source_control::push_to_url(&cwd, push_url, repository, &branch).map_err(
+                    |failure| match failure {
                         PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
+                        PushFailure::WrongDestination => CommandError::ForgeUnavailable,
                         PushFailure::Other(detail) => CommandError::GitFailed { detail },
-                    }
-                })? {
+                    },
+                )? {
                     result.pushed = Some(branch.clone());
                 }
             } else if !status.has_upstream || status.ahead > 0 {
                 progress(GitActionPhase::Pushing);
                 if source_control::push(&cwd, &branch).map_err(|failure| match failure {
                     PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
+                    PushFailure::WrongDestination => CommandError::ForgeUnavailable,
                     PushFailure::Other(detail) => CommandError::GitFailed { detail },
                 })? {
                     result.pushed = Some(branch.clone());

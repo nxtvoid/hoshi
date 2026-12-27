@@ -6772,6 +6772,113 @@ fn pull_request_publishing_rejects_mismatched_origin_pushurl() {
 }
 
 #[test]
+fn pull_request_publishing_ignores_pushinsteadof_when_origin_has_explicit_pushurl() {
+    let real_remote = scratch_dir("engine-pushinsteadof-real");
+    let real_remote_dir = real_remote.to_string_lossy().into_owned();
+    git_in(&real_remote_dir, &["init", "--bare"]);
+    let wrong_remote = scratch_dir("engine-pushinsteadof-wrong");
+    let wrong_remote_dir = wrong_remote.to_string_lossy().into_owned();
+    git_in(&wrong_remote_dir, &["init", "--bare"]);
+
+    let repo = git::tests::temp_repository("engine-pushinsteadof-explicit-pushurl");
+    let repo_dir = repo.to_string_lossy().into_owned();
+    let real_target = real_remote_dir.replace('\\', "/");
+    let wrong_target = wrong_remote_dir.replace('\\', "/");
+    git_in(
+        &repo_dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "ssh://git@bitbucket.org/acme/a.git",
+        ],
+    );
+    git_in(
+        &repo_dir,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "ssh://git@bitbucket.org/acme/a.git",
+        ],
+    );
+    git_in(
+        &repo_dir,
+        &[
+            "config",
+            &format!("url.{wrong_target}.pushInsteadOf"),
+            "ssh://git@bitbucket.org/acme/a.git",
+        ],
+    );
+    git_in(
+        &repo_dir,
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("sh -c 'exec git-receive-pack \"{real_target}\"' _"),
+        ],
+    );
+    git_in(&repo_dir, &["switch", "-c", "fix/action"]);
+    git_in(&repo_dir, &["commit", "--allow-empty", "-m", "fix: action"]);
+    let action_tip = git_in(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let harness = Harness::new(
+        "pushinsteadof-explicit-pushurl",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(FakeBitbucket::default());
+    harness.engine.set_forges(vec![forge.clone()]);
+    wait_until(|| {
+        lock(&harness.engine.state)
+            .repositories
+            .get("p")
+            .is_some_and(|repo| repo.name == "a")
+    });
+
+    harness
+        .engine
+        .run_git_action(
+            "t",
+            &GitActionRequest {
+                action: GitAction::CreatePullRequest,
+                message: None,
+                paths: None,
+                new_branch: false,
+                draft: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        git::branch_tip(&real_remote_dir, "fix/action").as_deref(),
+        Some(action_tip.as_str())
+    );
+    assert!(git::branch_tip(&wrong_remote_dir, "fix/action").is_none());
+
+    git_in(&harness.root, &["switch", "-c", "fix/tool"]);
+    git_in(
+        &harness.root,
+        &["commit", "--allow-empty", "-m", "fix: tool"],
+    );
+    let tool_tip = git_in(&harness.root, &["rev-parse", "HEAD"]);
+    let state = Arc::downgrade(&harness.engine.state);
+    pull_request_tool::create_pull_request(
+        &state,
+        "t",
+        &serde_json::json!({ "title": "Fix tool", "description": "Done" }),
+    )
+    .unwrap();
+    assert_eq!(
+        git::branch_tip(&real_remote_dir, "fix/tool").as_deref(),
+        Some(tool_tip.as_str())
+    );
+    assert!(git::branch_tip(&wrong_remote_dir, "fix/tool").is_none());
+    assert_eq!(forge.opened_in.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn bitbucket_writes_fail_when_origin_config_is_corrupt_while_reads_stay_available() {
     let repo = git::tests::temp_repository("engine-bitbucket-corrupt-write");
     let config_path = repo.join(".git").join("config");
