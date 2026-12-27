@@ -6996,6 +6996,113 @@ fn pull_request_publishing_ignores_url_rewrites_added_after_the_destination_is_v
 }
 
 #[test]
+fn pull_request_publishing_keeps_origin_settings_and_records_the_commit_it_pushed() {
+    let remote = scratch_dir("engine-publish-settings-remote");
+    let remote_dir = remote.to_string_lossy().into_owned();
+    git_in(&remote_dir, &["init", "--bare"]);
+    let repo = git::tests::temp_repository("engine-publish-settings");
+    let repo_dir = repo.to_string_lossy().into_owned();
+    let url = "ssh://git@bitbucket.org/acme/a.git";
+    git_in(&repo_dir, &["remote", "add", "origin", url]);
+    let target = remote_dir.replace('\\', "/");
+    let ssh = format!("sh -c 'exec git-receive-pack \"{target}\"' _");
+    let hooks = repo.join("test-hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for (key, value) in [
+        ("core.sshCommand", ssh.as_str()),
+        ("core.hooksPath", &hooks.to_string_lossy()),
+        ("remote.origin.lfspushurl", "https://lfs.example.com/push=1"),
+    ] {
+        git_in(&repo_dir, &["config", key, value]);
+    }
+    std::fs::write(
+        repo.join(".lfsconfig"),
+        "[remote \"origin\"]\n\tlfsurl = https://lfs.example.com/shared\n",
+    )
+    .unwrap();
+    // Runs once git chose what to push: notes what Git LFS would read, then moves the branch.
+    let hook = hooks.join("pre-push");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\n\
+         root=$(git rev-parse --show-toplevel)\n\
+         git config \"remote.$1.lfsurl\" > \"$root/seen.txt\"\n\
+         git config \"remote.$1.lfspushurl\" >> \"$root/seen.txt\"\n\
+         git commit --quiet --allow-empty -m later\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let harness = Harness::new(
+        "publish-settings",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(FakeBitbucket::default());
+    harness.engine.set_forges(vec![forge.clone()]);
+    wait_until(|| {
+        lock(&harness.engine.state)
+            .repositories
+            .get("p")
+            .is_some_and(|repo| repo.name == "a")
+    });
+    let seen = Path::new(&harness.root).join("seen.txt");
+    let start = |branch: &str| {
+        let _ = std::fs::remove_file(&seen);
+        git_in(&harness.root, &["switch", "-c", branch]);
+        git_in(&harness.root, &["commit", "--allow-empty", "-m", "fix"]);
+        git_in(&harness.root, &["rev-parse", "HEAD"])
+    };
+    let check = |branch: &str, tip: &str| {
+        let noted = std::fs::read_to_string(&seen).unwrap();
+        assert_eq!(
+            noted.lines().collect::<Vec<_>>(),
+            [
+                "https://lfs.example.com/shared",
+                "https://lfs.example.com/push=1"
+            ]
+        );
+        assert_eq!(git::branch_tip(&remote_dir, branch).as_deref(), Some(tip));
+        let tracked = format!("refs/remotes/origin/{branch}");
+        assert_eq!(git_in(&harness.root, &["rev-parse", &tracked]), tip);
+        let status = source_control::status(&harness.root).unwrap();
+        assert!(status.has_upstream);
+        assert_eq!((status.ahead, status.behind), (1, 0));
+    };
+
+    let action_tip = start("fix/action");
+    harness
+        .engine
+        .run_git_action(
+            "t",
+            &GitActionRequest {
+                action: GitAction::CreatePullRequest,
+                message: None,
+                paths: None,
+                new_branch: false,
+                draft: false,
+            },
+        )
+        .unwrap();
+    check("fix/action", &action_tip);
+
+    let tool_tip = start("fix/tool");
+    pull_request_tool::create_pull_request(
+        &Arc::downgrade(&harness.engine.state),
+        "t",
+        &serde_json::json!({ "title": "Fix tool", "description": "Done" }),
+    )
+    .unwrap();
+    check("fix/tool", &tool_tip);
+    assert_eq!(forge.opened_in.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn bitbucket_writes_fail_when_origin_config_is_corrupt_while_reads_stay_available() {
     let repo = git::tests::temp_repository("engine-bitbucket-corrupt-write");
     let config_path = repo.join(".git").join("config");

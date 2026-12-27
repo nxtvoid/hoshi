@@ -119,12 +119,6 @@ pub(crate) fn create_pull_request(
     if let Some(existing) = open_pull_request(forge.as_ref(), &repository, &branch)? {
         return Err(already_open(&existing, &branch));
     }
-    let pushed_tip = git::stdout(
-        &cwd,
-        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-    )
-    .ok()
-    .map(|tip| tip.trim().to_owned());
     let pushed =
         source_control::push_to_url(&cwd, &push_url, &repository, &branch).map_err(|failure| {
             match failure {
@@ -140,7 +134,8 @@ pub(crate) fn create_pull_request(
             }
         })?;
     verify_publish_target(&shared, caller, &cwd, &repository, &push_url)?;
-    source_control::record_origin_tracking(&cwd, &branch, pushed_tip.as_deref());
+    let unpublished = !status.has_upstream || status.ahead > 0;
+    source_control::record_origin_tracking(&cwd, &branch, &pushed.tip, unpublished);
     let request = NewPullRequest {
         head: branch.clone(),
         base: base.clone(),
@@ -184,7 +179,7 @@ pub(crate) fn create_pull_request(
         "state": created.state,
         "head": branch,
         "base": base,
-        "pushed": pushed,
+        "pushed": pushed.updated,
     });
     if !displayed {
         answer["warning"] = json!(

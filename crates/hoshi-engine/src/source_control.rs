@@ -224,19 +224,33 @@ pub fn push(dir: &str, branch: &str) -> Result<bool, PushFailure> {
     )
 }
 
+/// What [`push_to_url`] left on the remote.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pushed {
+    /// The commit the remote's branch is at.
+    pub tip: String,
+    /// Whether the remote lacked it.
+    pub updated: bool,
+}
+
 /// Pushes `branch` to the verified `url` and nowhere else, whatever `url.*.insteadOf` and
 /// `url.*.pushInsteadOf` rules git reads when it starts. Git rewrites a URL once, by the rule
 /// with the longest match, and a rule in a config file wins a tie against one on the command
 /// line. So it is handed a random alias no config can name, with rules that turn the whole of
 /// it into `url`. The alias is an `https` URL, as Git LFS refuses other names, on a host that
-/// never resolves. Returns `true` when commits or refs were actually pushed.
+/// never resolves.
 pub(crate) fn push_to_url(
     dir: &str,
     url: &str,
     expected: &RepositoryRef,
     branch: &str,
-) -> Result<bool, PushFailure> {
+) -> Result<Pushed, PushFailure> {
     const ALIAS_ENV: &str = "HOSHI_PUSH_ALIAS";
+    let head = format!("refs/heads/{branch}");
+    let tip = git::stdout(dir, &["rev-parse", "--verify", &head])
+        .map_err(PushFailure::Other)?
+        .trim()
+        .to_owned();
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|error| PushFailure::Other(error.to_string()))?;
     let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -244,27 +258,52 @@ pub(crate) fn push_to_url(
     // Unlike `-c`, `--config-env` takes a key with `=` in it, as a URL may have.
     let fetch_rule = format!("--config-env=url.{url}.insteadOf={ALIAS_ENV}");
     let push_rule = format!("--config-env=url.{url}.pushInsteadOf={ALIAS_ENV}");
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let output = git::slow_output_with_env(
-        dir,
-        &[
-            &fetch_rule,
-            &push_rule,
-            "push",
-            "--porcelain",
-            "--",
-            &alias,
-            &refspec,
-        ],
-        &[(ALIAS_ENV, OsStr::new(&alias))],
-    )
-    .map_err(PushFailure::Other)?;
-    parse_push_output(
+    let settings: Vec<String> = origin_push_settings(dir)
+        .into_iter()
+        .map(|(name, value)| format!("remote.{alias}.{name}={value}"))
+        .collect();
+    let refspec = format!("{tip}:{head}");
+    let mut args = vec![fetch_rule.as_str(), &push_rule];
+    for setting in &settings {
+        args.extend(["-c", setting]);
+    }
+    args.extend(["push", "--porcelain", "--", &alias, &refspec]);
+    let output = git::slow_output_with_env(dir, &args, &[(ALIAS_ENV, OsStr::new(&alias))])
+        .map_err(PushFailure::Other)?;
+    let updated = parse_push_output(
         output.status.success(),
         &output.stdout,
         &output.stderr,
         Some(expected),
-    )
+    )?;
+    Ok(Pushed { tip, updated })
+}
+
+/// The settings of `origin` that a push by URL would miss, by name and value: how to reach
+/// the repository and where Git LFS uploads, never which repository it is. Those in the
+/// config come last, as they win over the repository's `.lfsconfig`.
+fn origin_push_settings(dir: &str) -> Vec<(String, String)> {
+    const PREFIX: &str = "remote.origin.";
+    let read = |file: &[&str], names: &str| {
+        let pattern = format!(r"^remote\.origin\.({names})$");
+        let mut args = vec!["config", "-z"];
+        args.extend_from_slice(file);
+        args.extend(["--get-regexp", &pattern]);
+        git::stdout(dir, &args).unwrap_or_default()
+    };
+    let lfs_config = git::stdout(dir, &["rev-parse", "--show-toplevel"])
+        .map(|root| format!("{}/.lfsconfig", root.trim_end_matches(['\r', '\n'])))
+        .map(|path| read(&["--file", &path], "lfsurl"))
+        .unwrap_or_default();
+    let config = read(&[], "lfsurl|lfspushurl|proxy|proxyauthmethod|receivepack");
+    lfs_config
+        .split('\0')
+        .chain(config.split('\0'))
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('\n')?;
+            Some((key.strip_prefix(PREFIX)?.to_owned(), value.to_owned()))
+        })
+        .collect()
 }
 
 /// The URL `origin` pushes to, with git's rewrites applied, once both its fetch and push
@@ -288,26 +327,29 @@ pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> O
     push_urls.into_iter().next()
 }
 
-/// Updates `refs/remotes/origin/<branch>` and upstream tracking after a URL-bound push when
-/// `branch` is still at `pushed_tip`.
-pub(crate) fn record_origin_tracking(dir: &str, branch: &str, pushed_tip: Option<&str>) {
-    let local_ref = format!("refs/heads/{branch}");
-    if let Some(tip) = pushed_tip
-        && git::stdout(dir, &["rev-parse", "--verify", &local_ref])
-            .ok()
-            .is_some_and(|current| current.trim() == tip)
-    {
-        let remote_ref = format!("refs/remotes/origin/{branch}");
-        let _ = git::stdout(dir, &["update-ref", &remote_ref, tip]);
+/// Records that `origin` has `branch` at `tip`, as pushing to it by name does. With
+/// `set_upstream`, `branch` tracks it from then on.
+pub(crate) fn record_origin_tracking(dir: &str, branch: &str, tip: &str, set_upstream: bool) {
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let _ = git::stdout(dir, &["update-ref", &remote_ref, tip]);
+    if !set_upstream {
+        return;
     }
-    let _ = git::stdout(
-        dir,
-        &["config", &format!("branch.{branch}.remote"), "origin"],
-    );
-    let _ = git::stdout(
-        dir,
-        &["config", &format!("branch.{branch}.merge"), &local_ref],
-    );
+    let previous = git::branch_config(dir, branch, "remote");
+    if git::set_branch_config(dir, branch, "remote", "origin").is_err()
+        || git::set_branch_config(dir, branch, "merge", &format!("refs/heads/{branch}")).is_ok()
+    {
+        return;
+    }
+    // Half an upstream would name a branch nobody chose.
+    let _ = match previous {
+        Some(previous) => git::set_branch_config(dir, branch, "remote", &previous),
+        None => git::stdout(
+            dir,
+            &["config", "--unset", &format!("branch.{branch}.remote")],
+        )
+        .map(|_| ()),
+    };
 }
 
 fn parse_push_output(
@@ -529,6 +571,40 @@ mod tests {
         for dir in [other, repo, origin] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn tracking_follows_the_pushed_commit_and_keeps_an_upstream_whole() {
+        let repo = git::tests::temp_repository("sc-tracking");
+        let dir = repo.to_string_lossy().into_owned();
+        let config = |key: &str| git::branch_config(&dir, "feature", key);
+        let origin_tip = || {
+            git::stdout(&dir, &["rev-parse", "refs/remotes/origin/feature"])
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        git::stdout(&dir, &["switch", "-c", "feature"]).unwrap();
+        let pushed = git::branch_tip(&dir, "feature").unwrap();
+        git::stdout(&dir, &["commit", "--allow-empty", "-m", "later"]).unwrap();
+        git::set_branch_config(&dir, "feature", "remote", "fork").unwrap();
+        git::set_branch_config(&dir, "feature", "merge", "refs/heads/other").unwrap();
+
+        record_origin_tracking(&dir, "feature", &pushed, false);
+        assert_eq!(origin_tip(), pushed);
+        assert_eq!(config("remote").as_deref(), Some("fork"));
+        assert_eq!(config("merge").as_deref(), Some("refs/heads/other"));
+
+        let merge = "branch.feature.merge";
+        git::stdout(&dir, &["config", "--add", merge, "refs/heads/more"]).unwrap();
+        record_origin_tracking(&dir, "feature", &pushed, true);
+        assert_eq!(config("remote").as_deref(), Some("fork"));
+
+        git::stdout(&dir, &["config", "--unset-all", merge]).unwrap();
+        record_origin_tracking(&dir, "feature", &pushed, true);
+        assert_eq!(config("remote").as_deref(), Some("origin"));
+        assert_eq!(config("merge").as_deref(), Some("refs/heads/feature"));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

@@ -164,34 +164,25 @@ impl Engine {
             } else {
                 None
             };
-            let pushed_tip = git::stdout(
-                &cwd,
-                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-            )
-            .ok()
-            .map(|tip| tip.trim().to_owned());
-            if let Some((_, ref repository, ref push_url)) = expected_target {
+            let refused = |failure| match failure {
+                PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
+                PushFailure::WrongDestination => CommandError::ForgeUnavailable,
+                PushFailure::Other(detail) => CommandError::GitFailed { detail },
+            };
+            let unpublished = !status.has_upstream || status.ahead > 0;
+            if expected_target.is_none() && unpublished {
                 progress(GitActionPhase::Pushing);
-                if source_control::push_to_url(&cwd, push_url, repository, &branch).map_err(
-                    |failure| match failure {
-                        PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
-                        PushFailure::WrongDestination => CommandError::ForgeUnavailable,
-                        PushFailure::Other(detail) => CommandError::GitFailed { detail },
-                    },
-                )? {
-                    result.pushed = Some(branch.clone());
-                }
-            } else if !status.has_upstream || status.ahead > 0 {
-                progress(GitActionPhase::Pushing);
-                if source_control::push(&cwd, &branch).map_err(|failure| match failure {
-                    PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
-                    PushFailure::WrongDestination => CommandError::ForgeUnavailable,
-                    PushFailure::Other(detail) => CommandError::GitFailed { detail },
-                })? {
+                if source_control::push(&cwd, &branch).map_err(refused)? {
                     result.pushed = Some(branch.clone());
                 }
             }
             if let Some((forge, repository, push_url)) = expected_target {
+                progress(GitActionPhase::Pushing);
+                let pushed = source_control::push_to_url(&cwd, &push_url, &repository, &branch)
+                    .map_err(refused)?;
+                if pushed.updated {
+                    result.pushed = Some(branch.clone());
+                }
                 let verify_target = || -> Result<(), CommandError> {
                     refresh_thread_origin(&self.state, thread_id);
                     let still_matches = {
@@ -210,7 +201,7 @@ impl Engine {
                     Ok(())
                 };
                 verify_target()?;
-                source_control::record_origin_tracking(&cwd, &branch, pushed_tip.as_deref());
+                source_control::record_origin_tracking(&cwd, &branch, &pushed.tip, unpublished);
                 let existing = forge
                     .pull_request_for_branch(&repository, &branch)
                     .map_err(forge_error)?
