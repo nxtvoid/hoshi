@@ -189,6 +189,12 @@ fn started(h: &mut Harness) -> String {
     id
 }
 
+/// Cuts the shell off the view: any output restarts the blink, whenever it arrives.
+fn mute(h: &mut Harness, terminal_id: &str) {
+    h.engine.detach_terminal(terminal_id);
+    settle(&mut h.cx);
+}
+
 /// The window position of the middle of a cell.
 fn cell_center(h: &Harness, terminal_id: &str, line: usize, column: usize) -> Point<Pixels> {
     let (origin, width, height) = view(h, terminal_id)
@@ -502,6 +508,7 @@ fn the_input_method_composes_at_the_cursor_until_it_commits(cx: &mut TestAppCont
 fn the_focused_cursor_blinks_and_typing_shows_it(cx: &mut TestAppContext) {
     let mut h = harness(cx, "terminal-blink");
     let id = started(&mut h);
+    mute(&mut h, &id);
     let view = view(&h, &id);
     let shown = |h: &Harness| view.read_with(&h.cx, |view, _| view.cursor_shown());
     assert!(shown(&h));
@@ -522,6 +529,7 @@ fn the_focused_cursor_blinks_and_typing_shows_it(cx: &mut TestAppContext) {
 fn an_idle_cursor_stops_blinking_shown_until_typing(cx: &mut TestAppContext) {
     let mut h = harness(cx, "terminal-idle");
     let id = started(&mut h);
+    mute(&mut h, &id);
     let view = view(&h, &id);
     let shown = |h: &Harness| view.read_with(&h.cx, |view, _| view.cursor_shown());
     let notifies = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -537,9 +545,7 @@ fn an_idle_cursor_stops_blinking_shown_until_typing(cx: &mut TestAppContext) {
     h.cx.run_until_parked();
     assert!(shown(&h));
     assert_eq!(notifies.get(), before, "an idle cursor kept redrawing");
-    let before = screen(&h, &id);
     h.cx.simulate_input("x");
-    wait_until(&mut h, "the echo", |h| screen(h, &id) != before);
     h.cx.executor().advance_clock(Duration::from_millis(650));
     h.cx.run_until_parked();
     assert!(!shown(&h), "typing blinks it again");
@@ -549,6 +555,7 @@ fn an_idle_cursor_stops_blinking_shown_until_typing(cx: &mut TestAppContext) {
 fn with_reduced_motion_the_cursor_stays_shown(cx: &mut TestAppContext) {
     let mut h = harness(cx, "terminal-still");
     let id = started(&mut h);
+    mute(&mut h, &id);
     let view = view(&h, &id);
     h.cx.update(|_, cx| cx.set_reduce_motion(true));
     h.cx.simulate_input("x");
