@@ -6706,6 +6706,69 @@ fn pull_request_publishing_rejects_mismatched_origin_pushurl() {
     assert!(err.contains("push destination"), "{err}");
     assert!(git::branch_tip(&local_push_dir, "fix/login").is_none());
     assert!(forge.opened_in.lock().unwrap().is_empty());
+
+    // Restore a valid shared push URL, then override both fetch and push URLs to a local
+    // repository in a thread worktree via extensions.worktreeConfig + url.*.insteadOf.
+    git_in(
+        &harness.root,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://bitbucket.org/acme/a.git",
+        ],
+    );
+    git_in(
+        &harness.root,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    harness
+        .create_thread("wt123456", ThreadWorkspace::NewWorktree)
+        .unwrap();
+    let wt_dir = harness.thread("wt123456").worktree_path.clone().unwrap();
+    let wt_branch = git::current_branch(&wt_dir).unwrap();
+    git_in(&wt_dir, &["commit", "--allow-empty", "-m", "fix: wt"]);
+    let local_instead_of = local_push_dir.replace('\\', "/");
+    git_in(
+        &wt_dir,
+        &[
+            "config",
+            "--worktree",
+            &format!("url.{local_instead_of}.insteadOf"),
+            "https://bitbucket.org/acme/a.git",
+        ],
+    );
+    assert_eq!(
+        git::read_origin_url(&wt_dir).unwrap().as_deref(),
+        Some(local_instead_of.as_str())
+    );
+    assert_eq!(
+        git::read_origin_push_urls(&wt_dir).unwrap(),
+        vec![local_instead_of.clone()]
+    );
+    assert!(matches!(
+        harness.engine.run_git_action(
+            "wt123456",
+            &GitActionRequest {
+                action: GitAction::CreatePullRequest,
+                message: None,
+                paths: None,
+                new_branch: false,
+                draft: false,
+            },
+        ),
+        Err(CommandError::ForgeUnavailable)
+    ));
+    let err = pull_request_tool::create_pull_request(
+        &state,
+        "wt123456",
+        &serde_json::json!({ "title": "Fix", "description": "Done" }),
+    )
+    .unwrap_err();
+    assert!(err.contains("push destination"), "{err}");
+    assert!(git::branch_tip(&local_push_dir, &wt_branch).is_none());
+    assert!(forge.opened_in.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -7481,15 +7544,25 @@ fn an_agent_on_bitbucket_pushes_its_branch_and_opens_its_pull_request() {
     );
     let forge = Arc::new(FakeBitbucket::default());
     harness.engine.set_forges(vec![forge.clone()]);
-    lock(&harness.engine.state).repositories.insert(
-        "p".into(),
-        RepositoryRef {
-            forge: ForgeKind::Bitbucket,
-            host: "bitbucket.org".into(),
-            owner: "acme".into(),
-            name: "shop".into(),
-        },
+    let push_target = origin_dir.replace('\\', "/");
+    git_in(
+        &harness.root,
+        &[
+            "config",
+            "core.sshCommand",
+            &format!("sh -c 'exec git-receive-pack \"{push_target}\"' _"),
+        ],
     );
+    git_in(
+        &harness.root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@bitbucket.org/acme/shop.git",
+        ],
+    );
+    refresh_project_origin(&harness.engine.state, "p", false);
     assert!(lock(&harness.engine.state).opens_pull_requests("t"));
 
     lock(&harness.engine.state)

@@ -230,10 +230,8 @@ pub fn push_to_url(dir: &str, url: &str, branch: &str) -> Result<bool, PushFailu
 /// match `expected`.
 pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> Option<String> {
     let fetch_url = git::read_origin_url(dir).ok().flatten()?;
-    let fetch_repo = hoshi_forge::parse_remote(&fetch_url);
-    if let Some(actual) = &fetch_repo
-        && !pull_request_link::same_repository(actual, expected)
-    {
+    let fetch_repo = hoshi_forge::parse_remote(&fetch_url)?;
+    if !pull_request_link::same_repository(&fetch_repo, expected) {
         return None;
     }
     let push_urls = git::read_origin_push_urls(dir).ok()?;
@@ -241,17 +239,9 @@ pub(crate) fn verified_origin_push_url(dir: &str, expected: &RepositoryRef) -> O
         return None;
     }
     for push_url in &push_urls {
-        match hoshi_forge::parse_remote(push_url) {
-            Some(actual) => {
-                if !pull_request_link::same_repository(&actual, expected) {
-                    return None;
-                }
-            }
-            None => {
-                if fetch_repo.is_some() || push_url != &fetch_url {
-                    return None;
-                }
-            }
+        let actual = hoshi_forge::parse_remote(push_url)?;
+        if !pull_request_link::same_repository(&actual, expected) {
+            return None;
         }
     }
     push_urls.into_iter().next()
