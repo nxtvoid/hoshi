@@ -6808,6 +6808,30 @@ fn superseded_origin_failure_is_discarded_and_expired_failure_retries() {
         assert!(!state.has_origin_failure_for_thread("t"));
     }
 
+    // A non-forced read returning Fresh on an already-fresh cache still advances generation,
+    // so a delayed failure from an intermediate read is discarded.
+    let (mid_failure_gen, fresh_success_gen) = {
+        let mut state = lock(&harness.engine.state);
+        (
+            state.next_origin_generation(),
+            state.next_origin_generation(),
+        )
+    };
+    let fresh_success = state::read_origin_snapshot(&harness.root, None).unwrap();
+    {
+        let mut state = lock(&harness.engine.state);
+        assert_eq!(
+            state.record_origin_read("p", fresh_success_gen, fresh_success, false),
+            state::OriginRecord::Fresh
+        );
+        state.record_origin_failure(
+            "p",
+            mid_failure_gen,
+            state::OriginFailure::for_root(&harness.root, None),
+        );
+        assert!(!state.has_origin_failure_for_thread("t"));
+    }
+
     // An older successful read cannot clear a newer recorded failure.
     let (stale_success_gen, newer_failure_gen) = {
         let mut state = lock(&harness.engine.state);

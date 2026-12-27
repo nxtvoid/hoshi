@@ -321,6 +321,10 @@ impl State {
                 .get(project)
                 .is_some_and(|existing| existing.is_fresh(&root))
         {
+            if read.is_fresh(&root) {
+                self.origin_generations
+                    .insert(project.to_owned(), generation);
+            }
             return OriginRecord::Fresh;
         }
         if !read.is_fresh(&root) {
