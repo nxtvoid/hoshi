@@ -2,7 +2,7 @@
 //! the user's stored credentials, which they never see. On GitHub, agents use `gh`.
 
 use crate::pull_request_tool::{agent_error, text};
-use crate::{State, git, lock};
+use crate::{State, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
@@ -116,10 +116,21 @@ impl Target {
     }
 }
 
-fn target(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<Target, String> {
+fn target(
+    shared: &Mutex<State>,
+    caller: &str,
+    arguments: &Value,
+    write: bool,
+) -> Result<Target, String> {
+    refresh_thread_origin(shared, caller);
     let (forge, repository, known, cwd) = {
-        let mut state = lock(shared);
-        state.read_origin(caller);
+        let state = lock(shared);
+        if write && state.has_origin_failure_for_thread(caller) {
+            return Err(
+                "failed to read the repository's `origin`: check `.git/config` and try again"
+                    .into(),
+            );
+        }
         let (forge, repository) = state
             .pull_request_target_of(caller)
             .filter(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
@@ -169,25 +180,25 @@ pub(crate) fn call(
 ) -> Result<Value, String> {
     let shared = weak.upgrade().ok_or("hoshi is closing")?;
     match tool {
-        READ => read(&target(&shared, caller, arguments)?, arguments),
+        READ => read(&target(&shared, caller, arguments, false)?, arguments),
         ACT => {
             let action = Asked::from(arguments)?;
             allow(&lock(&shared), caller, &action)?;
-            let target = target(&shared, caller, arguments)?;
+            let target = target(&shared, caller, arguments, true)?;
             let done = act(&target, action, arguments);
             show_changes(&shared, caller, target.number);
             done
         }
         IMAGES => {
-            let target = target(&shared, caller, arguments)?;
+            let target = target(&shared, caller, arguments, false)?;
             let (summary, detail) = (target.summary()?, target.detail()?);
             drop(shared);
             image_requests::request_images(weak, caller, &summary, &detail, arguments)
         }
-        LOGS => logs(&target(&shared, caller, arguments)?, arguments),
+        LOGS => logs(&target(&shared, caller, arguments, false)?, arguments),
         RERUN => {
             may_rerun(&lock(&shared), caller)?;
-            let target = target(&shared, caller, arguments)?;
+            let target = target(&shared, caller, arguments, true)?;
             let done = rerun(&target, arguments);
             show_changes(&shared, caller, target.number);
             done

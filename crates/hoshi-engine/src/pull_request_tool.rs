@@ -2,7 +2,9 @@
 //! with the user's stored credentials, which it never sees. On GitHub, agents use `gh`.
 
 use crate::source_control::{self, PushFailure};
-use crate::{PullRequestJob, State, git, lock, read_branches};
+use crate::{
+    PullRequestJob, State, git, lock, pull_request_link, read_branches, refresh_thread_origin,
+};
 use hoshi_core::{ForgeKind, PullRequest, PullRequestState};
 use hoshi_forge::{Forge, ForgeError, NewPullRequest, RepositoryRef};
 use serde_json::{Value, json};
@@ -40,6 +42,31 @@ fn already_open(pull_request: &PullRequest, branch: &str) -> String {
     )
 }
 
+fn verify_publish_target(
+    shared: &Mutex<State>,
+    caller: &str,
+    cwd: &str,
+    expected: &RepositoryRef,
+) -> Result<(), String> {
+    refresh_thread_origin(shared, caller);
+    let unchanged = {
+        let state = lock(shared);
+        !state.has_origin_failure_for_thread(caller)
+            && state
+                .project_forge(caller)
+                .is_some_and(|(_, current)| pull_request_link::same_repository(&current, expected))
+    };
+    let checkout_matches = match git::read_origin_url(cwd) {
+        Ok(Some(url)) => hoshi_forge::parse_remote(&url)
+            .is_none_or(|actual| pull_request_link::same_repository(&actual, expected)),
+        Ok(None) | Err(_) => false,
+    };
+    if !unchanged || !checkout_matches {
+        return Err("the repository's `origin` changed while publishing: call again".into());
+    }
+    Ok(())
+}
+
 /// Pushes the thread's branch when origin lacks commits of it, then opens its pull request
 /// and shows it in the thread as hoshi's own action does.
 pub(crate) fn create_pull_request(
@@ -51,12 +78,19 @@ pub(crate) fn create_pull_request(
     let body = arguments["description"].as_str().unwrap_or_default();
     let draft = arguments["draft"].as_bool().unwrap_or(false);
     let shared = state.upgrade().ok_or("hoshi is closing")?;
+    refresh_thread_origin(&shared, caller);
     let (cwd, target) = {
         let state = lock(&shared);
         if let Some(number) = state.pull_request_links.get(caller) {
             return Err(format!(
                 "This thread is linked to pull request #{number}. Use unlink_pull_request before publishing the checkout branch."
             ));
+        }
+        if state.has_origin_failure_for_thread(caller) {
+            return Err(
+                "failed to read the repository's `origin`: check `.git/config` and try again"
+                    .into(),
+            );
         }
         (state.cwd(caller), state.project_forge(caller))
     };
@@ -95,6 +129,7 @@ pub(crate) fn create_pull_request(
             }
         })?;
     }
+    verify_publish_target(&shared, caller, &cwd, &repository)?;
     let request = NewPullRequest {
         head: branch.clone(),
         base: base.clone(),

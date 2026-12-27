@@ -10,6 +10,12 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 /// Upper bound on coalescing continuous events so sustained git activity never starves refreshes.
 const MAX_DEBOUNCE: Duration = Duration::from_secs(2);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectGitChange {
+    pub project_id: String,
+    pub config_changed: bool,
+}
+
 /// Watches each project's `.git` folder and reports projects whose checked-out
 /// branch or remote branches may have changed, whoever changed them: hoshi, an agent
 /// or a terminal. A push moves a remote branch, which can mean a new pull request.
@@ -19,6 +25,8 @@ pub struct GitWatcher {
     watching: Arc<Mutex<Watching>>,
     /// The watched `.git` folder of each project.
     git_dirs: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// Projects whose `.git` folder is actively registered with the platform watcher.
+    registered: Arc<Mutex<HashSet<String>>>,
 }
 
 struct Watching {
@@ -28,9 +36,9 @@ struct Watching {
 }
 
 impl GitWatcher {
-    pub fn new(on_change: impl Fn(Vec<String>) + Send + 'static) -> notify::Result<Self> {
+    pub fn new(on_change: impl Fn(Vec<ProjectGitChange>) + Send + 'static) -> notify::Result<Self> {
         let git_dirs = Arc::new(Mutex::new(HashMap::<String, PathBuf>::new()));
-        let (sender, receiver) = mpsc::channel::<PathBuf>();
+        let (sender, receiver) = mpsc::channel::<(PathBuf, bool)>();
         let watch_dirs = git_dirs.clone();
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             let Ok(event) = result else { return };
@@ -40,16 +48,23 @@ impl GitWatcher {
             let dirs = lock_dirs(&watch_dirs);
             if event.need_rescan() {
                 for git_dir in dirs.values() {
-                    let _ = sender.send(git_dir.clone());
+                    let _ = sender.send((git_dir.clone(), true));
                 }
                 return;
             }
             for path in event.paths {
-                if dirs
-                    .values()
-                    .any(|git_dir| is_relevant_in_git_dir(git_dir, &path))
-                {
-                    let _ = sender.send(path);
+                let mut relevant = false;
+                let mut config_changed = false;
+                for git_dir in dirs.values() {
+                    if is_relevant_in_git_dir(git_dir, &path) {
+                        relevant = true;
+                        if is_config_in_git_dir(git_dir, &path) {
+                            config_changed = true;
+                        }
+                    }
+                }
+                if relevant {
+                    let _ = sender.send((path, config_changed));
                 }
             }
         })?;
@@ -64,17 +79,29 @@ impl GitWatcher {
                         break;
                     }
                     match receiver.recv_timeout(DEBOUNCE.min(remaining)) {
-                        Ok(path) => changed.push(path),
+                        Ok(item) => changed.push(item),
                         Err(_) => break,
                     }
                 }
-                let project_ids: Vec<String> = lock_dirs(&lookup)
+                let changes: Vec<ProjectGitChange> = lock_dirs(&lookup)
                     .iter()
-                    .filter(|(_, git_dir)| changed.iter().any(|path| path.starts_with(git_dir)))
-                    .map(|(project_id, _)| project_id.clone())
+                    .filter_map(|(project_id, git_dir)| {
+                        let mut matched = false;
+                        let mut config_changed = false;
+                        for (path, is_config) in &changed {
+                            if path.starts_with(git_dir) {
+                                matched = true;
+                                config_changed |= *is_config;
+                            }
+                        }
+                        matched.then(|| ProjectGitChange {
+                            project_id: project_id.clone(),
+                            config_changed,
+                        })
+                    })
                     .collect();
-                if !project_ids.is_empty() {
-                    on_change(project_ids);
+                if !changes.is_empty() {
+                    on_change(changes);
                 }
             }
         });
@@ -84,7 +111,12 @@ impl GitWatcher {
                 dirs: HashSet::new(),
             })),
             git_dirs,
+            registered: Arc::new(Mutex::new(HashSet::new())),
         })
+    }
+
+    pub fn is_watching(&self, project_id: &str) -> bool {
+        hold(&self.registered).contains(project_id)
     }
 
     /// Events name the real path, as macOS gives `/private/var` for `/var`.
@@ -92,25 +124,33 @@ impl GitWatcher {
         let git_dir = dunce::canonicalize(&git_dir).unwrap_or(git_dir);
         lock_dirs(&self.git_dirs).insert(project_id.to_owned(), git_dir.clone());
         let mut watching = hold(&self.watching);
-        if watching.dirs.contains(&git_dir) {
-            return;
-        }
-        match watching.watcher.watch(&git_dir, RecursiveMode::Recursive) {
-            Ok(()) => {
-                watching.dirs.insert(git_dir);
-            }
-            Err(error) => {
-                eprintln!("hoshi: can't watch {}: {error}", git_dir.display());
-                let mut git_dirs = lock_dirs(&self.git_dirs);
-                if git_dirs.get(project_id) == Some(&git_dir) {
-                    git_dirs.remove(project_id);
+        let active = if watching.dirs.contains(&git_dir) {
+            true
+        } else {
+            match watching.watcher.watch(&git_dir, RecursiveMode::Recursive) {
+                Ok(()) => {
+                    watching.dirs.insert(git_dir.clone());
+                    true
+                }
+                Err(error) => {
+                    eprintln!("hoshi: can't watch {}: {error}", git_dir.display());
+                    let mut git_dirs = lock_dirs(&self.git_dirs);
+                    if git_dirs.get(project_id) == Some(&git_dir) {
+                        git_dirs.remove(project_id);
+                    }
+                    false
                 }
             }
+        };
+        drop(watching);
+        if active && lock_dirs(&self.git_dirs).get(project_id) == Some(&git_dir) {
+            hold(&self.registered).insert(project_id.to_owned());
         }
     }
 
     /// Never waits for a watch being added: the folder is let go once that one is done.
     pub fn unwatch(&self, project_id: &str) {
+        hold(&self.registered).remove(project_id);
         let Some(git_dir) = lock_dirs(&self.git_dirs).remove(project_id) else {
             return;
         };
@@ -157,14 +197,28 @@ fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A `HEAD` file names the checked-out branch of the main worktree or of a linked one;
-/// `refs/remotes` and `packed-refs` hold the remote branches. Copies under `logs` are
-/// history. A linked worktree's folder counts as it comes and goes: on Linux the watch on a
-/// new folder starts after git already wrote the `HEAD` in it.
+/// `config` holds the remotes; `refs/remotes` and `packed-refs` hold the remote branches.
+/// Copies under `logs` are history. A linked worktree's folder counts as it comes and goes:
+/// on Linux the watch on a new folder starts after git already wrote the `HEAD` in it.
 fn is_relevant_in_git_dir(git_dir: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(git_dir) else {
         return false;
     };
     is_relevant_relative(relative)
+}
+
+fn is_config_in_git_dir(git_dir: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(git_dir) else {
+        return false;
+    };
+    let parts: Vec<&std::ffi::OsStr> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    matches!(parts.as_slice(), [name] if *name == "config")
 }
 
 fn is_relevant_relative(relative: &Path) -> bool {
@@ -176,7 +230,9 @@ fn is_relevant_relative(relative: &Path) -> bool {
         })
         .collect();
     match parts.as_slice() {
-        [name] => *name == "HEAD" || *name == "packed-refs" || *name == "worktrees",
+        [name] => {
+            *name == "HEAD" || *name == "config" || *name == "packed-refs" || *name == "worktrees"
+        }
         [first, second, ..] if *first == "refs" && *second == "remotes" => true,
         [first, _] if *first == "worktrees" => true,
         [first, _, name] if *first == "worktrees" => *name == "HEAD" || *name == "locked",
@@ -194,6 +250,10 @@ mod tests {
         assert!(is_relevant_in_git_dir(
             git_dir,
             Path::new("/repo/.git/HEAD")
+        ));
+        assert!(is_relevant_in_git_dir(
+            git_dir,
+            Path::new("/repo/.git/config")
         ));
         assert!(is_relevant_in_git_dir(
             git_dir,
@@ -265,6 +325,10 @@ mod tests {
         ));
         assert!(!is_relevant_in_git_dir(
             git_dir,
+            Path::new("/repo/.git/config.lock")
+        ));
+        assert!(!is_relevant_in_git_dir(
+            git_dir,
             Path::new("/repo/.git/objects/ab/cdef")
         ));
     }
@@ -289,10 +353,25 @@ mod tests {
         let read = changes.recv_timeout(DEBOUNCE * 3);
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/fix\n").unwrap();
         let written = changes.recv_timeout(Duration::from_secs(5));
+        std::fs::write(git_dir.join("config"), "[core]\n").unwrap();
+        let config_written = changes.recv_timeout(Duration::from_secs(5));
 
         let _ = std::fs::remove_dir_all(&dir);
         assert!(read.is_err(), "a read counted as a change: {read:?}");
-        assert_eq!(written.unwrap(), vec!["p".to_owned()]);
+        assert_eq!(
+            written.unwrap(),
+            vec![ProjectGitChange {
+                project_id: "p".to_owned(),
+                config_changed: false,
+            }]
+        );
+        assert_eq!(
+            config_written.unwrap(),
+            vec![ProjectGitChange {
+                project_id: "p".to_owned(),
+                config_changed: true,
+            }]
+        );
     }
 
     #[test]
@@ -314,7 +393,13 @@ mod tests {
         let reported = changes.recv_timeout(Duration::from_secs(5));
 
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(reported.unwrap(), vec!["p".to_owned()]);
+        assert_eq!(
+            reported.unwrap(),
+            vec![ProjectGitChange {
+                project_id: "p".to_owned(),
+                config_changed: false,
+            }]
+        );
     }
 
     #[test]
@@ -357,6 +442,12 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(written.unwrap(), vec!["q".to_owned()]);
+        assert_eq!(
+            written.unwrap(),
+            vec![ProjectGitChange {
+                project_id: "q".to_owned(),
+                config_changed: false,
+            }]
+        );
     }
 }

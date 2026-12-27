@@ -356,6 +356,7 @@ pub struct PullRequestSurface {
     version: Option<String>,
     editor_url: Option<String>,
     editor_generation: u64,
+    detail_revision: u64,
     code: Option<Entity<ChangedFiles>>,
     sending: bool,
     forge: Arc<dyn PullRequestForge>,
@@ -440,6 +441,7 @@ impl PullRequestSurface {
                 .get(&thread_id)
                 .map(|pr| pr.url.clone()),
             editor_generation: 0,
+            detail_revision: 0,
             workspace,
             thread_id,
             code: None,
@@ -571,8 +573,16 @@ impl PullRequestSurface {
         let pr = self.pull_request(cx);
         let version = pr.as_ref().map(version);
         let url = pr.map(|pr| pr.url);
-        if self.editor_url != url {
+        let detail_revision = self
+            .workspace
+            .read(cx)
+            .pull_request_detail_revisions
+            .get(&self.thread_id)
+            .copied()
+            .unwrap_or(0);
+        if self.editor_url != url || self.detail_revision != detail_revision {
             self.editor_url = url;
+            self.detail_revision = detail_revision;
             self.editor_generation += 1;
             self.code = None;
             self.title = None;
@@ -611,6 +621,7 @@ impl PullRequestSurface {
     fn read_detail(&self, cx: &mut Context<Self>) {
         let engine = self.workspace.read(cx).engine.clone();
         let thread_id = self.thread_id.clone();
+        let detail_revision = self.detail_revision;
         cx.spawn(async move |this, cx| {
             let read = thread_id.clone();
             let detail = cx
@@ -629,6 +640,12 @@ impl PullRequestSurface {
                         .pull_requests
                         .get(&thread_id)
                         .is_none_or(|pr| pr.url != url)
+                        || workspace
+                            .pull_request_detail_revisions
+                            .get(&thread_id)
+                            .copied()
+                            .unwrap_or(0)
+                            != detail_revision
                     {
                         return;
                     }

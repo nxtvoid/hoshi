@@ -330,6 +330,9 @@ impl State {
             }
             self.send_after_compaction(thread_id);
             self.start_next_queued(thread_id);
+            if self.pending_wakes.contains_key(thread_id) {
+                self.read_origin(thread_id);
+            }
             self.deliver_pending_wakes(thread_id);
             if compacts_when_idle {
                 self.schedule_idle_compaction(thread_id);
@@ -509,6 +512,8 @@ impl State {
         self.delegations.remove(thread_id);
         self.pull_requests.forget(thread_id);
         self.pull_request_links.remove(thread_id);
+        self.restored_pull_requests.remove(thread_id);
+        self.branch_checks.remove(thread_id);
         self.issues.links.remove(thread_id);
         self.link_requests.remove(thread_id);
         self.pull_request_cache.forget(thread_id);

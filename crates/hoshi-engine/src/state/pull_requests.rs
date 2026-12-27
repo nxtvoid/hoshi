@@ -1,5 +1,125 @@
 use crate::*;
 
+const ORIGIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConfigStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn config_stamp(path: &Path) -> Option<ConfigStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&metadata);
+    Some(ConfigStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+fn has_git_in_ancestors(root: &str) -> bool {
+    Path::new(root)
+        .ancestors()
+        .any(|dir| dir.join(".git").exists())
+}
+
+fn nearest_git_config(root: &str) -> Option<PathBuf> {
+    Path::new(root).ancestors().find_map(|dir| {
+        let config = dir.join(".git").join("config");
+        config.is_file().then_some(config)
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OriginFailure {
+    config: Option<PathBuf>,
+    stamp: Option<ConfigStamp>,
+    failed_at: Instant,
+}
+
+impl OriginFailure {
+    pub(crate) fn for_root(root: &str, known_config: Option<PathBuf>) -> Self {
+        let config = known_config
+            .filter(|path| path.is_file())
+            .or_else(|| nearest_git_config(root));
+        let stamp = config.as_deref().and_then(config_stamp);
+        Self {
+            config,
+            stamp,
+            failed_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn is_active(&self, root: &str) -> bool {
+        if self.failed_at.elapsed() >= ORIGIN_FAILURE_BACKOFF {
+            return false;
+        }
+        match (&self.config, self.stamp) {
+            (Some(config), Some(stamp)) => config_stamp(config) == Some(stamp),
+            (Some(_), None) => false,
+            (None, _) => nearest_git_config(root).is_none(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OriginRecord {
+    Ignored,
+    Fresh,
+    Stale,
+    Updated,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OriginRead {
+    pub(crate) config: Option<PathBuf>,
+    stamp: Option<ConfigStamp>,
+    url: Option<String>,
+}
+
+impl OriginRead {
+    pub(crate) fn is_fresh(&self, root: &str) -> bool {
+        match (&self.config, self.stamp) {
+            (Some(config), Some(stamp)) => config_stamp(config) == Some(stamp),
+            (Some(_), None) => false,
+            (None, _) => !has_git_in_ancestors(root),
+        }
+    }
+}
+
+/// Reads the project's `origin` and stamps its `.git/config` beforehand so a concurrent edit
+/// invalidates the stamp instead of hiding behind a fresh one.
+pub(crate) fn read_origin_snapshot(
+    root: &str,
+    known_config: Option<PathBuf>,
+) -> Option<OriginRead> {
+    let config = match known_config.filter(|path| path.exists()) {
+        Some(path) => Some(path),
+        None => git::read_common_dir(root)
+            .ok()?
+            .map(|dir| dir.join("config")),
+    };
+    let Some(config) = config else {
+        return Some(OriginRead {
+            config: None,
+            stamp: None,
+            url: None,
+        });
+    };
+    let stamp = config_stamp(&config)?;
+    let url = git::read_origin_url(root).ok()?;
+    Some(OriginRead {
+        config: Some(config),
+        stamp: Some(stamp),
+        url,
+    })
+}
+
 impl State {
     /// See [`Engine::pull_request_detail`]; also the pull request's page.
     pub(crate) fn pull_request_detail(
@@ -43,54 +163,204 @@ impl State {
         }
     }
 
-    /// Reads the `origin` of the thread's project now when the read at start has not come to
-    /// it yet, so the instructions of the turns its process runs agree on its forge.
+    /// Reads the `origin` of the thread's project when it has not been read yet or its git
+    /// config changed since, so turns and forge tools agree on its forge.
     pub(crate) fn read_origin(&mut self, thread_id: &str) {
         let Some(project) = self
             .model
             .thread(thread_id)
             .and_then(|thread| thread.project_id.clone())
-            .filter(|project| !self.origins_read.contains(project))
         else {
             return;
         };
+        self.read_project_origin(&project);
+    }
+
+    pub(crate) fn read_project_origin(&mut self, project: &str) {
         let Some(root) = self
             .model
-            .project(&project)
+            .project(project)
             .map(|project| project.workspace_root.clone())
         else {
             return;
         };
-        if let Some(repository) = git::origin_url(&root).and_then(|url| parse_remote(&url)) {
-            self.set_repository(&project, repository);
+        for _ in 0..2 {
+            if self
+                .origins_read
+                .get(project)
+                .is_some_and(|existing| existing.is_fresh(&root))
+            {
+                return;
+            }
+            if self
+                .origin_failures
+                .get(project)
+                .is_some_and(|failure| failure.is_active(&root))
+            {
+                return;
+            }
+            let known_config = self
+                .origins_read
+                .get(project)
+                .and_then(|existing| existing.config.clone());
+            let Some(read) = read_origin_snapshot(&root, known_config.clone()) else {
+                self.origin_failures.insert(
+                    project.to_owned(),
+                    OriginFailure::for_root(&root, known_config),
+                );
+                return;
+            };
+            if self.record_origin_read(project, read, false) != OriginRecord::Stale {
+                return;
+            }
         }
-        self.origins_read.insert(project);
     }
 
-    pub(crate) fn set_repository(&mut self, project: &str, repository: RepositoryRef) {
+    pub(crate) fn has_origin_failure_for_thread(&self, thread_id: &str) -> bool {
+        self.model
+            .thread(thread_id)
+            .and_then(|thread| thread.project_id.as_deref())
+            .is_some_and(|project| self.origin_failures.contains_key(project))
+    }
+
+    pub(crate) fn record_origin_read(
+        &mut self,
+        project: &str,
+        read: OriginRead,
+        force: bool,
+    ) -> OriginRecord {
+        let Some(root) = self
+            .model
+            .project(project)
+            .map(|project| project.workspace_root.clone())
+        else {
+            return OriginRecord::Ignored;
+        };
+        if !force
+            && self
+                .origins_read
+                .get(project)
+                .is_some_and(|existing| existing.is_fresh(&root))
+        {
+            return OriginRecord::Fresh;
+        }
+        if !read.is_fresh(&root) {
+            return OriginRecord::Stale;
+        }
+        self.origin_failures.remove(project);
+        if let Some(git_dir) = read.config.as_deref().and_then(Path::parent)
+            && self
+                .watcher
+                .as_ref()
+                .is_some_and(|watcher| !watcher.is_watching(project))
+        {
+            watch_project_dir(self.this.clone(), project.to_owned(), git_dir.to_path_buf());
+        }
+        let previous = self.origins_read.insert(project.to_owned(), read.clone());
+        let restored_threads: Vec<String> = self
+            .model
+            .threads()
+            .filter(|thread| thread.project_id.as_deref() == Some(project))
+            .map(|thread| thread.id.clone())
+            .filter(|id| self.restored_pull_requests.remove(id))
+            .collect();
+        let new_repo = read.url.as_deref().and_then(parse_remote);
+        if let Some(repository) = new_repo {
+            if self.set_repository(project, repository) {
+                self.check_project_pull_requests(project);
+            }
+            OriginRecord::Updated
+        } else if previous.as_ref().is_some_and(|old| old.url != read.url) {
+            self.clear_repository(project);
+            OriginRecord::Updated
+        } else if previous.is_none()
+            && read.config.is_some()
+            && !self.repositories.contains_key(project)
+            && !restored_threads.is_empty()
+        {
+            self.invalidate_threads(
+                restored_threads
+                    .into_iter()
+                    .filter_map(|id| {
+                        let watching = self.model.thread(&id)?.watching_pull_request;
+                        Some((id, watching))
+                    })
+                    .collect(),
+                None,
+            );
+            OriginRecord::Updated
+        } else {
+            OriginRecord::Updated
+        }
+    }
+
+    fn check_project_pull_requests(&mut self, project: &str) {
+        let mut any = false;
+        for thread in self
+            .model
+            .threads()
+            .filter(|thread| thread.project_id.as_deref() == Some(project))
+        {
+            self.pull_requests.check_soon(&thread.id);
+            any = true;
+        }
+        if any {
+            self.wake_sync();
+        }
+    }
+
+    pub(crate) fn set_repository(&mut self, project: &str, repository: RepositoryRef) -> bool {
         let previous = self.repositories.insert(project.into(), repository.clone());
         if previous
             .as_ref()
             .is_some_and(|old| pull_request_link::same_repository(old, &repository))
         {
-            return;
+            return false;
         }
+        self.invalidate_repository_threads(project, previous.is_some(), Some(&repository));
+        true
+    }
+
+    pub(crate) fn clear_repository(&mut self, project: &str) -> bool {
+        let removed = self.repositories.remove(project).is_some();
+        self.invalidate_repository_threads(project, true, None);
+        removed
+    }
+
+    fn invalidate_repository_threads(
+        &mut self,
+        project: &str,
+        had_previous: bool,
+        repository: Option<&RepositoryRef>,
+    ) {
         let affected = self
             .model
             .threads()
             .filter(|thread| thread.project_id.as_deref() == Some(project))
             .filter(|thread| {
-                previous.is_some()
-                    || self.pull_requests.get(&thread.id).is_some_and(|pr| {
-                        parse_pull_request_url(&pr.url).is_some_and(|(repo, _)| {
-                            !pull_request_link::same_repository(&repo, &repository)
-                        })
+                had_previous
+                    || repository.is_some_and(|repository| {
+                        match self.pull_requests.get(&thread.id) {
+                            Some(pr) => parse_pull_request_url(&pr.url).is_some_and(|(repo, _)| {
+                                !pull_request_link::same_repository(&repo, repository)
+                            }),
+                            None => self.watches.contains_key(&thread.id),
+                        }
                     })
             })
             .map(|thread| (thread.id.clone(), thread.watching_pull_request))
             .collect::<Vec<_>>();
+        self.invalidate_threads(affected, repository);
+    }
+
+    fn invalidate_threads(
+        &mut self,
+        affected: Vec<(String, bool)>,
+        repository: Option<&RepositoryRef>,
+    ) {
         for (id, watching) in affected {
             self.link_requests.remove(&id);
+            self.branch_checks.remove(&id);
             self.pull_request_cache.forget(&id);
             self.pending_wakes.remove(&id);
             self.reused_branches.remove(&id);
@@ -109,7 +379,10 @@ impl State {
                 eprintln!("hoshi: failed to clear previous repository state: {error}");
             }
             if linked {
-                self.pull_requests.check_soon(&id);
+                (self.notify)(Notification::PullRequestDetailCleared(id.clone()));
+                if repository.is_some() {
+                    self.pull_requests.check_soon(&id);
+                }
             } else if cached.is_some() {
                 self.pull_requests.forget(&id);
                 (self.notify)(Notification::PullRequest(ThreadPullRequest {

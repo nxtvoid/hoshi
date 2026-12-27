@@ -2,7 +2,8 @@
 
 use crate::source_control::{self, PushFailure};
 use crate::{
-    Engine, Notification, PullRequestJob, forge_error, git, lock, read_branches, worktree,
+    Engine, Notification, PullRequestJob, forge_error, git, lock, pull_request_link, read_branches,
+    refresh_thread_origin, worktree,
 };
 use hoshi_core::{
     CommandError, GitAction, GitActionPhase, GitActionProgress, GitActionPullRequest,
@@ -30,7 +31,10 @@ impl Engine {
             request.action,
             GitAction::CommitPushPullRequest | GitAction::CreatePullRequest
         );
-        let (cwd, adapter, target, notify) = {
+        if opens {
+            refresh_thread_origin(&self.state, thread_id);
+        }
+        let (cwd, adapter, notify) = {
             let state = lock(&self.state);
             let thread =
                 state
@@ -50,7 +54,6 @@ impl Engine {
             (
                 state.cwd(thread_id),
                 state.adapter.clone(),
-                state.project_forge(thread_id),
                 state.notify.clone(),
             )
         };
@@ -153,7 +156,26 @@ impl Engine {
                 result.pushed = Some(branch.clone());
             }
             if opens {
-                let (forge, repository) = target.ok_or(CommandError::ForgeUnavailable)?;
+                refresh_thread_origin(&self.state, thread_id);
+                let (forge, repository) = {
+                    let state = lock(&self.state);
+                    if state.has_origin_failure_for_thread(thread_id) {
+                        return Err(CommandError::ForgeUnavailable);
+                    }
+                    state
+                        .project_forge(thread_id)
+                        .ok_or(CommandError::ForgeUnavailable)?
+                };
+                match git::read_origin_url(&cwd) {
+                    Ok(Some(url)) => {
+                        if let Some(checkout_repo) = hoshi_forge::parse_remote(&url)
+                            && !pull_request_link::same_repository(&checkout_repo, &repository)
+                        {
+                            return Err(CommandError::ForgeUnavailable);
+                        }
+                    }
+                    Ok(None) | Err(_) => return Err(CommandError::ForgeUnavailable),
+                }
                 let existing = forge
                     .pull_request_for_branch(&repository, &branch)
                     .map_err(forge_error)?
@@ -191,6 +213,23 @@ impl Engine {
                             (text.title, text.body)
                         });
                         progress(GitActionPhase::CreatingPullRequest);
+                        refresh_thread_origin(&self.state, thread_id);
+                        let still_matches = {
+                            let state = lock(&self.state);
+                            !state.has_origin_failure_for_thread(thread_id)
+                                && state.project_forge(thread_id).is_some_and(|(_, current)| {
+                                    pull_request_link::same_repository(&current, &repository)
+                                })
+                        };
+                        let checkout_matches = match git::read_origin_url(&cwd) {
+                            Ok(Some(url)) => hoshi_forge::parse_remote(&url).is_none_or(|actual| {
+                                pull_request_link::same_repository(&actual, &repository)
+                            }),
+                            Ok(None) | Err(_) => false,
+                        };
+                        if !still_matches || !checkout_matches {
+                            return Err(CommandError::ForgeUnavailable);
+                        }
                         let created = forge
                             .create_pull_request(
                                 &repository,

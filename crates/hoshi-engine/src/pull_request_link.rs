@@ -27,6 +27,7 @@ pub(crate) fn call(
         });
     }
     read_branches(weak, &[caller.to_owned()]);
+    refresh_thread_origin(&shared, caller);
     let (job, mut revision) = {
         let mut state = lock(&shared);
         let branch = state
@@ -34,7 +35,6 @@ pub(crate) fn call(
             .map_err(|e| e.to_string())?
             .branch
             .clone();
-        state.read_origin(caller);
         let linked = state.pull_request_links.get(caller).copied();
         let (forge, repository) =
             state
@@ -123,6 +123,9 @@ fn change_link(
     caller: &str,
     url: Option<&str>,
 ) -> Result<Option<PullRequest>, CommandError> {
+    if url.is_some() {
+        refresh_thread_origin(shared, caller);
+    }
     let (forge, repository, number, request) = {
         let mut state = lock(shared);
         state.check_link_change(caller)?;
@@ -137,7 +140,6 @@ fn change_link(
         };
         let (target, number) =
             parse_pull_request_url(url.trim()).ok_or(CommandError::InvalidPullRequestLink)?;
-        state.read_origin(caller);
         let (forge, repository) = state
             .project_forge(caller)
             .ok_or(CommandError::ForgeUnavailable)?;
