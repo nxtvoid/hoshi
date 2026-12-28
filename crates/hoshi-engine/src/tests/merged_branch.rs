@@ -265,7 +265,13 @@ fn merging_and_returning_to_base_mid_turn_keeps_the_merged_pull_request() {
     git_in(&harness.root, &["switch", "main"]);
     git_in(&harness.root, &["branch", "-D", "fix/cache-key"]);
 
-    refresh_projects(&Arc::downgrade(&harness.engine.state), &["p".into()]);
+    refresh_projects(
+        &Arc::downgrade(&harness.engine.state),
+        &[ProjectGitChange {
+            project_id: "p".into(),
+            config_changed: false,
+        }],
+    );
     wait_branch_checks(&harness);
 
     assert_eq!(harness.thread("t").branch, None);
@@ -632,6 +638,7 @@ fn finish_branch_pull_request_check_retries_when_cwd_changed() {
     let check = state::BranchPullRequestCheck {
         old: "fix/a".into(),
         new: "main".into(),
+        generation: 1,
         number: Some(52),
         default_branch: Some("main".into()),
         forge,
@@ -644,7 +651,7 @@ fn finish_branch_pull_request_check_retries_when_cwd_changed() {
     };
     lock(&harness.engine.state)
         .branch_checks
-        .insert("t".into(), ("fix/a".into(), "main".into()));
+        .insert("t".into(), ("fix/a".into(), "main".into(), 1));
 
     let done = lock(&harness.engine.state).finish_branch_pull_request_check(
         "t",
@@ -657,6 +664,96 @@ fn finish_branch_pull_request_check_retries_when_cwd_changed() {
 
     assert!(!done);
     assert!(lock(&harness.engine.state).branch_checks.is_empty());
+}
+
+#[test]
+fn in_flight_branch_check_from_previous_repository_is_discarded() {
+    let repo = git::tests::temp_repository("engine-branch-check-repo-change");
+    let harness = Harness::new(
+        "branch-check-repo-change",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    let forge = Arc::new(StubForge::new());
+    attach_forge(&harness, forge.clone());
+    git_in(&harness.root, &["switch", "-c", "fix/old"]);
+    lock(&harness.engine.state).commit_branch_read("t", Some("fix/old".into()));
+
+    let old_repo = lock(&harness.engine.state).repositories["p"].clone();
+    let new_repo = RepositoryRef {
+        forge: ForgeKind::Github,
+        host: "github.com".into(),
+        owner: "acme".into(),
+        name: "other".into(),
+    };
+    let check = state::BranchPullRequestCheck {
+        old: "fix/old".into(),
+        new: "main".into(),
+        generation: 7,
+        number: Some(42),
+        default_branch: Some("main".into()),
+        forge: forge.clone(),
+        repository: old_repo.clone(),
+    };
+    {
+        let mut state = lock(&harness.engine.state);
+        state
+            .branch_checks
+            .insert("t".into(), ("fix/old".into(), "main".into(), 7));
+        state.set_repository("p", new_repo.clone());
+        assert!(state.branch_checks.is_empty());
+        let done = state.finish_branch_pull_request_check(
+            "t",
+            &harness.root,
+            check,
+            true,
+            Some("main".into()),
+            Ok(Some(pull_request(
+                42,
+                "fix/old",
+                "main",
+                PullRequestState::Merged,
+            ))),
+        );
+        assert!(done);
+    }
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/old"));
+
+    // Even if a replacement check reused the same branch pair, an old repository result is rejected.
+    let stale_check = state::BranchPullRequestCheck {
+        old: "fix/old".into(),
+        new: "main".into(),
+        generation: 8,
+        number: Some(42),
+        default_branch: Some("main".into()),
+        forge,
+        repository: old_repo,
+    };
+    {
+        let mut state = lock(&harness.engine.state);
+        state
+            .branch_checks
+            .insert("t".into(), ("fix/old".into(), "main".into(), 8));
+        let done = state.finish_branch_pull_request_check(
+            "t",
+            &harness.root,
+            stale_check,
+            false,
+            Some("main".into()),
+            Err(ForgeError::RateLimited {
+                retry_after_secs: 30,
+            }),
+        );
+        assert!(done);
+        assert!(state.branch_checks.is_empty());
+        assert!(
+            !state
+                .pull_requests
+                .is_paused(ForgeKind::Github, Instant::now())
+        );
+    }
+    assert_eq!(harness.thread("t").branch.as_deref(), Some("fix/old"));
 }
 
 #[test]
@@ -1132,7 +1229,7 @@ fn linking_a_delegated_pr_survives_branch_sync_without_switching_or_watching() {
         assert!(state.due_pull_request_jobs().is_empty());
         assert!(state.pull_request_target_of("t").is_none());
         assert!(state.project_forge("t").is_some());
-        assert!(!state.model.thread("t").unwrap().watching_pull_request);
+        assert!(state.model.thread("t").unwrap().watching_pull_request);
     }
     lock(&harness.engine.state)
         .unwatch_pull_request("t")

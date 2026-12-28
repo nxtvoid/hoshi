@@ -1,4 +1,5 @@
 use crate::*;
+use hoshi_core::record_pull_request_watch;
 use serde_json::{Value, json};
 
 pub(crate) fn same_repository(a: &RepositoryRef, b: &RepositoryRef) -> bool {
@@ -27,6 +28,7 @@ pub(crate) fn call(
         });
     }
     read_branches(weak, &[caller.to_owned()]);
+    refresh_thread_origin(&shared, caller);
     let (job, mut revision) = {
         let mut state = lock(&shared);
         let branch = state
@@ -34,7 +36,6 @@ pub(crate) fn call(
             .map_err(|e| e.to_string())?
             .branch
             .clone();
-        state.read_origin(caller);
         let linked = state.pull_request_links.get(caller).copied();
         let (forge, repository) =
             state
@@ -123,6 +124,9 @@ fn change_link(
     caller: &str,
     url: Option<&str>,
 ) -> Result<Option<PullRequest>, CommandError> {
+    if url.is_some() {
+        refresh_thread_origin(shared, caller);
+    }
     let (forge, repository, number, request) = {
         let mut state = lock(shared);
         state.check_link_change(caller)?;
@@ -137,7 +141,6 @@ fn change_link(
         };
         let (target, number) =
             parse_pull_request_url(url.trim()).ok_or(CommandError::InvalidPullRequestLink)?;
-        state.read_origin(caller);
         let (forge, repository) = state
             .project_forge(caller)
             .ok_or(CommandError::ForgeUnavailable)?;
@@ -206,17 +209,23 @@ impl State {
         let watching = self.check_link_change(caller)?.watching_pull_request;
         let changed =
             pr.as_ref().map(|pr| &pr.url) != self.pull_requests.get(caller).map(|pr| &pr.url);
+        let mut ended = Vec::new();
         if watching && (pr.is_none() || changed) {
-            return Err(CommandError::PullRequestWatched);
+            if !self.link_is_elsewhere(caller) {
+                return Err(CommandError::PullRequestWatched);
+            }
+            ended = record_pull_request_watch(&self.model, caller, false);
         }
         let update = ThreadPullRequest {
             thread_id: caller.to_owned(),
             pull_request: pr,
         };
         if changed || update.pull_request.is_none() {
-            self.store
-                .replace_pull_request_link(caller, update.pull_request.as_ref())
-                .map_err(internal)?;
+            let link = PullRequestWrite::Link {
+                thread_id: caller,
+                pr: update.pull_request.as_ref(),
+            };
+            self.commit_with(&ended, &now(), Some(link))?;
             self.watches.remove(caller);
             self.watch_reads.remove(caller);
             self.pending_wakes.remove(caller);

@@ -1,8 +1,11 @@
 //! What agents of threads on Bitbucket read and do on pull requests and their Pipelines, with
 //! the user's stored credentials, which they never see. On GitHub, agents use `gh`.
 
+use crate::agent_repository::Moment;
+use crate::agent_repository::full_name;
+use crate::pull_request_link::same_repository;
 use crate::pull_request_tool::{agent_error, text};
-use crate::{State, git, lock};
+use crate::{State, confirm_thread_origin, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
@@ -116,14 +119,66 @@ impl Target {
     }
 }
 
-fn target(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<Target, String> {
+/// Refuses to write once `origin` can't be read, or isn't where the agent read the target.
+fn refuse_moved(shared: &Mutex<State>, caller: &str, target: &Target) -> Result<(), String> {
+    confirm_thread_origin(shared, caller);
+    let state = lock(shared);
+    refuse_unread_origin(&state, caller)?;
+    let current = state
+        .pull_request_target_of(caller)
+        .map(|(_, repository)| repository);
+    if let Some(current) = &current {
+        state.refuse_unread(caller, current, Some(target.number))?;
+    }
+    if current.is_none_or(|current| !same_repository(&current, &target.repository)) {
+        return Err(
+            "nothing was done: the thread's repository changed meanwhile. Call pull_request_read, then call again"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_unread_origin(state: &State, caller: &str) -> Result<(), String> {
+    if state.has_origin_failure_for_thread(caller) {
+        return Err(
+            "failed to read the repository's `origin`: check `.git/config` and try again".into(),
+        );
+    }
+    Ok(())
+}
+
+/// What a call wants its target for.
+enum Use<'a> {
+    /// To read it, asked for at that moment.
+    Read(&'a Moment),
+    Write,
+}
+
+fn target(
+    shared: &Mutex<State>,
+    caller: &str,
+    arguments: &Value,
+    wanted: Use<'_>,
+) -> Result<Target, String> {
+    let write = matches!(wanted, Use::Write);
+    if write {
+        confirm_thread_origin(shared, caller);
+    } else {
+        refresh_thread_origin(shared, caller);
+    }
     let (forge, repository, known, cwd) = {
-        let mut state = lock(shared);
-        state.read_origin(caller);
+        let state = lock(shared);
+        if write {
+            refuse_unread_origin(&state, caller)?;
+        }
         let (forge, repository) = state
             .pull_request_target_of(caller)
             .filter(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
             .ok_or("this thread's repository isn't on Bitbucket: use the forge's own CLI, such as `gh`")?;
+        if write {
+            state.refuse_unread(caller, &repository, None)?;
+        }
         (
             forge,
             repository,
@@ -147,18 +202,32 @@ fn target(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<Targ
             let branch = cwd
                 .and_then(|cwd| git::current_branch(&cwd))
                 .ok_or("this thread has no pull request: pass `number`")?;
-            forge
+            let found = forge
                 .pull_request_for_branch(&repository, &branch)
-                .map_err(|error| agent_error(&error, &repository))?
-                .ok_or_else(|| format!("{branch} has no pull request: pass `number`"))?
-                .number
+                .map_err(|error| agent_error(&error, &repository))?;
+            match found {
+                Some(found) => found.number,
+                None => {
+                    let name = full_name(&repository);
+                    if let Use::Read(asked) = wanted {
+                        lock(shared).agent_read(caller, asked, &repository, None);
+                    }
+                    return Err(format!(
+                        "{branch} has no pull request in {name}: pass `number`"
+                    ));
+                }
+            }
         }
     };
-    Ok(Target {
+    let target = Target {
         forge,
         repository,
         number,
-    })
+    };
+    if write {
+        refuse_moved(shared, caller, &target)?;
+    }
+    Ok(target)
 }
 
 pub(crate) fn call(
@@ -168,27 +237,38 @@ pub(crate) fn call(
     arguments: &Value,
 ) -> Result<Value, String> {
     let shared = weak.upgrade().ok_or("hoshi is closing")?;
+    let asked = lock(&shared).agent_moment(caller);
+    let reads = || Use::Read(&asked);
     match tool {
-        READ => read(&target(&shared, caller, arguments)?, arguments),
+        READ => {
+            let target = target(&shared, caller, arguments, reads())?;
+            let answer = read(&target, arguments)?;
+            lock(&shared).agent_read(caller, &asked, &target.repository, Some(target.number));
+            Ok(answer)
+        }
         ACT => {
             let action = Asked::from(arguments)?;
             allow(&lock(&shared), caller, &action)?;
-            let target = target(&shared, caller, arguments)?;
-            let done = act(&target, action, arguments);
+            let target = target(&shared, caller, arguments, Use::Write)?;
+            let done = act(&target, action, arguments, &|| {
+                refuse_moved(&shared, caller, &target)
+            });
             show_changes(&shared, caller, target.number);
             done
         }
         IMAGES => {
-            let target = target(&shared, caller, arguments)?;
+            let target = target(&shared, caller, arguments, reads())?;
             let (summary, detail) = (target.summary()?, target.detail()?);
             drop(shared);
             image_requests::request_images(weak, caller, &summary, &detail, arguments)
         }
-        LOGS => logs(&target(&shared, caller, arguments)?, arguments),
+        LOGS => logs(&target(&shared, caller, arguments, reads())?, arguments),
         RERUN => {
             may_rerun(&lock(&shared), caller)?;
-            let target = target(&shared, caller, arguments)?;
-            let done = rerun(&target, arguments);
+            let target = target(&shared, caller, arguments, Use::Write)?;
+            let done = rerun(&target, arguments, &|| {
+                refuse_moved(&shared, caller, &target)
+            });
             show_changes(&shared, caller, target.number);
             done
         }
@@ -392,7 +472,13 @@ fn may_rerun(state: &State, caller: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String> {
+/// `ready` is asked right before each change, as what is read first can take a while.
+fn act(
+    target: &Target,
+    asked: Asked,
+    arguments: &Value,
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let at_head = || -> Result<(), String> {
         let head = target.summary()?.head_sha.unwrap_or_default();
         match text(arguments, "head") {
@@ -439,6 +525,7 @@ fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String
             .act(&target.repository, target.number, &id, action)
             .map_err(|error| target.error(&error))
     };
+    ready()?;
     act(&action)?;
     let mut answer = json!({ "done": true, "number": target.number });
     // Bitbucket takes no commit to decide on, so a push can come in between.
@@ -548,16 +635,25 @@ fn logs(target: &Target, arguments: &Value) -> Result<Value, String> {
     Ok(answer)
 }
 
-fn rerun(target: &Target, arguments: &Value) -> Result<Value, String> {
+fn rerun(
+    target: &Target,
+    arguments: &Value,
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let checks = checks(target, arguments)?;
     let head = target.summary()?.head_sha.unwrap_or_default();
     let mut answers = Vec::new();
     for check in &checks {
-        let started = target.forge.rerun_check(&target.repository, check, &head);
+        let started = ready().and_then(|()| {
+            target
+                .forge
+                .rerun_check(&target.repository, check, &head)
+                .map_err(|error| pipeline_error(target, &error))
+        });
         answers.push(match started {
             Ok(url) => json!({ "check": check.name, "url": url }),
-            Err(error) if checks.len() == 1 => return Err(pipeline_error(target, &error)),
-            Err(error) => json!({ "check": check.name, "error": pipeline_error(target, &error) }),
+            Err(error) if checks.len() == 1 => return Err(error),
+            Err(error) => json!({ "check": check.name, "error": error }),
         });
     }
     Ok(json!({ "number": target.number, "started": answers }))

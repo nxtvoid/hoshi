@@ -509,6 +509,10 @@ impl State {
         self.delegations.remove(thread_id);
         self.pull_requests.forget(thread_id);
         self.pull_request_links.remove(thread_id);
+        self.agent_repositories.remove(thread_id);
+        self.agent_rewinds.remove(thread_id);
+        self.restored_pull_requests.remove(thread_id);
+        self.branch_checks.remove(thread_id);
         self.issues.links.remove(thread_id);
         self.link_requests.remove(thread_id);
         self.pull_request_cache.forget(thread_id);
@@ -518,6 +522,7 @@ impl State {
         self.watches.remove(thread_id);
         self.watch_reads.remove(thread_id);
         self.pending_wakes.remove(thread_id);
+        self.pending_origin_wakes.remove(thread_id);
         self.titles_to_refine.remove(thread_id);
         self.session_moves.remove(thread_id);
         self.worktree_retries.remove(thread_id);

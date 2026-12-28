@@ -177,6 +177,8 @@ pub struct Workspace {
     pub tasks_on_screen: HashSet<String>,
     /// The last detail read of each thread's pull request; `None` when that read failed.
     pub pull_request_details: HashMap<String, Option<hoshi_core::PullRequestDetail>>,
+    /// Bumped whenever a thread's cached pull request detail is invalidated.
+    pub pull_request_detail_revisions: HashMap<String, u64>,
     /// The branch each project's root folder is on, by project id.
     pub project_branches: HashMap<String, Option<String>>,
     /// What the last sweep of merged worktrees did.
@@ -371,6 +373,7 @@ impl Workspace {
             pending_tasks,
             tasks_on_screen: HashSet::new(),
             pull_request_details: HashMap::new(),
+            pull_request_detail_revisions: HashMap::new(),
             project_branches,
             merged_cleanup,
             browsers,
@@ -599,6 +602,10 @@ impl Workspace {
                     != update.pull_request.as_ref().map(|pr| &pr.url)
                 {
                     self.pull_request_details.remove(&update.thread_id);
+                    *self
+                        .pull_request_detail_revisions
+                        .entry(update.thread_id.clone())
+                        .or_default() += 1;
                 }
                 match update.pull_request {
                     Some(pull_request) => {
@@ -632,6 +639,14 @@ impl Workspace {
                 if update.detail.is_some() || kept.is_none() {
                     *kept = update.detail;
                 }
+                cx.notify();
+            }
+            Notification::PullRequestDetailCleared(thread_id) => {
+                self.pull_request_details.remove(&thread_id);
+                *self
+                    .pull_request_detail_revisions
+                    .entry(thread_id)
+                    .or_default() += 1;
                 cx.notify();
             }
             Notification::Issue { account, detail } => self
@@ -1335,11 +1350,52 @@ impl Workspace {
         }
     }
 
-    /// The stop failed, so the turn runs on as before.
+    /// Unmark stopping if the stop failed.
     pub fn unmark_stopping(&mut self, thread_id: &str, cx: &mut Context<Self>) {
         if self.stopping.remove(thread_id).is_some() {
             cx.notify();
         }
+    }
+
+    /// Whether what was read of the thread's pull request at `detail_revision` still stands.
+    pub(crate) fn pull_request_detail_is_current(
+        &self,
+        thread_id: &str,
+        url: &str,
+        detail_revision: u64,
+    ) -> bool {
+        self.pull_requests
+            .get(thread_id)
+            .is_some_and(|pr| pr.url == url)
+            && self
+                .pull_request_detail_revisions
+                .get(thread_id)
+                .copied()
+                .unwrap_or(0)
+                == detail_revision
+    }
+
+    pub(crate) fn apply_cached_pull_request_detail(
+        &mut self,
+        thread_id: &str,
+        url: &str,
+        detail_revision: u64,
+        detail: hoshi_core::PullRequestDetail,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.pull_request_detail_is_current(thread_id, url, detail_revision) {
+            return false;
+        }
+        let shown = self
+            .pull_request_details
+            .entry(thread_id.to_owned())
+            .or_default();
+        if shown.is_none() {
+            *shown = Some(detail);
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /// Whether the thread's turn ended but its agent awaits commands it left running.

@@ -1,8 +1,11 @@
 //! `create_pull_request`: the agent of a thread on Bitbucket opens its branch's pull request
 //! with the user's stored credentials, which it never sees. On GitHub, agents use `gh`.
 
+use crate::bitbucket_tools::refuse_unread_origin;
 use crate::source_control::{self, PushFailure};
-use crate::{PullRequestJob, State, git, lock, read_branches};
+use crate::{
+    PullRequestJob, State, confirm_thread_origin, git, lock, pull_request_link, read_branches,
+};
 use hoshi_core::{ForgeKind, PullRequest, PullRequestState};
 use hoshi_forge::{Forge, ForgeError, NewPullRequest, RepositoryRef};
 use serde_json::{Value, json};
@@ -40,6 +43,29 @@ fn already_open(pull_request: &PullRequest, branch: &str) -> String {
     )
 }
 
+fn verify_publish_target(
+    shared: &Mutex<State>,
+    caller: &str,
+    cwd: &str,
+    expected: &RepositoryRef,
+    expected_push_url: &str,
+) -> Result<(), String> {
+    confirm_thread_origin(shared, caller);
+    let unchanged = {
+        let state = lock(shared);
+        !state.has_origin_failure_for_thread(caller)
+            && state
+                .project_forge(caller)
+                .is_some_and(|(_, current)| pull_request_link::same_repository(&current, expected))
+    };
+    let checkout_matches =
+        source_control::verified_push_url(cwd, expected).as_deref() == Some(expected_push_url);
+    if !unchanged || !checkout_matches {
+        return Err("the repository's `origin` changed while publishing: call again".into());
+    }
+    Ok(())
+}
+
 /// Pushes the thread's branch when origin lacks commits of it, then opens its pull request
 /// and shows it in the thread as hoshi's own action does.
 pub(crate) fn create_pull_request(
@@ -51,14 +77,20 @@ pub(crate) fn create_pull_request(
     let body = arguments["description"].as_str().unwrap_or_default();
     let draft = arguments["draft"].as_bool().unwrap_or(false);
     let shared = state.upgrade().ok_or("hoshi is closing")?;
-    let (cwd, target) = {
+    confirm_thread_origin(&shared, caller);
+    let (cwd, target, asked) = {
         let state = lock(&shared);
         if let Some(number) = state.pull_request_links.get(caller) {
             return Err(format!(
                 "This thread is linked to pull request #{number}. Use unlink_pull_request before publishing the checkout branch."
             ));
         }
-        (state.cwd(caller), state.project_forge(caller))
+        refuse_unread_origin(&state, caller)?;
+        let target = state.project_forge(caller);
+        if let Some((_, repository)) = &target {
+            state.refuse_unread(caller, repository, None)?;
+        }
+        (state.cwd(caller), target, state.agent_moment(caller))
     };
     let cwd = cwd.ok_or("this thread no longer exists")?;
     let (forge, repository) = target
@@ -81,20 +113,30 @@ pub(crate) fn create_pull_request(
             "{branch} is the base branch: create a branch for the change, commit, then call again"
         ));
     }
+    let push_target = source_control::verified_push_target(&cwd, &repository).ok_or(
+        "the repository's `origin` push destination doesn't match this Bitbucket repository",
+    )?;
     if let Some(existing) = open_pull_request(forge.as_ref(), &repository, &branch)? {
         return Err(already_open(&existing, &branch));
     }
-    let pushed = !status.has_upstream || status.ahead > 0;
-    if pushed {
-        source_control::push(&cwd, &branch).map_err(|failure| match failure {
-            PushFailure::Behind => format!(
-                "pushing {branch} was refused: origin/{branch} has commits this branch lacks. Pull or rebase onto it, then call again"
-            ),
-            PushFailure::Other(detail) => {
-                format!("pushing {branch} failed; push it, then call again. git said: {detail}")
+    verify_publish_target(&shared, caller, &cwd, &repository, &push_target.url)?;
+    let pushed =
+        source_control::push_to(&cwd, &push_target, &repository, &branch).map_err(|failure| {
+            match failure {
+                PushFailure::Behind => format!(
+                    "pushing {branch} was refused: origin/{branch} has commits this branch lacks. Pull or rebase onto it, then call again"
+                ),
+                PushFailure::WrongDestination => {
+                    "the repository's `origin` changed while publishing: call again".into()
+                }
+                PushFailure::Other(detail) => {
+                    format!("pushing {branch} failed; push it, then call again. git said: {detail}")
+                }
             }
         })?;
-    }
+    verify_publish_target(&shared, caller, &cwd, &repository, &push_target.url)?;
+    let unpublished = !status.has_upstream || status.ahead > 0;
+    source_control::record_origin_tracking(&cwd, &branch, &pushed, unpublished);
     let request = NewPullRequest {
         head: branch.clone(),
         base: base.clone(),
@@ -117,6 +159,7 @@ pub(crate) fn create_pull_request(
     read_branches(state, &[caller.to_owned()]);
     let displayed = {
         let mut state = lock(&shared);
+        state.agent_read(caller, &asked, &repository, Some(created.number));
         let job = PullRequestJob {
             thread_id: caller.to_owned(),
             source: crate::PullRequestSource::Branch(branch.clone()),
@@ -138,7 +181,7 @@ pub(crate) fn create_pull_request(
         "state": created.state,
         "head": branch,
         "base": base,
-        "pushed": pushed,
+        "pushed": pushed.updated,
     });
     if !displayed {
         answer["warning"] = json!(

@@ -480,7 +480,19 @@ fn a_cached_detail_survives_a_restart_and_goes_with_its_thread() {
     };
 
     store.save_pull_request_detail(&cached).unwrap();
-    assert_eq!(store.pull_request_details().unwrap(), [cached]);
+    assert_eq!(
+        store.pull_request_details().unwrap(),
+        std::slice::from_ref(&cached)
+    );
+
+    store.forget_pull_request_detail("other").unwrap();
+    assert_eq!(
+        store.pull_request_details().unwrap(),
+        std::slice::from_ref(&cached)
+    );
+    store.forget_pull_request_detail("t").unwrap();
+    assert!(store.pull_request_details().unwrap().is_empty());
+    store.save_pull_request_detail(&cached).unwrap();
 
     let delete = Command::ThreadDelete {
         thread_id: "t".into(),
@@ -489,6 +501,43 @@ fn a_cached_detail_survives_a_restart_and_goes_with_its_thread() {
         .append(&decide(&model, delete, NOW).unwrap(), NOW)
         .unwrap();
     assert!(store.pull_request_details().unwrap().is_empty());
+}
+
+#[test]
+fn events_and_what_changes_of_a_pull_request_with_them_are_saved_together_or_not_at_all() {
+    let (mut store, _) = store_with_thread();
+    let watching = |watching| {
+        [Event::PullRequestWatchSet {
+            thread_id: "t".into(),
+            watching,
+        }]
+    };
+    let watch = PullRequestWatch {
+        number: 3,
+        ..PullRequestWatch::default()
+    };
+    let told = PullRequestWrite::Told {
+        thread_id: "t",
+        watch: &watch,
+    };
+    store.append_with(&watching(true), NOW, Some(told)).unwrap();
+    assert_eq!(store.pull_request_watches().unwrap().len(), 1);
+
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject BEFORE DELETE ON pull_request_watches BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+        )
+        .unwrap();
+    let unlinked = PullRequestWrite::Link {
+        thread_id: "t",
+        pr: None,
+    };
+    store
+        .append_with(&watching(false), NOW, Some(unlinked))
+        .unwrap_err();
+    assert!(store.snapshot().unwrap().threads[0].watching_pull_request);
+    assert_eq!(store.pull_request_watches().unwrap().len(), 1);
 }
 
 #[test]

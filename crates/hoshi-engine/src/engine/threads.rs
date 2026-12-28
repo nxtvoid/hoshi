@@ -175,6 +175,37 @@ impl Engine {
     /// Carries out a command from the UI. Git work it needs, such as creating a worktree,
     /// runs outside the lock.
     pub fn dispatch(&self, command: Command) -> Result<(), CommandError> {
+        self.dispatch_while(command, &|_| Ok(()))
+    }
+
+    /// Sends the message `command`, written about the pull request at `url`, unless the thread
+    /// shows another one by now or `origin` left its repository.
+    pub fn dispatch_about_pull_request(
+        &self,
+        command: Command,
+        url: &str,
+    ) -> Result<(), CommandError> {
+        let Command::MessageSend { thread_id, .. } = &command else {
+            return self.dispatch(command);
+        };
+        let thread_id = thread_id.clone();
+        let current = |state: &State| {
+            state
+                .pull_request_is_current(&thread_id, url)
+                .then_some(())
+                .ok_or(CommandError::ForgeUnavailable)
+        };
+        confirm_thread_origin(&self.state, &thread_id);
+        current(&lock(&self.state))?;
+        self.dispatch_while(command, &current)
+    }
+
+    /// Carries out the command if `holds` once what it needs off the lock is done.
+    fn dispatch_while(
+        &self,
+        command: Command,
+        holds: &dyn Fn(&State) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
         let command = match command {
             Command::ThreadCreate {
                 workspace:
@@ -183,13 +214,19 @@ impl Engine {
                     | ThreadWorkspace::BranchWorktree { .. },
                 ..
             } => return self.create_worktree_thread(command),
-            Command::MessageSend { .. } => match self.restore_before_sending(command)? {
-                Some(command) => command,
+            Command::MessageSend { .. } => match self.restore_before_sending(command, holds)? {
+                Some(command) => {
+                    if let Command::MessageSend { thread_id, .. } = &command {
+                        refresh_thread_origin(&self.state, thread_id);
+                    }
+                    command
+                }
                 None => return Ok(()),
             },
             other => other,
         };
         let mut state = lock(&self.state);
+        holds(&state)?;
         if let Command::MessageSend {
             thread_id, text, ..
         } = &command
@@ -264,10 +301,11 @@ impl Engine {
     }
 
     /// Creates again outside the lock the worktree a message's released thread had. `None`
-    /// when the message went, or waits for git work on its thread.
-    pub(crate) fn restore_before_sending(
+    /// when the message went, or waits for git work on its thread. It goes only if `holds`.
+    fn restore_before_sending(
         &self,
         command: Command,
+        holds: &dyn Fn(&State) -> Result<(), CommandError>,
     ) -> Result<Option<Command>, CommandError> {
         let Command::MessageSend { thread_id, .. } = &command else {
             return Ok(Some(command));
@@ -300,9 +338,15 @@ impl Engine {
             (op, root, path, branch)
         };
         let restored = git::restore_worktree(&root, &path, &branch);
+        refresh_thread_origin(&self.state, &thread_id);
         let mut state = lock(&self.state);
         match restored {
             Ok(()) => {
+                if let Err(refused) = holds(&state) {
+                    state.start_worktree_setup(&thread_id);
+                    state.end_op(op, None)?;
+                    return Err(refused);
+                }
                 if let Command::MessageSend { text, .. } = &command {
                     state.link_issue_named_in(&thread_id, text);
                 }

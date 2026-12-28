@@ -2,7 +2,8 @@
 
 use crate::source_control::{self, PushFailure};
 use crate::{
-    Engine, Notification, PullRequestJob, forge_error, git, lock, read_branches, worktree,
+    Engine, Notification, PullRequestJob, confirm_thread_origin, forge_error, git, lock,
+    pull_request_link, read_branches, worktree,
 };
 use hoshi_core::{
     CommandError, GitAction, GitActionPhase, GitActionProgress, GitActionPullRequest,
@@ -30,7 +31,10 @@ impl Engine {
             request.action,
             GitAction::CommitPushPullRequest | GitAction::CreatePullRequest
         );
-        let (cwd, adapter, target, notify) = {
+        if opens {
+            confirm_thread_origin(&self.state, thread_id);
+        }
+        let (cwd, adapter, asked_repository, notify) = {
             let state = lock(&self.state);
             let thread =
                 state
@@ -50,7 +54,9 @@ impl Engine {
             (
                 state.cwd(thread_id),
                 state.adapter.clone(),
-                state.project_forge(thread_id),
+                state
+                    .project_forge(thread_id)
+                    .map(|(_, repository)| repository),
                 state.notify.clone(),
             )
         };
@@ -65,8 +71,21 @@ impl Engine {
         };
         let failed = |detail: String| CommandError::GitFailed { detail };
         let owned = || thread_id.to_owned();
+        let moved = || CommandError::OriginChanged { thread_id: owned() };
         let mut result = GitActionResult::default();
         let action = request.action;
+        let pushes = matches!(
+            action,
+            GitAction::CommitPush
+                | GitAction::CommitPushPullRequest
+                | GitAction::Push
+                | GitAction::CreatePullRequest
+        );
+        let asked_urls = if pushes {
+            git::read_origin_push_urls(&cwd).map_err(failed)?
+        } else {
+            Vec::new()
+        };
 
         if action == GitAction::Pull {
             progress(GitActionPhase::Pulling);
@@ -130,13 +149,6 @@ impl Engine {
             result.subject = Some(message.subject);
         }
 
-        let pushes = matches!(
-            action,
-            GitAction::CommitPush
-                | GitAction::CommitPushPullRequest
-                | GitAction::Push
-                | GitAction::CreatePullRequest
-        );
         if pushes {
             let branch = git::current_branch(&cwd)
                 .ok_or_else(|| CommandError::DetachedHead { thread_id: owned() })?;
@@ -144,16 +156,70 @@ impl Engine {
             if !status.has_remote {
                 return Err(CommandError::NoRemote { thread_id: owned() });
             }
-            if !status.has_upstream || status.ahead > 0 {
+            let expected_target = if opens {
+                confirm_thread_origin(&self.state, thread_id);
+                let (forge, repository) = {
+                    let state = lock(&self.state);
+                    if state.has_origin_failure_for_thread(thread_id) {
+                        return Err(CommandError::ForgeUnavailable);
+                    }
+                    let target = state.project_forge(thread_id);
+                    let repository = target.as_ref().map(|(_, repository)| repository);
+                    if let (Some(asked), Some(now)) = (&asked_repository, repository)
+                        && !pull_request_link::same_repository(asked, now)
+                    {
+                        return Err(moved());
+                    }
+                    target
+                        .filter(|_| asked_repository.is_some())
+                        .ok_or(CommandError::ForgeUnavailable)?
+                };
+                let push_target = source_control::verified_push_target(&cwd, &repository)
+                    .ok_or(CommandError::ForgeUnavailable)?;
+                Some((forge, repository, push_target))
+            } else {
+                None
+            };
+            let refused = |failure| match failure {
+                PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
+                PushFailure::WrongDestination => CommandError::ForgeUnavailable,
+                PushFailure::Other(detail) => CommandError::GitFailed { detail },
+            };
+            let unpublished = !status.has_upstream || status.ahead > 0;
+            if expected_target.is_none() && unpublished {
+                if git::read_origin_push_urls(&cwd).map_err(failed)? != asked_urls {
+                    return Err(moved());
+                }
                 progress(GitActionPhase::Pushing);
-                source_control::push(&cwd, &branch).map_err(|failure| match failure {
-                    PushFailure::Behind => CommandError::PushBehind { thread_id: owned() },
-                    PushFailure::Other(detail) => CommandError::GitFailed { detail },
-                })?;
-                result.pushed = Some(branch.clone());
+                if source_control::push(&cwd, &branch).map_err(refused)? {
+                    result.pushed = Some(branch.clone());
+                }
             }
-            if opens {
-                let (forge, repository) = target.ok_or(CommandError::ForgeUnavailable)?;
+            if let Some((forge, repository, push_target)) = expected_target {
+                progress(GitActionPhase::Pushing);
+                let pushed = source_control::push_to(&cwd, &push_target, &repository, &branch)
+                    .map_err(refused)?;
+                if pushed.updated {
+                    result.pushed = Some(branch.clone());
+                }
+                let verify_target = || -> Result<(), CommandError> {
+                    confirm_thread_origin(&self.state, thread_id);
+                    let still_matches = {
+                        let state = lock(&self.state);
+                        !state.has_origin_failure_for_thread(thread_id)
+                            && state.project_forge(thread_id).is_some_and(|(_, current)| {
+                                pull_request_link::same_repository(&current, &repository)
+                            })
+                    };
+                    let checkout_matches = source_control::verified_push_url(&cwd, &repository)
+                        .is_some_and(|url| url == push_target.url);
+                    if !still_matches || !checkout_matches {
+                        return Err(CommandError::ForgeUnavailable);
+                    }
+                    Ok(())
+                };
+                verify_target()?;
+                source_control::record_origin_tracking(&cwd, &branch, &pushed, unpublished);
                 let existing = forge
                     .pull_request_for_branch(&repository, &branch)
                     .map_err(forge_error)?
@@ -191,6 +257,7 @@ impl Engine {
                             (text.title, text.body)
                         });
                         progress(GitActionPhase::CreatingPullRequest);
+                        verify_target()?;
                         let created = forge
                             .create_pull_request(
                                 &repository,

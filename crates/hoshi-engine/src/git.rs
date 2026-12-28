@@ -475,22 +475,175 @@ pub fn switch(dir: &str, branch: &str) -> Result<(), String> {
     stdout(dir, &["switch", branch]).map(|_| ())
 }
 
+/// Where `origin` points, as configured. `Ok(None)` when `origin` is absent; `Err` when git
+/// failed to read the repository's config.
+pub fn read_origin_url(dir: &str) -> Result<Option<String>, String> {
+    let mut command = command(dir, &["remote", "get-url", "origin"]);
+    command.env("LC_ALL", "C");
+    let output = execute(command, Pace::Quick, None).map_err(|error| error.to_string())?;
+    if output.status.success() {
+        let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return Ok((!url.is_empty()).then_some(url));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if output.status.code() == Some(2) || stderr.to_ascii_lowercase().contains("no such remote") {
+        return Ok(None);
+    }
+    if stderr.is_empty() {
+        Err(format!(
+            "git remote get-url origin failed with {}",
+            output.status
+        ))
+    } else {
+        Err(stderr)
+    }
+}
+
+/// The files whose change may change the config git reads for the checkout at `layout`: those it
+/// reads, those it is told to include and the user's own, there or not, and `HEAD` when an
+/// include depends on the branch.
+pub fn config_files(dir: &str, layout: &Layout) -> Result<Vec<PathBuf>, String> {
+    let listed = stdout(dir, &["config", "--list", "--show-origin", "-z"])?;
+    let homes: Vec<PathBuf> = std::env::home_dir()
+        .into_iter()
+        .chain(std::env::var_os("HOME").map(PathBuf::from))
+        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut add = |file: PathBuf| {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    };
+    for home in &homes {
+        add(home.join(".gitconfig"));
+        add(home.join(".config").join("git").join("config"));
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        add(PathBuf::from(config).join("git").join("config"));
+    }
+    let mut entries = listed.split('\0');
+    while let (Some(origin), Some(entry)) = (entries.next(), entries.next()) {
+        let Some(file) = origin.strip_prefix("file:") else {
+            continue;
+        };
+        let file = layout.top.join(file);
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")) {
+            match value.strip_prefix("~/") {
+                Some(rest) => homes.iter().for_each(|home| add(home.join(rest))),
+                None => add(file.parent().unwrap_or(&layout.top).join(value)),
+            }
+            if key.starts_with("includeif.onbranch:") {
+                add(layout.git_dir.join("HEAD"));
+            }
+        }
+        add(file);
+    }
+    Ok(files)
+}
+
+/// Where `origin` pushes, as resolved by git (including `remote.origin.pushurl` and
+/// `url.*.pushInsteadOf`). `Ok(Vec::new())` when `origin` is absent.
+pub fn read_origin_push_urls(dir: &str) -> Result<Vec<String>, String> {
+    let mut command = command(dir, &["remote", "get-url", "--push", "--all", "origin"]);
+    command.env("LC_ALL", "C");
+    let output = execute(command, Pace::Quick, None).map_err(|error| error.to_string())?;
+    if output.status.success() {
+        let urls = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        return Ok(urls);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if output.status.code() == Some(2) || stderr.to_ascii_lowercase().contains("no such remote") {
+        return Ok(Vec::new());
+    }
+    if stderr.is_empty() {
+        Err(format!(
+            "git remote get-url --push --all origin failed with {}",
+            output.status
+        ))
+    } else {
+        Err(stderr)
+    }
+}
+
 /// Where `origin` points, as configured.
 pub fn origin_url(dir: &str) -> Option<String> {
-    let output = git(dir, &["remote", "get-url", "origin"]).ok()?;
-    let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && !url.is_empty()).then_some(url)
+    read_origin_url(dir).ok().flatten()
+}
+
+/// Where the repository at a folder is.
+pub struct Layout {
+    /// The `.git` folder all its worktrees share.
+    pub common_dir: PathBuf,
+    /// The checkout's own: another folder in a linked worktree.
+    git_dir: PathBuf,
+    /// The top of the checkout, which git names its config files from.
+    top: PathBuf,
+}
+
+/// `Ok(None)` when `dir` is not in a git repository; `Err` when git failed to inspect it.
+/// Requires Git 2.31+ for `--path-format=absolute`.
+pub fn read_layout(dir: &str) -> Result<Option<Layout>, String> {
+    let mut command = command(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+            "--show-prefix",
+        ],
+    );
+    command.env("LC_ALL", "C");
+    let output = execute(command, Pace::Quick, None).map_err(|error| error.to_string())?;
+    if output.status.success() {
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let mut lines = printed.lines();
+        let mut next = || lines.next().unwrap_or_default().trim();
+        let (common_dir, git_dir, prefix) = (next(), next(), next());
+        if common_dir.is_empty() {
+            return Ok(None);
+        }
+        let inside = Path::new(prefix).components().count();
+        let dir = PathBuf::from(normalize(dir));
+        return Ok(Some(Layout {
+            common_dir: PathBuf::from(normalize(common_dir)),
+            git_dir: PathBuf::from(normalize(git_dir)),
+            top: dir.ancestors().nth(inside).unwrap_or(&dir).to_owned(),
+        }));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if stderr
+        .to_ascii_lowercase()
+        .contains("not a git repository (or any ")
+        && !Path::new(dir).join(".git").exists()
+    {
+        return Ok(None);
+    }
+    if stderr.is_empty() {
+        Err(format!(
+            "git rev-parse --git-common-dir failed with {}",
+            output.status
+        ))
+    } else {
+        Err(stderr)
+    }
+}
+
+/// The `.git` folder shared by the repository at `dir` and all its worktrees, as
+/// [`read_layout`] finds it.
+pub fn read_common_dir(dir: &str) -> Result<Option<PathBuf>, String> {
+    read_layout(dir).map(|layout| layout.map(|layout| layout.common_dir))
 }
 
 /// The `.git` folder shared by the repository at `dir` and all its worktrees.
 pub fn common_dir(dir: &str) -> Option<PathBuf> {
-    let output = git(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .ok()?;
-    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && !path.is_empty()).then(|| PathBuf::from(normalize(&path)))
+    read_common_dir(dir).ok().flatten()
 }
 
 /// Git prints forward slashes on Windows; paths compare equal once canonical.
@@ -539,10 +692,34 @@ pub fn slow_stdout(dir: &str, args: &[&str]) -> Result<String, String> {
     slow(dir, args)
 }
 
+/// Runs a slow git command and returns its raw output so callers can inspect both streams.
+pub fn slow_output(dir: &str, args: &[&str]) -> Result<Output, String> {
+    execute(command(dir, args), Pace::Slow, None).map_err(|error| error.to_string())
+}
+
+/// For commands that talk to a remote, with `config` on top of what the files say, by key and
+/// value. It goes in the environment, where a key may have any character.
+pub fn slow_output_with_config(
+    dir: &str,
+    args: &[&str],
+    config: &[(String, String)],
+) -> Result<Output, String> {
+    let inherited = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
+    let mut command = command(dir, args);
+    for (at, (key, value)) in (inherited..).zip(config) {
+        command.env(format!("GIT_CONFIG_KEY_{at}"), key);
+        command.env(format!("GIT_CONFIG_VALUE_{at}"), value);
+    }
+    command.env("GIT_CONFIG_COUNT", (inherited + config.len()).to_string());
+    execute(command, Pace::Slow, None).map_err(|error| error.to_string())
+}
+
 /// For commands that copy or download a whole tree, which may take minutes.
 fn slow(dir: &str, args: &[&str]) -> Result<String, String> {
-    let output =
-        execute(command(dir, args), Pace::Slow, None).map_err(|error| error.to_string())?;
+    let output = slow_output(dir, args)?;
     printed(output, &[0])
 }
 
@@ -936,6 +1113,51 @@ pub(crate) mod tests {
         stdout(&dir, &["checkout", "--detach", "HEAD"]).unwrap();
         assert_eq!(read_current_branch(&dir), Ok(None));
 
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn read_origin_url_and_common_dir_distinguish_absent_and_errors() {
+        let repo = temp_repository("origin-read-states");
+        let dir = repo.to_string_lossy().into_owned();
+        let config = repo.join(".git").join("config");
+        let subdir = repo.join("nested");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let subdir_str = subdir.to_string_lossy().into_owned();
+
+        assert!(read_common_dir(&dir).unwrap().is_some());
+        assert!(read_common_dir(&subdir_str).unwrap().is_some());
+        assert_eq!(read_origin_url(&dir), Ok(None));
+
+        stdout(
+            &dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/shop.git",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            read_origin_url(&dir),
+            Ok(Some("https://github.com/acme/shop.git".into()))
+        );
+
+        let original_config = std::fs::read(&config).unwrap();
+        std::fs::write(&config, "[broken\n").unwrap();
+        assert!(read_origin_url(&dir).is_err());
+        assert!(read_common_dir(&subdir_str).is_err());
+        std::fs::write(&config, &original_config).unwrap();
+
+        let plain = std::env::temp_dir().join(format!("hoshi-plain-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&plain);
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(read_common_dir(&plain.to_string_lossy()), Ok(None));
+        let _ = std::fs::remove_dir_all(&plain);
+
+        let missing = repo.join("does-not-exist");
+        assert!(read_common_dir(&missing.to_string_lossy()).is_err());
         let _ = std::fs::remove_dir_all(&repo);
     }
 

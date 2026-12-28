@@ -427,6 +427,21 @@ pub struct MessageMatch {
     pub text: String,
 }
 
+/// What changes of a thread's pull request along with the events of [`Store::append_with`].
+#[derive(Debug, Clone, Copy)]
+pub enum PullRequestWrite<'a> {
+    /// See [`Store::save_pull_request_watch`].
+    Told {
+        thread_id: &'a str,
+        watch: &'a PullRequestWatch,
+    },
+    /// See [`Store::replace_pull_request_link`].
+    Link {
+        thread_id: &'a str,
+        pr: Option<&'a hoshi_core::PullRequest>,
+    },
+}
+
 /// The last detail read of a thread's pull request, to show at once on the next start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedPullRequestDetail {
@@ -505,6 +520,16 @@ impl Store {
 
     /// Appends events and updates the projections. Returns each event's sequence.
     pub fn append(&mut self, events: &[Event], occurred_at: &str) -> Result<Vec<u64>, StoreError> {
+        self.append_with(events, occurred_at, None)
+    }
+
+    /// Appends the events and `write` together, or neither.
+    pub fn append_with(
+        &mut self,
+        events: &[Event],
+        occurred_at: &str,
+        write: Option<PullRequestWrite<'_>>,
+    ) -> Result<Vec<u64>, StoreError> {
         let tx = self.conn.transaction()?;
         let mut sequences = Vec::with_capacity(events.len());
         for event in events {
@@ -517,6 +542,15 @@ impl Store {
             let sequence = tx.last_insert_rowid();
             sequences.push(sequence as u64);
             project(&tx, event, sequence)?;
+        }
+        match write {
+            Some(PullRequestWrite::Told { thread_id, watch }) => {
+                Self::write_watch(&tx, thread_id, watch)?;
+            }
+            Some(PullRequestWrite::Link { thread_id, pr }) => {
+                Self::replace_link(&tx, thread_id, pr)?;
+            }
+            None => {}
         }
         tx.commit()?;
         Ok(sequences)
@@ -759,6 +793,14 @@ impl Store {
         Ok(details)
     }
 
+    pub fn forget_pull_request_detail(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM pull_request_details WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        Ok(())
+    }
+
     /// What each thread's agent was told about its pull request, watched now or before.
     pub fn pull_request_watches(&self) -> Result<Vec<(String, PullRequestWatch)>, StoreError> {
         let watches = self
@@ -775,12 +817,19 @@ impl Store {
         thread_id: &str,
         watch: &PullRequestWatch,
     ) -> Result<(), StoreError> {
-        self.conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO pull_request_watches (thread_id, watch_json)
-                 VALUES (?1, ?2)",
-            )?
-            .execute(params![thread_id, serde_json::to_string(watch)?])?;
+        Self::write_watch(&self.conn, thread_id, watch)
+    }
+
+    fn write_watch(
+        conn: &Connection,
+        thread_id: &str,
+        watch: &PullRequestWatch,
+    ) -> Result<(), StoreError> {
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO pull_request_watches (thread_id, watch_json)
+             VALUES (?1, ?2)",
+        )?
+        .execute(params![thread_id, serde_json::to_string(watch)?])?;
         Ok(())
     }
 
@@ -887,6 +936,16 @@ impl Store {
         pr: Option<&hoshi_core::PullRequest>,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        Self::replace_link(&tx, thread_id, pr)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn replace_link(
+        tx: &Connection,
+        thread_id: &str,
+        pr: Option<&hoshi_core::PullRequest>,
+    ) -> Result<(), StoreError> {
         tx.execute(
             "DELETE FROM pull_request_details WHERE thread_id = ?1",
             [thread_id],
@@ -900,14 +959,13 @@ impl Store {
             [thread_id],
         )?;
         if let Some(pr) = pr {
-            Self::write_link(&tx, thread_id, pr)?;
+            Self::write_link(tx, thread_id, pr)?;
         } else {
             tx.execute(
                 "DELETE FROM pull_request_links WHERE thread_id = ?1",
                 [thread_id],
             )?;
         }
-        tx.commit()?;
         Ok(())
     }
 

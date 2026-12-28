@@ -586,6 +586,7 @@
   "git_error_nothing_to_commit": "There is nothing to commit.",
   "git_error_commit_message": "Couldn't write a commit message. Use Commit… to write one.",
   "git_error_push_behind": "The remote has commits this branch doesn't have. Pull or rebase, then push again.",
+  "git_error_origin_changed": "The remote changed while this ran, so nothing was pushed. Check it, then try again.",
   "git_error_no_base_branch": "There is no base branch to open the pull request on.",
   "git_error_forge_unauthorized": "Sign in to the forge in Settings to open pull requests.",
   "git_error_forge_unavailable": "This project's repository isn't on a connected forge.",

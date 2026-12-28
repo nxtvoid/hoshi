@@ -14,6 +14,10 @@ const BITBUCKET_PAGES: [&str; 7] = [
     "downloads",
 ];
 
+/// The transports that reach the host a remote URL names. Under any other scheme, such as
+/// `file`, git goes elsewhere.
+const REMOTE_SCHEMES: [&str; 6] = ["https", "http", "ssh", "git", "git+ssh", "ssh+git"];
+
 /// A repository on a forge, as named by a git remote.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepositoryRef {
@@ -29,9 +33,18 @@ pub struct RepositoryRef {
 pub fn parse_remote(url: &str) -> Option<RepositoryRef> {
     let url = url.trim();
     let (authority, path) = match url.split_once("://") {
-        Some((_, rest)) => rest.split_once('/')?,
+        Some((scheme, rest)) => {
+            REMOTE_SCHEMES
+                .iter()
+                .find(|known| scheme.eq_ignore_ascii_case(known))?;
+            rest.split_once('/')?
+        }
         None => url.split_once(':')?,
     };
+    // Git reads a path, or another host, where these come before the repository's path.
+    if authority.contains(['/', '\\', '?', '#']) {
+        return None;
+    }
     let host = authority.rsplit('@').next()?;
     let host = host.split(':').next()?.to_ascii_lowercase();
     let path = path.trim_matches('/');
@@ -276,5 +289,20 @@ mod tests {
         assert_eq!(parse_remote("https://github.com/only-owner"), None);
         assert_eq!(parse_remote("https://github.com/a/b/c"), None);
         assert_eq!(parse_remote("/local/path/repo"), None);
+    }
+
+    #[test]
+    fn ignores_urls_that_only_look_like_a_forge() {
+        for url in [
+            "file://bitbucket.org/acme/web-app.git",
+            "ext::ssh://bitbucket.org/acme/web-app.git",
+            "/srv/git@bitbucket.org:acme/web-app.git",
+            r"\\server\git@bitbucket.org:acme/web-app.git",
+            "https://example.com?@bitbucket.org/acme/web-app.git",
+            "https://example.com#@bitbucket.org/acme/web-app.git",
+            r"https://example.com\@bitbucket.org/acme/web-app.git",
+        ] {
+            assert_eq!(parse_remote(url), None, "{url}");
+        }
     }
 }

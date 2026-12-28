@@ -246,6 +246,9 @@ pub struct PullRequestUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestWatch {
     pub number: u32,
+    /// Forge repository key the watch belongs to, so a restart can tell whether `origin` moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// The commit the checks below belong to; `None` until first read.
     pub head_sha: Option<String>,
     pub failed_checks: Vec<String>,

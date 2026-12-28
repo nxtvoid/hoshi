@@ -9,6 +9,7 @@ pub(crate) enum BranchRead {
 pub(crate) struct BranchPullRequestCheck {
     pub(crate) old: String,
     pub(crate) new: String,
+    pub(crate) generation: u64,
     pub(crate) number: Option<u32>,
     pub(crate) default_branch: Option<String>,
     pub(crate) forge: Arc<dyn Forge>,
@@ -403,14 +404,21 @@ impl State {
                             self.commit_branch_read(thread_id, branch);
                             return BranchRead::Done;
                         }
-                        let key = (old.clone(), new.clone());
-                        if self.branch_checks.get(thread_id) == Some(&key) {
+                        if self
+                            .branch_checks
+                            .get(thread_id)
+                            .is_some_and(|(o, n, _)| o == &old && n == &new)
+                        {
                             return BranchRead::Done;
                         }
-                        self.branch_checks.insert(thread_id.to_owned(), key);
+                        self.next_branch_check += 1;
+                        let generation = self.next_branch_check;
+                        self.branch_checks
+                            .insert(thread_id.to_owned(), (old.clone(), new.clone(), generation));
                         return BranchRead::CheckPullRequest(BranchPullRequestCheck {
                             old,
                             new,
+                            generation,
                             number: matching.map(|pr| pr.number),
                             default_branch,
                             forge,
@@ -438,7 +446,7 @@ impl State {
         current_branch: Option<String>,
         result: Result<Option<hoshi_core::PullRequest>, hoshi_forge::ForgeError>,
     ) -> bool {
-        let key = (check.old.clone(), check.new.clone());
+        let key = (check.old.clone(), check.new.clone(), check.generation);
         let active = self.branch_checks.get(thread_id) == Some(&key);
         if active {
             self.branch_checks.remove(thread_id);
@@ -446,7 +454,14 @@ impl State {
         if self.model.thread_cwd(thread_id) != Some(cwd) {
             return false;
         }
+        let repo_matches = self
+            .model
+            .thread(thread_id)
+            .and_then(|thread| thread.project_id.as_deref())
+            .and_then(|project| self.repositories.get(project))
+            .is_some_and(|repo| pull_request_link::same_repository(repo, &check.repository));
         if !active
+            || !repo_matches
             || self.pull_request_links.contains_key(thread_id)
             || self.thread_ops.contains_key(thread_id)
             || self.folder_ops.contains(&git::normalize(cwd))
@@ -555,7 +570,9 @@ impl State {
             return None;
         }
         let root = self.model.project(project_id)?.workspace_root.clone();
-        if self.reused_branches.contains_key(thread_id) {
+        if self.reused_branches.contains_key(thread_id)
+            || self.pending_wakes.contains_key(thread_id)
+        {
             return None;
         }
         if let Some(pr) = self.pull_requests.get(thread_id) {

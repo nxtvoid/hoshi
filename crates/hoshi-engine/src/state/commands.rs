@@ -343,12 +343,25 @@ impl State {
     }
 
     pub(crate) fn commit(&mut self, events: &[Event], now: &str) -> Result<(), CommandError> {
-        if events.is_empty() {
+        self.commit_with(events, now, None)
+    }
+
+    /// Records the events and `write` together, or neither.
+    pub(crate) fn commit_with(
+        &mut self,
+        events: &[Event],
+        now: &str,
+        write: Option<PullRequestWrite<'_>>,
+    ) -> Result<(), CommandError> {
+        if events.is_empty() && write.is_none() {
             return Ok(());
         }
         let resolved = self.with_models_named(events);
         let events = resolved.as_deref().unwrap_or(events);
-        let sequences = self.store.append(events, now).map_err(internal)?;
+        let sequences = self
+            .store
+            .append_with(events, now, write)
+            .map_err(internal)?;
         for (sequence, event) in sequences.into_iter().zip(events) {
             self.model.apply(event);
             self.sequence = sequence;
@@ -803,6 +816,8 @@ impl State {
                     }
                     self.repositories.remove(project_id);
                     self.origins_read.remove(project_id);
+                    self.origin_failures.remove(project_id);
+                    self.origin_generations.remove(project_id);
                     self.root_branches.remove(project_id);
                 }
                 Event::ThreadDeleted { thread_id } => self.forget_thread(thread_id),

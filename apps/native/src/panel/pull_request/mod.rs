@@ -7,6 +7,7 @@ mod timeline;
 
 use super::changes::{ChangedFiles, DiffEvent, Files, Quoted, Remarks, Source, totals};
 use super::panel_message;
+use crate::composer::command_error_message;
 use crate::m;
 use crate::state::Workspace;
 pub use actions::PullRequestForge;
@@ -356,6 +357,7 @@ pub struct PullRequestSurface {
     version: Option<String>,
     editor_url: Option<String>,
     editor_generation: u64,
+    detail_revision: u64,
     code: Option<Entity<ChangedFiles>>,
     sending: bool,
     forge: Arc<dyn PullRequestForge>,
@@ -440,6 +442,7 @@ impl PullRequestSurface {
                 .get(&thread_id)
                 .map(|pr| pr.url.clone()),
             editor_generation: 0,
+            detail_revision: 0,
             workspace,
             thread_id,
             code: None,
@@ -571,8 +574,16 @@ impl PullRequestSurface {
         let pr = self.pull_request(cx);
         let version = pr.as_ref().map(version);
         let url = pr.map(|pr| pr.url);
+        let detail_revision = self
+            .workspace
+            .read(cx)
+            .pull_request_detail_revisions
+            .get(&self.thread_id)
+            .copied()
+            .unwrap_or(0);
         if self.editor_url != url {
             self.editor_url = url;
+            self.detail_revision = detail_revision;
             self.editor_generation += 1;
             self.code = None;
             self.title = None;
@@ -589,10 +600,12 @@ impl PullRequestSurface {
             self.in_flight = InFlight::default();
             self.error = None;
             self.copied = None;
-        } else if version == self.version {
+        } else if version == self.version && detail_revision == self.detail_revision {
             self.place_remarks(cx);
             cx.notify();
             return;
+        } else {
+            self.detail_revision = detail_revision;
         }
         self.version = version;
         self.place_remarks(cx);
@@ -611,6 +624,7 @@ impl PullRequestSurface {
     fn read_detail(&self, cx: &mut Context<Self>) {
         let engine = self.workspace.read(cx).engine.clone();
         let thread_id = self.thread_id.clone();
+        let detail_revision = self.detail_revision;
         cx.spawn(async move |this, cx| {
             let read = thread_id.clone();
             let detail = cx
@@ -625,18 +639,13 @@ impl PullRequestSurface {
             };
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| {
-                    if workspace
-                        .pull_requests
-                        .get(&thread_id)
-                        .is_none_or(|pr| pr.url != url)
-                    {
-                        return;
-                    }
-                    let shown = workspace.pull_request_details.entry(thread_id).or_default();
-                    if shown.is_none() {
-                        *shown = Some(detail);
-                        cx.notify();
-                    }
+                    workspace.apply_cached_pull_request_detail(
+                        &thread_id,
+                        &url,
+                        detail_revision,
+                        detail,
+                        cx,
+                    );
                 });
             })
             .ok();
@@ -1018,7 +1027,7 @@ impl PullRequestSurface {
         });
     }
 
-    fn address_comments(&mut self, prompt: String, cx: &mut Context<Self>) {
+    pub(in crate::panel) fn address_comments(&mut self, prompt: String, cx: &mut Context<Self>) {
         self.tell_agent(prompt, hoshi_core::MessageAuthor::Hoshi, cx, |_, _| {});
     }
 
@@ -1030,10 +1039,11 @@ impl PullRequestSurface {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        if self.sending {
+        let Some(url) = self.editor_url.clone().filter(|_| !self.sending) else {
             return;
-        }
+        };
         self.sending = true;
+        self.error = None;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
         let send = hoshi_core::Command::MessageSend {
@@ -1045,13 +1055,13 @@ impl PullRequestSurface {
         };
         cx.spawn(async move |this, cx| {
             let sent = cx
-                .background_spawn(async move { engine.dispatch(send) })
+                .background_spawn(async move { engine.dispatch_about_pull_request(send, &url) })
                 .await;
             this.update(cx, |this, cx| {
                 this.sending = false;
                 match sent {
                     Ok(_) => done(this, cx),
-                    Err(error) => eprintln!("hoshi: could not message the agent: {error}"),
+                    Err(error) => this.error = Some(command_error_message(&error)),
                 }
                 cx.notify();
             })

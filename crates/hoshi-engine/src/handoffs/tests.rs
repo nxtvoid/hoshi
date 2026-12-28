@@ -844,6 +844,51 @@ fn a_kept_process_with_background_work_holds_off_a_message_for_another_provider(
 }
 
 #[test]
+fn an_earlier_conversation_reads_again_what_it_changes_after_origin_moved() {
+    let setup = local("fork-moved-origin", Scripted::new(CLAUDE));
+    setup.send("t", "m1", "Read it.");
+    let repository = |name: &str| hoshi_forge::RepositoryRef {
+        forge: hoshi_core::ForgeKind::Bitbucket,
+        host: "bitbucket.org".into(),
+        owner: "acme".into(),
+        name: name.into(),
+    };
+    let (shop, store) = (repository("shop"), repository("store"));
+    let read = |state: &mut crate::State, repository, number| {
+        let asked = state.agent_moment("t");
+        state.agent_read("t", &asked, repository, Some(number));
+    };
+    {
+        let mut state = crate::lock(&setup.engine.state);
+        read(&mut state, &shop, 12);
+    }
+    let latest = ForkPoint::LatestStable;
+    setup.engine.fork_thread("t", "still", &latest).unwrap();
+    {
+        let mut state = crate::lock(&setup.engine.state);
+        state.refuse_unread("still", &shop, Some(13)).unwrap();
+        state.refuse_unread("still", &store, None).unwrap_err();
+        read(&mut state, &store, 12);
+    }
+    setup.engine.fork_thread("t", "moved", &latest).unwrap();
+    let state = crate::lock(&setup.engine.state);
+    state.refuse_unread("t", &store, Some(12)).unwrap();
+    for (repository, number) in [(&shop, None), (&store, None), (&store, Some(12))] {
+        state
+            .refuse_unread("moved", repository, number)
+            .unwrap_err();
+    }
+    drop(state);
+
+    setup.engine.rewind_thread("t", "m1", false).unwrap();
+    let mut state = crate::lock(&setup.engine.state);
+    state.refuse_unread("t", &store, None).unwrap_err();
+    read(&mut state, &store, 12);
+    state.refuse_unread("t", &store, Some(12)).unwrap();
+    state.refuse_unread("t", &store, Some(13)).unwrap_err();
+}
+
+#[test]
 fn a_fork_resumes_a_copy_of_its_source_session_from_its_turn() {
     let setup = local("native-fork", Scripted::new(CLAUDE));
     setup.send("t", "m1", "Remember APPLE.");

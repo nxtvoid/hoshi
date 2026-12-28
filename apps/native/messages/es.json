@@ -586,6 +586,7 @@
   "git_error_nothing_to_commit": "No hay nada para el commit.",
   "git_error_commit_message": "No se pudo escribir un mensaje de commit. Usa Commit… para escribir uno.",
   "git_error_push_behind": "El remoto tiene commits que esta rama no tiene. Haz pull o rebase y vuelve a hacer push.",
+  "git_error_origin_changed": "El remoto cambió mientras esto se ejecutaba, así que no se subió nada. Revísalo y vuelve a intentarlo.",
   "git_error_no_base_branch": "No hay una rama base en la que abrir el pull request.",
   "git_error_forge_unauthorized": "Inicia sesión en el servicio desde Ajustes para abrir pull requests.",
   "git_error_forge_unavailable": "El repositorio de este proyecto no está en un servicio conectado.",

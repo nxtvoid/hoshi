@@ -11,9 +11,23 @@ impl Engine {
     /// Reads again the pull requests not read in the last few seconds, as when the
     /// window gets focus.
     pub fn refresh_pull_requests(&self) {
-        let mut state = lock(&self.state);
-        state.pull_requests.check_stale(Instant::now());
-        state.wake_sync();
+        let (weak, changes) = {
+            let mut state = lock(&self.state);
+            state.pull_requests.check_stale(Instant::now());
+            state.wake_sync();
+            let changes: Vec<ProjectGitChange> = state
+                .model
+                .projects()
+                .map(|project| ProjectGitChange {
+                    project_id: project.id.clone(),
+                    config_changed: false,
+                })
+                .collect();
+            (state.this.clone(), changes)
+        };
+        if !changes.is_empty() {
+            thread::spawn(move || refresh_origins(&weak, &changes));
+        }
     }
 
     /// The detail of a thread's pull request as last read, answered at once. When it is
@@ -128,8 +142,12 @@ impl Engine {
         forge_id: &str,
         action: &PullRequestAction,
     ) -> Result<(), CommandError> {
+        confirm_thread_origin(&self.state, thread_id);
         let (forge, repository, number, ticket, viewer, asked, identity) = {
             let mut state = lock(&self.state);
+            if state.has_origin_failure_for_thread(thread_id) {
+                return Err(CommandError::ForgeUnavailable);
+            }
             let (forge, repository) = state
                 .pull_request_target_of(thread_id)
                 .ok_or(CommandError::ForgeUnavailable)?;
@@ -226,6 +244,7 @@ impl Engine {
         &self,
         thread_id: &str,
     ) -> Option<(Arc<dyn Forge>, RepositoryRef, u32)> {
+        refresh_thread_origin(&self.state, thread_id);
         let state = lock(&self.state);
         let (forge, repository) = state.pull_request_target_of(thread_id)?;
         let number = state.pull_requests.number(thread_id)?;
@@ -311,6 +330,7 @@ impl Engine {
         project_id: &str,
         query: &str,
     ) -> Result<Vec<PullRequest>, CommandError> {
+        refresh_project_origin(&self.state, project_id, false);
         let (forge, repository) = {
             let state = lock(&self.state);
             let repository = state

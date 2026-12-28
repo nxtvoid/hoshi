@@ -3,6 +3,7 @@
 //! itself after a restart cut its turn short or once its usage limit reset, or waits for the
 //! user after they stopped it.
 
+use crate::agent_repository::KnownRepository;
 use crate::{Notification, QueuedMessage, State, delegation, now, start_turn, unix_millis};
 use hoshi_core::{
     BackgroundTask, CommandError, EffectiveSetting, Event, HeldMessage, ItemContent, MessageSender,
@@ -49,6 +50,11 @@ struct Kept {
     continuations: Vec<Continuation>,
     usage_limit: Option<LimitRecovery>,
     last_turn: Option<TurnEnd>,
+    known_repository: Option<KnownRepository>,
+    /// News of its pull request waits for the user too.
+    wakes_held: bool,
+    /// The running turn the user stopped.
+    stopped: Option<String>,
 }
 
 /// How a thread's last turn ended, when the user may go on with it from there.
@@ -215,6 +221,16 @@ impl Recovery {
         self.continuations.remove(thread_id);
         self.limits.remove(thread_id);
         self.resumed.remove(thread_id);
+        self.forget_cut(thread_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cut_threads(&self) -> Vec<&str> {
+        self.cut.iter().map(|cut| cut.thread_id.as_str()).collect()
+    }
+
+    /// The thread no longer goes on by itself: it moved on from where the restart cut it.
+    fn forget_cut(&mut self, thread_id: &str) {
         self.cut.retain(|cut| cut.thread_id != thread_id);
     }
 }
@@ -388,6 +404,9 @@ impl State {
                     .unwrap_or_default(),
                 usage_limit: self.recovery.limits.get(thread_id).cloned(),
                 last_turn: self.recovery.ended.get(thread_id).copied(),
+                known_repository: self.agent_repositories.get(thread_id).cloned(),
+                wakes_held: self.recovery.held_wakes.contains(thread_id),
+                stopped: self.recovery.stopped.get(thread_id).cloned(),
             }
         });
         let kept = kept.filter(|kept| *kept != Kept::default());
@@ -422,6 +441,16 @@ impl State {
                 continue;
             }
             let source = running.get(&thread_id).cloned();
+            let idle = Kept {
+                known_repository: kept.known_repository.clone(),
+                ..Kept::default()
+            };
+            // Most threads keep only this: nothing of it is to be written or shown again.
+            if source.is_none() && kept == idle {
+                self.agent_repositories
+                    .extend(kept.known_repository.map(|known| (thread_id, known)));
+                continue;
+            }
             let mut work = kept.cut_work;
             let mut awaited = false;
             if source.is_some() {
@@ -453,6 +482,12 @@ impl State {
             if let Some(limit) = kept.usage_limit {
                 self.recovery.limits.insert(thread_id.clone(), limit);
             }
+            if let Some(known) = kept.known_repository {
+                self.agent_repositories.insert(thread_id.clone(), known);
+            }
+            if kept.wakes_held {
+                self.recovery.held_wakes.insert(thread_id.clone());
+            }
             if let Some(end) = kept.last_turn {
                 self.recovery.ended.insert(thread_id.clone(), end);
             }
@@ -464,7 +499,10 @@ impl State {
                 self.recovery.notes.insert(thread_id.clone(), note);
             }
             let continues = match &source {
-                Some(turn_id) => !self.is_compaction(&thread_id, turn_id),
+                Some(turn_id) => {
+                    kept.stopped.as_ref() != Some(turn_id)
+                        && !self.is_compaction(&thread_id, turn_id)
+                }
                 None => awaited,
             } && may_continue_alone(&self.model, &thread_id);
             if continues && loops(&kept.continuations, source.as_deref(), now) {
@@ -521,9 +559,22 @@ impl State {
         )
     }
 
+    /// The projects of the threads a restart cut short whose `origin` wasn't read yet.
+    pub(crate) fn unread_origins_of_cut_threads(&self) -> HashSet<String> {
+        self.recovery
+            .cut
+            .iter()
+            .filter_map(|cut| self.model.thread(&cut.thread_id)?.project_id.clone())
+            .filter(|project| !self.origins_read.contains_key(project))
+            .collect()
+    }
+
     /// Has the threads a restart cut short go on, as the settings allow: told to continue
     /// where they left off, and of the background work that ended with the restart.
     pub(crate) fn continue_cut_threads(&mut self) {
+        if self.recovery.quitting {
+            return;
+        }
         for cut in std::mem::take(&mut self.recovery.cut) {
             let thread_id = cut.thread_id;
             if !self.continue_after_restart(&thread_id).value {
@@ -779,6 +830,7 @@ impl State {
         for event in events {
             match event {
                 Event::TurnStarted { thread_id, .. } => {
+                    self.recovery.forget_cut(thread_id);
                     self.recovery.failed_subagents.remove(thread_id);
                     let limited = self.recovery.limits.remove(thread_id).is_some();
                     if self.recovery.ended.remove(thread_id).is_some() || limited {
@@ -808,6 +860,7 @@ impl State {
                     touched.push(thread_id);
                 }
                 Event::ThreadRewound { thread_id, .. } => {
+                    self.recovery.forget_cut(thread_id);
                     let queued = self.queued.remove(thread_id).unwrap_or_default();
                     let unsent: VecDeque<_> = queued
                         .into_iter()
@@ -826,6 +879,7 @@ impl State {
                     self.recovery.held_wakes.remove(thread_id);
                     self.recovery.limits.remove(thread_id);
                     self.recovery.ended.remove(thread_id);
+                    self.agent_rewound(thread_id);
                     self.save_recovery(thread_id);
                     touched.push(thread_id);
                 }
@@ -839,6 +893,11 @@ impl State {
                     }
                 }
                 Event::ItemAdded { item } => touched.push(&item.thread_id),
+                Event::ThreadCreated { thread } => {
+                    if let Some(origin) = &thread.forked_from {
+                        self.agent_forked(&origin.thread_id, &thread.id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -860,8 +919,8 @@ impl State {
 
     /// News kept for the thread waits for the user too, while its queue does.
     pub(crate) fn hold_wakes_if_held(&mut self, thread_id: &str) {
-        if self.queue_holds(thread_id) {
-            self.recovery.held_wakes.insert(thread_id.to_owned());
+        if self.queue_holds(thread_id) && self.recovery.held_wakes.insert(thread_id.to_owned()) {
+            self.save_recovery(thread_id);
         }
     }
 
@@ -895,18 +954,26 @@ impl State {
     }
 
     /// The user stopped the thread: what waits in its queue, and what queues next, waits for
-    /// them, and a usage limit's resumption no longer starts it. `false` when it runs no turn
+    /// them, as does news of its pull request, and a usage limit's resumption no longer starts it. `false` when it runs no turn
     /// and waits for nothing, so there is nothing to stop.
     pub(crate) fn hold_for_stop(&mut self, thread_id: &str) -> bool {
         let Some(thread) = self.model.thread(thread_id) else {
             return false;
         };
         let running = thread.active_turn_id.clone();
+        self.recovery.forget_cut(thread_id);
+        if self.recovery.awaited.remove(thread_id).is_some() {
+            self.save_recovery(thread_id);
+        }
         let waiting = self.recovery.limits.contains_key(thread_id)
             || self
                 .queued
                 .get(thread_id)
-                .is_some_and(|queued| !queued.is_empty());
+                .is_some_and(|queued| !queued.is_empty())
+            || self
+                .pending_wakes
+                .get(thread_id)
+                .is_some_and(|wakes| !wakes.is_empty());
         if running.is_none() && !waiting {
             return false;
         }
@@ -980,8 +1047,11 @@ impl State {
     /// A turn completed past the hold: messages hoshi queued go on, as nobody reviews them;
     /// the user's still wait for the user.
     fn release_unattended(&mut self, thread_id: &str) {
-        self.recovery.held_wakes.remove(thread_id);
+        let wakes = self.recovery.held_wakes.remove(thread_id);
         if !self.recovery.held.contains(thread_id) {
+            if wakes {
+                self.save_recovery(thread_id);
+            }
             return;
         }
         let mut still_held = false;

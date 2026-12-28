@@ -43,7 +43,7 @@ pub(crate) fn launch_threads(
             let target = Target::read(target);
             let mut launching = lock(&shared).plan_launch(caller, spec, &target)?;
             let created = launching.worktree.as_ref().map(|(plan, _)| plan.create());
-            lock(&shared).finish_launch(&mut launching, created)
+            lock(&shared).finish_launch(caller, &mut launching, created)
         })();
         match result {
             Ok(thread) => launched.push(thread),
@@ -150,6 +150,7 @@ impl State {
     /// first message.
     fn finish_launch(
         &mut self,
+        caller: &str,
         launching: &mut Launching,
         created: Option<Result<ThreadWorkspace, CommandError>>,
     ) -> Result<Value, String> {
@@ -179,6 +180,7 @@ impl State {
             }
             return Err(error.to_string());
         }
+        self.agent_instructs(caller, &thread_id);
         let send = Command::MessageSend {
             thread_id: thread_id.clone(),
             message_id: new_id(),

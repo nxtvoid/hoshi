@@ -2,6 +2,7 @@
 //! through the store, notifies the UI, then runs the resulting effects
 //! (provider turns, git). Provider output comes back through the same path.
 
+mod agent_repository;
 mod attachments;
 mod background;
 mod bitbucket_tools;
@@ -112,7 +113,7 @@ use hoshi_providers::{
     TitleRequest, TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater,
     codex_account, run_update,
 };
-use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
+use hoshi_store::{CachedPullRequestDetail, PullRequestWrite, Store, StoreError};
 use html_pages::Pages;
 pub use issues::default_issue_tracker;
 pub use keep_awake::SUPPORTED as KEEP_AWAKE_SUPPORTED;
@@ -132,7 +133,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 pub use terminal::TerminalSink;
 use terminal::{Launch, Terminals};
-use watch::GitWatcher;
+use watch::{GitWatcher, ProjectGitChange};
 use worktree::TurnWorkspace;
 use worktree_setup::{SetupLaunch, WorktreeSetups};
 
@@ -144,6 +145,8 @@ pub enum Notification {
     PullRequest(ThreadPullRequest),
     /// A fresh read of a pull request's detail, after the panel showed the cached one.
     PullRequestDetail(ThreadPullRequestDetail),
+    /// The thread's cached pull request detail is no longer valid, as after its repository changed.
+    PullRequestDetailCleared(String),
     /// Cached, not part of the event log: it changes on every model call.
     ContextUsage(ThreadContextUsage),
     /// The thread's cached context usage is no longer known, as after compaction without counts.
@@ -317,16 +320,31 @@ struct State {
     forges: HashMap<ForgeKind, Arc<dyn Forge>>,
     /// The forge repository of each project whose `origin` a forge serves.
     repositories: HashMap<String, RepositoryRef>,
-    /// The projects whose `origin` was read, whether a forge serves it or not.
-    origins_read: HashSet<String>,
+    /// The repository each thread's agent last knew its pull requests in, once it read one or
+    /// `origin` moved.
+    agent_repositories: HashMap<String, agent_repository::KnownRepository>,
+    /// How many times each thread went back to an earlier point since hoshi started.
+    agent_rewinds: HashMap<String, u32>,
+    /// The projects whose `origin` was read, with the `.git/config` stamp at that read.
+    origins_read: HashMap<String, state::OriginRead>,
+    /// Recent failed origin discovery attempts, so a broken config is not probed on every call.
+    origin_failures: HashMap<String, state::OriginFailure>,
+    /// Threads waiting for an off-lock origin refresh before delivering pending pull request wakes.
+    pending_origin_wakes: HashMap<String, usize>,
+    /// Generation of the latest recorded origin snapshot per project.
+    origin_generations: HashMap<String, u64>,
+    next_origin_read: u64,
     /// The branch each project's root folder is on, as last read.
     root_branches: HashMap<String, Option<String>>,
     /// In-flight off-lock forge checks for root branch switches, keyed by thread id.
-    branch_checks: HashMap<String, (String, String)>,
+    branch_checks: HashMap<String, (String, String, u64)>,
+    next_branch_check: u64,
     /// Previous finished pull request number for threads that re-checked out its branch name.
     reused_branches: HashMap<String, u32>,
     pull_requests: PullRequestSync,
     pull_request_links: HashMap<String, u32>,
+    /// Threads whose cached pull request or watch was loaded from disk and awaits initial origin reconciliation.
+    restored_pull_requests: HashSet<String>,
     issues: issues::Issues,
     link_requests: HashMap<String, Arc<()>>,
     /// The files of the pull request last read for each thread, with their patches, so the
@@ -785,7 +803,14 @@ impl Engine {
         let pull_requests = PullRequestSync::new(known);
         let pull_request_links = store.pull_request_links()?.into_iter().collect();
         let issue_links = store.issue_links()?;
-        let watches = store.pull_request_watches()?.into_iter().collect();
+        let watches: HashMap<String, _> = store.pull_request_watches()?.into_iter().collect();
+        let restored_pull_requests: HashSet<String> = snapshot
+            .pull_requests
+            .iter()
+            .filter(|update| update.pull_request.is_some())
+            .map(|update| update.thread_id.clone())
+            .chain(watches.keys().cloned())
+            .collect();
         let context_usages = snapshot
             .context_usages
             .iter()
@@ -821,12 +846,20 @@ impl Engine {
             sync_wake: None,
             forges: HashMap::new(),
             repositories: HashMap::new(),
-            origins_read: HashSet::new(),
+            agent_repositories: HashMap::new(),
+            agent_rewinds: HashMap::new(),
+            origins_read: HashMap::new(),
+            origin_failures: HashMap::new(),
+            origin_generations: HashMap::new(),
+            pending_origin_wakes: HashMap::new(),
+            next_origin_read: 0,
             root_branches: HashMap::new(),
             branch_checks: HashMap::new(),
+            next_branch_check: 0,
             reused_branches: HashMap::new(),
             pull_requests,
             pull_request_links,
+            restored_pull_requests,
             issues: issues::Issues::new(issue_links, data_dir.join("caches").join("issues")),
             link_requests: HashMap::new(),
             pull_request_cache: PullRequestCache::default(),
@@ -1011,15 +1044,20 @@ impl Engine {
         });
         let weak = Arc::downgrade(&shared);
         let offered: Arc<ToolFilter> = Arc::new(move |caller, tool| {
-            weak.upgrade()
-                .is_some_and(|shared| lock(&shared).offers_tool(caller, tool))
+            let Some(shared) = weak.upgrade() else {
+                return false;
+            };
+            if tool == pull_request_tool::TOOL || bitbucket_tools::is_tool(tool) {
+                refresh_thread_origin(&shared, caller);
+            }
+            lock(&shared).offers_tool(caller, tool)
         });
         match McpServer::start(tools, offered) {
             Ok(server) => lock(&shared).mcp = Some(server),
             Err(error) => eprintln!("hoshi: MCP server unavailable: {error}"),
         }
         let weak = Arc::downgrade(&shared);
-        match GitWatcher::new(move |project_ids| refresh_projects(&weak, &project_ids)) {
+        match GitWatcher::new(move |changes| refresh_projects(&weak, &changes)) {
             Ok(watcher) => lock(&shared).watcher = Some(Arc::new(watcher)),
             Err(error) => eprintln!("hoshi: git watcher unavailable: {error}"),
         }
@@ -1143,6 +1181,9 @@ fn refresh_after_turn(state: Weak<Mutex<State>>, thread_id: String, check: Optio
             if let Some(shared) = state.upgrade() {
                 lock(&shared).finish_pending_worktree_check(&thread_id, &check.turn_id);
             }
+        }
+        if let Some(shared) = state.upgrade() {
+            refresh_thread_origin(&shared, &thread_id);
         }
         read_branches(&state, std::slice::from_ref(&thread_id));
         // The turn may have pushed or opened a pull request.
@@ -1473,28 +1514,32 @@ fn follows_its_folder(thread: &hoshi_core::Thread) -> bool {
 
 /// Reads the branch of the threads in the given projects that follow their folder. A
 /// running turn that created a worktree moves to it now, not only when the turn ends.
-fn refresh_projects(state: &Weak<Mutex<State>>, project_ids: &[String]) {
+fn refresh_projects(state: &Weak<Mutex<State>>, changes: &[ProjectGitChange]) {
     let Some(shared) = state.upgrade() else {
         return;
     };
+    let project_ids: Vec<String> = changes
+        .iter()
+        .map(|change| change.project_id.clone())
+        .collect();
     let (thread_ids, following, checks) = {
         let state = lock(&shared);
         let in_projects = |thread_id: &str| {
             state
                 .model
                 .thread(thread_id)
-                .is_some_and(|thread| in_any(project_ids, thread))
+                .is_some_and(|thread| in_any(&project_ids, thread))
         };
         let thread_ids: Vec<String> = state
             .model
             .threads()
-            .filter(|thread| in_any(project_ids, thread))
+            .filter(|thread| in_any(&project_ids, thread))
             .map(|thread| thread.id.clone())
             .collect();
         let following: Vec<String> = state
             .model
             .threads()
-            .filter(|thread| in_any(project_ids, thread) && follows_its_folder(thread))
+            .filter(|thread| in_any(&project_ids, thread) && follows_its_folder(thread))
             .map(|thread| thread.id.clone())
             .collect();
         let checks: Vec<(String, WorktreeCheck)> = state
@@ -1514,12 +1559,136 @@ fn refresh_projects(state: &Weak<Mutex<State>>, project_ids: &[String]) {
     for (thread_id, check) in &checks {
         attach_created_worktree(state, thread_id, check);
     }
-    read_root_branches(state, project_ids);
+    refresh_origins(state, changes);
+    read_root_branches(state, &project_ids);
     read_branches(state, &following);
     let mut state = lock(&shared);
     for thread_id in &thread_ids {
         state.pull_requests.check_soon(thread_id);
     }
+}
+
+/// Re-reads each project's `origin` off the lock when its `.git/config` changed.
+fn refresh_origins(state: &Weak<Mutex<State>>, changes: &[ProjectGitChange]) {
+    for change in changes {
+        let Some(shared) = state.upgrade() else {
+            return;
+        };
+        refresh_project_origin(&shared, &change.project_id, change.config_changed);
+    }
+}
+
+fn thread_project(shared: &Mutex<State>, thread_id: &str) -> Option<String> {
+    lock(shared).model.thread(thread_id)?.project_id.clone()
+}
+
+pub(crate) fn refresh_thread_origin(shared: &Mutex<State>, thread_id: &str) {
+    if let Some(project_id) = thread_project(shared, thread_id) {
+        refresh_project_origin(shared, &project_id, false);
+    }
+}
+
+/// Asks git for the `origin` of the thread's project, whatever is known of it, as before
+/// anything is written to its repository: not every change of it shows in its config files.
+pub(crate) fn confirm_thread_origin(shared: &Mutex<State>, thread_id: &str) {
+    if let Some(project_id) = thread_project(shared, thread_id) {
+        refresh_project_origin(shared, &project_id, true);
+    }
+}
+
+/// Reads the project's `origin` when its config changed since it was last read, or always when
+/// `force`.
+pub(crate) fn refresh_project_origin(shared: &Mutex<State>, project_id: &str, force: bool) {
+    refresh_origin_with(shared, project_id, force, state::read_origin_snapshot);
+}
+
+fn refresh_origin_with(
+    shared: &Mutex<State>,
+    project_id: &str,
+    force: bool,
+    read: impl Fn(&str) -> Option<state::OriginRead>,
+) {
+    for _ in 0..state::ORIGIN_TRIES {
+        let (root, existing, failure, generation) = {
+            let mut state = lock(shared);
+            let Some(root) = state
+                .model
+                .project(project_id)
+                .map(|project| project.workspace_root.clone())
+            else {
+                return;
+            };
+            let existing = state.origins_read.get(project_id).cloned();
+            let failure = state.origin_failures.get(project_id).cloned();
+            let generation = state.next_origin_generation();
+            (root, existing, failure, generation)
+        };
+        let blocked = match &failure {
+            Some(failure) => failure.is_active(&root),
+            None => existing.as_ref().is_some_and(|entry| entry.is_fresh(&root)),
+        };
+        if blocked && !force {
+            return;
+        }
+        let known_config = existing.and_then(|entry| entry.config);
+        match state::read_settled_origin(&root, known_config, &read) {
+            Ok(read) => match lock(shared).record_origin_read(project_id, generation, read) {
+                state::OriginRecord::Superseded | state::OriginRecord::Stale => {}
+                _ => return,
+            },
+            Err(failure) => {
+                lock(shared).record_origin_failure(project_id, generation, failure);
+                return;
+            }
+        }
+    }
+    let mut state = lock(shared);
+    let generation = state.next_origin_generation();
+    state.record_origin_failure(project_id, generation, state::OriginFailure::unsettled());
+}
+
+pub(crate) fn deliver_pending_wakes_after_origin_refresh(
+    state: Weak<Mutex<State>>,
+    thread_id: String,
+) {
+    thread::spawn(move || {
+        let Some(shared) = state.upgrade() else {
+            return;
+        };
+        refresh_thread_origin(&shared, &thread_id);
+        let mut state = lock(&shared);
+        state.finish_pending_origin_wake(&thread_id);
+        state.deliver_pending_wakes(&thread_id);
+    });
+}
+
+/// Registers a project's `.git` directory with the platform watcher off the `State` lock.
+pub(crate) fn watch_project_dir(state: Weak<Mutex<State>>, project_id: String, git_dir: PathBuf) {
+    thread::spawn(move || {
+        let Some(shared) = state.upgrade() else {
+            return;
+        };
+        let watcher = {
+            let state = lock(&shared);
+            if !state.reads_origin_in(&project_id, &git_dir) {
+                return;
+            }
+            state.watcher.clone()
+        };
+        let Some(watcher) = watcher else {
+            return;
+        };
+        let failed = !watcher.watch(&project_id, git_dir.clone());
+        // Trying again right away wouldn't help, unless the project is in another folder by now.
+        if failed && lock(&shared).reads_origin_in(&project_id, &git_dir) {
+            return;
+        }
+        if lock(&shared).model.project(&project_id).is_none() {
+            watcher.unwatch(&project_id);
+            return;
+        }
+        refresh_project_origin(&shared, &project_id, true);
+    });
 }
 
 /// Reads the branch of each project's root folder off the lock, and tells the UI of changes.
@@ -1561,36 +1730,27 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
         let project_ids: Vec<String> = projects.iter().map(|(id, _)| id.clone()).collect();
         read_root_branches(&state, &project_ids);
         for (project_id, root) in projects {
-            let Some(git_dir) = git::common_dir(&root) else {
-                continue;
-            };
-            let repository = git::origin_url(&root).and_then(|url| parse_remote(&url));
             let Some(shared) = state.upgrade() else {
                 return;
             };
-            let watcher = {
-                let state = lock(&shared);
-                if state.model.project(&project_id).is_none() {
-                    continue;
-                }
-                state.watcher.clone()
-            };
-            if let Some(watcher) = &watcher {
-                watcher.watch(&project_id, git_dir);
-            }
-            let mut state = lock(&shared);
-            if state.model.project(&project_id).is_none() {
-                if let Some(watcher) = &watcher {
-                    watcher.unwatch(&project_id);
-                }
-                continue;
-            }
-            if let Some(repository) = repository {
-                state.set_repository(&project_id, repository);
-            }
-            state.origins_read.insert(project_id);
+            let git_dir = git::read_common_dir(&root).ok().flatten();
+            start_watching(&shared, &project_id, git_dir);
         }
     });
+}
+
+/// Watches the `.git` folder found for the project, then reads `origin`: always, as another
+/// read may have found the project in another folder meanwhile, and this one follows that.
+fn start_watching(shared: &Mutex<State>, project_id: &str, git_dir: Option<PathBuf>) {
+    let watcher = lock(shared).watcher.clone();
+    if let (Some(watcher), Some(git_dir)) = (watcher, git_dir) {
+        let _ = watcher.watch(project_id, git_dir);
+        if lock(shared).model.project(project_id).is_none() {
+            watcher.unwatch(project_id);
+            return;
+        }
+    }
+    refresh_project_origin(shared, project_id, true);
 }
 
 /// Reads each thread's branch with git, off the lock, and records changes.
@@ -1736,7 +1896,7 @@ fn verify_branch_pull_request(
     };
     let Ok(current_branch) = current_branch else {
         let mut state = lock(&shared);
-        if state.branch_checks.get(&thread_id) == Some(&(check.old, check.new)) {
+        if state.branch_checks.get(&thread_id) == Some(&(check.old, check.new, check.generation)) {
             state.branch_checks.remove(&thread_id);
         }
         return;
@@ -1872,6 +2032,11 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
             lock(&shared).compact_idle_threads(unix_millis());
             lock(&shared).start_waiting_switches();
             lock(&shared).resume_limited_threads(unix_millis());
+            let projects = lock(&shared).projects_to_sync();
+            for project in projects {
+                refresh_project_origin(&shared, &project, false);
+            }
+            lock(&shared).deliver_all_pending_wakes();
             let jobs = lock(&shared).due_pull_request_jobs();
             let mut reads = HashMap::new();
             for (job, revision) in &jobs {
@@ -1892,6 +2057,7 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
                         .pull_request_detail(&job.repository, pull_request.number)
                     {
                         Ok(detail) => {
+                            refresh_thread_origin(&shared, &job.thread_id);
                             let mut state = lock(&shared);
                             if state.pull_requests.revision(&job.thread_id) != revision {
                                 continue;
@@ -2044,7 +2210,23 @@ fn start_turn(
         Some(prepared) => (prepared.fork_from, prepared.context, Some(prepared.handoff)),
         None => (None, None, None),
     };
-    state.read_origin(thread_id);
+    let project_for_origin = state
+        .model
+        .thread(thread_id)
+        .and_then(|thread| thread.project_id.clone());
+    if let Some(project_id) = project_for_origin {
+        if !state.origins_read.contains_key(&project_id) {
+            state.read_project_origin(&project_id);
+        } else if state.origin_is_stale(thread_id) {
+            let this = state.this.clone();
+            thread::spawn(move || {
+                if let Some(shared) = this.upgrade() {
+                    refresh_project_origin(&shared, &project_id, false);
+                }
+            });
+        }
+    }
+    state.agent_starts(thread_id);
     let Some(thread) = state.model.thread(thread_id) else {
         return;
     };

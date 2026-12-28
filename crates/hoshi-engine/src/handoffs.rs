@@ -413,18 +413,24 @@ impl Engine {
             .thread(thread_id)
             .and_then(|thread| thread.forked_from.as_ref())
             .map(|origin| origin.thread_id.clone());
-        if let Some(parent) = parent
+        if let Some(parent) = &parent
             && state
                 .queued
-                .get(&parent)
+                .get(parent)
                 .is_some_and(|queued| !queued.is_empty())
         {
-            return Err(CommandError::MergeBackTargetBusy { thread_id: parent });
+            return Err(CommandError::MergeBackTargetBusy {
+                thread_id: parent.clone(),
+            });
         }
         state.decide_and_commit(Command::ThreadMergeBack {
             thread_id: thread_id.to_owned(),
             turn,
-        })
+        })?;
+        if let Some(parent) = parent {
+            state.agent_read_thread(thread_id, &parent);
+        }
+        Ok(())
     }
 
     /// What fork `thread_id` inherits from the thread it came from: that thread's latest turns

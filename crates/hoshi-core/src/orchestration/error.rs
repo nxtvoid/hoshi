@@ -83,6 +83,9 @@ pub enum CommandError {
     PullRequestWatched,
     #[error("unlink the current pull request before creating another one")]
     PullRequestLinked,
+    /// `origin` pushes elsewhere than when the git action started, so nothing was pushed.
+    #[error("origin of thread {thread_id} changed while the action ran")]
+    OriginChanged { thread_id: String },
     /// The thread has no pull request, or its project no forge account.
     #[error("no pull request or forge for this thread")]
     ForgeUnavailable,

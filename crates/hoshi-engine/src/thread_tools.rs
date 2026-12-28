@@ -235,7 +235,14 @@ impl State {
     }
 
     /// `thread_read`: a thread's latest messages, oldest first; or one item, from `textOffset`.
-    pub(crate) fn read_thread(&self, arguments: &Value) -> Result<Value, String> {
+    pub(crate) fn read_thread(&mut self, caller: &str, arguments: &Value) -> Result<Value, String> {
+        let thread_id = thread_argument(self, arguments)?.id.clone();
+        let read = self.thread_messages(arguments)?;
+        self.agent_read_thread(&thread_id, caller);
+        Ok(read)
+    }
+
+    fn thread_messages(&self, arguments: &Value) -> Result<Value, String> {
         let thread = thread_argument(self, arguments)?;
         let max_chars = number(arguments, "maxCharsPerItem", ITEM_CHARS, MAX_ITEM_CHARS);
         if let Some(item_id) = arguments["itemId"]
@@ -379,6 +386,7 @@ impl State {
         let thread_id = thread.id.clone();
         let mode = arguments["mode"].as_str().unwrap_or("auto");
         let (message_id, delivery) = self.deliver(&thread_id, message, mode)?;
+        self.agent_told(caller, &thread_id);
         Ok(json!({
             "threadId": thread_id,
             "messageId": message_id,
@@ -402,7 +410,7 @@ pub(crate) fn wait_for_thread(
     let deadline = Instant::now() + wait;
     loop {
         let shared = state.upgrade().ok_or("hoshi is closing")?;
-        let state = lock(&shared);
+        let mut state = lock(&shared);
         let thread = thread_argument(&state, arguments)?;
         if thread.id == caller {
             return Err("this is your own thread: it can't wait for itself".into());
@@ -417,6 +425,8 @@ pub(crate) fn wait_for_thread(
                 .flatten()
                 .map(|text| cut(&text, ANSWER_CHARS).0);
             let mut result = summary(&state, thread);
+            let thread_id = thread.id.clone();
+            state.agent_read_thread(&thread_id, caller);
             if done {
                 result["lastAnswer"] = json!(answer);
             } else {
