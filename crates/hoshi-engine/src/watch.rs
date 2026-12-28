@@ -119,6 +119,11 @@ impl GitWatcher {
         hold(&self.registered).contains(project_id)
     }
 
+    /// The `.git` folder watched for the project, or about to be.
+    pub fn watched_dir(&self, project_id: &str) -> Option<PathBuf> {
+        lock_dirs(&self.git_dirs).get(project_id).cloned()
+    }
+
     /// Events name the real path, as macOS gives `/private/var` for `/var`.
     /// Returns `true` when the folder is actively watched for `project_id`.
     pub fn watch(&self, project_id: &str, git_dir: PathBuf) -> bool {

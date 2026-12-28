@@ -1670,7 +1670,7 @@ pub(crate) fn watch_project_dir(state: Weak<Mutex<State>>, project_id: String, g
         };
         let watcher = {
             let state = lock(&shared);
-            if state.model.project(&project_id).is_none() {
+            if !state.reads_origin_in(&project_id, &git_dir) {
                 return;
             }
             state.watcher.clone()

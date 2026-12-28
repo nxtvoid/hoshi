@@ -504,7 +504,7 @@ impl State {
     /// Starts the thread's turn with the update, or keeps it until the running turn ends and
     /// `origin` is where the pull request is. The update that ends the watch does so once
     /// delivered, so a restart before that finds it again.
-    fn deliver_wake(&mut self, thread_id: &str, wake: Wake) {
+    pub(crate) fn deliver_wake(&mut self, thread_id: &str, wake: Wake) {
         let busy = self
             .model
             .thread(thread_id)
@@ -521,6 +521,11 @@ impl State {
             if !waits && stale {
                 self.refresh_origin_before_wakes(thread_id);
             }
+            return;
+        }
+        if self.pending_wakes.contains_key(thread_id) {
+            self.keep_wake(thread_id, wake);
+            self.deliver_pending_wakes(thread_id);
             return;
         }
         let now = now();

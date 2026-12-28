@@ -366,23 +366,9 @@ impl State {
         self.origin_generations
             .insert(project.to_owned(), generation);
         let has_failure = self.origin_failures.remove(project).is_some();
-        let existing = self.origins_read.get(project);
-        if !has_failure && existing == Some(&read) {
+        self.follow_git_dir(project, read.config.as_deref().and_then(Path::parent));
+        if !has_failure && self.origins_read.get(project) == Some(&read) {
             return OriginRecord::Fresh;
-        }
-        let moved = existing.is_some_and(|existing| existing.config != read.config);
-        if let Some(watcher) = &self.watcher
-            && moved
-        {
-            watcher.unwatch(project);
-        }
-        if let Some(git_dir) = read.config.as_deref().and_then(Path::parent)
-            && self
-                .watcher
-                .as_ref()
-                .is_some_and(|watcher| !watcher.is_watching(project))
-        {
-            watch_project_dir(self.this.clone(), project.to_owned(), git_dir.to_path_buf());
         }
         let previous = self.origins_read.insert(project.to_owned(), read.clone());
         let restored_threads: Vec<String> = self
@@ -418,6 +404,30 @@ impl State {
             self.deliver_project_wakes(project);
         }
         OriginRecord::Updated
+    }
+
+    /// Has the watcher follow `git_dir` for the project, and no other.
+    fn follow_git_dir(&self, project: &str, git_dir: Option<&Path>) {
+        let Some(watcher) = &self.watcher else {
+            return;
+        };
+        let watched = watcher.watched_dir(project);
+        if watched.is_some() && watched.as_deref() != git_dir {
+            watcher.unwatch(project);
+        }
+        if let Some(git_dir) = git_dir
+            && !(watched.as_deref() == Some(git_dir) && watcher.is_watching(project))
+        {
+            watch_project_dir(self.this.clone(), project.to_owned(), git_dir.to_owned());
+        }
+    }
+
+    /// Whether the project's `origin` was last read from the config in `git_dir`.
+    pub(crate) fn reads_origin_in(&self, project: &str, git_dir: &Path) -> bool {
+        self.origins_read
+            .get(project)
+            .and_then(|read| read.config.as_deref()?.parent())
+            == Some(git_dir)
     }
 
     fn check_project_pull_requests(&mut self, project: &str) {

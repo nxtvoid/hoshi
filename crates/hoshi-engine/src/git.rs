@@ -694,17 +694,26 @@ pub fn slow_stdout(dir: &str, args: &[&str]) -> Result<String, String> {
 
 /// Runs a slow git command and returns its raw output so callers can inspect both streams.
 pub fn slow_output(dir: &str, args: &[&str]) -> Result<Output, String> {
-    slow_output_with_env(dir, args, &[])
+    execute(command(dir, args), Pace::Slow, None).map_err(|error| error.to_string())
 }
 
-/// Like [`slow_output`], with extra environment variables.
-pub fn slow_output_with_env(
+/// For commands that talk to a remote, with `config` on top of what the files say, by key and
+/// value. It goes in the environment, where a key may have any character.
+pub fn slow_output_with_config(
     dir: &str,
     args: &[&str],
-    env: &[(&str, &std::ffi::OsStr)],
+    config: &[(String, String)],
 ) -> Result<Output, String> {
+    let inherited = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
     let mut command = command(dir, args);
-    command.envs(env.iter().copied());
+    for (at, (key, value)) in (inherited..).zip(config) {
+        command.env(format!("GIT_CONFIG_KEY_{at}"), key);
+        command.env(format!("GIT_CONFIG_VALUE_{at}"), value);
+    }
+    command.env("GIT_CONFIG_COUNT", (inherited + config.len()).to_string());
     execute(command, Pace::Slow, None).map_err(|error| error.to_string())
 }
 

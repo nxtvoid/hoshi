@@ -428,7 +428,7 @@ impl Engine {
             turn,
         })?;
         if let Some(parent) = parent {
-            state.agent_told(thread_id, &parent);
+            state.agent_read_thread(thread_id, &parent);
         }
         Ok(())
     }

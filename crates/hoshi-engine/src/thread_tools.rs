@@ -238,7 +238,7 @@ impl State {
     pub(crate) fn read_thread(&mut self, caller: &str, arguments: &Value) -> Result<Value, String> {
         let thread_id = thread_argument(self, arguments)?.id.clone();
         let read = self.thread_messages(arguments)?;
-        self.agent_told(&thread_id, caller);
+        self.agent_read_thread(&thread_id, caller);
         Ok(read)
     }
 
@@ -426,7 +426,7 @@ pub(crate) fn wait_for_thread(
                 .map(|text| cut(&text, ANSWER_CHARS).0);
             let mut result = summary(&state, thread);
             let thread_id = thread.id.clone();
-            state.agent_told(&thread_id, caller);
+            state.agent_read_thread(&thread_id, caller);
             if done {
                 result["lastAnswer"] = json!(answer);
             } else {

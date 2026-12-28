@@ -8287,9 +8287,20 @@ fn a_project_folder_that_becomes_its_own_repository_leaves_the_one_around_it() {
         assert_eq!(state.repositories["p"].name, "packages");
         state.watcher.clone().unwrap()
     };
-    wait_until(|| watcher.is_watching("p"));
+    let own = git::read_common_dir(&harness.root).unwrap().unwrap();
+    let around = git::read_common_dir(&dir).unwrap().unwrap();
+    let follows = || watcher.is_watching("p") && watcher.watched_dir("p").as_ref() == Some(&own);
+    wait_until(follows);
     set_origin(&harness.root, "market");
     wait_until(|| lock(&harness.engine.state).repositories["p"].name == "market");
+
+    // A watch asked for before the move ends after it, and one that failed is tried again.
+    watcher.watch("p", around);
+    refresh_project_origin(&harness.engine.state, "p", true);
+    wait_until(follows);
+    watcher.unwatch("p");
+    refresh_project_origin(&harness.engine.state, "p", true);
+    wait_until(follows);
 }
 
 /// Moves `origin` to `acme/<repository>`, of a name as long, leaving no trace in the file's
@@ -8462,6 +8473,70 @@ fn an_agent_told_by_one_from_before_origin_moved_reads_first() {
     state
         .refuse_unread("apart", &state.repositories["p"], Some(12))
         .unwrap();
+}
+
+#[test]
+fn numbers_from_another_repository_take_back_what_an_agent_had_read() {
+    let (harness, _forge) = bitbucket_harness("mixed-numbers");
+    let threads = ["old", "moved", "reader"];
+    for id in threads {
+        harness.create_thread(id, ThreadWorkspace::Local).unwrap();
+    }
+    let mut state = lock(&harness.engine.state);
+    let shop = state.repositories["p"].clone();
+    let store = hoshi_forge::RepositoryRef {
+        name: "store".into(),
+        ..shop.clone()
+    };
+    let read = |state: &mut State, id: &str, repository, number| {
+        let asked = state.agent_moment(id);
+        state.agent_read(id, &asked, repository, number);
+    };
+    read(&mut state, "old", &shop, Some(12));
+    read(&mut state, "moved", &shop, Some(12));
+    read(&mut state, "moved", &store, Some(12));
+    state.refuse_unread("moved", &store, Some(12)).unwrap();
+
+    state.agent_told("old", "moved");
+    for number in [Some(12), None] {
+        state.refuse_unread("moved", &store, number).unwrap_err();
+    }
+    read(&mut state, "moved", &store, None);
+    state.refuse_unread("moved", &store, None).unwrap();
+    state.refuse_unread("moved", &store, Some(12)).unwrap_err();
+
+    read(&mut state, "moved", &store, Some(12));
+    read(&mut state, "reader", &shop, None);
+    read(&mut state, "reader", &store, Some(13));
+    state.agent_told("moved", "reader");
+    state.refuse_unread("reader", &store, Some(13)).unwrap();
+    state.agent_read_thread("moved", "reader");
+    for number in [Some(12), Some(13), None] {
+        state.refuse_unread("reader", &store, number).unwrap_err();
+    }
+}
+
+#[test]
+fn news_that_waits_goes_before_what_comes_after_it() {
+    let (harness, _forge) = bitbucket_harness("news-order");
+    let _ = failed_check_while_origin_is_unread(&harness);
+    {
+        let mut state = lock(&harness.engine.state);
+        state.origin_failures.clear();
+        let later = Wake {
+            update: hoshi_core::PullRequestUpdate {
+                number: 12,
+                comments: 1,
+                ..Default::default()
+            },
+            text: "a later comment".into(),
+        };
+        state.deliver_wake("t", later);
+    }
+    turn_started(&harness);
+    let prompt = prompts(&harness.adapter).remove(0);
+    assert!(prompt.find("lint").unwrap() < prompt.find("a later comment").unwrap());
+    assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
 }
 
 #[test]

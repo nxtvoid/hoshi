@@ -249,14 +249,14 @@ pub(crate) struct Pushed {
 /// with the longest match, and a rule in a config file wins a tie against one on the command
 /// line. So it is handed a random alias no config can name, with rules that turn the whole of
 /// it into its URL. The alias is an `https` URL, as Git LFS refuses other names, on a host that
-/// never resolves.
+/// never resolves. Its config goes in the environment, as other accounts may read the
+/// arguments of a process and a URL may hold a password.
 pub(crate) fn push_to(
     dir: &str,
     target: &PushTarget,
     expected: &RepositoryRef,
     branch: &str,
 ) -> Result<Pushed, PushFailure> {
-    const ALIAS_ENV: &str = "HOSHI_PUSH_ALIAS";
     let head = format!("refs/heads/{branch}");
     let tip = git::stdout(dir, &["rev-parse", "--verify", &head])
         .map_err(PushFailure::Other)?
@@ -273,21 +273,25 @@ pub(crate) fn push_to(
     getrandom::fill(&mut nonce).map_err(|error| PushFailure::Other(error.to_string()))?;
     let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
     let alias = format!("https://hoshi-push-{nonce}.invalid/");
-    // Unlike `-c`, `--config-env` takes a key with `=` in it, as a URL may have.
-    let fetch_rule = format!("--config-env=url.{url}.insteadOf={ALIAS_ENV}");
-    let push_rule = format!("--config-env=url.{url}.pushInsteadOf={ALIAS_ENV}");
-    let settings: Vec<String> = settings
-        .iter()
-        .map(|(name, value)| format!("remote.{alias}.{name}={value}"))
-        .collect();
+    let mut config = vec![
+        (format!("url.{url}.insteadOf"), alias.clone()),
+        (format!("url.{url}.pushInsteadOf"), alias.clone()),
+        // Git moves the refs of `origin` itself after a push to its URL, over what a fetch
+        // recorded meanwhile, unless the name it pushes to has settings of its own.
+        (format!("remote.{alias}.skipDefaultUpdate"), "true".into()),
+    ];
+    config.extend(
+        settings
+            .iter()
+            .map(|(name, value)| (format!("remote.{alias}.{name}"), value.clone())),
+    );
     let refspec = format!("{tip}:{head}");
-    let mut args = vec![fetch_rule.as_str(), &push_rule];
-    for setting in &settings {
-        args.extend(["-c", setting]);
-    }
-    args.extend(["push", "--porcelain", "--", &alias, &refspec]);
-    let output = git::slow_output_with_env(dir, &args, &[(ALIAS_ENV, OsStr::new(&alias))])
-        .map_err(PushFailure::Other)?;
+    let output = git::slow_output_with_config(
+        dir,
+        &["push", "--porcelain", "--", &alias, &refspec],
+        &config,
+    )
+    .map_err(PushFailure::Other)?;
     let updated = parse_push_output(
         output.status.success(),
         &output.stdout,
@@ -667,6 +671,60 @@ mod tests {
         record_origin_tracking(&dir, "feature", &after(Some(&tip)), true);
         assert_eq!(config("remote").as_deref(), Some("fork"));
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_push_by_alias_leaves_what_a_fetch_recorded_and_shows_no_setting() {
+        let repo = git::tests::temp_repository("sc-alias-push");
+        let dir = repo.to_string_lossy().into_owned();
+        let run = |args: &[&str]| git::stdout(&dir, args).unwrap().trim().to_owned();
+        let origin = repo.with_extension("origin");
+        let _ = std::fs::remove_dir_all(&origin);
+        let target = origin.to_string_lossy().replace('\\', "/");
+        run(&["init", "--bare", &target]);
+        run(&["push", &target, "main"]);
+        let ssh = format!("sh -c 'exec git-receive-pack \"{target}\"' _");
+        run(&["config", "core.sshCommand", &ssh]);
+        let url = "ssh://git@bitbucket.org/acme/shop.git";
+        run(&["remote", "add", "origin", url]);
+        let secret = "https://dev:secret@lfs.example.com/shop";
+        run(&["config", "remote.origin.lfsurl", secret]);
+        let (tip, fetched) = {
+            let tip = run(&["rev-parse", "main"]);
+            let fetched = run(&["commit-tree", "-p", &tip, "-m", "fetched", "main^{tree}"]);
+            (tip, fetched)
+        };
+        let hooks = repo.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-push");
+        let script = format!(
+            "#!/bin/sh\ngit update-ref refs/remotes/origin/main {fetched}\necho \"$GIT_CONFIG_PARAMETERS\" > .git/arguments\ngit config \"remote.$1.lfsurl\" > .git/lfsurl\nexit 0\n"
+        );
+        std::fs::write(&hook, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let expected = hoshi_forge::parse_remote(url).unwrap();
+
+        for settings in [true, false] {
+            if !settings {
+                run(&["config", "--unset", "remote.origin.lfsurl"]);
+            }
+            run(&["update-ref", "refs/remotes/origin/main", &tip]);
+            let push_target = verified_push_target(&dir, &expected).unwrap();
+            let pushed = push_to(&dir, &push_target, &expected, "main").unwrap();
+            assert!(!pushed.updated);
+            record_origin_tracking(&dir, "main", &pushed, false);
+            assert_eq!(run(&["rev-parse", "refs/remotes/origin/main"]), fetched);
+            let written = |name: &str| std::fs::read_to_string(repo.join(".git").join(name));
+            assert!(!written("arguments").unwrap().contains("secret"));
+            assert_eq!(written("lfsurl").unwrap().contains(secret), settings);
+        }
+        for dir in [repo, origin] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

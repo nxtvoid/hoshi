@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KnownRepository {
-    /// See [`repository_key`]. `None` once the conversation went back to, or was forked from,
-    /// a point `origin` may have moved after.
+    /// See [`repository_key`]. `None` once the conversation went back to, was forked from, or
+    /// got words of, a point `origin` may have moved after.
     pub(crate) repository: Option<String>,
     /// The pull requests it read there, once `origin` moved to it from another one it knew;
     /// `None` while it knew no other.
@@ -28,15 +28,20 @@ impl KnownRepository {
         }
     }
 
+    /// The numbers an agent has may be of any repository, so it reads before any write.
+    fn unknown() -> Self {
+        Self {
+            repository: None,
+            read: Some(BTreeSet::new()),
+        }
+    }
+
     /// What is known of a conversation cut at an earlier point of this one: which reads it
     /// still has isn't.
     fn earlier(&self) -> Self {
         match self.read {
             None => self.clone(),
-            Some(_) => Self {
-                repository: None,
-                read: Some(BTreeSet::new()),
-            },
+            Some(_) => Self::unknown(),
         }
     }
 }
@@ -146,30 +151,51 @@ impl State {
         }
     }
 
-    /// The agent of `to` gets words of `from`'s conversation, and with them numbers that may be
-    /// of another repository than the one it knows.
+    /// The agent of `from` writes to the one of `to`, with the numbers it knows now.
     pub(crate) fn agent_told(&mut self, from: &str, to: &str) {
+        self.agent_hears(from, to, |from, known| {
+            if from.repository != known.repository {
+                KnownRepository::unknown()
+            } else if known.read.is_none() {
+                from.clone()
+            } else {
+                known.clone()
+            }
+        });
+    }
+
+    /// The agent of `to` gets what was said in `from`, at a point `origin` may have moved
+    /// after.
+    pub(crate) fn agent_read_thread(&mut self, from: &str, to: &str) {
+        self.agent_hears(from, to, |from, known| {
+            if from.read.is_none() && from.repository == known.repository {
+                known.clone()
+            } else {
+                KnownRepository::unknown()
+            }
+        });
+    }
+
+    fn agent_hears(
+        &mut self,
+        from: &str,
+        to: &str,
+        then: impl Fn(&KnownRepository, &KnownRepository) -> KnownRepository,
+    ) {
         let project = |id: &str| self.model.thread(id)?.project_id.clone();
         if from == to || project(from).is_none() || project(from) != project(to) {
             return;
         }
         self.agent_starts(to);
-        let (Some(from), Some(known)) = (
-            self.agent_repositories.get(from),
-            self.agent_repositories.get(to),
-        ) else {
+        let Some(from) = self.agent_repositories.get(from) else {
             return;
         };
-        let same = from.repository == known.repository;
-        if known.read.is_some() || (same && from.read.is_none()) {
-            return;
+        let before = self.agent_repositories.get(to);
+        let known = before.map_or_else(KnownRepository::unknown, |known| then(from, known));
+        if before != Some(&known) {
+            self.agent_repositories.insert(to.to_owned(), known);
+            self.save_recovery(to);
         }
-        let known = KnownRepository {
-            repository: known.repository.clone(),
-            read: from.read.clone().filter(|_| same).or(Some(BTreeSet::new())),
-        };
-        self.agent_repositories.insert(to.to_owned(), known);
-        self.save_recovery(to);
     }
 
     /// Refuses a write to a repository `origin` moved to and the agent hasn't read in, or to
