@@ -1830,6 +1830,14 @@ fn reopen(name: &str, database: &Path) -> (Engine, Arc<FakeAdapter>, Receiver<Ev
     .unwrap();
     let adapter = adapter(None);
     engine.set_adapter(Some(adapter.clone()));
+    // Threads a restart cut short then go on at once instead of waiting for it.
+    wait_until(|| {
+        let state = lock(&engine.state);
+        state
+            .model
+            .projects()
+            .all(|project| state.origins_read.contains_key(&project.id))
+    });
     (engine, adapter, events)
 }
 
