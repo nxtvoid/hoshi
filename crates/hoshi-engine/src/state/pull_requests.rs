@@ -31,9 +31,12 @@ fn nearest_git_marker(root: &str) -> Option<PathBuf> {
     Path::new(root).ancestors().find_map(|dir| {
         let dot_git = dir.join(".git");
         let is_repository = || {
+            let common_dir = std::fs::read_to_string(dot_git.join("commondir"))
+                .map(|common_dir| dot_git.join(common_dir.trim_end_matches(['\r', '\n'])))
+                .unwrap_or_else(|_| dot_git.clone());
             dot_git.join("HEAD").symlink_metadata().is_ok()
-                && dot_git.join("objects").is_dir()
-                && dot_git.join("refs").is_dir()
+                && common_dir.join("objects").is_dir()
+                && common_dir.join("refs").is_dir()
         };
         (dot_git.is_file() || is_repository()).then_some(dot_git)
     })

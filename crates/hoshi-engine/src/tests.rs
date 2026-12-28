@@ -8267,6 +8267,19 @@ fn every_file_origin_can_come_from_is_followed() {
     assert!(change_shows(&repo, "packages/app", |root| {
         git_in(root, &["init"]);
     }));
+    let other = repo.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git_in(&other.to_string_lossy(), &["init"]);
+    assert!(change_shows(&repo, "packages/shared", |root| {
+        let dot_git = Path::new(root).join(".git");
+        std::fs::create_dir_all(&dot_git).unwrap();
+        std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(dot_git.join("commondir"), "../../../other/.git\n").unwrap();
+        assert_eq!(
+            git::read_common_dir(root).unwrap(),
+            git::read_common_dir(&other.to_string_lossy()).unwrap()
+        );
+    }));
     assert!(!change_shows(&repo, "", |_| {}));
 }
 
