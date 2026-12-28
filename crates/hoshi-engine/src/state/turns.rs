@@ -330,15 +330,7 @@ impl State {
             }
             self.send_after_compaction(thread_id);
             self.start_next_queued(thread_id);
-            if self.pending_wakes.contains_key(thread_id) && self.origin_is_stale(thread_id) {
-                *self
-                    .pending_origin_wakes
-                    .entry(thread_id.to_owned())
-                    .or_default() += 1;
-                deliver_pending_wakes_after_origin_refresh(self.this.clone(), thread_id.to_owned());
-            } else {
-                self.deliver_pending_wakes(thread_id);
-            }
+            self.deliver_pending_wakes(thread_id);
             if compacts_when_idle {
                 self.schedule_idle_compaction(thread_id);
             }

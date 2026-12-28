@@ -2,14 +2,15 @@
 //! checks that all pass, new comments and reviews, a conflict, or the pull request closing.
 //! What the agent was told is saved, so news from while hoshi was closed still wakes it.
 
-use crate::{State, delegation, now};
+use crate::{State, delegation, deliver_pending_wakes_after_origin_refresh, now};
 use chrono::{DateTime, FixedOffset};
 use hoshi_core::{
-    ChecksState, CommandError, ForgeKind, Mergeability, PullRequest, PullRequestDetail,
-    PullRequestState, PullRequestUpdate, PullRequestWatch, TimelineItem, record_pull_request_watch,
+    ChecksState, ForgeKind, Mergeability, PullRequest, PullRequestDetail, PullRequestState,
+    PullRequestUpdate, PullRequestWatch, TimelineItem, record_pull_request_watch,
     send_pull_request_update,
 };
 use hoshi_forge::RepositoryRef;
+use hoshi_store::PullRequestWrite;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -434,6 +435,10 @@ impl State {
         else {
             return;
         };
+        let ends = |wakes: &Vec<Wake>| wakes.iter().any(|wake| wake.update.stopped);
+        if self.pending_wakes.get(thread_id).is_some_and(ends) {
+            return;
+        }
         let watch = match self.watches.get(thread_id) {
             Some(watch) if watch.number == pull_request.number => watch.clone(),
             Some(_) => start(pull_request.number, None, &now()),
@@ -449,14 +454,16 @@ impl State {
         if changed {
             self.keep_watch(thread_id, outcome.watch);
         }
-        if let Some(wake) = outcome.wake {
-            self.deliver_wake(thread_id, wake);
-        }
-        if changed {
-            self.save_told(thread_id);
-        }
-        if outcome.stop {
-            self.stop_watching(thread_id);
+        match outcome.wake {
+            Some(wake) => self.deliver_wake(thread_id, wake),
+            None => {
+                if changed {
+                    self.save_told(thread_id);
+                }
+                if outcome.stop {
+                    self.stop_watching(thread_id);
+                }
+            }
         }
     }
 
@@ -487,53 +494,80 @@ impl State {
 
     /// Ends the watch; what it told stays, so watching again doesn't repeat it.
     pub(crate) fn stop_watching(&mut self, thread_id: &str) {
-        if let Err(error) = self.try_stop_watching(thread_id) {
+        self.watch_reads.remove(thread_id);
+        let events = record_pull_request_watch(&self.model, thread_id, false);
+        if let Err(error) = self.commit(&events, &now()) {
             eprintln!("hoshi: failed to stop watching a pull request: {error}");
         }
     }
 
-    /// See [`State::stop_watching`].
-    pub(crate) fn try_stop_watching(&mut self, thread_id: &str) -> Result<(), CommandError> {
-        self.watch_reads.remove(thread_id);
-        let events = record_pull_request_watch(&self.model, thread_id, false);
-        self.commit(&events, &now())
-    }
-
     /// Starts the thread's turn with the update, or keeps it until the running turn ends and
-    /// `origin` is where the pull request is.
+    /// `origin` is where the pull request is. The update that ends the watch does so once
+    /// delivered, so a restart before that finds it again.
     fn deliver_wake(&mut self, thread_id: &str, wake: Wake) {
         let busy = self
             .model
             .thread(thread_id)
             .is_some_and(|thread| thread.active_turn_id.is_some());
-        if busy
+        let waits = busy
             || self.wakes_held(thread_id)
-            || self.pending_worktree_checks.contains_key(thread_id)
-            || self.origin_holds_wakes(thread_id)
-        {
+            || self.pending_worktree_checks.contains_key(thread_id);
+        if waits {
             self.hold_wakes_if_held(thread_id);
-            self.pending_wakes
-                .entry(thread_id.to_owned())
-                .or_default()
-                .push(wake);
+        }
+        let stale = self.origin_is_stale(thread_id);
+        if waits || stale || self.origin_holds_wakes(thread_id) {
+            self.keep_wake(thread_id, wake);
+            if !waits && stale {
+                self.refresh_origin_before_wakes(thread_id);
+            }
             return;
         }
         let now = now();
-        let Ok(events) = send_pull_request_update(
+        let Ok(mut events) = send_pull_request_update(
             &self.model,
             thread_id,
             &delegation::new_id(),
             &wake.text,
-            wake.update,
+            wake.update.clone(),
             &now,
         ) else {
             return;
         };
-        if let Err(error) = self.commit(&events, &now) {
+        if wake.update.stopped {
+            self.watch_reads.remove(thread_id);
+            events.extend(record_pull_request_watch(&self.model, thread_id, false));
+        }
+        let watch = self.watches.get(thread_id).cloned();
+        let told = watch
+            .as_ref()
+            .map(|watch| PullRequestWrite::Told { thread_id, watch });
+        if let Err(error) = self.commit_with(&events, &now, told) {
             eprintln!("hoshi: failed to wake a thread on its pull request: {error}");
+            self.keep_wake(thread_id, wake);
             return;
         }
         self.react(&events);
+    }
+
+    fn keep_wake(&mut self, thread_id: &str, wake: Wake) {
+        self.pending_wakes
+            .entry(thread_id.to_owned())
+            .or_default()
+            .push(wake);
+    }
+
+    /// Reads `origin` again off the lock, then delivers the thread's news. While that is on its
+    /// way, or `origin` can't be read, nothing else starts another read.
+    fn refresh_origin_before_wakes(&mut self, thread_id: &str) {
+        if self.origin_holds_wakes(thread_id) {
+            return;
+        }
+        *self
+            .pending_origin_wakes
+            .entry(thread_id.to_owned())
+            .or_default() += 1;
+        deliver_pending_wakes_after_origin_refresh(self.this.clone(), thread_id.to_owned());
     }
 
     /// Whether news of the thread's pull request waits until `origin` is read and is where the
@@ -553,14 +587,20 @@ impl State {
         if !idle
             || self.wakes_held(thread_id)
             || self.pending_worktree_checks.contains_key(thread_id)
-            || self.origin_holds_wakes(thread_id)
+            || !self.pending_wakes.contains_key(thread_id)
         {
+            return;
+        }
+        if self.origin_is_stale(thread_id) {
+            self.refresh_origin_before_wakes(thread_id);
+            return;
+        }
+        if self.origin_holds_wakes(thread_id) {
             return;
         }
         let waiting = self.pending_wakes.remove(thread_id).unwrap_or_default();
         if let Some(wake) = merge(waiting) {
             self.deliver_wake(thread_id, wake);
-            self.save_told(thread_id);
         }
     }
 

@@ -504,6 +504,43 @@ fn a_cached_detail_survives_a_restart_and_goes_with_its_thread() {
 }
 
 #[test]
+fn events_and_what_changes_of_a_pull_request_with_them_are_saved_together_or_not_at_all() {
+    let (mut store, _) = store_with_thread();
+    let watching = |watching| {
+        [Event::PullRequestWatchSet {
+            thread_id: "t".into(),
+            watching,
+        }]
+    };
+    let watch = PullRequestWatch {
+        number: 3,
+        ..PullRequestWatch::default()
+    };
+    let told = PullRequestWrite::Told {
+        thread_id: "t",
+        watch: &watch,
+    };
+    store.append_with(&watching(true), NOW, Some(told)).unwrap();
+    assert_eq!(store.pull_request_watches().unwrap().len(), 1);
+
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject BEFORE DELETE ON pull_request_watches BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+        )
+        .unwrap();
+    let unlinked = PullRequestWrite::Link {
+        thread_id: "t",
+        pr: None,
+    };
+    store
+        .append_with(&watching(false), NOW, Some(unlinked))
+        .unwrap_err();
+    assert!(store.snapshot().unwrap().threads[0].watching_pull_request);
+    assert_eq!(store.pull_request_watches().unwrap().len(), 1);
+}
+
+#[test]
 fn a_cached_pull_request_survives_a_restart_and_goes_with_its_thread() {
     let (mut store, model) = store_with_thread();
     let update = ThreadPullRequest {

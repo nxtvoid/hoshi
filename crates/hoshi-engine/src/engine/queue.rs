@@ -5,7 +5,26 @@ impl Engine {
     /// told of the background work that ended with it. Once, after the adapters and settings
     /// are set.
     pub fn continue_cut_threads(&self) {
-        lock(&self.state).continue_cut_threads();
+        let (weak, unread) = {
+            let mut state = lock(&self.state);
+            let unread = state.unread_origins_of_cut_threads();
+            if unread.is_empty() {
+                state.continue_cut_threads();
+                return;
+            }
+            (state.this.clone(), unread)
+        };
+        thread::spawn(move || {
+            for project in &unread {
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                refresh_project_origin(&shared, project, false);
+            }
+            if let Some(shared) = weak.upgrade() {
+                lock(&shared).continue_cut_threads();
+            }
+        });
     }
 
     /// The messages queued for the thread that wait for the user to go on with it, as after a

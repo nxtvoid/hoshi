@@ -1038,9 +1038,9 @@ impl PullRequestSurface {
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) {
-        if self.sending {
+        let Some(url) = self.editor_url.clone().filter(|_| !self.sending) else {
             return;
-        }
+        };
         self.sending = true;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
@@ -1053,7 +1053,7 @@ impl PullRequestSurface {
         };
         cx.spawn(async move |this, cx| {
             let sent = cx
-                .background_spawn(async move { engine.dispatch(send) })
+                .background_spawn(async move { engine.dispatch_about_pull_request(send, &url) })
                 .await;
             this.update(cx, |this, cx| {
                 this.sending = false;

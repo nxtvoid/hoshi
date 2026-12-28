@@ -309,8 +309,9 @@ impl Composer {
             author: hoshi_core::MessageAuthor::Hoshi,
         };
         cx.spawn(async move |this, cx| {
+            let about = url.clone();
             let result = cx
-                .background_spawn(async move { engine.dispatch(send) })
+                .background_spawn(async move { engine.dispatch_about_pull_request(send, &about) })
                 .await;
             this.update(cx, |this, cx| {
                 this.notices.running = None;

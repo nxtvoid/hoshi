@@ -374,11 +374,10 @@ fn tracking_ref(branch: &str) -> String {
 /// fetch recorded it meanwhile. With `set_upstream`, `branch` tracks it from then on.
 pub(crate) fn record_origin_tracking(dir: &str, branch: &str, pushed: &Pushed, set_upstream: bool) {
     let before = pushed.tracked.as_deref().unwrap_or_default();
-    let _ = git::stdout(
-        dir,
-        &["update-ref", &tracking_ref(branch), &pushed.tip, before],
-    );
-    if !set_upstream {
+    let tracking = tracking_ref(branch);
+    let recorded = git::stdout(dir, &["update-ref", &tracking, &pushed.tip, before]).is_ok();
+    let tracked = || git::stdout(dir, &["rev-parse", "--verify", "--quiet", &tracking]).is_ok();
+    if !set_upstream || !(recorded || tracked()) {
         return;
     }
     let previous = git::branch_config(dir, branch, "remote");
@@ -662,6 +661,11 @@ mod tests {
             record_origin_tracking(&dir, "feature", &after(before), true);
             assert_eq!(origin_tip(), fetched);
         }
+
+        git::stdout(&dir, &["update-ref", "-d", &tracking_ref("feature")]).unwrap();
+        git::set_branch_config(&dir, "feature", "remote", "fork").unwrap();
+        record_origin_tracking(&dir, "feature", &after(Some(&tip)), true);
+        assert_eq!(config("remote").as_deref(), Some("fork"));
         let _ = std::fs::remove_dir_all(&repo);
     }
 

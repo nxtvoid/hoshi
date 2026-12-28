@@ -2,6 +2,7 @@
 //! the user's stored credentials, which they never see. On GitHub, agents use `gh`.
 
 use crate::agent_repository::full_name;
+use crate::pull_request_link::same_repository;
 use crate::pull_request_tool::{agent_error, text};
 use crate::{State, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
@@ -117,6 +118,35 @@ impl Target {
     }
 }
 
+/// Refuses to write once `origin` can't be read, or isn't where the agent read the target.
+fn refuse_moved(shared: &Mutex<State>, caller: &str, target: &Target) -> Result<(), String> {
+    refresh_thread_origin(shared, caller);
+    let state = lock(shared);
+    refuse_unread_origin(&state, caller)?;
+    let current = state
+        .pull_request_target_of(caller)
+        .map(|(_, repository)| repository);
+    if let Some(current) = &current {
+        state.refuse_unread(caller, current, Some(target.number))?;
+    }
+    if current.is_none_or(|current| !same_repository(&current, &target.repository)) {
+        return Err(
+            "nothing was done: the thread's repository changed meanwhile. Call pull_request_read, then call again"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_unread_origin(state: &State, caller: &str) -> Result<(), String> {
+    if state.has_origin_failure_for_thread(caller) {
+        return Err(
+            "failed to read the repository's `origin`: check `.git/config` and try again".into(),
+        );
+    }
+    Ok(())
+}
+
 fn target(
     shared: &Mutex<State>,
     caller: &str,
@@ -126,11 +156,8 @@ fn target(
     refresh_thread_origin(shared, caller);
     let (forge, repository, known, cwd) = {
         let state = lock(shared);
-        if write && state.has_origin_failure_for_thread(caller) {
-            return Err(
-                "failed to read the repository's `origin`: check `.git/config` and try again"
-                    .into(),
-            );
+        if write {
+            refuse_unread_origin(&state, caller)?;
         }
         let (forge, repository) = state
             .pull_request_target_of(caller)
@@ -179,14 +206,15 @@ fn target(
             }
         }
     };
-    if write {
-        lock(shared).refuse_unread(caller, &repository, Some(number))?;
-    }
-    Ok(Target {
+    let target = Target {
         forge,
         repository,
         number,
-    })
+    };
+    if write {
+        refuse_moved(shared, caller, &target)?;
+    }
+    Ok(target)
 }
 
 pub(crate) fn call(
@@ -207,7 +235,9 @@ pub(crate) fn call(
             let action = Asked::from(arguments)?;
             allow(&lock(&shared), caller, &action)?;
             let target = target(&shared, caller, arguments, true)?;
-            let done = act(&target, action, arguments);
+            let done = act(&target, action, arguments, &|| {
+                refuse_moved(&shared, caller, &target)
+            });
             show_changes(&shared, caller, target.number);
             done
         }
@@ -221,7 +251,9 @@ pub(crate) fn call(
         RERUN => {
             may_rerun(&lock(&shared), caller)?;
             let target = target(&shared, caller, arguments, true)?;
-            let done = rerun(&target, arguments);
+            let done = rerun(&target, arguments, &|| {
+                refuse_moved(&shared, caller, &target)
+            });
             show_changes(&shared, caller, target.number);
             done
         }
@@ -425,7 +457,13 @@ fn may_rerun(state: &State, caller: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String> {
+/// `ready` is asked right before each change, as what is read first can take a while.
+fn act(
+    target: &Target,
+    asked: Asked,
+    arguments: &Value,
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let at_head = || -> Result<(), String> {
         let head = target.summary()?.head_sha.unwrap_or_default();
         match text(arguments, "head") {
@@ -472,6 +510,7 @@ fn act(target: &Target, asked: Asked, arguments: &Value) -> Result<Value, String
             .act(&target.repository, target.number, &id, action)
             .map_err(|error| target.error(&error))
     };
+    ready()?;
     act(&action)?;
     let mut answer = json!({ "done": true, "number": target.number });
     // Bitbucket takes no commit to decide on, so a push can come in between.
@@ -581,16 +620,25 @@ fn logs(target: &Target, arguments: &Value) -> Result<Value, String> {
     Ok(answer)
 }
 
-fn rerun(target: &Target, arguments: &Value) -> Result<Value, String> {
+fn rerun(
+    target: &Target,
+    arguments: &Value,
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Value, String> {
     let checks = checks(target, arguments)?;
     let head = target.summary()?.head_sha.unwrap_or_default();
     let mut answers = Vec::new();
     for check in &checks {
-        let started = target.forge.rerun_check(&target.repository, check, &head);
+        let started = ready().and_then(|()| {
+            target
+                .forge
+                .rerun_check(&target.repository, check, &head)
+                .map_err(|error| pipeline_error(target, &error))
+        });
         answers.push(match started {
             Ok(url) => json!({ "check": check.name, "url": url }),
-            Err(error) if checks.len() == 1 => return Err(pipeline_error(target, &error)),
-            Err(error) => json!({ "check": check.name, "error": pipeline_error(target, &error) }),
+            Err(error) if checks.len() == 1 => return Err(error),
+            Err(error) => json!({ "check": check.name, "error": error }),
         });
     }
     Ok(json!({ "number": target.number, "started": answers }))

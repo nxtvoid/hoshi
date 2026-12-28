@@ -113,7 +113,7 @@ use hoshi_providers::{
     TitleRequest, TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater,
     codex_account, run_update,
 };
-use hoshi_store::{CachedPullRequestDetail, Store, StoreError};
+use hoshi_store::{CachedPullRequestDetail, PullRequestWrite, Store, StoreError};
 use html_pages::Pages;
 pub use issues::default_issue_tracker;
 pub use keep_awake::SUPPORTED as KEEP_AWAKE_SUPPORTED;
@@ -1624,6 +1624,9 @@ pub(crate) fn refresh_project_origin(shared: &Mutex<State>, project_id: &str, fo
             return;
         }
     }
+    let mut state = lock(shared);
+    let generation = state.next_origin_generation();
+    state.record_origin_failure(project_id, generation, state::OriginFailure::unsettled());
 }
 
 pub(crate) fn deliver_pending_wakes_after_origin_refresh(
@@ -2040,8 +2043,8 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
             lock(&shared).compact_idle_threads(unix_millis());
             lock(&shared).start_waiting_switches();
             lock(&shared).resume_limited_threads(unix_millis());
-            let unread = lock(&shared).unread_origins_with_wakes();
-            for project in unread {
+            let projects = lock(&shared).projects_to_sync();
+            for project in projects {
                 refresh_project_origin(&shared, &project, false);
             }
             let jobs = lock(&shared).due_pull_request_jobs();

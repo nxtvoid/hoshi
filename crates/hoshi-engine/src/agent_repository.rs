@@ -12,8 +12,9 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct KnownRepository {
-    /// See [`repository_key`].
-    pub(crate) repository: String,
+    /// See [`repository_key`]. `None` once the conversation went back to, or was forked from,
+    /// a point `origin` may have moved after.
+    pub(crate) repository: Option<String>,
     /// The pull requests it read there, once `origin` moved to it from another one it knew;
     /// `None` while it knew no other.
     read: Option<BTreeSet<u32>>,
@@ -22,8 +23,20 @@ pub(crate) struct KnownRepository {
 impl KnownRepository {
     fn first(repository: &RepositoryRef) -> Self {
         Self {
-            repository: repository_key(repository),
+            repository: Some(repository_key(repository)),
             read: None,
+        }
+    }
+
+    /// What is known of a conversation cut at an earlier point of this one: which reads it
+    /// still has isn't.
+    fn earlier(&self) -> Self {
+        match self.read {
+            None => self.clone(),
+            Some(_) => Self {
+                repository: None,
+                read: Some(BTreeSet::new()),
+            },
         }
     }
 }
@@ -47,9 +60,9 @@ impl State {
         let before = self.agent_repositories.get(thread_id);
         let mut known = match before {
             None => KnownRepository::first(repository),
-            Some(known) if known.repository == key => known.clone(),
+            Some(known) if known.repository.as_ref() == Some(&key) => known.clone(),
             Some(_) => KnownRepository {
-                repository: key,
+                repository: Some(key),
                 read: Some(BTreeSet::new()),
             },
         };
@@ -77,6 +90,30 @@ impl State {
         self.save_recovery(thread_id);
     }
 
+    /// The thread's conversation went back to an earlier point.
+    pub(crate) fn agent_rewound(&mut self, thread_id: &str) {
+        if let Some(known) = self.agent_repositories.get_mut(thread_id) {
+            *known = known.earlier();
+        }
+    }
+
+    /// `thread_id` starts from an earlier point of the conversation of `source`.
+    pub(crate) fn agent_forked(&mut self, source: &str, thread_id: &str) {
+        if let Some(known) = self.agent_repositories.get(source) {
+            self.agent_repositories
+                .insert(thread_id.to_owned(), known.earlier());
+            self.save_recovery(thread_id);
+        }
+    }
+
+    /// The agent of `caller` gives `thread_id` its work, and with it the numbers it knows.
+    pub(crate) fn agent_instructs(&mut self, caller: &str, thread_id: &str) {
+        if let Some(known) = self.agent_repositories.get(caller).cloned() {
+            self.agent_repositories.insert(thread_id.to_owned(), known);
+            self.save_recovery(thread_id);
+        }
+    }
+
     /// Refuses a write to a repository `origin` moved to and the agent hasn't read in, or to
     /// pull request `number` when it hasn't read that one there.
     pub(crate) fn refuse_unread(
@@ -89,13 +126,15 @@ impl State {
             return Ok(());
         };
         let name = full_name(repository);
-        if known.repository != repository_key(repository) {
-            let old = known
+        if known.repository.as_ref() != Some(&repository_key(repository)) {
+            let from = known
                 .repository
-                .split_once(':')
-                .map_or(known.repository.as_str(), |(_, old)| old);
+                .as_deref()
+                .and_then(|known| known.split_once(':'))
+                .map(|(_, old)| format!(" from {old}"))
+                .unwrap_or_default();
             return Err(format!(
-                "nothing was done: the project's `origin` moved from {old} to {name}, so numbers and ids you had may name something else. Call pull_request_read, check that is where you mean to act, then call again"
+                "nothing was done: the project's `origin` moved{from} to {name}, so numbers and ids you had may name something else. Call pull_request_read, check that is where you mean to act, then call again"
             ));
         }
         match (number, &known.read) {

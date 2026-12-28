@@ -617,6 +617,7 @@ impl State {
         let linked = record_delegation(&self.model, &child, caller);
         self.commit(&linked, &now)
             .map_err(|error| error.to_string())?;
+        self.agent_instructs(caller, &child);
         self.delegations.insert(
             child.clone(),
             Delegation {

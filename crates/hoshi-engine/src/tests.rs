@@ -2889,6 +2889,11 @@ fn turn_started(harness: &Harness) -> String {
     turn_id
 }
 
+/// What comes in `events`, until nothing does for a while.
+fn arriving(events: &Receiver<Event>) -> impl Iterator<Item = Event> {
+    std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(10)).ok())
+}
+
 fn next_turn_start(events: &Receiver<Event>) -> Option<String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -5365,8 +5370,7 @@ fn a_comment_left_while_the_app_was_closed_wakes_the_watching_thread() {
         Some("me".into()),
     );
 
-    let update = events
-        .try_iter()
+    let update = arriving(&events)
         .find_map(|event| match event {
             Event::ItemAdded { item } => match item.content {
                 ItemContent::UserMessage {
@@ -5474,8 +5478,7 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
         Some("me".into()),
     );
 
-    let update = events
-        .try_iter()
+    let update = arriving(&events)
         .find_map(|event| match event {
             Event::ItemAdded { item } => match item.content {
                 ItemContent::UserMessage {
@@ -5889,11 +5892,29 @@ struct FakeBitbucket {
     /// The head someone pushes as soon as the next change is made.
     pushed: Mutex<Option<String>>,
     head: Mutex<Option<String>>,
-    /// Runs once, when a branch's pull request is next looked up.
-    on_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once, when the thread that set it next looks up a branch's pull request or reads
+    /// the detail of one.
+    on_lookup: Mutex<Option<OnLookup>>,
 }
 
+type OnLookup = (thread::ThreadId, Box<dyn FnOnce() + Send>);
+
 impl FakeBitbucket {
+    fn on_next_lookup(&self, run: impl FnOnce() + Send + 'static) {
+        *self.on_lookup.lock().unwrap() = Some((thread::current().id(), Box::new(run)));
+    }
+
+    fn looked_up(&self) {
+        let run = self
+            .on_lookup
+            .lock()
+            .unwrap()
+            .take_if(|(thread, _)| *thread == thread::current().id());
+        if let Some((_, run)) = run {
+            run();
+        }
+    }
+
     fn pull_request(opened: &hoshi_forge::NewPullRequest) -> PullRequest {
         PullRequest {
             forge: ForgeKind::Bitbucket,
@@ -5930,9 +5951,7 @@ impl Forge for FakeBitbucket {
         _: &RepositoryRef,
         branch: &str,
     ) -> Result<Option<PullRequest>, ForgeError> {
-        if let Some(run) = self.on_lookup.lock().unwrap().take() {
-            run();
-        }
+        self.looked_up();
         Ok(self
             .opened
             .lock()
@@ -5966,6 +5985,7 @@ impl Forge for FakeBitbucket {
         _: &RepositoryRef,
         _: u32,
     ) -> Result<PullRequestDetail, ForgeError> {
+        self.looked_up();
         let detail = self.detail.lock().unwrap().clone();
         detail.ok_or(ForgeError::NotFound)
     }
@@ -6485,7 +6505,8 @@ fn startup_without_origin_clears_persisted_unlinked_pr_and_watch_while_keeping_l
     {
         let state = lock(&restarted.state);
         assert!(state.pull_requests.get("t1").is_none());
-        assert!(state.agent_repositories["t1"].repository.ends_with("/shop"));
+        let known = state.agent_repositories["t1"].repository.as_deref();
+        assert!(known.unwrap().ends_with("/shop"));
         assert_eq!(state.pull_request_links.get("t2"), Some(&12));
         assert_eq!(state.watches.keys().collect::<Vec<_>>(), ["t2"]);
         let saved = state.store.pull_request_watches().unwrap();
@@ -6982,7 +7003,7 @@ fn pull_request_publishing_ignores_url_rewrites_added_after_the_destination_is_v
     );
     let tool_tip = git_in(&harness.root, &["rev-parse", "HEAD"]);
     assert!(!redirected());
-    *forge.on_lookup.lock().unwrap() = Some(Box::new(redirect));
+    forge.on_next_lookup(redirect);
     pull_request_tool::create_pull_request(
         &Arc::downgrade(&harness.engine.state),
         "t",
@@ -6995,6 +7016,21 @@ fn pull_request_publishing_ignores_url_rewrites_added_after_the_destination_is_v
         Some(tool_tip.as_str())
     );
     assert!(git::branch_tip(&wrong_remote_dir, "fix/tool").is_none());
+    assert_eq!(forge.opened_in.lock().unwrap().len(), 2);
+
+    git_in(&harness.root, &["config", "--remove-section", &wrong_rules]);
+    git_in(&harness.root, &["switch", "-c", "fix/moved"]);
+    let root = harness.root.clone();
+    forge.on_next_lookup(move || {
+        git_in(&root, &["remote", "set-url", "origin", "acme:b.git"]);
+    });
+    pull_request_tool::create_pull_request(
+        &Arc::downgrade(&harness.engine.state),
+        "t",
+        &serde_json::json!({ "title": "Fix moved", "description": "Done" }),
+    )
+    .unwrap_err();
+    assert!(git::branch_tip(&real_remote_dir, "fix/moved").is_none());
     assert_eq!(forge.opened_in.lock().unwrap().len(), 2);
 }
 
@@ -7112,9 +7148,7 @@ fn pull_request_publishing_keeps_origin_settings_and_records_the_commit_it_pushe
     git_in(&harness.root, &["add", ".lfsconfig"]);
     let tool_tip = start("fix/tool");
     std::fs::remove_file(Path::new(&harness.root).join(".lfsconfig")).unwrap();
-    *forge.on_lookup.lock().unwrap() = Some(Box::new(move || {
-        change_settings("https://lfs.example.com/moved")
-    }));
+    forge.on_next_lookup(move || change_settings("https://lfs.example.com/moved"));
     pull_request_tool::create_pull_request(
         &Arc::downgrade(&harness.engine.state),
         "t",
@@ -7908,8 +7942,8 @@ fn an_agent_writes_to_a_moved_origin_only_once_it_reads_there() {
     assert!(unread.contains("haven't read #12"), "{unread}");
 }
 
-/// Watches #12 on thread "t", then has a check of it fail while `origin` can't be read.
-fn failed_check_while_origin_is_unread(harness: &Harness) -> impl Fn(&Harness) + use<> {
+/// Watches #12 on thread "t", and tells it how its check goes when asked.
+fn watched_checks(harness: &Harness) -> impl Fn(&Harness, hoshi_core::ChecksState) + use<> {
     let pr = FakeBitbucket::pull_request(&hoshi_forge::NewPullRequest {
         head: "fix/login".into(),
         base: "main".into(),
@@ -7943,6 +7977,12 @@ fn failed_check_while_origin_is_unread(harness: &Harness) -> impl Fn(&Harness) +
         .unwrap();
     lock(&harness.engine.state).watch_pull_request("t").unwrap();
     observe(harness, hoshi_core::ChecksState::Pending);
+    observe
+}
+
+/// Has a check of a watched pull request fail while `origin` can't be read.
+fn failed_check_while_origin_is_unread(harness: &Harness) -> impl Fn(&Harness) + use<> {
+    let observe = watched_checks(harness);
     {
         let mut state = lock(&harness.engine.state);
         let generation = state.next_origin_generation();
@@ -7955,6 +7995,49 @@ fn failed_check_while_origin_is_unread(harness: &Harness) -> impl Fn(&Harness) +
     let fail = move |harness: &Harness| observe(harness, hoshi_core::ChecksState::Failing);
     fail(harness);
     fail
+}
+
+/// A store that records no event.
+fn rejecting_store(path: &Path) -> Store {
+    let store = Store::open(path).unwrap();
+    let reject = "CREATE TRIGGER reject_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'rejected'); END;";
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(reject)
+        .unwrap();
+    store
+}
+
+#[test]
+fn a_saved_detail_goes_with_the_pull_request_it_was_of() {
+    let (harness, _forge) = bitbucket_harness("orphaned-detail");
+    let mut state = lock(&harness.engine.state);
+    state.commit_branch_read("t", Some("fix/login".into()));
+    let (forge, repository) = state.project_forge("t").unwrap();
+    let job = PullRequestJob {
+        thread_id: "t".into(),
+        source: PullRequestSource::Branch("fix/login".into()),
+        repository,
+        forge,
+    };
+    let opened = FakeBitbucket::pull_request(&hoshi_forge::NewPullRequest {
+        head: "fix/login".into(),
+        base: "main".into(),
+        title: "Work".into(),
+        body: String::new(),
+        draft: false,
+    });
+    state.record_pull_request(&job, Ok(Some(opened)));
+    let saved = hoshi_store::CachedPullRequestDetail {
+        thread_id: "t".into(),
+        number: 12,
+        version: "2026-11-09T12:00:00Z".into(),
+        detail: bitbucket_detail(),
+    };
+    state.store.save_pull_request_detail(&saved).unwrap();
+
+    state.record_pull_request(&job, Ok(None));
+    assert!(state.store.pull_request_details().unwrap().is_empty());
 }
 
 fn told_checks(harness: &Harness) -> Vec<String> {
@@ -7981,17 +8064,240 @@ fn pull_request_news_waits_until_a_failed_origin_read_succeeds() {
         let mut state = lock(&harness.engine.state);
         state.deliver_pending_wakes("t");
         assert!(state.pending_wakes.contains_key("t"));
-        assert!(state.unread_origins_with_wakes().contains("p"));
+        assert!(state.projects_to_sync().contains("p"));
     }
     assert!(harness.adapter.requests.lock().unwrap().is_empty());
     assert!(told_checks(&harness).is_empty());
 
     expire_origin_failure(&harness);
-    refresh_project_origin(&harness.engine.state, "p", false);
+    lock(&harness.engine.state).wake_sync();
     turn_started(&harness);
     assert!(prompts(&harness.adapter)[0].contains("lint"));
     assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
     assert_eq!(told_checks(&harness), ["lint"]);
+}
+
+/// Leaves of the news and watches what a restart would.
+fn forget_unsaved_news(harness: &Harness) {
+    let mut state = lock(&harness.engine.state);
+    state.pending_wakes.clear();
+    state.watches = state
+        .store
+        .pull_request_watches()
+        .unwrap()
+        .into_iter()
+        .collect();
+    state.recovery = Default::default();
+    state.recover_from_restart();
+}
+
+#[test]
+fn a_watch_ends_only_once_the_news_that_ends_it_is_delivered() {
+    let (harness, _forge) = bitbucket_harness("closed-news");
+    let _ = failed_check_while_origin_is_unread(&harness);
+    let closed = PullRequest {
+        state: hoshi_core::PullRequestState::Closed,
+        ..FakeBitbucket::pull_request(&hoshi_forge::NewPullRequest {
+            head: "fix/login".into(),
+            base: "main".into(),
+            title: "Work".into(),
+            body: String::new(),
+            draft: false,
+        })
+    };
+    let observe = || {
+        let mut state = lock(&harness.engine.state);
+        let detail = bitbucket_detail();
+        state.observe_watch("t", ForgeKind::Bitbucket, &closed, &detail, None);
+        state.pending_wakes["t"].len()
+    };
+    assert_eq!(observe(), 2);
+    assert_eq!(observe(), 2);
+    forget_unsaved_news(&harness);
+    assert!(harness.thread("t").watching_pull_request);
+    assert_eq!(observe(), 1);
+
+    expire_origin_failure(&harness);
+    lock(&harness.engine.state).wake_sync();
+    turn_started(&harness);
+    assert!(prompts(&harness.adapter)[0].contains("was closed"));
+    assert!(!harness.thread("t").watching_pull_request);
+}
+
+#[test]
+fn news_that_could_not_be_recorded_stays_undelivered() {
+    let (harness, _forge) = bitbucket_harness("unrecorded-news");
+    let _ = failed_check_while_origin_is_unread(&harness);
+    let path = harness.data_dir.join("rejected.sqlite");
+    let failing = rejecting_store(&path);
+    let original = std::mem::replace(&mut lock(&harness.engine.state).store, failing);
+    expire_origin_failure(&harness);
+    refresh_project_origin(&harness.engine.state, "p", false);
+    {
+        let mut state = lock(&harness.engine.state);
+        state.store = original;
+        assert!(state.pending_wakes.contains_key("t"));
+    }
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
+    assert!(told_checks(&harness).is_empty());
+
+    lock(&harness.engine.state).deliver_pending_wakes("t");
+    turn_started(&harness);
+    assert_eq!(told_checks(&harness), ["lint"]);
+}
+
+#[test]
+fn news_waits_for_origin_without_waiting_for_the_user() {
+    let (harness, _forge) = bitbucket_harness("failed-turn-news");
+    lock(&harness.engine.state).hold_queue("t");
+    let _ = failed_check_while_origin_is_unread(&harness);
+    assert!(!lock(&harness.engine.state).wakes_held("t"));
+
+    expire_origin_failure(&harness);
+    lock(&harness.engine.state).wake_sync();
+    turn_started(&harness);
+}
+
+#[test]
+fn news_of_a_repository_origin_just_left_starts_no_turn() {
+    let (harness, _forge) = bitbucket_harness("news-of-left-origin");
+    let observe = watched_checks(&harness);
+    let store = "https://bitbucket.org/acme/store.git";
+    git_in(&harness.root, &["remote", "set-url", "origin", store]);
+
+    observe(&harness, hoshi_core::ChecksState::Failing);
+    wait_until(|| {
+        let state = lock(&harness.engine.state);
+        state.repositories["p"].name == "store" && state.pending_origin_wakes.is_empty()
+    });
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
+    assert!(lock(&harness.engine.state).pending_wakes.contains_key("t"));
+
+    let shop = "https://bitbucket.org/acme/shop.git";
+    git_in(&harness.root, &["remote", "set-url", "origin", shop]);
+    lock(&harness.engine.state).wake_sync();
+    turn_started(&harness);
+}
+
+#[test]
+fn a_change_of_a_config_git_includes_moves_origin() {
+    let repo = git::tests::temp_repository("engine-included-origin");
+    let included = repo.with_extension("included.cfg");
+    let write = |name: &str| {
+        let url = format!("https://bitbucket.org/acme/{name}.git");
+        std::fs::write(&included, format!("[remote \"origin\"]\n\turl = {url}\n")).unwrap();
+    };
+    write("shop");
+    let path = included.to_string_lossy().replace('\\', "/");
+    git_in(&repo.to_string_lossy(), &["config", "include.path", &path]);
+    let store = Store::open_in_memory().unwrap();
+    let harness = Harness::new("included-origin", repo, store, Vec::new());
+    refresh_project_origin(&harness.engine.state, "p", false);
+    assert_eq!(lock(&harness.engine.state).repositories["p"].name, "shop");
+
+    write("market");
+    assert!(lock(&harness.engine.state).origin_is_stale("t"));
+    refresh_project_origin(&harness.engine.state, "p", false);
+    assert_eq!(lock(&harness.engine.state).repositories["p"].name, "market");
+    assert!(!lock(&harness.engine.state).origin_is_stale("t"));
+    let _ = std::fs::remove_file(&included);
+}
+
+#[test]
+fn an_origin_that_kept_changing_blocks_writes_until_the_next_read() {
+    let (harness, forge) = bitbucket_harness("unsettled-origin");
+    {
+        let mut state = lock(&harness.engine.state);
+        let generation = state.next_origin_generation();
+        state.record_origin_failure("p", generation, state::OriginFailure::unsettled());
+        assert!(state.has_origin_failure_for_thread("t"));
+    }
+    let comment = serde_json::json!({ "number": 12, "action": "comment", "body": "Hi" });
+    let weak = Arc::downgrade(&harness.engine.state);
+    bitbucket_tools::call(&weak, "t", "pull_request_act", &comment).unwrap();
+    assert!(!lock(&harness.engine.state).has_origin_failure_for_thread("t"));
+    assert_eq!(forge.acted.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_agent_changes_nothing_once_origin_moves_while_it_prepares_to() {
+    let (harness, forge) = bitbucket_harness("moved-while-preparing");
+    *forge.detail.lock().unwrap() = Some(PullRequestDetail {
+        checks: vec![hoshi_core::PullRequestCheck {
+            name: "lint".into(),
+            state: hoshi_core::ChecksState::Failing,
+            url: None,
+        }],
+        ..bitbucket_detail()
+    });
+    let weak = Arc::downgrade(&harness.engine.state);
+    for (tool, arguments) in [
+        (
+            "pull_request_act",
+            serde_json::json!({ "number": 12, "action": "merge", "head": "1234567890ab" }),
+        ),
+        ("pipeline_rerun", serde_json::json!({ "number": 12 })),
+    ] {
+        let root = harness.root.clone();
+        forge.on_next_lookup(move || {
+            let store = "https://bitbucket.org/acme/store.git";
+            git_in(&root, &["remote", "set-url", "origin", store]);
+        });
+        let error = bitbucket_tools::call(&weak, "t", tool, &arguments).unwrap_err();
+        assert!(error.contains("moved from"), "{error}");
+        move_origin(&harness, "shop");
+    }
+    assert!(forge.acted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_message_about_a_pull_request_origin_left_is_not_sent() {
+    let (harness, _forge) = bitbucket_harness("message-of-left-origin");
+    let url = "https://bitbucket.org/acme/shop/pull-requests/12";
+    harness
+        .engine
+        .set_pull_request_link("t", Some(url))
+        .unwrap();
+    let send = |id: &str, url: &str| {
+        let message = Command::MessageSend {
+            thread_id: "t".into(),
+            message_id: id.into(),
+            text: "address the comments".into(),
+            attachments: Vec::new(),
+            author: hoshi_core::MessageAuthor::Hoshi,
+        };
+        harness.engine.dispatch_about_pull_request(message, url)
+    };
+    let store = "https://bitbucket.org/acme/store.git";
+    git_in(&harness.root, &["remote", "set-url", "origin", store]);
+    assert_eq!(send("m1", url), Err(CommandError::ForgeUnavailable));
+    assert!(harness.adapter.requests.lock().unwrap().is_empty());
+
+    move_origin(&harness, "shop");
+    let another = "https://bitbucket.org/acme/shop/pull-requests/13";
+    assert_eq!(send("m2", another), Err(CommandError::ForgeUnavailable));
+    send("m3", url).unwrap();
+    assert_eq!(turn_started(&harness), "m3");
+}
+
+#[test]
+fn a_turn_the_user_stopped_does_not_go_on_after_a_restart() {
+    let dir = scratch_dir("restart-stopped");
+    let database = dir.join("state.sqlite");
+    let session = ProviderOutput::SessionStarted {
+        session_id: "s1".into(),
+    };
+    let store = Store::open(&database).unwrap();
+    let harness = Harness::new("restart-stopped", dir, store, vec![session]);
+    harness.send("t", "m1", "long task");
+    session_started(&harness);
+    assert!(lock(&harness.engine.state).hold_for_stop("t"));
+    drop(harness);
+
+    let (engine, adapter, _events) = reopen("restart-stopped", &database);
+    engine.continue_cut_threads();
+    assert!(adapter.requests.lock().unwrap().is_empty());
+    assert!(engine.thread_queue("t").can_resume);
 }
 
 #[test]
@@ -8004,18 +8310,7 @@ fn undelivered_pull_request_news_is_found_again_after_a_restart_and_stays_stoppe
             thread_id: "t".into(),
         })
         .unwrap();
-    {
-        let mut state = lock(&harness.engine.state);
-        state.pending_wakes.clear();
-        state.watches = state
-            .store
-            .pull_request_watches()
-            .unwrap()
-            .into_iter()
-            .collect();
-        state.recovery = Default::default();
-        state.recover_from_restart();
-    }
+    forget_unsaved_news(&harness);
     expire_origin_failure(&harness);
     refresh_project_origin(&harness.engine.state, "p", false);
 
@@ -8171,11 +8466,7 @@ fn a_linked_pull_request_stays_watched_while_origin_is_elsewhere() {
 
     move_origin(&harness, "store");
     {
-        let path = harness.data_dir.join("rejected.sqlite");
-        let failing = Store::open(&path).unwrap();
-        rusqlite::Connection::open(&path).unwrap().execute_batch(
-            "CREATE TRIGGER reject_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'rejected'); END;"
-        ).unwrap();
+        let failing = rejecting_store(&harness.data_dir.join("rejected.sqlite"));
         let original = std::mem::replace(&mut lock(&harness.engine.state).store, failing);
         assert!(matches!(
             harness.engine.set_pull_request_link("t", None),

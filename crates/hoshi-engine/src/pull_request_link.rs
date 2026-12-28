@@ -1,4 +1,5 @@
 use crate::*;
+use hoshi_core::record_pull_request_watch;
 use serde_json::{Value, json};
 
 pub(crate) fn same_repository(a: &RepositoryRef, b: &RepositoryRef) -> bool {
@@ -208,20 +209,23 @@ impl State {
         let watching = self.check_link_change(caller)?.watching_pull_request;
         let changed =
             pr.as_ref().map(|pr| &pr.url) != self.pull_requests.get(caller).map(|pr| &pr.url);
+        let mut ended = Vec::new();
         if watching && (pr.is_none() || changed) {
             if !self.link_is_elsewhere(caller) {
                 return Err(CommandError::PullRequestWatched);
             }
-            self.try_stop_watching(caller)?;
+            ended = record_pull_request_watch(&self.model, caller, false);
         }
         let update = ThreadPullRequest {
             thread_id: caller.to_owned(),
             pull_request: pr,
         };
         if changed || update.pull_request.is_none() {
-            self.store
-                .replace_pull_request_link(caller, update.pull_request.as_ref())
-                .map_err(internal)?;
+            let link = PullRequestWrite::Link {
+                thread_id: caller,
+                pr: update.pull_request.as_ref(),
+            };
+            self.commit_with(&ended, &now(), Some(link))?;
             self.watches.remove(caller);
             self.watch_reads.remove(caller);
             self.pending_wakes.remove(caller);

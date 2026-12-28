@@ -175,6 +175,37 @@ impl Engine {
     /// Carries out a command from the UI. Git work it needs, such as creating a worktree,
     /// runs outside the lock.
     pub fn dispatch(&self, command: Command) -> Result<(), CommandError> {
+        self.dispatch_while(command, |_| Ok(()))
+    }
+
+    /// Sends the message `command`, written about the pull request at `url`, unless the thread
+    /// shows another one by now or `origin` left its repository.
+    pub fn dispatch_about_pull_request(
+        &self,
+        command: Command,
+        url: &str,
+    ) -> Result<(), CommandError> {
+        let Command::MessageSend { thread_id, .. } = &command else {
+            return self.dispatch(command);
+        };
+        let thread_id = thread_id.clone();
+        let current = |state: &State| {
+            state
+                .pull_request_is_current(&thread_id, url)
+                .then_some(())
+                .ok_or(CommandError::ForgeUnavailable)
+        };
+        refresh_thread_origin(&self.state, &thread_id);
+        current(&lock(&self.state))?;
+        self.dispatch_while(command, current)
+    }
+
+    /// Carries out the command if `holds` once what it needs off the lock is done.
+    fn dispatch_while(
+        &self,
+        command: Command,
+        holds: impl Fn(&State) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
         let command = match command {
             Command::ThreadCreate {
                 workspace:
@@ -195,6 +226,7 @@ impl Engine {
             other => other,
         };
         let mut state = lock(&self.state);
+        holds(&state)?;
         if let Command::MessageSend {
             thread_id, text, ..
         } = &command

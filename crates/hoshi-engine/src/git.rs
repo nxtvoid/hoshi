@@ -499,6 +499,29 @@ pub fn read_origin_url(dir: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// The config files git reads for `dir`, those it includes among them.
+pub fn config_files(dir: &str) -> Result<Vec<PathBuf>, String> {
+    let listed = stdout(
+        dir,
+        &["config", "--list", "--show-origin", "--name-only", "-z"],
+    )?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for file in listed
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("file:"))
+    {
+        // Relative to the top of the checkout, which `dir` may be inside of.
+        let found = Path::new(dir)
+            .ancestors()
+            .map(|ancestor| ancestor.join(file))
+            .find(|path| path.is_file());
+        if let Some(found) = found.filter(|found| !files.contains(found)) {
+            files.push(found);
+        }
+    }
+    Ok(files)
+}
+
 /// Where `origin` pushes, as resolved by git (including `remote.origin.pushurl` and
 /// `url.*.pushInsteadOf`). `Ok(Vec::new())` when `origin` is absent.
 pub fn read_origin_push_urls(dir: &str) -> Result<Vec<String>, String> {

@@ -1,6 +1,7 @@
 //! `create_pull_request`: the agent of a thread on Bitbucket opens its branch's pull request
 //! with the user's stored credentials, which it never sees. On GitHub, agents use `gh`.
 
+use crate::bitbucket_tools::refuse_unread_origin;
 use crate::source_control::{self, PushFailure};
 use crate::{
     PullRequestJob, State, git, lock, pull_request_link, read_branches, refresh_thread_origin,
@@ -84,12 +85,7 @@ pub(crate) fn create_pull_request(
                 "This thread is linked to pull request #{number}. Use unlink_pull_request before publishing the checkout branch."
             ));
         }
-        if state.has_origin_failure_for_thread(caller) {
-            return Err(
-                "failed to read the repository's `origin`: check `.git/config` and try again"
-                    .into(),
-            );
-        }
+        refuse_unread_origin(&state, caller)?;
         let target = state.project_forge(caller);
         if let Some((_, repository)) = &target {
             state.refuse_unread(caller, repository, None)?;
@@ -123,6 +119,7 @@ pub(crate) fn create_pull_request(
     if let Some(existing) = open_pull_request(forge.as_ref(), &repository, &branch)? {
         return Err(already_open(&existing, &branch));
     }
+    verify_publish_target(&shared, caller, &cwd, &repository, &push_target.url)?;
     let pushed =
         source_control::push_to(&cwd, &push_target, &repository, &branch).map_err(|failure| {
             match failure {

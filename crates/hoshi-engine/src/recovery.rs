@@ -53,6 +53,8 @@ struct Kept {
     known_repository: Option<KnownRepository>,
     /// News of its pull request waits for the user too.
     wakes_held: bool,
+    /// The running turn the user stopped.
+    stopped: Option<String>,
 }
 
 /// How a thread's last turn ended, when the user may go on with it from there.
@@ -394,6 +396,7 @@ impl State {
                 last_turn: self.recovery.ended.get(thread_id).copied(),
                 known_repository: self.agent_repositories.get(thread_id).cloned(),
                 wakes_held: self.recovery.held_wakes.contains(thread_id),
+                stopped: self.recovery.stopped.get(thread_id).cloned(),
             }
         });
         let kept = kept.filter(|kept| *kept != Kept::default());
@@ -476,7 +479,10 @@ impl State {
                 self.recovery.notes.insert(thread_id.clone(), note);
             }
             let continues = match &source {
-                Some(turn_id) => !self.is_compaction(&thread_id, turn_id),
+                Some(turn_id) => {
+                    kept.stopped.as_ref() != Some(turn_id)
+                        && !self.is_compaction(&thread_id, turn_id)
+                }
                 None => awaited,
             } && may_continue_alone(&self.model, &thread_id);
             if continues && loops(&kept.continuations, source.as_deref(), now) {
@@ -531,6 +537,16 @@ impl State {
                     if hoshi_core::is_compact_message(text, !attachments.is_empty())
             )
         )
+    }
+
+    /// The projects of the threads a restart cut short whose `origin` wasn't read yet.
+    pub(crate) fn unread_origins_of_cut_threads(&self) -> HashSet<String> {
+        self.recovery
+            .cut
+            .iter()
+            .filter_map(|cut| self.model.thread(&cut.thread_id)?.project_id.clone())
+            .filter(|project| !self.origins_read.contains_key(project))
+            .collect()
     }
 
     /// Has the threads a restart cut short go on, as the settings allow: told to continue
@@ -838,6 +854,7 @@ impl State {
                     self.recovery.held_wakes.remove(thread_id);
                     self.recovery.limits.remove(thread_id);
                     self.recovery.ended.remove(thread_id);
+                    self.agent_rewound(thread_id);
                     self.save_recovery(thread_id);
                     touched.push(thread_id);
                 }
@@ -851,6 +868,11 @@ impl State {
                     }
                 }
                 Event::ItemAdded { item } => touched.push(&item.thread_id),
+                Event::ThreadCreated { thread } => {
+                    if let Some(origin) = &thread.forked_from {
+                        self.agent_forked(&origin.thread_id, &thread.id);
+                    }
+                }
                 _ => {}
             }
         }
@@ -914,6 +936,9 @@ impl State {
             return false;
         };
         let running = thread.active_turn_id.clone();
+        if self.recovery.awaited.remove(thread_id).is_some() {
+            self.save_recovery(thread_id);
+        }
         let waiting = self.recovery.limits.contains_key(thread_id)
             || self
                 .queued

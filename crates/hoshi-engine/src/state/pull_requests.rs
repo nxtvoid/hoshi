@@ -1,4 +1,5 @@
 use crate::*;
+use hoshi_core::record_pull_request_watch;
 
 const ORIGIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -40,7 +41,8 @@ fn nearest_git_config(root: &str) -> Option<PathBuf> {
 pub(crate) struct OriginFailure {
     config: Option<PathBuf>,
     stamp: Option<ConfigStamp>,
-    failed_at: Instant,
+    /// `None` when the config kept changing while it was read, so the next read needn't wait.
+    failed_at: Option<Instant>,
 }
 
 impl OriginFailure {
@@ -52,12 +54,24 @@ impl OriginFailure {
         Self {
             config,
             stamp,
-            failed_at: Instant::now(),
+            failed_at: Some(Instant::now()),
+        }
+    }
+
+    /// `origin` couldn't be read, as its config changed during each try.
+    pub(crate) fn unsettled() -> Self {
+        Self {
+            config: None,
+            stamp: None,
+            failed_at: None,
         }
     }
 
     pub(crate) fn is_active(&self, root: &str) -> bool {
-        if self.failed_at.elapsed() >= ORIGIN_FAILURE_BACKOFF {
+        if self
+            .failed_at
+            .is_none_or(|at| at.elapsed() >= ORIGIN_FAILURE_BACKOFF)
+        {
             return false;
         }
         match (&self.config, self.stamp) {
@@ -70,7 +84,7 @@ impl OriginFailure {
     #[cfg(test)]
     pub(crate) fn expired(root: &str, known_config: Option<PathBuf>) -> Self {
         let mut failure = Self::for_root(root, known_config);
-        failure.failed_at = Instant::now() - ORIGIN_FAILURE_BACKOFF - Duration::from_secs(1);
+        failure.failed_at = Some(Instant::now() - ORIGIN_FAILURE_BACKOFF - Duration::from_secs(1));
         failure
     }
 }
@@ -87,11 +101,20 @@ pub(crate) enum OriginRecord {
 pub(crate) struct OriginRead {
     pub(crate) config: Option<PathBuf>,
     stamp: Option<ConfigStamp>,
+    /// The other config files git read, such as those `.git/config` includes.
+    others: Vec<(PathBuf, Option<ConfigStamp>)>,
     url: Option<String>,
 }
 
 impl OriginRead {
     pub(crate) fn is_fresh(&self, root: &str) -> bool {
+        if self
+            .others
+            .iter()
+            .any(|(path, stamp)| config_stamp(path) != *stamp)
+        {
+            return false;
+        }
         match (&self.config, self.stamp) {
             (Some(config), Some(stamp)) => config_stamp(config) == Some(stamp),
             (Some(_), None) => false,
@@ -100,8 +123,8 @@ impl OriginRead {
     }
 }
 
-/// Reads the project's `origin` and stamps its `.git/config` beforehand so a concurrent edit
-/// invalidates the stamp instead of hiding behind a fresh one.
+/// Reads the project's `origin` and stamps the config it comes from beforehand so a concurrent
+/// edit invalidates the stamp instead of hiding behind a fresh one.
 pub(crate) fn read_origin_snapshot(
     root: &str,
     known_config: Option<PathBuf>,
@@ -116,14 +139,24 @@ pub(crate) fn read_origin_snapshot(
         return Some(OriginRead {
             config: None,
             stamp: None,
+            others: Vec::new(),
             url: None,
         });
     };
     let stamp = config_stamp(&config)?;
+    let others = git::config_files(root)
+        .ok()?
+        .into_iter()
+        .map(|path| {
+            let stamp = config_stamp(&path);
+            (path, stamp)
+        })
+        .collect();
     let url = git::read_origin_url(root).ok()?;
     Some(OriginRead {
         config: Some(config),
         stamp: Some(stamp),
+        others,
         url,
     })
 }
@@ -254,6 +287,8 @@ impl State {
                 return;
             }
         }
+        let generation = self.next_origin_generation();
+        self.record_origin_failure(project, generation, OriginFailure::unsettled());
     }
 
     pub(crate) fn has_origin_failure_for_thread(&self, thread_id: &str) -> bool {
@@ -443,13 +478,24 @@ impl State {
         self.model.thread(thread_id)?.project_id.as_deref()
     }
 
-    /// The projects whose `origin` couldn't be read and hold pull request news until it is.
-    pub(crate) fn unread_origins_with_wakes(&self) -> HashSet<String> {
-        self.pending_wakes
-            .keys()
-            .filter_map(|id| self.project_of(id))
-            .filter(|project| self.origin_failures.contains_key(*project))
-            .map(str::to_owned)
+    /// The projects whose `origin` the sync loop makes sure it knows: those with pull requests
+    /// to read, watched ones and news to deliver.
+    pub(crate) fn projects_to_sync(&self) -> HashSet<String> {
+        let now = Instant::now();
+        self.model
+            .threads()
+            .filter_map(|thread| {
+                let project = thread.project_id.as_ref()?;
+                let due = || {
+                    self.repositories.get(project).is_some_and(|repository| {
+                        self.pull_requests.is_due(&thread.id, repository.forge, now)
+                    })
+                };
+                (thread.watching_pull_request
+                    || self.pending_wakes.contains_key(&thread.id)
+                    || (!thread.archived && due()))
+                .then(|| project.clone())
+            })
             .collect()
     }
 
@@ -524,10 +570,8 @@ impl State {
             {
                 self.remember_agent_repository(&id, &known);
             }
+            self.forget_saved_detail(&id);
             if self.pull_request_links.contains_key(&id) {
-                if let Err(error) = self.store.forget_pull_request_detail(&id) {
-                    eprintln!("hoshi: failed to clear a saved pull request detail: {error}");
-                }
                 (self.notify)(Notification::PullRequestDetailCleared(id.clone()));
                 if repository.is_some() {
                     self.pull_requests.check_soon(&id);
@@ -535,13 +579,19 @@ impl State {
                 continue;
             }
             self.pending_wakes.remove(&id);
-            if watching {
-                self.stop_watching(&id);
-            }
             let had_watch = self.watches.remove(&id).is_some();
             let cached = self.pull_requests.get(&id).is_some();
-            if (cached || had_watch)
-                && let Err(error) = self.store.replace_pull_request_link(&id, None)
+            let ended = if watching {
+                record_pull_request_watch(&self.model, &id, false)
+            } else {
+                Vec::new()
+            };
+            let cleared = PullRequestWrite::Link {
+                thread_id: &id,
+                pr: None,
+            };
+            if (cached || had_watch || watching)
+                && let Err(error) = self.commit_with(&ended, &now(), Some(cleared))
             {
                 eprintln!("hoshi: failed to clear previous repository state: {error}");
             }
@@ -555,6 +605,21 @@ impl State {
                 self.pull_requests.forget(&id);
             }
         }
+    }
+
+    fn forget_saved_detail(&self, thread_id: &str) {
+        if let Err(error) = self.store.forget_pull_request_detail(thread_id) {
+            eprintln!("hoshi: failed to clear a saved pull request detail: {error}");
+        }
+    }
+
+    /// Whether the thread shows the pull request at `url` and `origin` is on its repository.
+    pub(crate) fn pull_request_is_current(&self, thread_id: &str, url: &str) -> bool {
+        self.pull_requests
+            .get(thread_id)
+            .is_some_and(|pr| pr.url == url)
+            && !self.has_origin_failure_for_thread(thread_id)
+            && !self.link_is_elsewhere(thread_id)
     }
 
     /// Whether the thread's explicit link is to a repository `origin` isn't on now.
@@ -713,6 +778,7 @@ impl State {
                 }
             }
             self.pull_request_cache.forget(&job.thread_id);
+            self.forget_saved_detail(&job.thread_id);
         }
         let saved = match (&job.source, &update.pull_request) {
             (PullRequestSource::Linked(_), Some(pr)) => {
