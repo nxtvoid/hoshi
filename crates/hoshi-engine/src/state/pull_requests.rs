@@ -25,12 +25,17 @@ fn config_stamp(path: &Path) -> Option<ConfigStamp> {
     })
 }
 
-/// The `.git` that says which repository `root` is in.
+/// The `.git` that says which repository `root` is in. A folder counts once it has all git asks
+/// of it: until then, as while `git init` fills it, git goes by the one around it.
 fn nearest_git_marker(root: &str) -> Option<PathBuf> {
     Path::new(root).ancestors().find_map(|dir| {
         let dot_git = dir.join(".git");
-        (dot_git.is_file() || dot_git.join("HEAD").is_file() || dot_git.join("config").is_file())
-            .then_some(dot_git)
+        let is_repository = || {
+            dot_git.join("HEAD").symlink_metadata().is_ok()
+                && dot_git.join("objects").is_dir()
+                && dot_git.join("refs").is_dir()
+        };
+        (dot_git.is_file() || is_repository()).then_some(dot_git)
     })
 }
 
@@ -43,6 +48,7 @@ fn nearest_git_config(root: &str) -> Option<PathBuf> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct OriginFailure {
+    marker: Option<PathBuf>,
     config: Option<PathBuf>,
     stamp: Option<ConfigStamp>,
     /// `None` when the config kept changing while it was read, so the next read needn't wait.
@@ -56,6 +62,7 @@ impl OriginFailure {
             .or_else(|| nearest_git_config(root));
         let stamp = config.as_deref().and_then(config_stamp);
         Self {
+            marker: nearest_git_marker(root),
             config,
             stamp,
             failed_at: Some(Instant::now()),
@@ -65,6 +72,7 @@ impl OriginFailure {
     /// `origin` couldn't be read, as its config changed during each try.
     pub(crate) fn unsettled() -> Self {
         Self {
+            marker: None,
             config: None,
             stamp: None,
             failed_at: None,
@@ -75,6 +83,7 @@ impl OriginFailure {
         if self
             .failed_at
             .is_none_or(|at| at.elapsed() >= ORIGIN_FAILURE_BACKOFF)
+            || nearest_git_marker(root) != self.marker
         {
             return false;
         }

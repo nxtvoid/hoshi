@@ -8259,6 +8259,11 @@ fn every_file_origin_can_come_from_is_followed() {
     assert!(change_shows(&repo, "", |root| {
         git_in(root, &["switch", "-c", "fix/other"]);
     }));
+    // `git init` halfway: git still goes by the repository around it.
+    let half_made = repo.join("packages/app/.git");
+    std::fs::create_dir_all(&half_made).unwrap();
+    std::fs::write(half_made.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(half_made.join("config"), "").unwrap();
     assert!(change_shows(&repo, "packages/app", |root| {
         git_in(root, &["init"]);
     }));
@@ -11148,6 +11153,7 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
     assert_eq!(requests.last().unwrap().cwd, worktree);
 }
 
+#[track_caller]
 fn wait_until(mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
     while !done() {
