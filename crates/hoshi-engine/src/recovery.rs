@@ -221,6 +221,16 @@ impl Recovery {
         self.continuations.remove(thread_id);
         self.limits.remove(thread_id);
         self.resumed.remove(thread_id);
+        self.forget_cut(thread_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cut_threads(&self) -> Vec<&str> {
+        self.cut.iter().map(|cut| cut.thread_id.as_str()).collect()
+    }
+
+    /// The thread no longer goes on by itself: it moved on from where the restart cut it.
+    fn forget_cut(&mut self, thread_id: &str) {
         self.cut.retain(|cut| cut.thread_id != thread_id);
     }
 }
@@ -431,6 +441,16 @@ impl State {
                 continue;
             }
             let source = running.get(&thread_id).cloned();
+            let idle = Kept {
+                known_repository: kept.known_repository.clone(),
+                ..Kept::default()
+            };
+            // Most threads keep only this: nothing of it is to be written or shown again.
+            if source.is_none() && kept == idle {
+                self.agent_repositories
+                    .extend(kept.known_repository.map(|known| (thread_id, known)));
+                continue;
+            }
             let mut work = kept.cut_work;
             let mut awaited = false;
             if source.is_some() {
@@ -552,6 +572,9 @@ impl State {
     /// Has the threads a restart cut short go on, as the settings allow: told to continue
     /// where they left off, and of the background work that ended with the restart.
     pub(crate) fn continue_cut_threads(&mut self) {
+        if self.recovery.quitting {
+            return;
+        }
         for cut in std::mem::take(&mut self.recovery.cut) {
             let thread_id = cut.thread_id;
             if !self.continue_after_restart(&thread_id).value {
@@ -807,6 +830,7 @@ impl State {
         for event in events {
             match event {
                 Event::TurnStarted { thread_id, .. } => {
+                    self.recovery.forget_cut(thread_id);
                     self.recovery.failed_subagents.remove(thread_id);
                     let limited = self.recovery.limits.remove(thread_id).is_some();
                     if self.recovery.ended.remove(thread_id).is_some() || limited {
@@ -836,6 +860,7 @@ impl State {
                     touched.push(thread_id);
                 }
                 Event::ThreadRewound { thread_id, .. } => {
+                    self.recovery.forget_cut(thread_id);
                     let queued = self.queued.remove(thread_id).unwrap_or_default();
                     let unsent: VecDeque<_> = queued
                         .into_iter()
@@ -936,6 +961,7 @@ impl State {
             return false;
         };
         let running = thread.active_turn_id.clone();
+        self.recovery.forget_cut(thread_id);
         if self.recovery.awaited.remove(thread_id).is_some() {
             self.save_recovery(thread_id);
         }

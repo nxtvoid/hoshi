@@ -48,14 +48,33 @@ pub(crate) fn full_name(repository: &RepositoryRef) -> String {
     )
 }
 
+/// A point of a thread's conversation: its rewinds so far and the turn it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Moment(u32, Option<String>);
+
 impl State {
+    /// Where the thread's conversation is, for what its agent asks for now.
+    pub(crate) fn agent_moment(&self, thread_id: &str) -> Moment {
+        Moment(
+            self.agent_rewinds.get(thread_id).copied().unwrap_or(0),
+            self.model
+                .thread(thread_id)
+                .and_then(|thread| thread.active_turn_id.clone()),
+        )
+    }
+
     /// The agent read pull request `number` in `repository`, or read that its branch has none.
+    /// Not when the conversation left the moment it `asked`: it never got the answer.
     pub(crate) fn agent_read(
         &mut self,
         thread_id: &str,
+        asked: &Moment,
         repository: &RepositoryRef,
         number: Option<u32>,
     ) {
+        if self.agent_moment(thread_id) != *asked {
+            return;
+        }
         let key = repository_key(repository);
         let before = self.agent_repositories.get(thread_id);
         let mut known = match before {
@@ -90,8 +109,21 @@ impl State {
         self.save_recovery(thread_id);
     }
 
+    /// The thread's agent starts a turn, so from here on it knows the project's repository.
+    pub(crate) fn agent_starts(&mut self, thread_id: &str) {
+        let repository = self
+            .model
+            .thread(thread_id)
+            .and_then(|thread| self.repositories.get(thread.project_id.as_ref()?))
+            .cloned();
+        if let Some(repository) = repository {
+            self.remember_agent_repository(thread_id, &repository);
+        }
+    }
+
     /// The thread's conversation went back to an earlier point.
     pub(crate) fn agent_rewound(&mut self, thread_id: &str) {
+        *self.agent_rewinds.entry(thread_id.to_owned()).or_default() += 1;
         if let Some(known) = self.agent_repositories.get_mut(thread_id) {
             *known = known.earlier();
         }
@@ -112,6 +144,32 @@ impl State {
             self.agent_repositories.insert(thread_id.to_owned(), known);
             self.save_recovery(thread_id);
         }
+    }
+
+    /// The agent of `to` gets words of `from`'s conversation, and with them numbers that may be
+    /// of another repository than the one it knows.
+    pub(crate) fn agent_told(&mut self, from: &str, to: &str) {
+        let project = |id: &str| self.model.thread(id)?.project_id.clone();
+        if from == to || project(from).is_none() || project(from) != project(to) {
+            return;
+        }
+        self.agent_starts(to);
+        let (Some(from), Some(known)) = (
+            self.agent_repositories.get(from),
+            self.agent_repositories.get(to),
+        ) else {
+            return;
+        };
+        let same = from.repository == known.repository;
+        if known.read.is_some() || (same && from.read.is_none()) {
+            return;
+        }
+        let known = KnownRepository {
+            repository: known.repository.clone(),
+            read: from.read.clone().filter(|_| same).or(Some(BTreeSet::new())),
+        };
+        self.agent_repositories.insert(to.to_owned(), known);
+        self.save_recovery(to);
     }
 
     /// Refuses a write to a repository `origin` moved to and the agent hasn't read in, or to

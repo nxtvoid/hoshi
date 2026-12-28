@@ -4,7 +4,7 @@
 use crate::bitbucket_tools::refuse_unread_origin;
 use crate::source_control::{self, PushFailure};
 use crate::{
-    PullRequestJob, State, git, lock, pull_request_link, read_branches, refresh_thread_origin,
+    PullRequestJob, State, confirm_thread_origin, git, lock, pull_request_link, read_branches,
 };
 use hoshi_core::{ForgeKind, PullRequest, PullRequestState};
 use hoshi_forge::{Forge, ForgeError, NewPullRequest, RepositoryRef};
@@ -50,7 +50,7 @@ fn verify_publish_target(
     expected: &RepositoryRef,
     expected_push_url: &str,
 ) -> Result<(), String> {
-    refresh_thread_origin(shared, caller);
+    confirm_thread_origin(shared, caller);
     let unchanged = {
         let state = lock(shared);
         !state.has_origin_failure_for_thread(caller)
@@ -77,8 +77,8 @@ pub(crate) fn create_pull_request(
     let body = arguments["description"].as_str().unwrap_or_default();
     let draft = arguments["draft"].as_bool().unwrap_or(false);
     let shared = state.upgrade().ok_or("hoshi is closing")?;
-    refresh_thread_origin(&shared, caller);
-    let (cwd, target) = {
+    confirm_thread_origin(&shared, caller);
+    let (cwd, target, asked) = {
         let state = lock(&shared);
         if let Some(number) = state.pull_request_links.get(caller) {
             return Err(format!(
@@ -90,7 +90,7 @@ pub(crate) fn create_pull_request(
         if let Some((_, repository)) = &target {
             state.refuse_unread(caller, repository, None)?;
         }
-        (state.cwd(caller), target)
+        (state.cwd(caller), target, state.agent_moment(caller))
     };
     let cwd = cwd.ok_or("this thread no longer exists")?;
     let (forge, repository) = target
@@ -159,7 +159,7 @@ pub(crate) fn create_pull_request(
     read_branches(state, &[caller.to_owned()]);
     let displayed = {
         let mut state = lock(&shared);
-        state.agent_read(caller, &repository, Some(created.number));
+        state.agent_read(caller, &asked, &repository, Some(created.number));
         let job = PullRequestJob {
             thread_id: caller.to_owned(),
             source: crate::PullRequestSource::Branch(branch.clone()),

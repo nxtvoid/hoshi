@@ -570,7 +570,9 @@ impl State {
             return None;
         }
         let root = self.model.project(project_id)?.workspace_root.clone();
-        if self.reused_branches.contains_key(thread_id) {
+        if self.reused_branches.contains_key(thread_id)
+            || self.pending_wakes.contains_key(thread_id)
+        {
             return None;
         }
         if let Some(pr) = self.pull_requests.get(thread_id) {

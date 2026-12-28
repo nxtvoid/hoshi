@@ -2,6 +2,8 @@ use crate::*;
 use hoshi_core::record_pull_request_watch;
 
 const ORIGIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+/// How many times in a row `origin` is read again because its config changed meanwhile.
+pub(crate) const ORIGIN_TRIES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ConfigStamp {
@@ -23,10 +25,12 @@ fn config_stamp(path: &Path) -> Option<ConfigStamp> {
     })
 }
 
-fn has_git_marker_in_ancestors(root: &str) -> bool {
-    Path::new(root).ancestors().any(|dir| {
+/// The `.git` that says which repository `root` is in.
+fn nearest_git_marker(root: &str) -> Option<PathBuf> {
+    Path::new(root).ancestors().find_map(|dir| {
         let dot_git = dir.join(".git");
-        dot_git.is_file() || dot_git.join("HEAD").is_file() || dot_git.join("config").is_file()
+        (dot_git.is_file() || dot_git.join("HEAD").is_file() || dot_git.join("config").is_file())
+            .then_some(dot_git)
     })
 }
 
@@ -94,59 +98,62 @@ pub(crate) enum OriginRecord {
     Ignored,
     Fresh,
     Stale,
+    /// One that started later was recorded first.
+    Superseded,
     Updated,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OriginRead {
     pub(crate) config: Option<PathBuf>,
     stamp: Option<ConfigStamp>,
-    /// The other config files git read, such as those `.git/config` includes.
+    marker: Option<PathBuf>,
+    /// See [`git::config_files`].
     others: Vec<(PathBuf, Option<ConfigStamp>)>,
     url: Option<String>,
 }
 
 impl OriginRead {
+    /// Whether nothing `origin` comes from changed. The files outside the repository may be on
+    /// a slow drive, so never under the `State` lock: see [`Self::looks_fresh`].
     pub(crate) fn is_fresh(&self, root: &str) -> bool {
-        if self
-            .others
-            .iter()
-            .any(|(path, stamp)| config_stamp(path) != *stamp)
-        {
-            return false;
-        }
-        match (&self.config, self.stamp) {
-            (Some(config), Some(stamp)) => config_stamp(config) == Some(stamp),
-            (Some(_), None) => false,
-            (None, _) => !has_git_marker_in_ancestors(root),
-        }
+        self.looks_fresh(root)
+            && self
+                .others
+                .iter()
+                .all(|(path, stamp)| config_stamp(path) == *stamp)
+    }
+
+    /// Whether the project's repository and its own config are as they were.
+    fn looks_fresh(&self, root: &str) -> bool {
+        nearest_git_marker(root) == self.marker
+            && match (&self.config, self.stamp) {
+                (Some(config), Some(stamp)) => config_stamp(config) == Some(stamp),
+                (Some(_), None) => false,
+                (None, _) => self.marker.is_none(),
+            }
     }
 }
 
 /// Reads the project's `origin` and stamps the config it comes from beforehand so a concurrent
 /// edit invalidates the stamp instead of hiding behind a fresh one.
-pub(crate) fn read_origin_snapshot(
-    root: &str,
-    known_config: Option<PathBuf>,
-) -> Option<OriginRead> {
-    let config = match known_config.filter(|path| path.exists()) {
-        Some(path) => Some(path),
-        None => git::read_common_dir(root)
-            .ok()?
-            .map(|dir| dir.join("config")),
-    };
-    let Some(config) = config else {
+pub(crate) fn read_origin_snapshot(root: &str) -> Option<OriginRead> {
+    let marker = nearest_git_marker(root);
+    let Some(layout) = git::read_layout(root).ok()? else {
         return Some(OriginRead {
             config: None,
             stamp: None,
+            marker,
             others: Vec::new(),
             url: None,
         });
     };
+    let config = layout.common_dir.join("config");
     let stamp = config_stamp(&config)?;
-    let others = git::config_files(root)
+    let others = git::config_files(root, &layout)
         .ok()?
         .into_iter()
+        .chain(marker.clone().filter(|marker| marker.is_file()))
         .map(|path| {
             let stamp = config_stamp(&path);
             (path, stamp)
@@ -156,9 +163,26 @@ pub(crate) fn read_origin_snapshot(
     Some(OriginRead {
         config: Some(config),
         stamp: Some(stamp),
+        marker,
         others,
         url,
     })
+}
+
+/// Reads `origin` with `read` until its config stays as it was meanwhile.
+pub(crate) fn read_settled_origin(
+    root: &str,
+    known_config: Option<PathBuf>,
+    read: impl Fn(&str) -> Option<OriginRead>,
+) -> Result<OriginRead, OriginFailure> {
+    for _ in 0..ORIGIN_TRIES {
+        match read(root) {
+            Some(read) if read.is_fresh(root) => return Ok(read),
+            Some(_) => {}
+            None => return Err(OriginFailure::for_root(root, known_config)),
+        }
+    }
+    Err(OriginFailure::unsettled())
 }
 
 impl State {
@@ -209,6 +233,7 @@ impl State {
         self.next_origin_read
     }
 
+    /// Whether `origin` is to be read again, as far as can be told under the lock.
     pub(crate) fn origin_is_stale(&self, thread_id: &str) -> bool {
         let Some(project) = self
             .model
@@ -228,7 +253,7 @@ impl State {
             || !self
                 .origins_read
                 .get(project)
-                .is_some_and(|existing| existing.is_fresh(root))
+                .is_some_and(|existing| existing.looks_fresh(root))
     }
 
     /// Reads the `origin` of the thread's project when it has not been read yet or its git
@@ -245,6 +270,7 @@ impl State {
         self.read_project_origin(&project);
     }
 
+    /// Under the lock, so only where an answer can't wait for [`refresh_project_origin`].
     pub(crate) fn read_project_origin(&mut self, project: &str) {
         let Some(root) = self
             .model
@@ -253,42 +279,22 @@ impl State {
         else {
             return;
         };
-        for _ in 0..2 {
-            let has_failure = self.origin_failures.contains_key(project);
-            if !has_failure
-                && self
-                    .origins_read
-                    .get(project)
-                    .is_some_and(|existing| existing.is_fresh(&root))
-            {
-                return;
-            }
-            if self
-                .origin_failures
-                .get(project)
-                .is_some_and(|failure| failure.is_active(&root))
-            {
-                return;
-            }
-            let generation = self.next_origin_generation();
-            let known_config = self
-                .origins_read
-                .get(project)
-                .and_then(|existing| existing.config.clone());
-            let Some(read) = read_origin_snapshot(&root, known_config.clone()) else {
-                self.record_origin_failure(
-                    project,
-                    generation,
-                    OriginFailure::for_root(&root, known_config),
-                );
-                return;
-            };
-            if self.record_origin_read(project, generation, read, false) != OriginRecord::Stale {
-                return;
-            }
+        let existing = self.origins_read.get(project);
+        let blocked = match self.origin_failures.get(project) {
+            Some(failure) => failure.is_active(&root),
+            None => existing.is_some_and(|existing| existing.is_fresh(&root)),
+        };
+        if blocked {
+            return;
         }
+        let known_config = existing.and_then(|existing| existing.config.clone());
         let generation = self.next_origin_generation();
-        self.record_origin_failure(project, generation, OriginFailure::unsettled());
+        match read_settled_origin(&root, known_config, read_origin_snapshot) {
+            Ok(read) => {
+                self.record_origin_read(project, generation, read);
+            }
+            Err(failure) => self.record_origin_failure(project, generation, failure),
+        }
     }
 
     pub(crate) fn has_origin_failure_for_thread(&self, thread_id: &str) -> bool {
@@ -333,7 +339,6 @@ impl State {
         project: &str,
         generation: u64,
         read: OriginRead,
-        force: bool,
     ) -> OriginRecord {
         let Some(root) = self
             .model
@@ -347,28 +352,30 @@ impl State {
             .get(project)
             .is_some_and(|&recorded| recorded > generation)
         {
-            return OriginRecord::Fresh;
+            let same = !self.origin_failures.contains_key(project)
+                && self.origins_read.get(project) == Some(&read);
+            return if same {
+                OriginRecord::Fresh
+            } else {
+                OriginRecord::Superseded
+            };
         }
-        let has_failure = self.origin_failures.contains_key(project);
-        if !force
-            && !has_failure
-            && self
-                .origins_read
-                .get(project)
-                .is_some_and(|existing| existing.is_fresh(&root))
-        {
-            if read.is_fresh(&root) {
-                self.origin_generations
-                    .insert(project.to_owned(), generation);
-            }
-            return OriginRecord::Fresh;
-        }
-        if !read.is_fresh(&root) {
+        if !read.looks_fresh(&root) {
             return OriginRecord::Stale;
         }
         self.origin_generations
             .insert(project.to_owned(), generation);
-        self.origin_failures.remove(project);
+        let has_failure = self.origin_failures.remove(project).is_some();
+        let existing = self.origins_read.get(project);
+        if !has_failure && existing == Some(&read) {
+            return OriginRecord::Fresh;
+        }
+        let moved = existing.is_some_and(|existing| existing.config != read.config);
+        if let Some(watcher) = &self.watcher
+            && moved
+        {
+            watcher.unwatch(project);
+        }
         if let Some(git_dir) = read.config.as_deref().and_then(Path::parent)
             && self
                 .watcher
@@ -393,7 +400,6 @@ impl State {
         } else if previous.as_ref().is_some_and(|old| old.url != read.url) {
             self.clear_repository(project);
         } else if previous.is_none()
-            && read.config.is_some()
             && !self.repositories.contains_key(project)
             && !restored_threads.is_empty()
         {
@@ -474,6 +480,14 @@ impl State {
         }
     }
 
+    /// Hands over the news that waits in any thread, such as some that couldn't be recorded.
+    pub(crate) fn deliver_all_pending_wakes(&mut self) {
+        let waiting: Vec<String> = self.pending_wakes.keys().cloned().collect();
+        for id in waiting {
+            self.deliver_pending_wakes(&id);
+        }
+    }
+
     fn project_of(&self, thread_id: &str) -> Option<&str> {
         self.model.thread(thread_id)?.project_id.as_deref()
     }
@@ -484,18 +498,12 @@ impl State {
         let now = Instant::now();
         self.model
             .threads()
-            .filter_map(|thread| {
-                let project = thread.project_id.as_ref()?;
-                let due = || {
-                    self.repositories.get(project).is_some_and(|repository| {
-                        self.pull_requests.is_due(&thread.id, repository.forge, now)
-                    })
-                };
-                (thread.watching_pull_request
+            .filter(|thread| {
+                thread.watching_pull_request
                     || self.pending_wakes.contains_key(&thread.id)
-                    || (!thread.archived && due()))
-                .then(|| project.clone())
+                    || self.due_pull_request_job(thread, now).is_some()
             })
+            .filter_map(|thread| thread.project_id.clone())
             .collect()
     }
 
@@ -618,6 +626,9 @@ impl State {
         self.pull_requests
             .get(thread_id)
             .is_some_and(|pr| pr.url == url)
+            && self
+                .project_of(thread_id)
+                .is_some_and(|project| self.repositories.contains_key(project))
             && !self.has_origin_failure_for_thread(thread_id)
             && !self.link_is_elsewhere(thread_id)
     }
@@ -663,29 +674,41 @@ impl State {
         let now = Instant::now();
         self.model
             .threads()
-            .filter(|thread| !thread.archived || self.pull_requests.has_open(&thread.id))
             .filter_map(|thread| {
-                let repository = self.repositories.get(thread.project_id.as_ref()?)?;
-                if !self.pull_requests.is_due(&thread.id, repository.forge, now) {
-                    return None;
-                }
-                let forge = self.forges.get(&repository.forge)?.clone();
-                let source = match self.pull_request_links.get(&thread.id) {
-                    Some(number) if self.link_matches(&thread.id, repository) => {
-                        PullRequestSource::Linked(*number)
-                    }
-                    Some(_) => return None,
-                    None => PullRequestSource::Branch(thread.branch.clone()?),
-                };
-                let job = PullRequestJob {
-                    source,
-                    thread_id: thread.id.clone(),
-                    repository: repository.clone(),
-                    forge,
-                };
+                let job = self.due_pull_request_job(thread, now)?;
                 Some((job, self.pull_requests.revision(&thread.id)))
             })
             .collect()
+    }
+
+    /// The read of the thread's pull request that is due, if any. An archived thread has one
+    /// while its pull request is open, or the news that it isn't is still to be told.
+    fn due_pull_request_job(
+        &self,
+        thread: &hoshi_core::Thread,
+        now: Instant,
+    ) -> Option<PullRequestJob> {
+        let read = !thread.archived
+            || thread.watching_pull_request
+            || self.pull_requests.has_open(&thread.id);
+        let repository = self.repositories.get(thread.project_id.as_ref()?)?;
+        if !read || !self.pull_requests.is_due(&thread.id, repository.forge, now) {
+            return None;
+        }
+        let forge = self.forges.get(&repository.forge)?.clone();
+        let source = match self.pull_request_links.get(&thread.id) {
+            Some(number) if self.link_matches(&thread.id, repository) => {
+                PullRequestSource::Linked(*number)
+            }
+            Some(_) => return None,
+            None => PullRequestSource::Branch(thread.branch.clone()?),
+        };
+        Some(PullRequestJob {
+            source,
+            thread_id: thread.id.clone(),
+            repository: repository.clone(),
+            forge,
+        })
     }
 
     pub(crate) fn apply_pull_request_sync(

@@ -7,6 +7,7 @@ mod timeline;
 
 use super::changes::{ChangedFiles, DiffEvent, Files, Quoted, Remarks, Source, totals};
 use super::panel_message;
+use crate::composer::command_error_message;
 use crate::m;
 use crate::state::Workspace;
 pub use actions::PullRequestForge;
@@ -1026,7 +1027,7 @@ impl PullRequestSurface {
         });
     }
 
-    fn address_comments(&mut self, prompt: String, cx: &mut Context<Self>) {
+    pub(in crate::panel) fn address_comments(&mut self, prompt: String, cx: &mut Context<Self>) {
         self.tell_agent(prompt, hoshi_core::MessageAuthor::Hoshi, cx, |_, _| {});
     }
 
@@ -1042,6 +1043,7 @@ impl PullRequestSurface {
             return;
         };
         self.sending = true;
+        self.error = None;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
         let send = hoshi_core::Command::MessageSend {
@@ -1059,7 +1061,7 @@ impl PullRequestSurface {
                 this.sending = false;
                 match sent {
                     Ok(_) => done(this, cx),
-                    Err(error) => eprintln!("hoshi: could not message the agent: {error}"),
+                    Err(error) => this.error = Some(command_error_message(&error)),
                 }
                 cx.notify();
             })

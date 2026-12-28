@@ -1097,6 +1097,21 @@ fn actions(forge: &FakeForge) -> Vec<hoshi_core::PullRequestAction> {
 }
 
 #[gpui_kit::test]
+fn a_message_the_agent_does_not_get_says_so(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "pr-message-refused", 0);
+    let surface = pull_request_surface(&mut h, Arc::new(FakeForge::default()));
+    surface.update(&mut h.cx, |surface, cx| {
+        surface.address_comments("Address them".into(), cx)
+    });
+    redraw(&mut h.cx);
+    assert_eq!(
+        surface.read_with(&h.cx, |surface, _| surface.error().map(str::to_owned)),
+        Some(crate::m::forge_error_unavailable())
+    );
+    assert!(h.cx.debug_bounds("pr-error").is_some(), "the error shows");
+}
+
+#[gpui_kit::test]
 fn switching_prs_replaces_the_code_view_and_unlinking_drops_it(cx: &mut TestAppContext) {
     let mut h = harness(cx, "pr-code-switch", 0);
     let surface = pull_request_surface(&mut h, Arc::new(FakeForge::default()));

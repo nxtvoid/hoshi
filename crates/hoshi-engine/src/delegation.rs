@@ -397,7 +397,7 @@ impl State {
             "task_status" => self.task_status(caller, arguments),
             "task_cancel" => self.task_cancel(caller, arguments),
             "thread_list" => self.list_threads(caller, arguments),
-            "thread_read" => self.read_thread(arguments),
+            "thread_read" => self.read_thread(caller, arguments),
             "thread_send" => self.send_to_thread(caller, arguments),
             "thread_snooze" => self.snooze_thread(caller, arguments),
             "thread_queue" => self.queue_tool(caller, arguments),

@@ -261,6 +261,7 @@ pub fn error_text(error: &CommandError) -> String {
         CommandError::NothingToCommit { .. } => m::git_error_nothing_to_commit(),
         CommandError::CommitMessageUnavailable { .. } => m::git_error_commit_message(),
         CommandError::PushBehind { .. } => m::git_error_push_behind(),
+        CommandError::OriginChanged { .. } => m::git_error_origin_changed(),
         CommandError::NoRemote { .. } => m::git_blocked_no_remote(),
         CommandError::DetachedHead { .. } => m::git_blocked_detached(),
         CommandError::NoBaseBranch { .. } => m::git_error_no_base_branch(),

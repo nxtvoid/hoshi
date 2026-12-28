@@ -90,6 +90,7 @@ pub(crate) fn command_error_message(error: &CommandError) -> String {
         CommandError::NoCheckpoint { .. } => m::error_no_checkpoint(),
         CommandError::FolderUnavailable { path } => m::error_folder_unavailable(path),
         CommandError::GitFailed { detail } => m::error_git_failed(detail),
+        CommandError::ForgeUnavailable => m::forge_error_unavailable(),
         _ => m::error_generic(),
     }
 }

@@ -1,10 +1,11 @@
 //! What agents of threads on Bitbucket read and do on pull requests and their Pipelines, with
 //! the user's stored credentials, which they never see. On GitHub, agents use `gh`.
 
+use crate::agent_repository::Moment;
 use crate::agent_repository::full_name;
 use crate::pull_request_link::same_repository;
 use crate::pull_request_tool::{agent_error, text};
-use crate::{State, git, lock, refresh_thread_origin};
+use crate::{State, confirm_thread_origin, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
@@ -120,7 +121,7 @@ impl Target {
 
 /// Refuses to write once `origin` can't be read, or isn't where the agent read the target.
 fn refuse_moved(shared: &Mutex<State>, caller: &str, target: &Target) -> Result<(), String> {
-    refresh_thread_origin(shared, caller);
+    confirm_thread_origin(shared, caller);
     let state = lock(shared);
     refuse_unread_origin(&state, caller)?;
     let current = state
@@ -147,13 +148,25 @@ pub(crate) fn refuse_unread_origin(state: &State, caller: &str) -> Result<(), St
     Ok(())
 }
 
+/// What a call wants its target for.
+enum Use<'a> {
+    /// To read it, asked for at that moment.
+    Read(&'a Moment),
+    Write,
+}
+
 fn target(
     shared: &Mutex<State>,
     caller: &str,
     arguments: &Value,
-    write: bool,
+    wanted: Use<'_>,
 ) -> Result<Target, String> {
-    refresh_thread_origin(shared, caller);
+    let write = matches!(wanted, Use::Write);
+    if write {
+        confirm_thread_origin(shared, caller);
+    } else {
+        refresh_thread_origin(shared, caller);
+    }
     let (forge, repository, known, cwd) = {
         let state = lock(shared);
         if write {
@@ -196,8 +209,8 @@ fn target(
                 Some(found) => found.number,
                 None => {
                     let name = full_name(&repository);
-                    if !write {
-                        lock(shared).agent_read(caller, &repository, None);
+                    if let Use::Read(asked) = wanted {
+                        lock(shared).agent_read(caller, asked, &repository, None);
                     }
                     return Err(format!(
                         "{branch} has no pull request in {name}: pass `number`"
@@ -224,17 +237,19 @@ pub(crate) fn call(
     arguments: &Value,
 ) -> Result<Value, String> {
     let shared = weak.upgrade().ok_or("hoshi is closing")?;
+    let asked = lock(&shared).agent_moment(caller);
+    let reads = || Use::Read(&asked);
     match tool {
         READ => {
-            let target = target(&shared, caller, arguments, false)?;
+            let target = target(&shared, caller, arguments, reads())?;
             let answer = read(&target, arguments)?;
-            lock(&shared).agent_read(caller, &target.repository, Some(target.number));
+            lock(&shared).agent_read(caller, &asked, &target.repository, Some(target.number));
             Ok(answer)
         }
         ACT => {
             let action = Asked::from(arguments)?;
             allow(&lock(&shared), caller, &action)?;
-            let target = target(&shared, caller, arguments, true)?;
+            let target = target(&shared, caller, arguments, Use::Write)?;
             let done = act(&target, action, arguments, &|| {
                 refuse_moved(&shared, caller, &target)
             });
@@ -242,15 +257,15 @@ pub(crate) fn call(
             done
         }
         IMAGES => {
-            let target = target(&shared, caller, arguments, false)?;
+            let target = target(&shared, caller, arguments, reads())?;
             let (summary, detail) = (target.summary()?, target.detail()?);
             drop(shared);
             image_requests::request_images(weak, caller, &summary, &detail, arguments)
         }
-        LOGS => logs(&target(&shared, caller, arguments, false)?, arguments),
+        LOGS => logs(&target(&shared, caller, arguments, reads())?, arguments),
         RERUN => {
             may_rerun(&lock(&shared), caller)?;
-            let target = target(&shared, caller, arguments, true)?;
+            let target = target(&shared, caller, arguments, Use::Write)?;
             let done = rerun(&target, arguments, &|| {
                 refuse_moved(&shared, caller, &target)
             });

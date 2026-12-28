@@ -510,6 +510,7 @@ impl State {
         self.pull_requests.forget(thread_id);
         self.pull_request_links.remove(thread_id);
         self.agent_repositories.remove(thread_id);
+        self.agent_rewinds.remove(thread_id);
         self.restored_pull_requests.remove(thread_id);
         self.branch_checks.remove(thread_id);
         self.issues.links.remove(thread_id);

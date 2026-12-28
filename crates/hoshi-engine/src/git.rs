@@ -499,25 +499,45 @@ pub fn read_origin_url(dir: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// The config files git reads for `dir`, those it includes among them.
-pub fn config_files(dir: &str) -> Result<Vec<PathBuf>, String> {
-    let listed = stdout(
-        dir,
-        &["config", "--list", "--show-origin", "--name-only", "-z"],
-    )?;
+/// The files whose change may change the config git reads for the checkout at `layout`: those it
+/// reads, those it is told to include and the user's own, there or not, and `HEAD` when an
+/// include depends on the branch.
+pub fn config_files(dir: &str, layout: &Layout) -> Result<Vec<PathBuf>, String> {
+    let listed = stdout(dir, &["config", "--list", "--show-origin", "-z"])?;
+    let homes: Vec<PathBuf> = std::env::home_dir()
+        .into_iter()
+        .chain(std::env::var_os("HOME").map(PathBuf::from))
+        .collect();
     let mut files: Vec<PathBuf> = Vec::new();
-    for file in listed
-        .split('\0')
-        .filter_map(|entry| entry.strip_prefix("file:"))
-    {
-        // Relative to the top of the checkout, which `dir` may be inside of.
-        let found = Path::new(dir)
-            .ancestors()
-            .map(|ancestor| ancestor.join(file))
-            .find(|path| path.is_file());
-        if let Some(found) = found.filter(|found| !files.contains(found)) {
-            files.push(found);
+    let mut add = |file: PathBuf| {
+        if !files.contains(&file) {
+            files.push(file);
         }
+    };
+    for home in &homes {
+        add(home.join(".gitconfig"));
+        add(home.join(".config").join("git").join("config"));
+    }
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+        add(PathBuf::from(config).join("git").join("config"));
+    }
+    let mut entries = listed.split('\0');
+    while let (Some(origin), Some(entry)) = (entries.next(), entries.next()) {
+        let Some(file) = origin.strip_prefix("file:") else {
+            continue;
+        };
+        let file = layout.top.join(file);
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")) {
+            match value.strip_prefix("~/") {
+                Some(rest) => homes.iter().for_each(|home| add(home.join(rest))),
+                None => add(file.parent().unwrap_or(&layout.top).join(value)),
+            }
+            if key.starts_with("includeif.onbranch:") {
+                add(layout.git_dir.join("HEAD"));
+            }
+        }
+        add(file);
     }
     Ok(files)
 }
@@ -556,19 +576,46 @@ pub fn origin_url(dir: &str) -> Option<String> {
     read_origin_url(dir).ok().flatten()
 }
 
-/// The `.git` folder shared by the repository at `dir` and all its worktrees. `Ok(None)` when
-/// `dir` is not in a git repository; `Err` when git failed to inspect it. Requires Git 2.31+
-/// for `--path-format=absolute`.
-pub fn read_common_dir(dir: &str) -> Result<Option<PathBuf>, String> {
+/// Where the repository at a folder is.
+pub struct Layout {
+    /// The `.git` folder all its worktrees share.
+    pub common_dir: PathBuf,
+    /// The checkout's own: another folder in a linked worktree.
+    git_dir: PathBuf,
+    /// The top of the checkout, which git names its config files from.
+    top: PathBuf,
+}
+
+/// `Ok(None)` when `dir` is not in a git repository; `Err` when git failed to inspect it.
+/// Requires Git 2.31+ for `--path-format=absolute`.
+pub fn read_layout(dir: &str) -> Result<Option<Layout>, String> {
     let mut command = command(
         dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+            "--show-prefix",
+        ],
     );
     command.env("LC_ALL", "C");
     let output = execute(command, Pace::Quick, None).map_err(|error| error.to_string())?;
     if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        return Ok((!path.is_empty()).then(|| PathBuf::from(normalize(&path))));
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let mut lines = printed.lines();
+        let mut next = || lines.next().unwrap_or_default().trim();
+        let (common_dir, git_dir, prefix) = (next(), next(), next());
+        if common_dir.is_empty() {
+            return Ok(None);
+        }
+        let inside = Path::new(prefix).components().count();
+        let dir = PathBuf::from(normalize(dir));
+        return Ok(Some(Layout {
+            common_dir: PathBuf::from(normalize(common_dir)),
+            git_dir: PathBuf::from(normalize(git_dir)),
+            top: dir.ancestors().nth(inside).unwrap_or(&dir).to_owned(),
+        }));
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if stderr
@@ -586,6 +633,12 @@ pub fn read_common_dir(dir: &str) -> Result<Option<PathBuf>, String> {
     } else {
         Err(stderr)
     }
+}
+
+/// The `.git` folder shared by the repository at `dir` and all its worktrees, as
+/// [`read_layout`] finds it.
+pub fn read_common_dir(dir: &str) -> Result<Option<PathBuf>, String> {
+    read_layout(dir).map(|layout| layout.map(|layout| layout.common_dir))
 }
 
 /// The `.git` folder shared by the repository at `dir` and all its worktrees.

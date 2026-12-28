@@ -142,7 +142,7 @@ impl Engine {
         forge_id: &str,
         action: &PullRequestAction,
     ) -> Result<(), CommandError> {
-        refresh_thread_origin(&self.state, thread_id);
+        confirm_thread_origin(&self.state, thread_id);
         let (forge, repository, number, ticket, viewer, asked, identity) = {
             let mut state = lock(&self.state);
             if state.has_origin_failure_for_thread(thread_id) {
