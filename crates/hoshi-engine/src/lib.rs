@@ -1678,7 +1678,9 @@ pub(crate) fn watch_project_dir(state: Weak<Mutex<State>>, project_id: String, g
         let Some(watcher) = watcher else {
             return;
         };
-        if !watcher.watch(&project_id, git_dir) {
+        let failed = !watcher.watch(&project_id, git_dir.clone());
+        // Trying again right away wouldn't help, unless the project is in another folder by now.
+        if failed && lock(&shared).reads_origin_in(&project_id, &git_dir) {
             return;
         }
         if lock(&shared).model.project(&project_id).is_none() {
@@ -1731,19 +1733,24 @@ fn watch_projects(state: Weak<Mutex<State>>, projects: Vec<(String, String)>) {
             let Some(shared) = state.upgrade() else {
                 return;
             };
-            let watcher = lock(&shared).watcher.clone();
-            if let Some(watcher) = watcher
-                && let Ok(Some(git_dir)) = git::read_common_dir(&root)
-            {
-                let _ = watcher.watch(&project_id, git_dir);
-                if lock(&shared).model.project(&project_id).is_none() {
-                    watcher.unwatch(&project_id);
-                    continue;
-                }
-            }
-            refresh_project_origin(&shared, &project_id, false);
+            let git_dir = git::read_common_dir(&root).ok().flatten();
+            start_watching(&shared, &project_id, git_dir);
         }
     });
+}
+
+/// Watches the `.git` folder found for the project, then reads `origin`: always, as another
+/// read may have found the project in another folder meanwhile, and this one follows that.
+fn start_watching(shared: &Mutex<State>, project_id: &str, git_dir: Option<PathBuf>) {
+    let watcher = lock(shared).watcher.clone();
+    if let (Some(watcher), Some(git_dir)) = (watcher, git_dir) {
+        let _ = watcher.watch(project_id, git_dir);
+        if lock(shared).model.project(project_id).is_none() {
+            watcher.unwatch(project_id);
+            return;
+        }
+    }
+    refresh_project_origin(shared, project_id, true);
 }
 
 /// Reads each thread's branch with git, off the lock, and records changes.

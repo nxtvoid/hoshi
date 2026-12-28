@@ -8295,6 +8295,8 @@ fn a_project_folder_that_becomes_its_own_repository_leaves_the_one_around_it() {
     wait_until(|| lock(&harness.engine.state).repositories["p"].name == "market");
 
     // A watch asked for before the move ends after it, and one that failed is tried again.
+    start_watching(&harness.engine.state, "p", Some(around.clone()));
+    wait_until(follows);
     watcher.watch("p", around);
     refresh_project_origin(&harness.engine.state, "p", true);
     wait_until(follows);
