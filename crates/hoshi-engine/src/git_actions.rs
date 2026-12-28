@@ -200,15 +200,15 @@ impl Engine {
                                 pull_request_link::same_repository(&current, &repository)
                             })
                     };
-                    let checkout_matches = source_control::verified_push_target(&cwd, &repository)
-                        .is_some_and(|target| target.url == push_target.url);
+                    let checkout_matches = source_control::verified_push_url(&cwd, &repository)
+                        .is_some_and(|url| url == push_target.url);
                     if !still_matches || !checkout_matches {
                         return Err(CommandError::ForgeUnavailable);
                     }
                     Ok(())
                 };
                 verify_target()?;
-                source_control::record_origin_tracking(&cwd, &branch, &pushed.tip, unpublished);
+                source_control::record_origin_tracking(&cwd, &branch, &pushed, unpublished);
                 let existing = forge
                     .pull_request_for_branch(&repository, &branch)
                     .map_err(forge_error)?

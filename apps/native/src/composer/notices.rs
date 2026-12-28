@@ -240,7 +240,13 @@ impl Composer {
                     .disabled(prompt.is_none() || running)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(prompt) = prompt.clone() {
-                            this.address_comments(thread_id.clone(), url.clone(), prompt, count, cx)
+                            this.address_comments(
+                                thread_id.clone(),
+                                (url.clone(), detail_revision),
+                                prompt,
+                                count,
+                                cx,
+                            )
                         }
                     })),
             )
@@ -283,17 +289,13 @@ impl Composer {
     fn address_comments(
         &mut self,
         thread_id: String,
-        url: String,
+        (url, detail_revision): (String, u64),
         prompt: String,
         count: u32,
         cx: &mut Context<Self>,
     ) {
         let workspace = self.workspace.read(cx);
-        if workspace
-            .pull_requests
-            .get(&thread_id)
-            .is_none_or(|pr| pr.url != url)
-        {
+        if !workspace.pull_request_detail_is_current(&thread_id, &url, detail_revision) {
             return;
         }
         let engine = workspace.engine.clone();
@@ -318,7 +320,7 @@ impl Composer {
                             .notices
                             .reviews
                             .get_mut(&thread_id)
-                            .filter(|r| r.url == url)
+                            .filter(|r| r.url == url && r.detail_revision == detail_revision)
                         {
                             review.addressed = Some(count);
                         }

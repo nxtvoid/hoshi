@@ -1,7 +1,7 @@
 //! What agents of threads on Bitbucket read and do on pull requests and their Pipelines, with
 //! the user's stored credentials, which they never see. On GitHub, agents use `gh`.
 
-use crate::pull_request_link::same_repository;
+use crate::agent_repository::full_name;
 use crate::pull_request_tool::{agent_error, text};
 use crate::{State, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
@@ -117,29 +117,6 @@ impl Target {
     }
 }
 
-fn full_name(repository: &RepositoryRef) -> String {
-    format!(
-        "{}/{}/{}",
-        repository.host, repository.owner, repository.name
-    )
-}
-
-/// Refuses a write to a repository the thread's agent doesn't know `origin` moved to.
-pub(crate) fn refuse_moved_origin(
-    state: &State,
-    caller: &str,
-    repository: &RepositoryRef,
-) -> Result<(), String> {
-    match state.agent_repositories.get(caller) {
-        Some(known) if !same_repository(known, repository) => Err(format!(
-            "nothing was done: the project's `origin` moved from {} to {}, so numbers and ids you had may name something else. Call pull_request_read, check that is where you mean to act, then call again",
-            full_name(known),
-            full_name(repository)
-        )),
-        _ => Ok(()),
-    }
-}
-
 fn target(
     shared: &Mutex<State>,
     caller: &str,
@@ -160,7 +137,7 @@ fn target(
             .filter(|(forge, _)| forge.kind() == ForgeKind::Bitbucket)
             .ok_or("this thread's repository isn't on Bitbucket: use the forge's own CLI, such as `gh`")?;
         if write {
-            refuse_moved_origin(&state, caller, &repository)?;
+            state.refuse_unread(caller, &repository, None)?;
         }
         (
             forge,
@@ -193,9 +170,7 @@ fn target(
                 None => {
                     let name = full_name(&repository);
                     if !write {
-                        lock(shared)
-                            .agent_repositories
-                            .insert(caller.to_owned(), repository);
+                        lock(shared).agent_read(caller, &repository, None);
                     }
                     return Err(format!(
                         "{branch} has no pull request in {name}: pass `number`"
@@ -204,6 +179,9 @@ fn target(
             }
         }
     };
+    if write {
+        lock(shared).refuse_unread(caller, &repository, Some(number))?;
+    }
     Ok(Target {
         forge,
         repository,
@@ -222,9 +200,7 @@ pub(crate) fn call(
         READ => {
             let target = target(&shared, caller, arguments, false)?;
             let answer = read(&target, arguments)?;
-            lock(&shared)
-                .agent_repositories
-                .insert(caller.to_owned(), target.repository);
+            lock(&shared).agent_read(caller, &target.repository, Some(target.number));
             Ok(answer)
         }
         ACT => {

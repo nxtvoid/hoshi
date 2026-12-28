@@ -355,10 +355,8 @@ impl State {
             if self.set_repository(project, repository) {
                 self.check_project_pull_requests(project);
             }
-            OriginRecord::Updated
         } else if previous.as_ref().is_some_and(|old| old.url != read.url) {
             self.clear_repository(project);
-            OriginRecord::Updated
         } else if previous.is_none()
             && read.config.is_some()
             && !self.repositories.contains_key(project)
@@ -374,10 +372,11 @@ impl State {
                     .collect(),
                 None,
             );
-            OriginRecord::Updated
-        } else {
-            OriginRecord::Updated
         }
+        if has_failure {
+            self.deliver_project_wakes(project);
+        }
+        OriginRecord::Updated
     }
 
     fn check_project_pull_requests(&mut self, project: &str) {
@@ -404,7 +403,7 @@ impl State {
             return false;
         }
         if let Some(previous) = &previous {
-            self.remember_agent_repository(project, previous);
+            self.remember_agents_repository(project, previous);
         }
         self.invalidate_repository_threads(project, previous.is_some(), Some(&repository));
         if previous.is_none() {
@@ -423,41 +422,56 @@ impl State {
                 (self.notify)(Notification::PullRequestDetailCleared(id));
             }
         }
+        self.deliver_project_wakes(project);
+        true
+    }
+
+    /// Hands over the pull request news that waited for `project`'s `origin`.
+    fn deliver_project_wakes(&mut self, project: &str) {
         let waiting: Vec<String> = self
             .pending_wakes
             .keys()
-            .filter(|id| {
-                self.model
-                    .thread(id)
-                    .is_some_and(|thread| thread.project_id.as_deref() == Some(project))
-            })
+            .filter(|id| self.project_of(id) == Some(project))
             .cloned()
             .collect();
         for id in waiting {
             self.deliver_pending_wakes(&id);
         }
-        true
+    }
+
+    fn project_of(&self, thread_id: &str) -> Option<&str> {
+        self.model.thread(thread_id)?.project_id.as_deref()
+    }
+
+    /// The projects whose `origin` couldn't be read and hold pull request news until it is.
+    pub(crate) fn unread_origins_with_wakes(&self) -> HashSet<String> {
+        self.pending_wakes
+            .keys()
+            .filter_map(|id| self.project_of(id))
+            .filter(|project| self.origin_failures.contains_key(*project))
+            .map(str::to_owned)
+            .collect()
     }
 
     pub(crate) fn clear_repository(&mut self, project: &str) -> bool {
         let removed = self.repositories.remove(project);
         if let Some(removed) = &removed {
-            self.remember_agent_repository(project, removed);
+            self.remember_agents_repository(project, removed);
         }
         self.invalidate_repository_threads(project, true, None);
         removed.is_some()
     }
 
     /// Notes that the agents of `project` knew `repository` before `origin` moved.
-    fn remember_agent_repository(&mut self, project: &str, repository: &RepositoryRef) {
-        for thread in self
+    fn remember_agents_repository(&mut self, project: &str, repository: &RepositoryRef) {
+        let threads: Vec<String> = self
             .model
             .threads()
             .filter(|thread| thread.project_id.as_deref() == Some(project))
-        {
-            self.agent_repositories
-                .entry(thread.id.clone())
-                .or_insert_with(|| repository.clone());
+            .map(|thread| thread.id.clone())
+            .collect();
+        for id in threads {
+            self.remember_agent_repository(&id, repository);
         }
     }
 
@@ -508,9 +522,12 @@ impl State {
                 .get(&id)
                 .and_then(|pr| parse_pull_request_url(&pr.url))
             {
-                self.agent_repositories.entry(id.clone()).or_insert(known);
+                self.remember_agent_repository(&id, &known);
             }
             if self.pull_request_links.contains_key(&id) {
+                if let Err(error) = self.store.forget_pull_request_detail(&id) {
+                    eprintln!("hoshi: failed to clear a saved pull request detail: {error}");
+                }
                 (self.notify)(Notification::PullRequestDetailCleared(id.clone()));
                 if repository.is_some() {
                     self.pull_requests.check_soon(&id);

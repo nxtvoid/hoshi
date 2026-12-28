@@ -1,7 +1,6 @@
 //! `create_pull_request`: the agent of a thread on Bitbucket opens its branch's pull request
 //! with the user's stored credentials, which it never sees. On GitHub, agents use `gh`.
 
-use crate::bitbucket_tools::refuse_moved_origin;
 use crate::source_control::{self, PushFailure};
 use crate::{
     PullRequestJob, State, git, lock, pull_request_link, read_branches, refresh_thread_origin,
@@ -58,8 +57,8 @@ fn verify_publish_target(
                 .project_forge(caller)
                 .is_some_and(|(_, current)| pull_request_link::same_repository(&current, expected))
     };
-    let checkout_matches = source_control::verified_push_target(cwd, expected)
-        .is_some_and(|target| target.url == expected_push_url);
+    let checkout_matches =
+        source_control::verified_push_url(cwd, expected).as_deref() == Some(expected_push_url);
     if !unchanged || !checkout_matches {
         return Err("the repository's `origin` changed while publishing: call again".into());
     }
@@ -93,7 +92,7 @@ pub(crate) fn create_pull_request(
         }
         let target = state.project_forge(caller);
         if let Some((_, repository)) = &target {
-            refuse_moved_origin(&state, caller, repository)?;
+            state.refuse_unread(caller, repository, None)?;
         }
         (state.cwd(caller), target)
     };
@@ -140,7 +139,7 @@ pub(crate) fn create_pull_request(
         })?;
     verify_publish_target(&shared, caller, &cwd, &repository, &push_target.url)?;
     let unpublished = !status.has_upstream || status.ahead > 0;
-    source_control::record_origin_tracking(&cwd, &branch, &pushed.tip, unpublished);
+    source_control::record_origin_tracking(&cwd, &branch, &pushed, unpublished);
     let request = NewPullRequest {
         head: branch.clone(),
         base: base.clone(),
@@ -163,6 +162,7 @@ pub(crate) fn create_pull_request(
     read_branches(state, &[caller.to_owned()]);
     let displayed = {
         let mut state = lock(&shared);
+        state.agent_read(caller, &repository, Some(created.number));
         let job = PullRequestJob {
             thread_id: caller.to_owned(),
             source: crate::PullRequestSource::Branch(branch.clone()),

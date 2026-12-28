@@ -2,6 +2,7 @@
 //! through the store, notifies the UI, then runs the resulting effects
 //! (provider turns, git). Provider output comes back through the same path.
 
+mod agent_repository;
 mod attachments;
 mod background;
 mod bitbucket_tools;
@@ -321,7 +322,7 @@ struct State {
     repositories: HashMap<String, RepositoryRef>,
     /// The repository each thread's agent last knew its pull requests in, once it read one or
     /// `origin` moved.
-    agent_repositories: HashMap<String, RepositoryRef>,
+    agent_repositories: HashMap<String, agent_repository::KnownRepository>,
     /// The projects whose `origin` was read, with the `.git/config` stamp at that read.
     origins_read: HashMap<String, state::OriginRead>,
     /// Recent failed origin discovery attempts, so a broken config is not probed on every call.
@@ -2039,6 +2040,10 @@ fn sync_pull_requests(state: Weak<Mutex<State>>) {
             lock(&shared).compact_idle_threads(unix_millis());
             lock(&shared).start_waiting_switches();
             lock(&shared).resume_limited_threads(unix_millis());
+            let unread = lock(&shared).unread_origins_with_wakes();
+            for project in unread {
+                refresh_project_origin(&shared, &project, false);
+            }
             let jobs = lock(&shared).due_pull_request_jobs();
             let mut reads = HashMap::new();
             for (job, revision) in &jobs {

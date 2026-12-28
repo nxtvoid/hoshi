@@ -759,6 +759,14 @@ impl Store {
         Ok(details)
     }
 
+    pub fn forget_pull_request_detail(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM pull_request_details WHERE thread_id = ?1",
+            [thread_id],
+        )?;
+        Ok(())
+    }
+
     /// What each thread's agent was told about its pull request, watched now or before.
     pub fn pull_request_watches(&self) -> Result<Vec<(String, PullRequestWatch)>, StoreError> {
         let watches = self

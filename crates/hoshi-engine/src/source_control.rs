@@ -240,6 +240,8 @@ pub(crate) struct Pushed {
     pub tip: String,
     /// Whether the remote lacked it.
     pub updated: bool,
+    /// Where `origin` had the branch before the push, as last known here.
+    tracked: Option<String>,
 }
 
 /// Pushes `branch` to the verified `target` and nowhere else, whatever `url.*.insteadOf` and
@@ -260,6 +262,12 @@ pub(crate) fn push_to(
         .map_err(PushFailure::Other)?
         .trim()
         .to_owned();
+    let tracked = git::stdout(
+        dir,
+        &["rev-parse", "--verify", "--quiet", &tracking_ref(branch)],
+    )
+    .ok()
+    .map(|tracked| tracked.trim().to_owned());
     let PushTarget { url, settings } = target;
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|error| PushFailure::Other(error.to_string()))?;
@@ -286,7 +294,11 @@ pub(crate) fn push_to(
         &output.stderr,
         Some(expected),
     )?;
-    Ok(Pushed { tip, updated })
+    Ok(Pushed {
+        tip,
+        updated,
+        tracked,
+    })
 }
 
 /// The settings of `origin` that a push by URL would miss, by name and value: how to reach
@@ -325,11 +337,17 @@ fn origin_push_settings(dir: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Where `origin` pushes, once both its fetch and push destinations are known to be
-/// `expected`.
+/// Where and how `origin` pushes, once [`verified_push_url`] knows it. `None` too when the
+/// settings change while the URL is read, as they may be another `origin`'s.
 pub(crate) fn verified_push_target(dir: &str, expected: &RepositoryRef) -> Option<PushTarget> {
-    // Before the URLs, so the settings of an `origin` that moves meanwhile are never kept.
     let settings = origin_push_settings(dir);
+    let url = verified_push_url(dir, expected)?;
+    (origin_push_settings(dir) == settings).then_some(PushTarget { url, settings })
+}
+
+/// The URL `origin` pushes to, once both its fetch and push destinations are known to be
+/// `expected`.
+pub(crate) fn verified_push_url(dir: &str, expected: &RepositoryRef) -> Option<String> {
     let fetch_url = git::read_origin_url(dir).ok().flatten()?;
     let fetch_repo = hoshi_forge::parse_remote(&fetch_url)?;
     if !pull_request_link::same_repository(&fetch_repo, expected) {
@@ -345,15 +363,21 @@ pub(crate) fn verified_push_target(dir: &str, expected: &RepositoryRef) -> Optio
             return None;
         }
     }
-    let url = push_urls.into_iter().next()?;
-    Some(PushTarget { url, settings })
+    push_urls.into_iter().next()
 }
 
-/// Records that `origin` has `branch` at `tip`, as pushing to it by name does. With
-/// `set_upstream`, `branch` tracks it from then on.
-pub(crate) fn record_origin_tracking(dir: &str, branch: &str, tip: &str, set_upstream: bool) {
-    let remote_ref = format!("refs/remotes/origin/{branch}");
-    let _ = git::stdout(dir, &["update-ref", &remote_ref, tip]);
+fn tracking_ref(branch: &str) -> String {
+    format!("refs/remotes/origin/{branch}")
+}
+
+/// Records where `origin` has `branch` after a push, as pushing to it by name does, unless a
+/// fetch recorded it meanwhile. With `set_upstream`, `branch` tracks it from then on.
+pub(crate) fn record_origin_tracking(dir: &str, branch: &str, pushed: &Pushed, set_upstream: bool) {
+    let before = pushed.tracked.as_deref().unwrap_or_default();
+    let _ = git::stdout(
+        dir,
+        &["update-ref", &tracking_ref(branch), &pushed.tip, before],
+    );
     if !set_upstream {
         return;
     }
@@ -607,25 +631,37 @@ mod tests {
                 .to_owned()
         };
         git::stdout(&dir, &["switch", "-c", "feature"]).unwrap();
-        let pushed = git::branch_tip(&dir, "feature").unwrap();
+        let tip = git::branch_tip(&dir, "feature").unwrap();
+        let after = |tracked: Option<&str>| Pushed {
+            tip: tip.clone(),
+            updated: true,
+            tracked: tracked.map(str::to_owned),
+        };
         git::stdout(&dir, &["commit", "--allow-empty", "-m", "later"]).unwrap();
         git::set_branch_config(&dir, "feature", "remote", "fork").unwrap();
         git::set_branch_config(&dir, "feature", "merge", "refs/heads/other").unwrap();
 
-        record_origin_tracking(&dir, "feature", &pushed, false);
-        assert_eq!(origin_tip(), pushed);
+        record_origin_tracking(&dir, "feature", &after(None), false);
+        assert_eq!(origin_tip(), tip);
         assert_eq!(config("remote").as_deref(), Some("fork"));
         assert_eq!(config("merge").as_deref(), Some("refs/heads/other"));
 
         let merge = "branch.feature.merge";
         git::stdout(&dir, &["config", "--add", merge, "refs/heads/more"]).unwrap();
-        record_origin_tracking(&dir, "feature", &pushed, true);
+        record_origin_tracking(&dir, "feature", &after(Some(&tip)), true);
         assert_eq!(config("remote").as_deref(), Some("fork"));
 
         git::stdout(&dir, &["config", "--unset-all", merge]).unwrap();
-        record_origin_tracking(&dir, "feature", &pushed, true);
+        record_origin_tracking(&dir, "feature", &after(Some(&tip)), true);
         assert_eq!(config("remote").as_deref(), Some("origin"));
         assert_eq!(config("merge").as_deref(), Some("refs/heads/feature"));
+
+        let fetched = git::branch_tip(&dir, "feature").unwrap();
+        git::stdout(&dir, &["update-ref", &tracking_ref("feature"), &fetched]).unwrap();
+        for before in [None, Some(tip.as_str())] {
+            record_origin_tracking(&dir, "feature", &after(before), true);
+            assert_eq!(origin_tip(), fetched);
+        }
         let _ = std::fs::remove_dir_all(&repo);
     }
 

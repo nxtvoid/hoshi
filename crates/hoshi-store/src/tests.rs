@@ -480,7 +480,19 @@ fn a_cached_detail_survives_a_restart_and_goes_with_its_thread() {
     };
 
     store.save_pull_request_detail(&cached).unwrap();
-    assert_eq!(store.pull_request_details().unwrap(), [cached]);
+    assert_eq!(
+        store.pull_request_details().unwrap(),
+        std::slice::from_ref(&cached)
+    );
+
+    store.forget_pull_request_detail("other").unwrap();
+    assert_eq!(
+        store.pull_request_details().unwrap(),
+        std::slice::from_ref(&cached)
+    );
+    store.forget_pull_request_detail("t").unwrap();
+    assert!(store.pull_request_details().unwrap().is_empty());
+    store.save_pull_request_detail(&cached).unwrap();
 
     let delete = Command::ThreadDelete {
         thread_id: "t".into(),

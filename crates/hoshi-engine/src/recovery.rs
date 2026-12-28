@@ -3,6 +3,7 @@
 //! itself after a restart cut its turn short or once its usage limit reset, or waits for the
 //! user after they stopped it.
 
+use crate::agent_repository::KnownRepository;
 use crate::{Notification, QueuedMessage, State, delegation, now, start_turn, unix_millis};
 use hoshi_core::{
     BackgroundTask, CommandError, EffectiveSetting, Event, HeldMessage, ItemContent, MessageSender,
@@ -49,6 +50,9 @@ struct Kept {
     continuations: Vec<Continuation>,
     usage_limit: Option<LimitRecovery>,
     last_turn: Option<TurnEnd>,
+    known_repository: Option<KnownRepository>,
+    /// News of its pull request waits for the user too.
+    wakes_held: bool,
 }
 
 /// How a thread's last turn ended, when the user may go on with it from there.
@@ -388,6 +392,8 @@ impl State {
                     .unwrap_or_default(),
                 usage_limit: self.recovery.limits.get(thread_id).cloned(),
                 last_turn: self.recovery.ended.get(thread_id).copied(),
+                known_repository: self.agent_repositories.get(thread_id).cloned(),
+                wakes_held: self.recovery.held_wakes.contains(thread_id),
             }
         });
         let kept = kept.filter(|kept| *kept != Kept::default());
@@ -452,6 +458,12 @@ impl State {
             }
             if let Some(limit) = kept.usage_limit {
                 self.recovery.limits.insert(thread_id.clone(), limit);
+            }
+            if let Some(known) = kept.known_repository {
+                self.agent_repositories.insert(thread_id.clone(), known);
+            }
+            if kept.wakes_held {
+                self.recovery.held_wakes.insert(thread_id.clone());
             }
             if let Some(end) = kept.last_turn {
                 self.recovery.ended.insert(thread_id.clone(), end);
@@ -860,8 +872,8 @@ impl State {
 
     /// News kept for the thread waits for the user too, while its queue does.
     pub(crate) fn hold_wakes_if_held(&mut self, thread_id: &str) {
-        if self.queue_holds(thread_id) {
-            self.recovery.held_wakes.insert(thread_id.to_owned());
+        if self.queue_holds(thread_id) && self.recovery.held_wakes.insert(thread_id.to_owned()) {
+            self.save_recovery(thread_id);
         }
     }
 
@@ -984,8 +996,11 @@ impl State {
     /// A turn completed past the hold: messages hoshi queued go on, as nobody reviews them;
     /// the user's still wait for the user.
     fn release_unattended(&mut self, thread_id: &str) {
-        self.recovery.held_wakes.remove(thread_id);
+        let wakes = self.recovery.held_wakes.remove(thread_id);
         if !self.recovery.held.contains(thread_id) {
+            if wakes {
+                self.save_recovery(thread_id);
+            }
             return;
         }
         let mut still_held = false;

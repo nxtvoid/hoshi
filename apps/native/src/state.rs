@@ -1357,6 +1357,24 @@ impl Workspace {
         }
     }
 
+    /// Whether what was read of the thread's pull request at `detail_revision` still stands.
+    pub(crate) fn pull_request_detail_is_current(
+        &self,
+        thread_id: &str,
+        url: &str,
+        detail_revision: u64,
+    ) -> bool {
+        self.pull_requests
+            .get(thread_id)
+            .is_some_and(|pr| pr.url == url)
+            && self
+                .pull_request_detail_revisions
+                .get(thread_id)
+                .copied()
+                .unwrap_or(0)
+                == detail_revision
+    }
+
     pub(crate) fn apply_cached_pull_request_detail(
         &mut self,
         thread_id: &str,
@@ -1365,17 +1383,7 @@ impl Workspace {
         detail: hoshi_core::PullRequestDetail,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self
-            .pull_requests
-            .get(thread_id)
-            .is_none_or(|pr| pr.url != url)
-            || self
-                .pull_request_detail_revisions
-                .get(thread_id)
-                .copied()
-                .unwrap_or(0)
-                != detail_revision
-        {
+        if !self.pull_request_detail_is_current(thread_id, url, detail_revision) {
             return false;
         }
         let shown = self

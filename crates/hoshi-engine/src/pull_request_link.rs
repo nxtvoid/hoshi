@@ -212,7 +212,7 @@ impl State {
             if !self.link_is_elsewhere(caller) {
                 return Err(CommandError::PullRequestWatched);
             }
-            self.stop_watching(caller);
+            self.try_stop_watching(caller)?;
         }
         let update = ThreadPullRequest {
             thread_id: caller.to_owned(),
