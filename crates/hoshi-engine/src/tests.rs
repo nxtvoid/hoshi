@@ -11407,6 +11407,8 @@ struct KeptProcess {
     may_wake: Mutex<bool>,
     /// Whether a next turn may run in it.
     takes_turns: Mutex<bool>,
+    /// Why not, when it may not.
+    misfit: Mutex<Option<ProcessMisfit>>,
     continued: Mutex<Vec<String>>,
     /// What each turn asked of suggestions.
     suggesting: Mutex<Vec<PromptSuggestions>>,
@@ -11460,9 +11462,14 @@ impl RunningTurn for KeptTurn {
         *self.0.may_wake.lock().unwrap()
     }
 
-    fn continue_with(&self, request: &TurnRequest) -> bool {
+    fn continue_with(&self, request: &TurnRequest) -> Result<(), ProcessMisfit> {
         if !*self.0.takes_turns.lock().unwrap() {
-            return false;
+            return Err(self
+                .0
+                .misfit
+                .lock()
+                .unwrap()
+                .unwrap_or(ProcessMisfit::Model));
         }
         self.0
             .continued
@@ -11479,7 +11486,7 @@ impl RunningTurn for KeptTurn {
             .lock()
             .unwrap()
             .push(request.cwd.clone());
-        true
+        Ok(())
     }
 
     fn moved_to(&self, cwd: &str) {
@@ -12288,7 +12295,9 @@ fn a_next_message_the_kept_process_cannot_take_waits_for_its_commands_to_end() {
     assert_eq!(
         harness.wait_for_turn_end(),
         TurnOutcome::Failed {
-            reason: TurnFailure::BackgroundWorkRunning
+            reason: TurnFailure::BackgroundWorkRunning {
+                misfit: Some(ProcessMisfit::Model)
+            }
         }
     );
     assert!(!*process.closed.lock().unwrap());
@@ -12302,6 +12311,23 @@ fn a_next_message_the_kept_process_cannot_take_waits_for_its_commands_to_end() {
     harness.send("t", "m3", "now with another model");
     harness.wait_for(|event| match event {
         Event::TurnStarted { turn_id, .. } if turn_id == "m3" => Some(()),
+        _ => None,
+    });
+
+    assert!(*process.closed.lock().unwrap());
+    assert_eq!(*process.spawned.lock().unwrap(), 2);
+    assert!(running_in_background(&harness).is_empty());
+}
+
+#[test]
+fn a_message_refused_over_instructions_runs_in_a_new_process_though_a_command_reads_as_running() {
+    let (harness, process) = leave_dev_server_running("kept-process-instructions");
+    *process.takes_turns.lock().unwrap() = false;
+    *process.misfit.lock().unwrap() = Some(ProcessMisfit::Instructions);
+
+    harness.send("t", "m2", "what is left?");
+    harness.wait_for(|event| match event {
+        Event::TurnStarted { turn_id, .. } if turn_id == "m2" => Some(()),
         _ => None,
     });
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::Question;
+use crate::{ProcessMisfit, Question};
 
 const NOW: &str = "2026-11-07T12:00:00.000Z";
 
@@ -1994,6 +1994,24 @@ fn a_turn_the_app_cut_short_keeps_its_questions_for_an_answer_by_message() {
 Blue"
         )
     );
+}
+
+#[test]
+fn a_refused_turn_keeps_why_and_reads_those_stored_without_it() {
+    let old = r#"{"code":"backgroundWorkRunning"}"#;
+    let refused = TurnFailure::BackgroundWorkRunning { misfit: None };
+    assert_eq!(serde_json::from_str::<TurnFailure>(old).unwrap(), refused);
+    assert_eq!(serde_json::to_string(&refused).unwrap(), old);
+
+    let told = TurnFailure::BackgroundWorkRunning {
+        misfit: Some(ProcessMisfit::FullAccess),
+    };
+    let stored = serde_json::to_string(&told).unwrap();
+    assert_eq!(
+        stored,
+        r#"{"code":"backgroundWorkRunning","misfit":"fullAccess"}"#
+    );
+    assert_eq!(serde_json::from_str::<TurnFailure>(&stored).unwrap(), told);
 }
 
 #[test]

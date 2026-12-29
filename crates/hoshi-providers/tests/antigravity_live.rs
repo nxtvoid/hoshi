@@ -670,7 +670,7 @@ fn a_daemon_keeps_agy_running_between_turns_and_its_end_wakes_it() {
     let mut next = first;
     next.prompt = "What is 2 + 2? Answer with the number only.".into();
     next.resume_session_id = session(&started);
-    assert!(turn.continue_with(&next));
+    assert!(turn.continue_with(&next).is_ok());
     let asked = until_completed();
     println!("{asked:#?}");
     assert!(completed(&asked));

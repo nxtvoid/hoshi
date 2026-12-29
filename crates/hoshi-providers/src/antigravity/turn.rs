@@ -15,8 +15,8 @@ use crate::jsonrpc::{Connection, Incoming, RpcError};
 use crate::{McpServer, OutputSink, TurnAttachment, TurnRequest, truncate_json};
 use base64::Engine as _;
 use hoshi_core::{
-    AccessMode, ApprovalDecision, ItemContent, MessageAttachment, ProviderOutput, RequestResponse,
-    RequestStatus, StartupPhase, TurnFailure, TurnOutcome,
+    AccessMode, ApprovalDecision, ItemContent, MessageAttachment, ProcessMisfit, ProviderOutput,
+    RequestResponse, RequestStatus, StartupPhase, TurnFailure, TurnOutcome,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -302,24 +302,35 @@ impl Turn {
         }
     }
 
-    /// Readies the kept process for the thread's next turn; the connection to run it on, or
-    /// `None` when the request needs a process of its own.
-    pub(super) fn next(&self, request: &TurnRequest) -> Option<Connection> {
+    /// Readies the kept process for the thread's next turn; the connection to run it on.
+    /// Refused when the request needs a process of its own.
+    pub(super) fn next(&self, request: &TurnRequest) -> Result<Connection, ProcessMisfit> {
         let _lifecycle = lock(&self.lifecycle);
-        if !self.is_finished() || !self.lingers() || self.woke.load(Ordering::SeqCst) {
-            return None;
+        if !self.is_finished() || self.woke.load(Ordering::SeqCst) {
+            return Err(ProcessMisfit::Busy);
         }
-        let session_id = lock(&self.session_id).clone()?;
-        let same = crate::same_folder(&request.cwd, &self.launch.cwd)
-            && request.environment == self.launch.environment
-            && request.mcp == self.launch.mcp
-            && !request.fork_session
-            && request.resume_session_at.is_none()
-            && request.resume_session_id.as_deref() == Some(session_id.as_str());
-        if !same {
-            return None;
+        if !self.lingers() {
+            return Err(ProcessMisfit::Ended);
         }
-        let connection = self.connection()?;
+        let session_id = lock(&self.session_id)
+            .clone()
+            .ok_or(ProcessMisfit::Session)?;
+        if !crate::same_folder(&request.cwd, &self.launch.cwd) {
+            return Err(ProcessMisfit::Folder);
+        }
+        if request.environment != self.launch.environment {
+            return Err(ProcessMisfit::Environment);
+        }
+        if request.mcp != self.launch.mcp {
+            return Err(ProcessMisfit::Mcp);
+        }
+        if request.fork_session || request.resume_session_at.is_some() {
+            return Err(ProcessMisfit::ConversationPoint);
+        }
+        if request.resume_session_id.as_deref() != Some(session_id.as_str()) {
+            return Err(ProcessMisfit::Session);
+        }
+        let connection = self.connection().ok_or(ProcessMisfit::Ended)?;
         self.turns.fetch_add(1, Ordering::SeqCst);
         self.cancelled.store(false, Ordering::SeqCst);
         lock(&self.requests).clear();
@@ -342,7 +353,7 @@ impl Turn {
         self.silent_completion.store(false, Ordering::SeqCst);
         lock(&self.compaction_state).reset_turn();
         self.finished.store(false, Ordering::SeqCst);
-        Some(connection)
+        Ok(connection)
     }
 
     /// Runs the thread's next turn on the session the process keeps.

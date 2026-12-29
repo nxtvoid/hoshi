@@ -1176,7 +1176,7 @@ fn a_message_sent_while_an_awaited_command_runs_starts_a_turn_in_its_process() {
             if matches!(output, ProviderOutput::TurnCompleted { .. }) && !continued {
                 let request =
                     watched_request(&cwd, "While it runs, just say HOLA.", session.clone());
-                assert!(turn.continue_with(&request));
+                assert!(turn.continue_with(&request).is_ok());
                 continued = true;
             }
         },
@@ -1223,7 +1223,10 @@ fn a_message_sent_as_claude_wakes_for_a_command_joins_its_process() {
             ProviderOutput::Woke if !joined => {
                 let request =
                     watched_request(&cwd, "Also reply with exactly: JOINED", session.clone());
-                assert!(turn.continue_with(&request), "the message was refused");
+                assert!(
+                    turn.continue_with(&request).is_ok(),
+                    "the message was refused"
+                );
                 joined = true;
             }
             ProviderOutput::TurnCompleted { .. } if joined && !stopped => {
@@ -1273,7 +1276,7 @@ fn the_next_message_runs_in_the_process_a_command_kept() {
             if matches!(output, ProviderOutput::TurnCompleted { .. }) && !continued {
                 let request =
                     watched_request(&cwd, "While it runs, just say HOLA.", session.clone());
-                assert!(turn.continue_with(&request));
+                assert!(turn.continue_with(&request).is_ok());
                 continued = true;
             }
         },
@@ -1337,7 +1340,7 @@ fn a_turn_at_another_effort_runs_in_the_process_a_command_kept() {
                     effort: Some(hoshi_core::Effort::High),
                     ..watched_request(&cwd, "While it runs, just say HOLA.", session.clone())
                 };
-                assert!(turn.continue_with(&request));
+                assert!(turn.continue_with(&request).is_ok());
                 continued = true;
             }
         },

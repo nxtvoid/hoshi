@@ -33,9 +33,10 @@ pub use codex::login::{account as codex_account, codex_home};
 pub use copilot::CopilotAdapter;
 pub use history::SessionFolder;
 use hoshi_core::{
-    AccessMode, BankedResetSpend, ContextHandoff, Effort, MessageAttachment, ProviderAccountStatus,
-    ProviderCopy, ProviderModels, ProviderOutput, ProviderSignInFailure, ProviderUpdateFailure,
-    RequestResponse, SlashCommand, StartupPhase, SubagentEffort, TurnFailure, UsageLimits,
+    AccessMode, BankedResetSpend, ContextHandoff, Effort, MessageAttachment, ProcessMisfit,
+    ProviderAccountStatus, ProviderCopy, ProviderModels, ProviderOutput, ProviderSignInFailure,
+    ProviderUpdateFailure, RequestResponse, SlashCommand, StartupPhase, SubagentEffort,
+    TurnFailure, UsageLimits,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -513,10 +514,11 @@ pub trait RunningTurn: Send {
     }
 
     /// Runs the thread's next turn in the process a completed turn left running, reporting to
-    /// that turn's sink. `false` when it can't, as when the request changed what the process
-    /// was started with: the caller then closes it and starts a turn of its own.
-    fn continue_with(&self, _request: &TurnRequest) -> bool {
-        false
+    /// that turn's sink. Refused when it can't, as when the request changed what the process
+    /// was started with: the caller then closes it and starts a turn of its own. hoshi's
+    /// instructions having changed doesn't refuse it while the process has work ahead.
+    fn continue_with(&self, _request: &TurnRequest) -> Result<(), ProcessMisfit> {
+        Err(ProcessMisfit::Ended)
     }
 
     /// The thread moved to `cwd`, a worktree its agent made and worked in: the next turns

@@ -899,11 +899,12 @@ fn a_completed_turn_keeps_agy_for_the_threads_next_one() {
     assert_eq!(outcome(&outputs), TurnOutcome::Completed);
     assert!(turn.lingers());
     assert!(
-        !turn.continue_with(&run.request(AccessMode::Auto, false)),
+        turn.continue_with(&run.request(AccessMode::Auto, false))
+            .is_err(),
         "a turn without agy's session, as after a switch of provider, needs its own process"
     );
 
-    assert!(turn.continue_with(&run.next(AccessMode::Auto)));
+    assert!(turn.continue_with(&run.next(AccessMode::Auto)).is_ok());
     let (request_id, _) = next_request(&outputs);
     turn.respond(&request_id, &decide(ApprovalDecision::Decline, None));
     assert_eq!(outcome(&outputs), TurnOutcome::Completed);
@@ -932,7 +933,7 @@ fn a_turn_started_as_the_last_one_ends_runs_in_the_kept_agy() {
                     if ended == 1 {
                         let started = loop {
                             if let Some(turn) = holder.lock().unwrap().as_ref() {
-                                break turn.continue_with(&next);
+                                break turn.continue_with(&next).is_ok();
                             }
                             std::thread::sleep(Duration::from_millis(10));
                         };
@@ -1198,10 +1199,13 @@ fn the_next_turn_runs_in_the_process_kept_for_a_daemon() {
     let mut next = run.next(AccessMode::FullAccess);
     next.cwd = std::env::temp_dir().to_string_lossy().into_owned();
     assert!(
-        !turn.continue_with(&next),
+        turn.continue_with(&next).is_err(),
         "another folder needs a process of its own"
     );
-    assert!(turn.continue_with(&run.next(AccessMode::FullAccess)));
+    assert!(
+        turn.continue_with(&run.next(AccessMode::FullAccess))
+            .is_ok()
+    );
     let second = until_completed(&outputs);
     assert_eq!(
         second.last(),
@@ -1483,7 +1487,7 @@ fn agy_ending_mid_turn_fails_it_with_what_it_printed() {
         "{outcome:?}"
     );
     assert!(!turn.lingers());
-    assert!(!turn.continue_with(&run.next(AccessMode::Auto)));
+    assert!(turn.continue_with(&run.next(AccessMode::Auto)).is_err());
 }
 
 fn a_prompt_agy_refuses_tells_why() {
@@ -1636,7 +1640,7 @@ fn compact_waits_for_advertised_commands_clears_usage_and_finishes_compaction() 
         instructions: Some("hoshi instructions".into()),
         ..run.next(AccessMode::FullAccess)
     };
-    assert!(turn.continue_with(&follow_up));
+    assert!(turn.continue_with(&follow_up).is_ok());
     assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
     let sent = prompts(&run.received());
     assert!(sent[1].contains("hoshi instructions"), "{sent:?}");
@@ -1646,14 +1650,14 @@ fn compact_waits_for_advertised_commands_clears_usage_and_finishes_compaction() 
         instructions: Some("hoshi instructions".into()),
         ..run.next(AccessMode::FullAccess)
     };
-    assert!(turn.continue_with(&compact_again));
+    assert!(turn.continue_with(&compact_again).is_ok());
     let (seen, outcome) = ended(&outputs);
     assert_eq!(outcome, TurnOutcome::Completed);
     assert!(
         seen.contains(&ProviderOutput::ContextUsageCleared),
         "{seen:?}"
     );
-    assert!(turn.continue_with(&follow_up));
+    assert!(turn.continue_with(&follow_up).is_ok());
     assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
     let sent = prompts(&run.received());
     assert!(sent[3].contains("hoshi instructions"), "{sent:?}");
@@ -1809,7 +1813,7 @@ fn compact_fails_without_prompting_when_the_session_does_not_advertise_it() {
         instructions: Some("hoshi instructions".into()),
         ..run.next(AccessMode::FullAccess)
     };
-    assert!(turn.continue_with(&next));
+    assert!(turn.continue_with(&next).is_ok());
     assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
     let sent = prompts(&run.received());
     assert_eq!(sent.len(), 1);
@@ -2026,7 +2030,7 @@ fn compact_preserves_instructions_across_restart_handles_late_updates_and_blocks
         instructions: Some("hoshi instructions".into()),
         ..run.next(AccessMode::FullAccess)
     };
-    assert!(turn.continue_with(&resumed));
+    assert!(turn.continue_with(&resumed).is_ok());
     assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
     let sent = prompts(&run.received());
     assert!(
@@ -2149,7 +2153,7 @@ fn compact_preserves_instructions_across_restart_handles_late_updates_and_blocks
         instructions: Some("hoshi instructions".into()),
         ..run.next(AccessMode::FullAccess)
     };
-    assert!(turn.continue_with(&after_late));
+    assert!(turn.continue_with(&after_late).is_ok());
     assert_eq!(ended(&outputs).1, TurnOutcome::Completed);
     let sent = prompts(&run.received());
     assert!(

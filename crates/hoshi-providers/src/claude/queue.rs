@@ -157,31 +157,19 @@ pub(super) struct Launch {
     pub(super) full_access: bool,
 }
 
-/// Why a process can't take a next turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Misfit {
-    Folder,
-    Session,
-    ConversationPoint,
-    Model,
-    Instructions,
-    Mcp,
-    FullAccess,
-    Closing,
-    TurnOpen,
-}
-
 /// The lines that start `request` as the next turn of a process started as `launch`, whose
 /// session is `session`, and open that turn. Refused when the request asks for what the
 /// process can't change: another folder or point of the conversation, or a model it can't
-/// switch to in place.
+/// switch to in place. A process with work ahead keeps the instructions it started with rather
+/// than being refused over them: Claude Code resumes a session with those it recorded, so
+/// ending that work wouldn't bring the new ones.
 pub(super) fn next_turn(
     launch: &Launch,
     default_model: Option<&str>,
     session: Option<&str>,
     queue: &mut QueueState,
     request: &TurnRequest,
-) -> Result<Vec<String>, Misfit> {
+) -> Result<Vec<String>, ProcessMisfit> {
     let access = access(request);
     let here = same_folder(&request.cwd, &launch.cwd)
         || queue
@@ -190,26 +178,28 @@ pub(super) fn next_turn(
             .is_some_and(|cwd| same_folder(&request.cwd, cwd));
     let model = turn_model(&queue.catalog, request, default_model);
     let switch = model_switch(queue.model.as_ref().unwrap_or(&launch.model), &model);
+    let works = !queue.commands.is_empty() || queue.awaits_work || queue.may_wake;
     let misfit = if !here {
-        Some(Misfit::Folder)
+        Some(ProcessMisfit::Folder)
     } else if session.is_none() || request.resume_session_id.as_deref() != session {
-        Some(Misfit::Session)
+        Some(ProcessMisfit::Session)
     } else if request.resume_session_at.is_some() || request.fork_session {
-        Some(Misfit::ConversationPoint)
+        Some(ProcessMisfit::ConversationPoint)
     } else if queue.model_unsure || switch.is_none() {
-        Some(Misfit::Model)
-    } else if system_prompt(&queue.catalog, request, default_model, launch.tool_search)
-        != launch.instructions
-    {
-        Some(Misfit::Instructions)
+        Some(ProcessMisfit::Model)
     } else if request.mcp != launch.mcp {
-        Some(Misfit::Mcp)
+        Some(ProcessMisfit::Mcp)
     } else if access.mode == AccessMode::FullAccess && !launch.full_access {
-        Some(Misfit::FullAccess)
+        Some(ProcessMisfit::FullAccess)
     } else if queue.closing {
-        Some(Misfit::Closing)
+        Some(ProcessMisfit::Ended)
     } else if queue.turn_open && (!queue.woke || queue.interrupted) {
-        Some(Misfit::TurnOpen)
+        Some(ProcessMisfit::Busy)
+    } else if !works
+        && system_prompt(&queue.catalog, request, default_model, launch.tool_search)
+            != launch.instructions
+    {
+        Some(ProcessMisfit::Instructions)
     } else {
         None
     };

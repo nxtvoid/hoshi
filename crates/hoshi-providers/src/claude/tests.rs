@@ -869,7 +869,7 @@ fn a_turn_that_changes_how_the_process_started_needs_a_process_of_its_own() {
     assert!(next(request("/repo/", "hi"), None).is_ok());
     assert_eq!(
         next(request("/repo/.claude/worktrees/w", "hi"), None),
-        Err(Misfit::Folder)
+        Err(ProcessMisfit::Folder)
     );
     assert!(
         next(
@@ -882,22 +882,22 @@ fn a_turn_that_changes_how_the_process_started_needs_a_process_of_its_own() {
         resume_session_at: Some("u1".into()),
         ..request("/repo", "hi")
     };
-    assert_eq!(next(rewound, None), Err(Misfit::ConversationPoint));
+    assert_eq!(next(rewound, None), Err(ProcessMisfit::ConversationPoint));
     let forked = TurnRequest {
         fork_session: true,
         ..request("/repo", "hi")
     };
-    assert_eq!(next(forked, None), Err(Misfit::ConversationPoint));
+    assert_eq!(next(forked, None), Err(ProcessMisfit::ConversationPoint));
     let unknown_effort = TurnRequest {
         model: Some("claude-custom".into()),
         ..request("/repo", "hi")
     };
-    assert_eq!(next(unknown_effort, None), Err(Misfit::Model));
+    assert_eq!(next(unknown_effort, None), Err(ProcessMisfit::Model));
     let full_access = TurnRequest {
         access_mode: AccessMode::FullAccess,
         ..request("/repo", "hi")
     };
-    assert_eq!(next(full_access, None), Err(Misfit::FullAccess));
+    assert_eq!(next(full_access, None), Err(ProcessMisfit::FullAccess));
 
     let planning = TurnRequest {
         plan_mode: true,
@@ -922,7 +922,7 @@ fn a_process_with_a_turn_or_closing_takes_no_other_turn() {
             &mut queue,
             &request("/repo", "a")
         ),
-        Err(Misfit::TurnOpen)
+        Err(ProcessMisfit::Busy)
     );
     queue.turn_open = false;
     queue.closing = true;
@@ -934,7 +934,7 @@ fn a_process_with_a_turn_or_closing_takes_no_other_turn() {
             &mut queue,
             &request("/repo", "a")
         ),
-        Err(Misfit::Closing)
+        Err(ProcessMisfit::Ended)
     );
 }
 
@@ -1562,7 +1562,7 @@ fn a_message_sent_while_the_agent_answers_a_command_that_ended_joins_its_process
             &mut parser.queue.state(),
             &request("/repo", "and another"),
         ),
-        Err(Misfit::TurnOpen)
+        Err(ProcessMisfit::Busy)
     );
 
     let echo = json!([message_id]);
@@ -2033,7 +2033,10 @@ fn continuing_adopts_the_catalog_only_after_a_compatible_request() {
     turn.requests.set_session("s1");
     let before = turn.queue.state().catalog.clone();
     turn.catalog.set_custom(&["custom".into()]);
-    assert!(!turn.continue_with(&request("/other", "test")));
+    assert_eq!(
+        turn.continue_with(&request("/other", "test")),
+        Err(ProcessMisfit::Folder)
+    );
     assert!(Arc::ptr_eq(&before, &turn.queue.state().catalog));
     assert!(turn.queue.state().retarget.is_none());
     let _ = turn.continue_with(&request("/repo", "test"));
@@ -2084,7 +2087,7 @@ fn a_turn_on_another_model_or_effort_switches_the_process_in_place() {
     queue.model_unsure = true;
     assert_eq!(
         next_turn(&launch, None, Some("s1"), &mut queue, &haiku),
-        Err(Misfit::Model)
+        Err(ProcessMisfit::Model)
     );
 }
 
@@ -2113,8 +2116,108 @@ fn an_agent_that_chooses_its_subagents_effort_switches_its_own_in_place() {
     queue.turn_open = false;
     assert_eq!(
         next_turn(&launch, None, Some("s1"), &mut queue, &turn(Effort::Low)),
-        Err(Misfit::Instructions)
+        Err(ProcessMisfit::Instructions)
     );
+
+    queue.commands = HashSet::from(["b1".to_owned()]);
+    for changed in [
+        turn(Effort::Low),
+        TurnRequest {
+            subagent_effort: SubagentEffort::Thread,
+            ..turn(Effort::High)
+        },
+    ] {
+        assert!(next_turn(&launch, None, Some("s1"), &mut queue, &changed).is_ok());
+        queue.turn_open = false;
+    }
+}
+
+#[test]
+fn a_command_that_ended_counts_as_work_until_its_line_is_read() {
+    let mut parser = ClaudeParser::new(None);
+    leave_sleep_running(&mut parser);
+    let changed = TurnRequest {
+        instructions: Some("Jira is connected.".into()),
+        ..request("/repo", "what is left?")
+    };
+
+    parser.set_commands(Vec::new());
+
+    assert!(
+        next_turn(
+            &launch("/repo"),
+            None,
+            Some("s1"),
+            &mut parser.queue.state(),
+            &changed
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn changed_instructions_do_not_refuse_a_turn_while_the_process_has_work_ahead() {
+    let asking = |instructions: &str| TurnRequest {
+        instructions: Some(instructions.into()),
+        ..request("/repo", "what is left?")
+    };
+    let first = asking("hoshi has tools.");
+    let changed = asking("hoshi has tools. Jira is connected.");
+    let launch = Launch {
+        instructions: system_prompt(&manifest(), &first, None, ToolSearch::Deferred),
+        ..launch("/repo")
+    };
+    let idle = || QueueState {
+        turn_open: false,
+        ..QueueState::default()
+    };
+    let next = |mut queue: QueueState, request: &TurnRequest| {
+        next_turn(&launch, None, Some("s1"), &mut queue, request).map(|_| ())
+    };
+    let dev_server = || QueueState {
+        commands: HashSet::from(["b1".to_owned()]),
+        ..idle()
+    };
+
+    assert_eq!(next(idle(), &changed), Err(ProcessMisfit::Instructions));
+    assert_eq!(next(dev_server(), &changed), Ok(()));
+    let subagent = QueueState {
+        awaits_work: true,
+        ..idle()
+    };
+    assert_eq!(next(subagent, &changed), Ok(()));
+    let unanswered = QueueState {
+        may_wake: true,
+        ..idle()
+    };
+    assert_eq!(next(unanswered, &changed), Ok(()));
+
+    let closing = QueueState {
+        closing: true,
+        ..dev_server()
+    };
+    assert_eq!(next(closing, &changed), Err(ProcessMisfit::Ended));
+    let answering = QueueState {
+        turn_open: true,
+        ..dev_server()
+    };
+    assert_eq!(next(answering, &changed), Err(ProcessMisfit::Busy));
+    let full_access = TurnRequest {
+        access_mode: AccessMode::FullAccess,
+        ..changed.clone()
+    };
+    assert_eq!(
+        next(dev_server(), &full_access),
+        Err(ProcessMisfit::FullAccess)
+    );
+    let other_server = TurnRequest {
+        mcp: Some(McpServer {
+            url: "http://127.0.0.1:4100/mcp".into(),
+            authorization: "Bearer thread-1".into(),
+        }),
+        ..changed
+    };
+    assert_eq!(next(dev_server(), &other_server), Err(ProcessMisfit::Mcp));
 }
 
 #[test]
@@ -3059,7 +3162,7 @@ fn a_message_waits_out_a_scheduled_wakeup_run_though_a_command_s_end_is_unanswer
             &mut parser.queue.state(),
             &request("/repo", "and now?"),
         ),
-        Err(Misfit::TurnOpen)
+        Err(ProcessMisfit::Busy)
     );
 }
 
@@ -3086,7 +3189,7 @@ fn a_message_waits_out_a_run_a_scheduled_wakeup_started() {
             &mut parser.queue.state(),
             &request("/repo", "and now?"),
         ),
-        Err(Misfit::TurnOpen)
+        Err(ProcessMisfit::Busy)
     );
 }
 

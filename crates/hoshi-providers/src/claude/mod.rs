@@ -36,9 +36,9 @@ use crate::{
     prompt_suggestion, same_folder, truncate, truncate_json,
 };
 use hoshi_core::{
-    AccessMode, BackgroundTask, BankedResetSpend, ContextUsage, Effort, ProviderAccountStatus,
-    ProviderModels, ProviderOutput, RequestResponse, SlashCommand, StartupPhase, TurnFailure,
-    TurnOutcome, UsageLimits,
+    AccessMode, BackgroundTask, BankedResetSpend, ContextUsage, Effort, ProcessMisfit,
+    ProviderAccountStatus, ProviderModels, ProviderOutput, RequestResponse, SlashCommand,
+    StartupPhase, TurnFailure, TurnOutcome, UsageLimits,
 };
 use models::{Manifest, TurnModel, manifest};
 use output::LiveOutput;
