@@ -1,5 +1,6 @@
 //! The detail view of a pull request: description, people, checks, timeline and files.
 
+use super::runs;
 use crate::{ForgeError, PullRequestFile};
 use hoshi_core::{
     ChecksState, DiffFile, DiffFileStatus, DiffSide, MergeMethod, Mergeability, PendingComment,
@@ -9,7 +10,8 @@ use hoshi_core::{
 use serde::Deserialize;
 
 /// Everything but the activity, which [`ACTIVITY_QUERY`] reads at the same time.
-pub(super) const CORE_QUERY: &str = "
+pub(super) const CORE_QUERY: &str = concat!(
+    "
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     nameWithOwner mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed
@@ -28,10 +30,13 @@ query($owner: String!, $name: String!, $number: Int!) {
         __typename
         ... on CheckRun { name status conclusion detailsUrl }
         ... on StatusContext { context state targetUrl }
-      } } } } } }
+      } } } ",
+    commit_runs_field!(),
+    " } } }
     }
   }
-}";
+}"
+);
 
 /// The timeline and review threads, the slowest part, read in parallel with [`CORE_QUERY`].
 pub(super) const ACTIVITY_QUERY: &str = "
@@ -234,6 +239,7 @@ struct CommitNode {
 #[serde(rename_all = "camelCase")]
 struct Commit {
     status_check_rollup: Option<Rollup>,
+    check_suites: Option<runs::Suites>,
 }
 
 #[derive(Deserialize)]
@@ -293,7 +299,10 @@ pub(super) struct RestFile {
     patch: Option<String>,
 }
 
-pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeError> {
+pub(super) fn detail_from(
+    data: DetailData,
+    now_millis: i64,
+) -> Result<PullRequestDetail, ForgeError> {
     let repository = data.repository.ok_or(ForgeError::NotFound)?;
     let merge_methods = [
         (repository.merge_commit_allowed, MergeMethod::Merge),
@@ -334,15 +343,7 @@ pub(super) fn detail_from(data: DetailData) -> Result<PullRequestDetail, ForgeEr
         .nodes
         .into_iter()
         .last()
-        .and_then(|node| node.commit.status_check_rollup)
-        .map(|rollup| {
-            rollup
-                .contexts
-                .nodes
-                .into_iter()
-                .filter_map(check_from)
-                .collect()
-        })
+        .map(|node| checks_of(node.commit, now_millis))
         .unwrap_or_default();
     let mut pending_comments = Vec::new();
     let review_threads: Vec<ReviewThread> = pull_request
@@ -426,7 +427,35 @@ fn review_state(state: &str) -> ReviewState {
     }
 }
 
+/// The checks of `commit`, with the runs that have more to come when nothing else says the
+/// commit is still being checked.
+fn checks_of(commit: Commit, now_millis: i64) -> Vec<PullRequestCheck> {
+    let mut checks: Vec<_> = commit
+        .status_check_rollup
+        .into_iter()
+        .flat_map(|rollup| rollup.contexts.nodes)
+        .filter_map(check_from)
+        .collect();
+    if !checks
+        .iter()
+        .any(|check| check.state == ChecksState::Pending)
+    {
+        checks.extend(
+            runs::unfinished(commit.check_suites.as_ref(), now_millis).map(|suite| {
+                PullRequestCheck {
+                    name: suite.name().to_owned(),
+                    state: ChecksState::Pending,
+                    skipped: false,
+                    url: suite.url().map(str::to_owned),
+                }
+            }),
+        );
+    }
+    checks
+}
+
 fn check_from(context: CheckContext) -> Option<PullRequestCheck> {
+    let skipped = context.conclusion.as_deref() == Some("SKIPPED");
     let (name, state, url) = if context.typename == "CheckRun" {
         let state = if context.status.as_deref() != Some("COMPLETED") {
             ChecksState::Pending
@@ -445,7 +474,12 @@ fn check_from(context: CheckContext) -> Option<PullRequestCheck> {
         };
         (context.context?, state, context.target_url)
     };
-    Some(PullRequestCheck { name, state, url })
+    Some(PullRequestCheck {
+        name,
+        state,
+        skipped,
+        url,
+    })
 }
 
 /// The thread as everyone sees it, with the viewer's pending comments moved to `pending`;
@@ -636,7 +670,7 @@ mod tests {
                 }),
             }),
         };
-        let detail = detail_from(with_activity(core, activity)).unwrap();
+        let detail = detail_from(with_activity(core, activity), 0).unwrap();
         let pending: Vec<_> = detail
             .pending_comments
             .iter()
@@ -692,7 +726,7 @@ mod tests {
         let detail = parse_graphql::<DetailData>(core)
             .and_then(|core| {
                 let activity = parse_graphql::<ActivityData>(activity)?;
-                detail_from(with_activity(core, activity))
+                detail_from(with_activity(core, activity), 0)
             })
             .unwrap();
 
@@ -704,7 +738,7 @@ mod tests {
     #[test]
     fn reads_people_labels_checks_threads_and_timeline() {
         let detail = parse_graphql::<DetailData>(RESPONSE)
-            .and_then(detail_from)
+            .and_then(|data| detail_from(data, 0))
             .unwrap();
 
         assert_eq!(detail.repository, "nxtvoid/avzx");
@@ -745,6 +779,7 @@ mod tests {
                 ("deploy", ChecksState::Passing),
             ]
         );
+        assert!(detail.checks[2].skipped && !detail.checks[3].skipped);
         assert_eq!(detail.review_threads[0].comments[0].body, "Rename this");
         assert!(matches!(
             &detail.timeline[..],

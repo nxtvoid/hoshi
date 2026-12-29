@@ -440,6 +440,7 @@ fn detail() -> hoshi_core::PullRequestDetail {
         checks: vec![hoshi_core::PullRequestCheck {
             name: "ci".into(),
             state: hoshi_core::ChecksState::Failing,
+            skipped: false,
             url: None,
         }],
         review_threads: vec![hoshi_core::ReviewThread {

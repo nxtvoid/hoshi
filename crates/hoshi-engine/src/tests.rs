@@ -5232,6 +5232,7 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
             state,
+            skipped: false,
             url: None,
         }],
         review_threads: Vec::new(),
@@ -5265,6 +5266,32 @@ fn a_watched_pull_request_wakes_its_thread_on_a_failing_check() {
         );
     };
     observe(hoshi_core::ChecksState::Pending);
+    let pushed = hoshi_core::PullRequest {
+        head_sha: Some("def5678".into()),
+        updated_at: now(),
+        ..pull_request.clone()
+    };
+    {
+        let mut state = lock(&harness.engine.state);
+        state.pull_requests.record(
+            "t",
+            ForgeKind::Github,
+            Ok(Some(pushed.clone())),
+            false,
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+        let mut due_again = |checks| {
+            state.watch_due("t");
+            state.observe_watch("t", ForgeKind::Github, &pushed, &detail(checks), None);
+            state.watch_due("t").is_some()
+        };
+        assert!(
+            due_again(hoshi_core::ChecksState::Passing),
+            "passing right after a push is read again, not told"
+        );
+        assert!(!due_again(hoshi_core::ChecksState::Pending));
+    }
     observe(hoshi_core::ChecksState::Failing);
 
     let update = harness.wait_for(|event| match event {
@@ -5451,6 +5478,7 @@ fn a_check_that_failed_while_the_app_was_closed_wakes_the_watching_thread() {
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
             state,
+            skipped: false,
             url: None,
         }],
         review_threads: Vec::new(),
@@ -7517,6 +7545,7 @@ fn pending_origin_refresh_holds_worktree_completion_and_new_watch_wakes() {
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
             state,
+            skipped: false,
             url: None,
         }],
         review_threads: Vec::new(),
@@ -7990,6 +8019,7 @@ fn watched_checks(harness: &Harness) -> impl Fn(&Harness, hoshi_core::ChecksStat
             checks: vec![hoshi_core::PullRequestCheck {
                 name: "lint".into(),
                 state: checks,
+                skipped: false,
                 url: None,
             }],
             ..bitbucket_detail()
@@ -8109,6 +8139,32 @@ fn pull_request_news_waits_until_a_failed_origin_read_succeeds() {
     assert!(prompts(&harness.adapter)[0].contains("lint"));
     assert!(!lock(&harness.engine.state).pending_wakes.contains_key("t"));
     assert_eq!(told_checks(&harness), ["lint"]);
+}
+
+#[test]
+fn a_watch_reads_no_checks_while_its_pull_request_cannot_be_read() {
+    let (harness, _forge) = bitbucket_harness("watch-unread-summary");
+    let _ = watched_checks(&harness);
+    let mut state = lock(&harness.engine.state);
+    let known = state.pull_requests.get("t").unwrap().clone();
+    let mut due_after = |read| {
+        state.watch_reads.remove("t");
+        state.pull_requests.record(
+            "t",
+            ForgeKind::Bitbucket,
+            read,
+            true,
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+        state.watch_due("t").is_some()
+    };
+
+    assert!(
+        !due_after(Err(ForgeError::Unexpected("down".into()))),
+        "the checks may be of a commit pushed since the last read"
+    );
+    assert!(due_after(Ok(Some(known))));
 }
 
 /// Leaves of the news and watches what a restart would.
@@ -8779,6 +8835,7 @@ fn an_agent_changes_nothing_once_origin_moves_while_it_prepares_to() {
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
             state: hoshi_core::ChecksState::Failing,
+            skipped: false,
             url: None,
         }],
         ..bitbucket_detail()
@@ -11143,6 +11200,7 @@ fn a_wake_for_a_released_thread_creates_its_worktree_again() {
         checks: vec![hoshi_core::PullRequestCheck {
             name: "lint".into(),
             state: hoshi_core::ChecksState::Failing,
+            skipped: false,
             url: None,
         }],
         review_threads: Vec::new(),

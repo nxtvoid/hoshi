@@ -1773,6 +1773,7 @@ fn restore_pull_request_details(state: Weak<Mutex<State>>) {
                 let version = Version {
                     number: cached.number,
                     updated_at: cached.version,
+                    checks: None,
                 };
                 (cached.thread_id, version, cached.detail)
             }));

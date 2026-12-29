@@ -180,7 +180,7 @@ impl ReviewTurn {
 }
 
 /// Milliseconds since the Unix epoch for an RFC 3339 timestamp, whatever its offset.
-fn timestamp_millis(text: &str) -> Option<i64> {
+pub fn timestamp_millis(text: &str) -> Option<i64> {
     let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
@@ -231,6 +231,9 @@ pub struct PullRequestUpdate {
     /// Checks that failed since the last update.
     pub failed_checks: Vec<String>,
     pub checks_passed: bool,
+    /// Every check was skipped, so none failed but none ran either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_skipped: bool,
     /// Comments and reviews since the last update.
     pub comments: u32,
     pub conflicting: bool,
@@ -251,8 +254,14 @@ pub struct PullRequestWatch {
     pub repository: Option<String>,
     /// The commit the checks below belong to; `None` until first read.
     pub head_sha: Option<String>,
+    /// When `head_sha` was first read. RFC 3339; `None` in watches saved before hoshi kept it.
+    #[serde(default)]
+    pub head_seen_at: Option<String>,
     pub failed_checks: Vec<String>,
     pub passed: bool,
+    /// `passed` was told of checks that were all skipped, so one that runs and passes is news.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_skipped: bool,
     pub conflicting: bool,
     /// Comments up to this moment were told. RFC 3339.
     pub remarks_through: String,
@@ -268,6 +277,9 @@ pub struct PullRequestWatch {
 pub struct PullRequestCheck {
     pub name: String,
     pub state: ChecksState,
+    /// It ended without running, which forges report as passing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
     pub url: Option<String>,
 }
 

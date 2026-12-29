@@ -18,13 +18,24 @@ const DETAIL_FRESH_FOR_PENDING_CHECKS: Duration = Duration::from_secs(15);
 pub struct Version {
     pub number: u32,
     pub updated_at: String,
+    /// The overall state of the checks, which changes without `updated_at`. Only a detail has
+    /// it: the files don't depend on it.
+    pub checks: Option<ChecksState>,
 }
 
 impl Version {
-    pub fn of(pull_request: &PullRequest) -> Self {
+    pub fn of_files(pull_request: &PullRequest) -> Self {
         Self {
             number: pull_request.number,
             updated_at: pull_request.updated_at.clone(),
+            checks: None,
+        }
+    }
+
+    pub fn of_detail(pull_request: &PullRequest) -> Self {
+        Self {
+            checks: pull_request.checks,
+            ..Self::of_files(pull_request)
         }
     }
 }
@@ -329,7 +340,43 @@ mod tests {
         Version {
             number,
             updated_at: updated_at.into(),
+            checks: None,
         }
+    }
+
+    #[test]
+    fn checks_that_change_make_the_detail_stale_but_not_the_files() {
+        let read = |checks| PullRequest {
+            forge: hoshi_core::ForgeKind::Github,
+            number: 3,
+            title: "Fix login".into(),
+            url: "https://forge/pr/3".into(),
+            author: None,
+            head_branch: "fix/login".into(),
+            head_sha: None,
+            base_branch: "main".into(),
+            state: hoshi_core::PullRequestState::Open,
+            checks,
+            unresolved_comments: 0,
+            open_tasks: 0,
+            changes_requested: false,
+            turn: None,
+            conflicts: false,
+            additions: 1,
+            deletions: 0,
+            updated_at: "a".into(),
+        };
+        let before = read(Some(ChecksState::Passing));
+        let running = read(Some(ChecksState::Pending));
+        let mut cache = PullRequestCache::default();
+        let now = Instant::now();
+        let passed = (Version::of_detail(&before), detail(false));
+        cache.finish_detail("t", Some(passed), now);
+        cache.finish_files("t", Some((Version::of_files(&before), Vec::new())), now);
+
+        assert!(!cache.detail("t", &Version::of_detail(&before), now).1);
+        assert!(cache.detail("t", &Version::of_detail(&running), now).1);
+        assert!(!cache.files("t", &Version::of_files(&running), now).1);
     }
 
     #[test]
@@ -362,6 +409,7 @@ mod tests {
                 } else {
                     ChecksState::Passing
                 },
+                skipped: false,
                 url: None,
             }],
             review_threads: Vec::new(),

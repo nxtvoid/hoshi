@@ -77,7 +77,7 @@ impl Engine {
     pub fn prefetch_pull_request(&self, thread_id: &str) {
         let _ = self.pull_request_detail(thread_id);
         let mut state = lock(&self.state);
-        let Some(version) = state.pull_requests.get(thread_id).map(Version::of) else {
+        let Some(version) = state.pull_requests.get(thread_id).map(Version::of_files) else {
             return;
         };
         let (_, read) = state
@@ -98,7 +98,7 @@ impl Engine {
         let waited_since = Instant::now();
         loop {
             let mut state = lock(&self.state);
-            let version = Version::of(state.pull_requests.get(thread_id)?);
+            let version = Version::of_files(state.pull_requests.get(thread_id)?);
             let (files, read) = state
                 .pull_request_cache
                 .files(thread_id, &version, Instant::now());

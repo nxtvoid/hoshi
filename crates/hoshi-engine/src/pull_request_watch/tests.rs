@@ -30,6 +30,7 @@ fn check(name: &str, state: ChecksState) -> PullRequestCheck {
     PullRequestCheck {
         name: name.into(),
         state,
+        skipped: false,
         url: None,
     }
 }
@@ -68,6 +69,22 @@ fn comment(author: &str, at: &str, url: &str) -> TimelineItem {
 }
 
 const START: &str = "2026-11-08T10:00:00Z";
+
+/// A read, and another long after when it finds passing checks that may be only the first.
+fn evaluate(
+    watch: &PullRequestWatch,
+    pull_request: &PullRequest,
+    detail: &PullRequestDetail,
+    viewer: Option<&str>,
+) -> Outcome {
+    let read =
+        |watch: &PullRequestWatch, now| super::evaluate(watch, pull_request, detail, viewer, now);
+    let outcome = read(watch, "2026-11-08T12:00:00Z");
+    if outcome.unsettled {
+        return read(&outcome.watch, "2026-11-08T13:00:00Z");
+    }
+    outcome
+}
 
 #[test]
 fn failures_and_a_conflict_already_there_wake_once_when_watching_starts() {
@@ -161,7 +178,10 @@ fn a_failing_check_then_all_passing_wake_once_each() {
     assert_eq!(unread.watch.failed_checks, ["lint"]);
     let wake = fixed.wake.unwrap();
     assert!(wake.update.checks_passed);
-    assert!(wake.text.contains("All 2 checks passed on def5678."));
+    assert!(
+        wake.text
+            .contains("- All 2 checks passed on def5678: lint, test.")
+    );
 }
 
 #[test]
@@ -356,8 +376,242 @@ fn waiting_updates_merge_into_one() {
     assert_eq!(merged.update.comments, 3);
     assert_eq!(merged.update.failed_checks, ["lint"]);
     assert_eq!(merged.text, "1\n\n2");
+    let mut skipped = wake(0, &[]);
+    skipped.update.checks_skipped = true;
+    let mut passed = wake(0, &[]);
+    passed.update.checks_passed = true;
+    let last = merge(vec![skipped, passed, wake(1, &[])]).unwrap().update;
+    assert!(last.checks_passed && !last.checks_skipped);
     let mut old = wake(4, &["obsolete"]);
     old.update.number = 6;
     assert_eq!(merge(vec![old, wake(1, &[])]), Some(wake(1, &[])));
     assert_eq!(merge(Vec::new()), None);
+}
+
+type Checks<'a> = &'a [(&'a str, ChecksState)];
+
+/// The pull request read `after` seconds since [`START`], when `head` was pushed at `pushed`.
+fn read_at(
+    watch: &PullRequestWatch,
+    (head, pushed): (&str, i64),
+    after: i64,
+    checks: Checks,
+) -> Outcome {
+    let at = |seconds| (time(START).unwrap() + TimeDelta::seconds(seconds)).to_rfc3339();
+    let mut open = pull_request(PullRequestState::Open, head);
+    open.updated_at = at(pushed);
+    let checks = checks
+        .iter()
+        .map(|(name, state)| check(name, *state))
+        .collect();
+    let detail = detail(checks, Mergeability::Mergeable);
+    super::evaluate(watch, &open, &detail, None, &at(after))
+}
+
+/// What each read of the same commit, pushed at [`START`], tells the agent.
+fn told(watch: PullRequestWatch, reads: &[(i64, Checks)]) -> (PullRequestWatch, Vec<Option<bool>>) {
+    let mut told = Vec::new();
+    let watch = reads.iter().fold(watch, |watch, (after, checks)| {
+        let outcome = read_at(&watch, ("abc1234", 0), *after, checks);
+        told.push(outcome.wake.map(|wake| wake.update.checks_passed));
+        outcome.watch
+    });
+    (watch, told)
+}
+
+const PASS: Option<bool> = Some(true);
+const FAILURE: Option<bool> = Some(false);
+
+#[test]
+fn a_commit_passes_once_when_its_ci_run_ends_whatever_passed_before() {
+    use ChecksState::{Passing, Pending};
+    let ended: Checks = &[
+        ("Vercel", Passing),
+        ("Changes", Passing),
+        ("Linux", Passing),
+    ];
+
+    let (_, told) = told(
+        start(7, None, START),
+        &[
+            (3, &[("Vercel", Passing)]),
+            (30, &[("Vercel", Passing), ("CI", Pending)]),
+            (
+                60,
+                &[("Vercel", Passing), ("Changes", Passing), ("CI", Pending)],
+            ),
+            (
+                90,
+                &[
+                    ("Vercel", Passing),
+                    ("Changes", Passing),
+                    ("Linux", Pending),
+                ],
+            ),
+            (840, ended),
+            (960, ended),
+        ],
+    );
+
+    assert_eq!(told, [None, None, None, None, PASS, None]);
+}
+
+#[test]
+fn checks_that_all_passed_right_after_the_push_are_read_again_and_told() {
+    let checks: Checks = &[("Vercel", ChecksState::Passing)];
+
+    let early = read_at(&start(7, None, START), ("abc1234", 0), 10, checks);
+    let settled = read_at(&early.watch, ("abc1234", 0), 70, checks);
+    let set_back = read_at(&early.watch, ("abc1234", 0), -3600, checks);
+
+    assert!(early.unsettled && early.wake.is_none());
+    assert!(!settled.unsettled);
+    let wake = settled.wake.unwrap();
+    assert!(
+        wake.text
+            .contains("- All 1 checks passed on abc1234: Vercel.")
+    );
+    assert!(
+        set_back.wake.is_some(),
+        "a clock set back doesn't hold the news until it catches up"
+    );
+}
+
+#[test]
+fn a_clock_ahead_of_the_forge_still_waits_for_the_checks_to_settle() {
+    let checks: Checks = &[("Vercel", ChecksState::Passing)];
+    let ahead = 300;
+
+    let early = read_at(&start(7, None, START), ("abc1234", 0), ahead + 5, checks);
+    let settled = read_at(&early.watch, ("abc1234", 0), ahead + 65, checks);
+
+    assert!(early.unsettled && early.wake.is_none());
+    assert!(settled.wake.is_some());
+}
+
+#[test]
+fn a_repository_without_checks_has_nothing_to_settle() {
+    let read = read_at(&start(7, None, START), ("abc1234", 0), 5, &[]);
+
+    assert!(!read.unsettled && read.wake.is_none());
+}
+
+#[test]
+fn a_failure_is_told_at_once_while_others_are_pending() {
+    use ChecksState::{Failing, Passing, Pending};
+
+    let (_, told) = told(
+        start(7, None, START),
+        &[
+            (5, &[("lint", Failing), ("CI", Pending)]),
+            (30, &[("lint", Failing), ("CI", Pending)]),
+            (300, &[("lint", Failing), ("test", Passing)]),
+        ],
+    );
+
+    assert_eq!(told, [FAILURE, None, None]);
+}
+
+#[test]
+fn a_commit_whose_checks_run_again_passes_again() {
+    use ChecksState::{Passing, Pending};
+
+    let (_, told) = told(
+        start(7, None, START),
+        &[
+            (5, &[("lint", Pending)]),
+            (300, &[("lint", Passing)]),
+            (420, &[("lint", Passing)]),
+            (540, &[("lint", Pending)]),
+            (660, &[("lint", Passing)]),
+            (780, &[("lint", Passing)]),
+        ],
+    );
+
+    assert_eq!(told, [None, PASS, None, None, PASS, None]);
+}
+
+#[test]
+fn a_push_starts_over_with_the_checks_of_the_new_commit() {
+    use ChecksState::{Passing, Pending};
+    let (watch, told) = told(
+        start(7, None, START),
+        &[(300, &[("Vercel", Passing), ("Linux", Pending)])],
+    );
+    assert_eq!(told, [None]);
+    let next = ("def5678", 310);
+
+    let early = read_at(&watch, next, 315, &[("Vercel", Passing)]);
+    let running = read_at(
+        &early.watch,
+        next,
+        345,
+        &[("Vercel", Passing), ("Linux", Pending)],
+    );
+    let ended = read_at(
+        &running.watch,
+        next,
+        900,
+        &[("Vercel", Passing), ("Linux", Passing)],
+    );
+
+    assert_eq!((early.wake, running.wake), (None, None));
+    let text = ended.wake.unwrap().text;
+    assert!(text.contains("- All 2 checks passed on def5678: Vercel, Linux."));
+}
+
+#[test]
+fn skipped_checks_hold_nothing_back_and_are_not_counted_as_passed() {
+    let mut docs = check("Docs", ChecksState::Passing);
+    docs.skipped = true;
+    let mut many: Vec<_> = (1..=12)
+        .map(|index| check(&format!("c{index}"), ChecksState::Passing))
+        .collect();
+
+    assert_eq!(
+        passed_line(
+            &[check("lint", ChecksState::Passing), docs.clone()],
+            "abc1234"
+        ),
+        "- All 1 checks passed on abc1234 (1 more skipped): lint."
+    );
+    assert_eq!(
+        passed_line(std::slice::from_ref(&docs), "abc1234"),
+        "- No checks failed on abc1234, but all 1 were skipped."
+    );
+    let all_skipped = evaluate(
+        &start(7, None, START),
+        &pull_request(PullRequestState::Open, "abc1234"),
+        &detail(vec![docs.clone()], Mergeability::Mergeable),
+        None,
+    );
+    let told = all_skipped.wake.unwrap();
+    assert!(told.update.checks_skipped && !told.update.checks_passed);
+    assert!(told.text.contains("- No checks failed on abc1234"));
+    assert_eq!(
+        all_skipped.watch.wakes, 0,
+        "it doesn't count as only comments"
+    );
+    let open = pull_request(PullRequestState::Open, "abc1234");
+    let read = |watch: &PullRequestWatch, checks: &[&PullRequestCheck]| {
+        let checks = checks.iter().map(|check| (*check).clone()).collect();
+        evaluate(watch, &open, &detail(checks, Mergeability::Mergeable), None)
+    };
+    let lint = check("lint", ChecksState::Passing);
+    let again = read(&all_skipped.watch, &[&docs]);
+    let ran = read(&again.watch, &[&docs, &lint]);
+    let ran_again = read(&ran.watch, &[&docs, &lint]);
+    let skipped_later = read(&ran_again.watch, &[&docs]);
+    assert_eq!(again.wake, None);
+    assert!(
+        ran.wake
+            .is_some_and(|wake| wake.update.checks_passed && !wake.update.checks_skipped),
+        "a check that ran is news after being told all were skipped"
+    );
+    assert_eq!((ran_again.wake, skipped_later.wake), (None, None));
+    many.push(docs);
+    assert!(
+        passed_line(&many, "abc1234")
+            .ends_with("(1 more skipped): c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, and 2 more.")
+    );
 }

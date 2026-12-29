@@ -76,7 +76,7 @@ pub use pull_request::{
     PullRequestDetail, PullRequestLabel, PullRequestState, PullRequestSupport, PullRequestTask,
     PullRequestUpdate, PullRequestWatch, ReviewAction, ReviewApproval, ReviewAsk, ReviewComment,
     ReviewState, ReviewThread, ReviewTurn, ReviewVerdict, Reviewer, ReviewerCandidate,
-    ThreadPullRequest, ThreadPullRequestDetail, TimelineItem,
+    ThreadPullRequest, ThreadPullRequestDetail, TimelineItem, timestamp_millis,
 };
 pub use request::{ApprovalDecision, Question, QuestionOption, RequestResponse, RequestStatus};
 pub use server::{LocalServer, ServerOrigin, ThreadServers};

@@ -18,6 +18,9 @@ pub fn update_summary(update: &PullRequestUpdate) -> String {
     if update.checks_passed {
         parts.push(m::pr_update_checks_passed());
     }
+    if update.checks_skipped {
+        parts.push(m::pr_update_checks_skipped());
+    }
     if update.comments > 0 {
         parts.push(m::pr_update_comments(update.comments as usize));
     }
@@ -115,6 +118,7 @@ mod tests {
             number: 7,
             failed_checks: vec!["build".into()],
             checks_passed: false,
+            checks_skipped: false,
             comments: 2,
             conflicting: true,
             closed: false,
@@ -136,5 +140,10 @@ mod tests {
             update_summary(&closed),
             "1 new comment, closed, stopped watching"
         );
+        let skipped = PullRequestUpdate {
+            checks_skipped: true,
+            ..PullRequestUpdate::default()
+        };
+        assert_eq!(update_summary(&skipped), "all checks skipped");
     }
 }
