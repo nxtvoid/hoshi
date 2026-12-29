@@ -973,7 +973,9 @@ impl ClaudeParser {
         Some(self.background_roster())
     }
 
-    /// Also forgets that the agent awaited commands no longer running.
+    /// Also forgets that the agent awaited commands no longer running. Whether it answers one
+    /// that ended is settled once its line is read; until then it may, so a turn asked for
+    /// meanwhile doesn't find the process idle.
     pub(super) fn set_commands(&mut self, commands: Vec<BackgroundTask>) {
         self.background_commands = commands;
         let running: HashSet<String> = self
@@ -983,6 +985,7 @@ impl ClaudeParser {
             .collect();
         let mut queue = self.queue.state();
         queue.awaited.retain(|task_id| running.contains(task_id));
+        queue.may_wake |= !queue.commands.is_subset(&running);
         queue.commands = running;
     }
 

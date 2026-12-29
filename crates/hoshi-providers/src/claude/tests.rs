@@ -2133,6 +2133,29 @@ fn an_agent_that_chooses_its_subagents_effort_switches_its_own_in_place() {
 }
 
 #[test]
+fn a_command_that_ended_counts_as_work_until_its_line_is_read() {
+    let mut parser = ClaudeParser::new(None);
+    leave_sleep_running(&mut parser);
+    let changed = TurnRequest {
+        instructions: Some("Jira is connected.".into()),
+        ..request("/repo", "what is left?")
+    };
+
+    parser.set_commands(Vec::new());
+
+    assert!(
+        next_turn(
+            &launch("/repo"),
+            None,
+            Some("s1"),
+            &mut parser.queue.state(),
+            &changed
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn changed_instructions_do_not_refuse_a_turn_while_the_process_has_work_ahead() {
     let asking = |instructions: &str| TurnRequest {
         instructions: Some(instructions.into()),
