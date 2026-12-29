@@ -3,10 +3,10 @@
 //! What the agent was told is saved, so news from while hoshi was closed still wakes it.
 
 use crate::{State, delegation, deliver_pending_wakes_after_origin_refresh, now};
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, TimeDelta};
 use hoshi_core::{
-    ChecksState, ForgeKind, Mergeability, PullRequest, PullRequestDetail, PullRequestState,
-    PullRequestUpdate, PullRequestWatch, TimelineItem, record_pull_request_watch,
+    ChecksState, ForgeKind, Mergeability, PullRequest, PullRequestCheck, PullRequestDetail,
+    PullRequestState, PullRequestUpdate, PullRequestWatch, TimelineItem, record_pull_request_watch,
     send_pull_request_update,
 };
 use hoshi_forge::RepositoryRef;
@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 const COMMENT_WAKE_LIMIT: u32 = 10;
 const LISTED_CHECKS: usize = 10;
 const SNIPPET_CHARS: usize = 200;
+/// How long after a commit appears its passing checks may be only the first ones: those of
+/// one app can end before the CI has created anything a forge could report.
+const SETTLES_AFTER: TimeDelta = TimeDelta::seconds(60);
 const WATCH_NEXT: &str = "End your turn; hoshi wakes you on news.";
 
 /// A message for the agent, and what it says for the UI.
@@ -34,6 +37,8 @@ pub(crate) struct Outcome {
     pub wake: Option<Wake>,
     /// The watch is over: merged, closed, or too many comment-only updates.
     pub stop: bool,
+    /// Every check passed too soon after the commit appeared to say so: read it again shortly.
+    pub unsettled: bool,
 }
 
 struct Remark {
@@ -64,6 +69,47 @@ fn all_passed(detail: &PullRequestDetail) -> bool {
             .checks
             .iter()
             .all(|check| check.state == ChecksState::Passing)
+}
+
+fn all_skipped(detail: &PullRequestDetail) -> bool {
+    !detail.checks.is_empty() && detail.checks.iter().all(|check| check.skipped)
+}
+
+/// Whether a commit first read at `seen_at` has had time to get its checks. Both times are
+/// this computer's: the forge's clock can be apart from it by more than the wait.
+fn settled(seen_at: &str, now: &str) -> bool {
+    match (time(seen_at), time(now)) {
+        (Some(seen), Some(now)) => !(TimeDelta::zero()..SETTLES_AFTER).contains(&(now - seen)),
+        _ => true,
+    }
+}
+
+/// Names what passed, as those may be only the checks of apps that test nothing. Skipped
+/// ones hold nothing back but don't count: they checked nothing.
+fn passed_line(checks: &[PullRequestCheck], sha: &str) -> String {
+    let ran: Vec<_> = checks.iter().filter(|check| !check.skipped).collect();
+    let skipped = checks.len() - ran.len();
+    if ran.is_empty() {
+        return format!("- No checks failed on {sha}, but all {skipped} were skipped.");
+    }
+    let mut names: Vec<_> = ran
+        .iter()
+        .take(LISTED_CHECKS)
+        .map(|check| check.name.clone())
+        .collect();
+    if ran.len() > LISTED_CHECKS {
+        names.push(format!("and {} more", ran.len() - LISTED_CHECKS));
+    }
+    let aside = if skipped > 0 {
+        format!(" ({skipped} more skipped)")
+    } else {
+        String::new()
+    };
+    format!(
+        "- All {} checks passed on {sha}{aside}: {}.",
+        ran.len(),
+        names.join(", ")
+    )
 }
 
 /// A new watch of pull request `number`. Its commit isn't read yet, so failing checks and a
@@ -106,8 +152,10 @@ fn resumed(
         number: pull_request.number,
         repository: None,
         head_sha: pull_request.head_sha.clone(),
+        head_seen_at: Some(since.to_owned()),
         failed_checks: failing(detail),
         passed: all_passed(detail),
+        only_skipped: all_skipped(detail),
         conflicting: detail.mergeability == Mergeability::Conflicting,
         remarks_through: since.to_owned(),
         remark_ids: Vec::new(),
@@ -213,12 +261,14 @@ fn snippet(text: &str) -> String {
     }
 }
 
-/// Compares the pull request with what the agent was told, and words what is new.
+/// Compares the pull request, read at `now`, with what the agent was told, and words what
+/// is new.
 pub(crate) fn evaluate(
     watch: &PullRequestWatch,
     pull_request: &PullRequest,
     detail: &PullRequestDetail,
     viewer: Option<&str>,
+    now: &str,
 ) -> Outcome {
     let number = pull_request.number;
     match pull_request.state {
@@ -227,6 +277,7 @@ pub(crate) fn evaluate(
                 watch: watch.clone(),
                 wake: None,
                 stop: true,
+                unsettled: false,
             };
         }
         PullRequestState::Closed => {
@@ -244,6 +295,7 @@ pub(crate) fn evaluate(
                 watch: watch.clone(),
                 wake: Some(Wake { update, text }),
                 stop: true,
+                unsettled: false,
             };
         }
         PullRequestState::Open | PullRequestState::Draft => {}
@@ -253,6 +305,11 @@ pub(crate) fn evaluate(
         .clone()
         .or_else(|| watch.head_sha.clone());
     let head_moved = head_sha != watch.head_sha;
+    let head_seen_at = watch
+        .head_seen_at
+        .clone()
+        .filter(|_| !head_moved)
+        .unwrap_or_else(|| now.to_owned());
     let sha: String = head_sha
         .as_deref()
         .unwrap_or_default()
@@ -272,6 +329,8 @@ pub(crate) fn evaluate(
         watch.failed_checks.clone()
     };
     let mut passed = !head_moved && watch.passed;
+    let mut only_skipped = !head_moved && watch.only_skipped;
+    let mut unsettled = false;
     if !detail.checks.is_empty() {
         let failed: Vec<_> = detail
             .checks
@@ -296,14 +355,17 @@ pub(crate) fn evaluate(
         }
         failed_checks = failing(detail);
         let passed_now = all_passed(detail);
-        if passed_now && !passed {
-            lines.push(format!(
-                "- All {} checks passed on {sha}.",
-                detail.checks.len()
-            ));
-            update.checks_passed = true;
+        let skipped_now = all_skipped(detail);
+        if passed_now && (!passed || (only_skipped && !skipped_now)) {
+            unsettled = !settled(&head_seen_at, now);
+            if !unsettled {
+                lines.push(passed_line(&detail.checks, &sha));
+                update.checks_skipped = skipped_now;
+                update.checks_passed = !skipped_now;
+                only_skipped = skipped_now;
+            }
         }
-        passed = passed_now;
+        passed = passed_now && !unsettled;
     }
 
     let (found, remarks_through, remark_ids) = remarks(detail, watch, viewer);
@@ -341,16 +403,21 @@ pub(crate) fn evaluate(
     };
 
     let news = !lines.is_empty();
-    let comments_only =
-        news && update.failed_checks.is_empty() && !update.checks_passed && !update.conflicting;
+    let comments_only = news
+        && update.failed_checks.is_empty()
+        && !update.checks_passed
+        && !update.checks_skipped
+        && !update.conflicting;
     let progress = head_moved || (news && !comments_only);
     let wakes = if progress { 0 } else { watch.wakes } + u32::from(comments_only);
     let next = PullRequestWatch {
         number,
         repository: watch.repository.clone(),
         head_sha,
+        head_seen_at: Some(head_seen_at),
         failed_checks,
         passed,
+        only_skipped,
         conflicting,
         remarks_through,
         remark_ids,
@@ -361,6 +428,7 @@ pub(crate) fn evaluate(
             watch: next,
             wake: None,
             stop: false,
+            unsettled,
         };
     }
     let stop = comments_only && wakes >= COMMENT_WAKE_LIMIT;
@@ -381,6 +449,7 @@ pub(crate) fn evaluate(
         watch: next,
         wake: Some(Wake { update, text }),
         stop,
+        unsettled,
     }
 }
 
@@ -396,6 +465,13 @@ impl State {
             return None;
         }
         let pull_request = self.pull_requests.get(thread_id)?.clone();
+        // What is known may be of an older commit than the checks read now.
+        let unread =
+            self.pull_requests
+                .is_backing_off(thread_id, pull_request.forge, Instant::now());
+        if unread {
+            return None;
+        }
         let fresh = self
             .watch_reads
             .get(thread_id)
@@ -449,7 +525,10 @@ impl State {
             // Comments since the thread last moved came while hoshi was closed.
             None => resumed(pull_request, detail, &thread.updated_at),
         };
-        let outcome = evaluate(&watch, pull_request, detail, viewer.as_deref());
+        let outcome = evaluate(&watch, pull_request, detail, viewer.as_deref(), &now());
+        if outcome.unsettled {
+            self.watch_reads.remove(thread_id);
+        }
         let changed = self.watches.get(thread_id) != Some(&outcome.watch);
         if changed {
             self.keep_watch(thread_id, outcome.watch);
@@ -673,7 +752,10 @@ pub(crate) fn merge(wakes: Vec<Wake>) -> Option<Wake> {
         }
         let update = wake.update;
         merged.update.failed_checks.extend(update.failed_checks);
-        merged.update.checks_passed |= update.checks_passed;
+        if update.checks_passed || update.checks_skipped {
+            merged.update.checks_passed = update.checks_passed;
+            merged.update.checks_skipped = update.checks_skipped;
+        }
         merged.update.comments += update.comments;
         merged.update.conflicting |= update.conflicting;
         merged.update.closed |= update.closed;

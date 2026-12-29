@@ -330,6 +330,7 @@ mod tests {
         PullRequestCheck {
             name: "Tests".into(),
             state: ChecksState::Failing,
+            skipped: false,
             url: Some(url.into()),
         }
     }

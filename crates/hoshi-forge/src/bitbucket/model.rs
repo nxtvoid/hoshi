@@ -262,6 +262,7 @@ pub fn checks(statuses: &[RawStatus]) -> Vec<PullRequestCheck> {
             PullRequestCheck {
                 name,
                 state: status_state(&status.state),
+                skipped: false,
                 url: status.url.clone(),
             },
         );

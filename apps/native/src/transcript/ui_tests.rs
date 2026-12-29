@@ -394,6 +394,7 @@ fn a_pull_request_update_is_one_line_that_opens_to_what_the_agent_was_told(
                 number: 7,
                 failed_checks: vec!["build".into()],
                 checks_passed: false,
+                checks_skipped: false,
                 comments: 0,
                 conflicting: false,
                 closed: false,

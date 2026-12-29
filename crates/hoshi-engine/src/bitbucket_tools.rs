@@ -675,6 +675,7 @@ mod tests {
         PullRequestCheck {
             name: name.into(),
             state,
+            skipped: false,
             url: Some(url.into()),
         }
     }

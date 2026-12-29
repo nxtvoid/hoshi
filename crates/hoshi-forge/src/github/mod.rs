@@ -1,7 +1,19 @@
 use crate::{Forge, ForgeError, NewPullRequest, RepositoryRef};
+
+/// The Actions runs of a commit. 15368 is the GitHub Actions app: GitHub opens a suite for
+/// every other installed app too, and those with nothing to run stay queued forever.
+macro_rules! commit_runs_field {
+    () => {
+        "checkSuites(first: 100, filterBy: {appId: 15368}) { nodes {
+          status updatedAt workflowRun { url workflow { name } }
+        } }"
+    };
+}
+
 mod actions;
 mod detail;
 mod review;
+mod runs;
 
 use crate::PullRequestFile;
 use hoshi_core::{
@@ -26,15 +38,17 @@ macro_rules! pull_request_fields {
     };
 }
 
-/// Who spoke when, read for one pull request at a time: across a search it costs too much.
-macro_rules! review_turn_fields {
+/// Who spoke when and the runs still going, read for one pull request at a time: across a
+/// search they cost too much.
+macro_rules! single_read_fields {
     () => {
-        "reviewThreads(first: 100) { nodes { isResolved comments(last: 1) { nodes { author { login } } } } }
+        concat!(" commits(last: 1) { nodes { commit { ", commit_runs_field!(), " } } }
+        reviewThreads(first: 100) { nodes { isResolved comments(last: 1) { nodes { author { login } } } } }
         latestOpinionatedReviews(first: 20, writersOnly: true) { nodes { author { login } state } }
         timelineItems(last: 50, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW]) { nodes {
           ... on IssueComment { author { __typename login } createdAt }
           ... on PullRequestReview { author { __typename login } state submittedAt }
-        } }"
+        } }")
     };
 }
 
@@ -47,7 +61,7 @@ query($owner: String!, $name: String!, $branch: String!, $first: Int!, $after: S
       pageInfo { hasNextPage endCursor }
       nodes { isCrossRepository ",
     pull_request_fields!(),
-    review_turn_fields!(),
+    single_read_fields!(),
     " }
     }
   }
@@ -60,7 +74,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) { ",
     pull_request_fields!(),
-    review_turn_fields!(),
+    single_read_fields!(),
     " }
   }
 }"
@@ -276,7 +290,7 @@ impl Forge for GitHub {
                 "after": after,
             });
             self.graphql::<RepositoryData>(PULL_REQUEST_QUERY, variables)
-                .and_then(|data| pull_request_from(data, branch))
+                .and_then(|data| pull_request_from(data, branch, runs::now_millis()))
         };
         let mut found = read(1, None)?;
         for _ in 0..FORK_PAGES {
@@ -302,7 +316,7 @@ impl Forge for GitHub {
             "number": number,
         });
         let data: NumberData = self.graphql(PULL_REQUEST_BY_NUMBER_QUERY, variables)?;
-        pull_request_by_number(data)
+        pull_request_by_number(data, runs::now_millis())
     }
 
     fn search_pull_requests(
@@ -324,12 +338,13 @@ impl Forge for GitHub {
             "first": SEARCH_LIMIT,
         });
         let data: SearchData = self.graphql(SEARCH_QUERY, variables)?;
+        let now = runs::now_millis();
         let exact_number = exact.as_ref().map(|pull_request| pull_request.number);
         let found = data
             .search
             .nodes
             .into_iter()
-            .map(pull_request_of)
+            .map(|node| pull_request_of(node, now))
             .filter(|pull_request| Some(pull_request.number) != exact_number);
         let pull_requests = exact.into_iter().chain(found).collect();
         Ok(pull_requests)
@@ -355,7 +370,7 @@ impl Forge for GitHub {
                 .unwrap_or_else(|_| Err(ForgeError::Unexpected("activity read panicked".into())));
             (core, activity)
         });
-        detail::detail_from(detail::with_activity(core?, activity?))
+        detail::detail_from(detail::with_activity(core?, activity?), runs::now_millis())
     }
 
     fn pull_request_files(
@@ -529,12 +544,25 @@ struct GraphqlError {
     #[serde(rename = "type")]
     kind: Option<String>,
     message: String,
+    path: Option<Vec<serde_json::Value>>,
+}
+
+impl GraphqlError {
+    /// The account can't read the Actions runs of a commit; the rest was still answered.
+    fn only_hides_runs(&self) -> bool {
+        self.kind.as_deref() == Some("FORBIDDEN")
+            && self.path.iter().flatten().any(|part| part == "checkSuites")
+    }
 }
 
 pub(super) fn parse_graphql<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T, ForgeError> {
     let envelope: Envelope<T> =
         serde_json::from_str(text).map_err(|error| ForgeError::Unexpected(error.to_string()))?;
-    if let Some(error) = envelope.errors.first() {
+    if let Some(error) = envelope
+        .errors
+        .iter()
+        .find(|error| !error.only_hides_runs())
+    {
         return Err(match error.kind.as_deref() {
             Some("NOT_FOUND") => ForgeError::NotFound,
             _ => ForgeError::Unexpected(error.message.clone()),
@@ -664,6 +692,7 @@ struct CommitNode {
 #[serde(rename_all = "camelCase")]
 struct Commit {
     status_check_rollup: Option<Rollup>,
+    check_suites: Option<runs::Suites>,
 }
 
 #[derive(Deserialize)]
@@ -747,7 +776,11 @@ enum BranchPullRequest {
     },
 }
 
-fn pull_request_from(data: RepositoryData, branch: &str) -> Result<BranchPullRequest, ForgeError> {
+fn pull_request_from(
+    data: RepositoryData,
+    branch: &str,
+    now_millis: i64,
+) -> Result<BranchPullRequest, ForgeError> {
     let repository = data.repository.ok_or(ForgeError::NotFound)?;
     if repository
         .default_branch_ref
@@ -761,7 +794,9 @@ fn pull_request_from(data: RepositoryData, branch: &str) -> Result<BranchPullReq
         .into_iter()
         .find(|node| !node.is_cross_repository)
     {
-        return Ok(BranchPullRequest::Own(Box::new(pull_request_of(node))));
+        return Ok(BranchPullRequest::Own(Box::new(pull_request_of(
+            node, now_millis,
+        ))));
     }
     Ok(match page.page_info {
         Some(PageInfo {
@@ -772,31 +807,38 @@ fn pull_request_from(data: RepositoryData, branch: &str) -> Result<BranchPullReq
     })
 }
 
-fn pull_request_by_number(data: NumberData) -> Result<PullRequest, ForgeError> {
+fn pull_request_by_number(data: NumberData, now_millis: i64) -> Result<PullRequest, ForgeError> {
     data.repository
         .and_then(|repository| repository.pull_request)
-        .map(pull_request_of)
+        .map(|node| pull_request_of(node, now_millis))
         .ok_or(ForgeError::NotFound)
 }
 
-fn pull_request_of(node: PullRequestNode) -> PullRequest {
+fn pull_request_of(node: PullRequestNode, now_millis: i64) -> PullRequest {
     let state = match (node.state.as_str(), node.is_draft) {
         ("MERGED", _) => PullRequestState::Merged,
         ("CLOSED", _) => PullRequestState::Closed,
         (_, true) => PullRequestState::Draft,
         _ => PullRequestState::Open,
     };
-    let checks = node
-        .commits
-        .nodes
-        .last()
-        .and_then(|commit| commit.commit.status_check_rollup.as_ref())
+    let commit = node.commits.nodes.last().map(|node| &node.commit);
+    let reported = commit
+        .and_then(|commit| commit.status_check_rollup.as_ref())
         .and_then(|rollup| match rollup.state.as_str() {
             "SUCCESS" => Some(ChecksState::Passing),
             "FAILURE" | "ERROR" => Some(ChecksState::Failing),
             "PENDING" | "EXPECTED" => Some(ChecksState::Pending),
             _ => None,
         });
+    let more_to_come = commit.is_some_and(|commit| {
+        runs::unfinished(commit.check_suites.as_ref(), now_millis)
+            .next()
+            .is_some()
+    });
+    let checks = match reported {
+        None | Some(ChecksState::Passing) if more_to_come => Some(ChecksState::Pending),
+        reported => reported,
+    };
     let author = node.author.map(|author| author.login);
     let answered_by_author = |thread: &ReviewThread| {
         let last = thread
@@ -885,7 +927,7 @@ mod tests {
 
         assert_eq!(data.search.nodes.len(), 1);
         assert_eq!(
-            pull_request_of(data.search.nodes.into_iter().next().unwrap()).number,
+            pull_request_of(data.search.nodes.into_iter().next().unwrap(), 0).number,
             42
         );
         assert_eq!(
@@ -904,7 +946,7 @@ mod tests {
     }"#;
 
     fn lookup(text: &str, branch: &str) -> Result<BranchPullRequest, ForgeError> {
-        parse_graphql::<RepositoryData>(text).and_then(|data| pull_request_from(data, branch))
+        parse_graphql::<RepositoryData>(text).and_then(|data| pull_request_from(data, branch, 0))
     }
 
     fn parse(text: &str, branch: &str) -> Result<Option<PullRequest>, ForgeError> {
@@ -949,7 +991,7 @@ mod tests {
     fn reads_a_pull_request_by_number() {
         let text = format!(r#"{{"data":{{"repository":{{"pullRequest":{OPEN_PR}}}}}}}"#);
         let pull_request = parse_graphql::<NumberData>(&text)
-            .and_then(pull_request_by_number)
+            .and_then(|data| pull_request_by_number(data, 0))
             .unwrap();
 
         assert_eq!(pull_request.number, 42);
@@ -957,7 +999,7 @@ mod tests {
 
         let missing = r#"{"data":{"repository":{"pullRequest":null}}}"#;
         assert_eq!(
-            parse_graphql::<NumberData>(missing).and_then(pull_request_by_number),
+            parse_graphql::<NumberData>(missing).and_then(|data| pull_request_by_number(data, 0)),
             Err(ForgeError::NotFound)
         );
     }

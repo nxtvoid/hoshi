@@ -515,6 +515,7 @@
   "copy_code": "Copiar código",
   "copy_message": "Copiar mensaje",
   "checks_all_passed": "Todas las comprobaciones pasaron",
+  "checks_all_skipped": "Se omitieron todas las comprobaciones",
   "checks_failing_count": "{count} comprobaciones fallan",
   "checks_pending_count": "{count} comprobaciones en curso",
   "review_requested": "Revisión solicitada",
@@ -607,6 +608,7 @@
   "secret_request_placeholder": "Pégalo o escríbelo",
   "pr_update_checks_failed": "las comprobaciones fallaron",
   "pr_update_checks_passed": "las comprobaciones pasaron",
+  "pr_update_checks_skipped": "se omitieron todas las comprobaciones",
   "pr_update_comments": [
     {
       "declarations": ["input count", "local countPlural = count: plural"],

@@ -205,7 +205,7 @@ impl State {
     ) -> Option<(String, PullRequestDetail)> {
         let pr = self.pull_requests.get(thread_id)?;
         let url = pr.url.clone();
-        let version = Version::of(pr);
+        let version = Version::of_detail(pr);
         let (detail, read) = self
             .pull_request_cache
             .detail(thread_id, &version, Instant::now());

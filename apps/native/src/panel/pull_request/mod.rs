@@ -171,6 +171,8 @@ pub fn checks_summary(checks: &[PullRequestCheck]) -> Option<(ChecksState, Strin
         (ChecksState::Failing, m::checks_failing_count(failing))
     } else if pending > 0 {
         (ChecksState::Pending, m::checks_pending_count(pending))
+    } else if checks.iter().all(|check| check.skipped) {
+        (ChecksState::Passing, m::checks_all_skipped())
     } else {
         (ChecksState::Passing, m::checks_all_passed())
     })
@@ -1541,8 +1543,22 @@ mod tests {
         PullRequestCheck {
             name: "ci".into(),
             state,
+            skipped: false,
             url: None,
         }
+    }
+
+    #[test]
+    fn checks_that_were_all_skipped_are_not_said_to_pass() {
+        let passed = check(ChecksState::Passing);
+        let skipped = PullRequestCheck {
+            skipped: true,
+            ..passed.clone()
+        };
+        let label = |checks: &[PullRequestCheck]| checks_summary(checks).unwrap().1;
+
+        assert_eq!(label(std::slice::from_ref(&skipped)), "All checks skipped");
+        assert_eq!(label(&[skipped, passed]), "All checks passed");
     }
 
     #[test]
