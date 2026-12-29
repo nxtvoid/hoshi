@@ -440,7 +440,7 @@ where
         TurnFailure::ContextHandoffTooLarge => m::turn_failed_context_handoff_too_large(),
         TurnFailure::StartupTimedOut { .. } => m::turn_failed_startup_timed_out(name),
         TurnFailure::ResumeFailed { .. } => m::turn_failed_resume_failed(name),
-        TurnFailure::BackgroundWorkRunning => m::turn_failed_background_work(name),
+        TurnFailure::BackgroundWorkRunning { .. } => m::turn_failed_background_work(name),
     }
 }
 
@@ -973,7 +973,7 @@ mod tests {
         );
         assert!(say(TurnFailure::ResumeFailed { detail: detail() }).contains("Nothing was lost"));
         assert_eq!(
-            say(TurnFailure::BackgroundWorkRunning),
+            say(TurnFailure::BackgroundWorkRunning { misfit: None }),
             m::turn_failed_background_work("Codex")
         );
         assert_eq!(

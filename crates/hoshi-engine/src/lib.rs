@@ -85,7 +85,7 @@ use hoshi_core::{
 use hoshi_core::{
     ChangesSummary, Command, CommandError, ContextUsage, DiffFile, DiffScope, Editor, Event,
     EventEnvelope, FileDiff, FolderListing, ForgeAccount, ForgeKind, ItemContent,
-    MessageAttachment, MessageAuthor, ProviderModels, ProviderOutput, PullRequest,
+    MessageAttachment, MessageAuthor, ProcessMisfit, ProviderModels, ProviderOutput, PullRequest,
     PullRequestAction, PullRequestDetail, PullRequestLabel, ReadModel, RemoteRepository,
     SlashCommand, Snapshot, StreamDelta, StreamKind, SubagentEffort, TerminalAttach,
     ThreadBackgroundTasks, ThreadContextUsage, ThreadItem, ThreadPullRequest,
@@ -2302,7 +2302,7 @@ fn start_turn(
     let (workspace, checkpointed) = state.turn_workspace(thread_id, turn_id, &cwd);
     state.close_lingering_if_idle(thread_id, SystemTime::now());
     if let Some(lingering) = state.lingering.remove(thread_id) {
-        if lingering.running.continue_with(&request) {
+        let Err(misfit) = lingering.running.continue_with(&request) else {
             let background = if lingering.ended {
                 state.clear_background(thread_id, lingering.background.as_ref());
                 None
@@ -2333,11 +2333,18 @@ fn start_turn(
                 state.handoff_delivered(thread_id, turn_id, false);
             }
             return;
-        }
-        if lingering.runs_background_work() && lingering.running.lingers() {
+        };
+        eprintln!("hoshi: the kept {provider} process can't take the next turn: {misfit:?}");
+        // Refused over its instructions, its commands ended and only word of it is to arrive.
+        if misfit != ProcessMisfit::Instructions
+            && lingering.runs_background_work()
+            && lingering.running.lingers()
+        {
             state.lingering.insert(thread_id.to_owned(), lingering);
             state.abandon_handoff(handoff);
-            let refused = turn_failed(TurnFailure::BackgroundWorkRunning);
+            let refused = turn_failed(TurnFailure::BackgroundWorkRunning {
+                misfit: Some(misfit),
+            });
             state.receive(thread_id, turn_id, refused);
             return;
         }

@@ -219,7 +219,7 @@ impl RunningTurn for ClaudeTurn {
             .is_none_or(|process| process.exited())
     }
 
-    fn continue_with(&self, request: &TurnRequest) -> bool {
+    fn continue_with(&self, request: &TurnRequest) -> Result<(), ProcessMisfit> {
         let session = self.requests.session();
         let mut queue = self.queue.state();
         let request = request.clone().with_inline_handoff();
@@ -235,10 +235,7 @@ impl RunningTurn for ClaudeTurn {
             Ok(lines) => lines,
             Err(misfit) => {
                 queue.catalog = previous;
-                eprintln!(
-                    "hoshi: the kept Claude Code process can't take the next turn: {misfit:?}"
-                );
-                return false;
+                return Err(misfit);
             }
         };
         if !Arc::ptr_eq(&previous, &queue.catalog) {
@@ -249,12 +246,11 @@ impl RunningTurn for ClaudeTurn {
         }
         let stdin = self.process.stdin();
         if lines.iter().all(|line| stdin.write_line(line)) {
-            return true;
+            return Ok(());
         }
-        eprintln!("hoshi: the kept Claude Code process stopped reading its input");
         queue.turn_open = woke;
         queue.woke = woke;
-        false
+        Err(ProcessMisfit::Ended)
     }
 
     fn moved_to(&self, cwd: &str) {

@@ -281,45 +281,58 @@ impl Turn {
         self.finish(outcome);
     }
 
-    /// Runs the thread's next turn in the server a completed turn kept; `false` when it
-    /// can't, as when the request asks for a thread opened otherwise.
+    /// Runs the thread's next turn in the server a completed turn kept; refused when it
+    /// can't, as when the request asks for a thread opened otherwise. One
+    /// with commands running keeps the instructions it was opened with.
     pub(super) fn continue_with(
         self: &Arc<Self>,
         request: &TurnRequest,
         launch: &Launch,
         adapter_catalog: Option<Catalog>,
-    ) -> bool {
-        let fits = *launch == Launch::of(request)
-            && request.resume_session_at.is_none()
-            && !request.fork_session
-            && request.resume_session_id.is_some()
-            && request.resume_session_id == self.thread_id();
+    ) -> Result<(), ProcessMisfit> {
+        if let Some(misfit) = launch.misfit(request) {
+            return Err(misfit);
+        }
+        if request.resume_session_at.is_some() || request.fork_session {
+            return Err(ProcessMisfit::ConversationPoint);
+        }
+        if request.resume_session_id.is_none() || request.resume_session_id != self.thread_id() {
+            return Err(ProcessMisfit::Session);
+        }
         let slot = lock(&self.server);
         let alive = slot
             .as_ref()
             .is_some_and(|server| !server.exited.load(Ordering::SeqCst));
-        if !fits || !alive || !self.lingering.load(Ordering::SeqCst) {
-            return false;
+        if alive && !self.finished.load(Ordering::SeqCst) {
+            return Err(ProcessMisfit::Busy);
         }
-        let Some(connection) = self.connection() else {
-            return false;
-        };
+        if !alive || !self.lingering.load(Ordering::SeqCst) {
+            return Err(ProcessMisfit::Ended);
+        }
+        let connection = self.connection().ok_or(ProcessMisfit::Ended)?;
+        let works = lock(&self.conversation)
+            .as_ref()
+            .is_some_and(|conversation| !conversation.background().is_empty());
+        if !works && request.instructions != launch.instructions {
+            return Err(ProcessMisfit::Instructions);
+        }
         self.cancelled.store(false, Ordering::SeqCst);
         lock(&self.error).take();
         lock(&self.retry).take();
         self.finished.store(false, Ordering::SeqCst);
         self.lingering.store(false, Ordering::SeqCst);
         drop(slot);
-        self.startup_moved(|startup| startup.told = None);
         let (turn, request) = (self.clone(), copy(request));
         let catalog = self.retained_catalog(adapter_catalog);
         thread::spawn(move || {
+            // Not before this thread: the caller may hold a lock the sink takes.
+            turn.startup_moved(|startup| startup.told = None);
             let outcome = turn.turns(&connection, &request, &catalog);
             turn.end_and_suggest(outcome, &request, |method, params| {
                 connection.call(method, params, SUGGESTION_TIMEOUT)
             });
         });
-        true
+        Ok(())
     }
 
     /// Ends a command the turn left running in the background.
@@ -411,28 +424,17 @@ impl Turn {
                 }
                 return;
             };
-            let mut outputs = conversation.notification(method, params);
+            let outputs = conversation.notification(method, params);
             let ended = method == "turn/completed"
                 && params["threadId"].as_str() == Some(conversation.thread_id());
             if ended {
                 conversation.set_turn(None);
             }
-            let background = conversation.take_background_change();
-            if let Some(tasks) = &background
-                && !self.finished.load(Ordering::SeqCst)
-            {
-                outputs.push(ProviderOutput::BackgroundTasks {
-                    tasks: tasks.clone(),
-                    waiting: false,
-                });
-            }
-            (outputs, ended, background)
+            (outputs, ended, conversation.take_background_change())
         };
         self.emit(outputs);
-        if let Some(tasks) = background
-            && self.finished.load(Ordering::SeqCst)
-            && self.lingering.load(Ordering::SeqCst)
-        {
+        // Whether a turn runs may change meanwhile, and the change is told only once.
+        if let Some(tasks) = background {
             lock(&self.sink)(ProviderOutput::BackgroundTasks {
                 tasks,
                 waiting: false,

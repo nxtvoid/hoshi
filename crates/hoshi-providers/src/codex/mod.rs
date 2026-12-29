@@ -22,9 +22,9 @@ use crate::{
 use catalog::ULTRA_EFFORT;
 use hoshi_core::{
     AccessMode, ApprovalDecision, BankedResetFailure, BankedResetSpend, ContextHandoff, Effort,
-    ItemContent, MessageAttachment, ProviderAccountStatus, ProviderModels, ProviderOutput,
-    RequestResponse, RequestStatus, SlashCommand, StartupPhase, TurnFailure, TurnOutcome,
-    UsageLimits,
+    ItemContent, MessageAttachment, ProcessMisfit, ProviderAccountStatus, ProviderModels,
+    ProviderOutput, RequestResponse, RequestStatus, SlashCommand, StartupPhase, TurnFailure,
+    TurnOutcome, UsageLimits,
 };
 use items::{Conversation, plan_request_id};
 use requests::Kind;
@@ -640,6 +640,20 @@ impl Launch {
             instructions: request.instructions.clone(),
         }
     }
+
+    /// What `request` asks for, besides its instructions, that a server opened as this can't
+    /// change.
+    fn misfit(&self, request: &TurnRequest) -> Option<ProcessMisfit> {
+        if !crate::same_folder(&self.cwd, &request.cwd) {
+            Some(ProcessMisfit::Folder)
+        } else if self.environment != request.environment {
+            Some(ProcessMisfit::Environment)
+        } else if self.mcp != request.mcp {
+            Some(ProcessMisfit::Mcp)
+        } else {
+            None
+        }
+    }
 }
 
 fn copy(request: &TurnRequest) -> TurnRequest {
@@ -851,7 +865,7 @@ impl RunningTurn for CodexTurn {
         self.turn.lingering.load(Ordering::SeqCst) && !self.server.exited.load(Ordering::SeqCst)
     }
 
-    fn continue_with(&self, request: &TurnRequest) -> bool {
+    fn continue_with(&self, request: &TurnRequest) -> Result<(), ProcessMisfit> {
         let cached = lock(&self.cache).catalog.clone();
         self.turn.continue_with(request, &self.launch, cached)
     }

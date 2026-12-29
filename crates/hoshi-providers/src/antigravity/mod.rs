@@ -31,7 +31,7 @@ use crate::{
     TurnRequest, titles, writing,
 };
 use hoshi_core::{
-    AntigravitySignInMethod, ProviderAccountStatus, ProviderCopy, ProviderModels,
+    AntigravitySignInMethod, ProcessMisfit, ProviderAccountStatus, ProviderCopy, ProviderModels,
     ProviderSignInFailure, ProviderUpdateFailure, SlashCommand, TurnFailure, UsageLimits,
 };
 use profile::{Access, Profile};
@@ -744,17 +744,18 @@ impl RunningTurn for AntigravityTurn {
         }
     }
 
-    fn continue_with(&self, request: &TurnRequest) -> bool {
+    fn continue_with(&self, request: &TurnRequest) -> Result<(), ProcessMisfit> {
+        if self.agent.exited.load(Ordering::SeqCst) {
+            return Err(ProcessMisfit::Ended);
+        }
         let request = request.clone().with_inline_handoff();
-        let Some(connection) = self.turn.next(&request) else {
-            return false;
-        };
+        let connection = self.turn.next(&request)?;
         let turn = self.turn.clone();
         thread::spawn(move || {
             let outcome = turn.run_next(&connection, &request);
             turn.end(outcome);
         });
-        true
+        Ok(())
     }
 
     fn close(&self) {

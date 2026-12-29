@@ -569,6 +569,117 @@ fn a_turn_that_leaves_commands_running_tells_of_them_from_the_server_it_keeps() 
     );
 }
 
+/// A completed turn of thread `t` whose server, which answers nothing, stays for the next.
+fn kept_turn(sink: OutputSink) -> (Arc<Turn>, Arc<Server>) {
+    let turn = Arc::new(Turn::new(sink, Arc::default()));
+    turn.opened("t".into());
+    let mut server = Server::spawn(Command::new("sort")).unwrap();
+    *lock(&turn.connection) = Some(server.connect(|_| {}, || {}));
+    let server = Arc::new(server);
+    *lock(&turn.server) = Some(server.clone());
+    (turn, server)
+}
+
+#[test]
+fn changed_instructions_do_not_refuse_a_turn_while_commands_run() {
+    let _noting = crate::agent_processes::tests::noting();
+    let launch = Launch::of(&request());
+    let changed = TurnRequest {
+        instructions: Some("Jira is connected.".into()),
+        resume_session_id: Some("t".into()),
+        ..request()
+    };
+    assert_ne!(changed.instructions, launch.instructions);
+    let (sink, _outputs) = recorded();
+    let (turn, server) = kept_turn(sink);
+    let command = |method: &str, status: &str| {
+        let item = json!({ "type": "commandExecution", "id": "exec-1", "command": "npm run dev", "processId": "pty-1", "status": status });
+        turn.notification(
+            method,
+            &json!({ "threadId": "t", "turnId": "u", "item": item }),
+        );
+    };
+    let next = |request: &TurnRequest| turn.continue_with(request, &launch, None);
+    command("item/started", "inProgress");
+    assert_eq!(next(&changed), Err(ProcessMisfit::Busy));
+    turn.end(TurnOutcome::Completed);
+
+    let refused = [
+        (
+            TurnRequest {
+                cwd: "C:\\other".into(),
+                ..changed.clone()
+            },
+            ProcessMisfit::Folder,
+        ),
+        (
+            TurnRequest {
+                mcp: None,
+                ..changed.clone()
+            },
+            ProcessMisfit::Mcp,
+        ),
+        (
+            TurnRequest {
+                environment: Vec::new(),
+                ..changed.clone()
+            },
+            ProcessMisfit::Environment,
+        ),
+        (
+            TurnRequest {
+                fork_session: true,
+                ..changed.clone()
+            },
+            ProcessMisfit::ConversationPoint,
+        ),
+        (
+            TurnRequest {
+                resume_session_id: Some("another".into()),
+                ..changed.clone()
+            },
+            ProcessMisfit::Session,
+        ),
+    ];
+    for (request, misfit) in refused {
+        assert_eq!(next(&request), Err(misfit));
+    }
+    assert_eq!(next(&changed), Ok(()));
+
+    turn.end(TurnOutcome::Completed);
+    command("item/completed", "completed");
+    assert_eq!(next(&changed), Err(ProcessMisfit::Instructions));
+    server.kill();
+}
+
+#[test]
+fn a_next_turn_starts_while_its_caller_holds_a_lock_the_sink_takes() {
+    let _noting = crate::agent_processes::tests::noting();
+    let state = Arc::new(Mutex::new(Vec::new()));
+    let shared = state.clone();
+    let (turn, server) = kept_turn(Box::new(move |output| lock(&shared).push(output)));
+    turn.end(TurnOutcome::Completed);
+    turn.notification(
+        "mcpServer/startupStatus/updated",
+        &json!({ "threadId": "t", "name": "docs", "status": "starting" }),
+    );
+    let next = TurnRequest {
+        resume_session_id: Some("t".into()),
+        ..request()
+    };
+
+    let (sender, started) = mpsc::channel();
+    let caller = state.clone();
+    thread::spawn(move || {
+        let _held = lock(&caller);
+        let _ = sender.send(turn.continue_with(&next, &Launch::of(&next), None));
+    });
+    let started = started.recv_timeout(Duration::from_secs(20));
+    server.kill();
+
+    assert_eq!(started, Ok(Ok(())));
+}
+
 #[test]
 fn a_turn_that_ends_otherwise_keeps_nothing_running() {
     let (sink, outputs) = recorded();

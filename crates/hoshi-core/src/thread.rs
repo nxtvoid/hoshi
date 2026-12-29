@@ -868,6 +868,26 @@ pub enum TurnOutcome {
     Failed { reason: TurnFailure },
 }
 
+/// Why the process a turn left can't run the thread's next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProcessMisfit {
+    Folder,
+    Session,
+    ConversationPoint,
+    Model,
+    /// hoshi's instructions changed. Only told of a process with no work ahead: one that has
+    /// some goes on with those it started with.
+    Instructions,
+    Mcp,
+    Environment,
+    FullAccess,
+    /// It runs another turn.
+    Busy,
+    /// It ended, or is about to.
+    Ended,
+}
+
 /// Why a turn failed. Codes for the UI; `detail` is for logs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -914,8 +934,12 @@ pub enum TurnFailure {
         detail: String,
     },
     /// The turn asks for what the agent's process can't change, and starting another would
-    /// end the background work it runs.
-    BackgroundWorkRunning,
+    /// end the background work it runs. `misfit` is what it can't change; `None` in turns
+    /// refused before it was recorded.
+    BackgroundWorkRunning {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        misfit: Option<ProcessMisfit>,
+    },
     /// The context the agent had to be handed first leaves too little room for the message;
     /// nothing was cut.
     ContextHandoffTooLarge,
