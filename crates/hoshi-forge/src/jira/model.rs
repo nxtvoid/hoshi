@@ -260,6 +260,10 @@ impl RawComments {
         self.comments.len()
     }
 
+    pub fn oldest(&self) -> Option<&str> {
+        self.comments.last().map(|comment| comment.id.as_str())
+    }
+
     pub fn has_any(&self, ids: &[String]) -> bool {
         self.comments
             .iter()

@@ -81,7 +81,7 @@ fn action_icon(action: ToolAction, colors: &Colors) -> AnyElement {
             | HoshiTool::ReadIssue
             | HoshiTool::ActOnIssue
             | HoshiTool::DeleteIssue
-            | HoshiTool::KeepIssue
+            | HoshiTool::TryToDeleteIssue
             | HoshiTool::AskToDeleteIssue
             | HoshiTool::WatchIssue
             | HoshiTool::UnwatchIssue,

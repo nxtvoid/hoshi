@@ -12,7 +12,7 @@ use hoshi_core::{
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const MIGRATIONS: &[&str] = &[
@@ -294,6 +294,13 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (thread_id, site, issue_key)
     );
     ",
+    r"
+    CREATE TABLE IF NOT EXISTS deleted_issues (
+        site TEXT NOT NULL,
+        issue_key TEXT NOT NULL,
+        PRIMARY KEY (site, issue_key)
+    );
+    ",
 ];
 
 const CREATE_PULL_REQUEST_LINKS: &str = "CREATE TABLE IF NOT EXISTS pull_request_links (
@@ -411,6 +418,7 @@ const SEARCH_MESSAGES: &str = "
               IN ('userMessage', 'assistantMessage', 'messageToUser')
           AND json_extract(content_json, '$.taskResult') IS NULL
           AND json_extract(content_json, '$.pullRequestUpdate') IS NULL
+          AND json_extract(content_json, '$.issueUpdate') IS NULL
           AND instr(unicode_lower(json_extract(content_json, '$.text')), ?2) > 0)
     WHERE rank = 1
     ORDER BY ordinal DESC
@@ -986,6 +994,24 @@ impl Store {
             [thread_id, site, key],
             |row| row.get(0),
         )?)
+    }
+
+    /// The site and key of the issues agents deleted.
+    pub fn deleted_issues(&self) -> Result<HashSet<(String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT site, issue_key FROM deleted_issues")?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn save_deleted_issue(&self, site: &str, key: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO deleted_issues (site, issue_key) VALUES (?1, ?2)",
+            [site, key],
+        )?;
+        Ok(())
     }
 
     /// `issue` is its site and its key.

@@ -866,8 +866,18 @@ impl IssueTracker for Jira {
             if reached || comments.older() == 0 {
                 break;
             }
-            let page = self.comments_before(key, comments.len())?;
             let read = comments.len();
+            let page = self.comments_before(key, read.saturating_sub(1))?;
+            // Each page starts with the last one read: without it, some were deleted meanwhile
+            // and the page skipped others.
+            let follows = comments
+                .oldest()
+                .is_some_and(|oldest| page.has_any(&[oldest.to_owned()]));
+            if !follows {
+                return Err(ForgeError::Unexpected(
+                    "the comments changed while they were read".into(),
+                ));
+            }
             comments.extend(page);
             if comments.len() == read {
                 break;

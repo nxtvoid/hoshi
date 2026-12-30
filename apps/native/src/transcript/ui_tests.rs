@@ -419,6 +419,27 @@ fn a_pull_request_update_is_one_line_that_opens_to_what_the_agent_was_told(
 }
 
 #[gpui_kit::test]
+fn an_issue_update_is_one_line_that_opens_to_what_the_agent_was_told(cx: &mut TestAppContext) {
+    let mut update = user("i1", "Update on Jira issue SHOP-142", None);
+    if let ItemContent::UserMessage { issue_update, .. } = &mut update.content {
+        *issue_update = Some(hoshi_core::IssueUpdate {
+            key: "SHOP-142".into(),
+            comments: 1,
+            gone: false,
+            stopped: false,
+        });
+    }
+    let (mut cx, view) = open(cx, vec![update, answer("a1")], false);
+    assert!(!shows(&mut cx, "rewind-i1"));
+    let line = cx
+        .debug_bounds("issue-update-i1")
+        .expect("the update shows");
+    cx.simulate_click(line.center(), Modifiers::default());
+    redraw(&mut cx);
+    assert!(cx.update(|_, cx| view.read(cx).open.contains("i1")));
+}
+
+#[gpui_kit::test]
 fn a_page_the_agent_showed_is_a_card_kept_out_of_the_fold(cx: &mut TestAppContext) {
     let items = vec![
         user("u1", "Chart it", None),

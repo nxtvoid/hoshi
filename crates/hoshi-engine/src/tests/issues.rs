@@ -24,6 +24,8 @@ struct FakeTracker {
     /// The comments a watch reads; `None` once the issue is gone.
     said: Mutex<Option<Vec<IssueComment>>>,
     comment_reads: AtomicUsize,
+    /// How many comments older than those said there are.
+    unread: AtomicUsize,
     deleted: Mutex<Vec<String>>,
     /// Issues without subtasks, and whether someone else wrote on them.
     alone: Mutex<HashMap<String, bool>>,
@@ -151,7 +153,8 @@ impl IssueTracker for FakeTracker {
             });
         }
         let said = self.said.lock().unwrap().clone();
-        said.map(|said| (said, 0)).ok_or(ForgeError::NotFound)
+        let older = self.unread.load(Ordering::SeqCst) as u32;
+        said.map(|said| (said, older)).ok_or(ForgeError::NotFound)
     }
     fn people(&self, _: &str, _: &str) -> Result<Vec<IssuePerson>, ForgeError> {
         let person = |id: &str, name: &str| IssuePerson {
@@ -860,6 +863,11 @@ fn an_agent_deletes_what_it_created_and_asks_for_the_rest() {
         ..comment("9", None)
     };
     *tracker.said.lock().unwrap() = Some(vec![mine]);
+    tracker.unread.store(1, Ordering::SeqCst);
+    let asked = delete("SHOP-143");
+    assert_eq!(answer(ApprovalDecision::Decline), "SHOP-143");
+    assert!(asked.join().unwrap().is_err(), "who wrote the rest?");
+    tracker.unread.store(0, Ordering::SeqCst);
     assert!(delete("SHOP-143").join().unwrap().is_ok());
     assert_eq!(deleted(), ["SHOP-143"], "its own goes at once");
 
@@ -964,4 +972,6 @@ fn a_deleted_issue_leaves_the_threads_whose_branch_names_it() {
     drop(state);
     assert_eq!(*told.lock().unwrap(), ["a1234567-rest"]);
     assert_eq!(issue(), None);
+    let kept = lock(&engine.state).store.deleted_issues().unwrap();
+    assert!(kept.contains(&("acme.atlassian.net".into(), "SHOP-142".into())));
 }

@@ -126,7 +126,7 @@ pub struct Issues {
     /// The engine's number for that account; see [`Engine::issue_account`].
     account_number: u64,
     /// Looks up the open thread's issue; another look takes its place.
-    look_up: Option<Task<()>>,
+    look_up: Option<[Task<()>; 2]>,
     /// The open thread, as its issue was last looked up.
     followed: Option<Followed>,
     /// Each thread's issue, by thread id, once looked up.
@@ -281,24 +281,27 @@ impl Issues {
             return;
         };
         let engine = self.engine.clone();
-        self.look_up = Some(cx.spawn(async move |this, cx| {
-            let (asked, id) = (engine.clone(), followed.thread_id.clone());
+        let (asked, id) = (engine.clone(), followed.thread_id.clone());
+        let watched = cx.spawn(async move |this, cx| {
+            let thread_id = id.clone();
             let watched = cx
                 .background_spawn(async move { asked.watched_issue(&id) })
                 .await;
             this.update(cx, |this, cx| {
                 match watched {
                     Some(key) => {
-                        this.watched.insert(followed.thread_id.clone(), key.clone());
+                        this.watched.insert(thread_id, key.clone());
                         this.read(&key, false, cx);
                     }
                     None => {
-                        this.watched.remove(&followed.thread_id);
+                        this.watched.remove(&thread_id);
                     }
                 }
                 cx.notify();
             })
             .ok();
+        });
+        let own = cx.spawn(async move |this, cx| {
             let id = followed.thread_id.clone();
             let found = cx
                 .background_spawn(async move { engine.thread_issue(&id) })
@@ -317,7 +320,8 @@ impl Issues {
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.look_up = Some([own, watched]);
     }
 
     /// Reads the issue, unless it was in the last minute and `fresh` isn't asked.

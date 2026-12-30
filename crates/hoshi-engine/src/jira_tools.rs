@@ -536,7 +536,7 @@ fn delete(
     if goes_at_once {
         // Someone can have written while the rest of the issue was read.
         let (comments, older) = tracker
-            .comments(key, Some(&[]))
+            .comments(key, None)
             .map_err(|error| said(&error, key))?;
         goes_at_once = older == 0 && !others_wrote(&comments);
     }

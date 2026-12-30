@@ -428,7 +428,8 @@ fn comments_are_read_back_to_a_known_one() {
             .collect();
         json!({ "total": 100, "comments": comments }).to_string()
     };
-    let (latest, before) = (page(51..=100), page(1..=50));
+    let (latest, before) = (page(51..=100), page(2..=51));
+    let first = page(1..=2);
     let api = FakeApi::start([
         (
             "GET /rest/api/3/myself",
@@ -441,9 +442,14 @@ fn comments_are_read_back_to_a_known_one() {
             latest.as_str(),
         ),
         (
-            "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50&startAt=50",
+            "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50&startAt=49",
             200,
             before.as_str(),
+        ),
+        (
+            "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50&startAt=98",
+            200,
+            first.as_str(),
         ),
     ]);
     let jira = api.jira();
@@ -454,7 +460,7 @@ fn comments_are_read_back_to_a_known_one() {
     let (comments, _) = jira.comments("SHOP-142", Some(&["60".into()])).unwrap();
     assert_eq!(comments.len(), 50);
     let (comments, older) = jira.comments("SHOP-142", Some(&["10".into()])).unwrap();
-    assert_eq!((comments.len(), older), (100, 0));
+    assert_eq!((comments.len(), older), (99, 1));
     let others: Vec<&str> = comments
         .iter()
         .filter(|comment| !comment.mine)
@@ -462,19 +468,20 @@ fn comments_are_read_back_to_a_known_one() {
         .collect();
     assert_eq!(others, ["11"]);
 
-    let next = "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50&startAt=50";
-    let moved = before.replace(r#""total":100"#, r#""total":101"#);
-    api.answer(next, 200, &moved);
-    api.answer(
-        &next.replace("startAt=50", "startAt=100"),
-        200,
-        r#"{"total":101,"comments":[{"id":"1","created":"2026-11-07T12:00:00.000+0000"}]}"#,
+    let next = "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50&startAt=49";
+    api.answer(next, 200, &page(1..=50));
+    let shifted = jira.comments("SHOP-142", Some(&[]));
+    assert!(
+        shifted.is_err(),
+        "one was deleted, so the page skipped another"
     );
-    let (_, older) = jira.comments("SHOP-142", Some(&[])).unwrap();
-    assert_eq!(older, 1, "one came while the pages were read");
-    api.answer(next, 200, r#"{"total":50,"comments":[]}"#);
+    let last = r#"{"total":50,"comments":[{"id":"51","created":"2026-11-07T12:00:00.000+0000"}]}"#;
+    api.answer(next, 200, last);
     let (comments, older) = jira.comments("SHOP-142", Some(&[])).unwrap();
     assert_eq!((comments.len(), older), (50, 0), "the rest were deleted");
+    api.answer(next, 200, &last.replace("50,", "51,"));
+    let (_, older) = jira.comments("SHOP-142", Some(&[])).unwrap();
+    assert_eq!(older, 1, "one came while the pages were read");
 }
 
 #[test]

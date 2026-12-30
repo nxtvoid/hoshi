@@ -2495,14 +2495,14 @@
       }
     }
   ],
-  "hoshi_tool_done_keep_issue": "Didn't delete an issue",
-  "hoshi_summary_keep_issue": [
+  "hoshi_tool_done_try_to_delete_issue": "Tried to delete an issue",
+  "hoshi_summary_try_to_delete_issue": [
     {
       "declarations": ["input count", "local countPlural = count: plural"],
       "selectors": ["countPlural"],
       "match": {
-        "countPlural=one": "didn't delete {count} issue",
-        "countPlural=*": "didn't delete {count} issues"
+        "countPlural=one": "tried to delete {count} issue",
+        "countPlural=*": "tried to delete {count} issues"
       }
     }
   ],

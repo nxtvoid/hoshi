@@ -60,6 +60,7 @@ impl Issues {
     pub fn new(
         links: HashMap<String, (String, String)>,
         watches: HashMap<String, IssueWatch>,
+        deleted: HashSet<(String, String)>,
         files: PathBuf,
     ) -> Self {
         Self {
@@ -67,7 +68,7 @@ impl Issues {
             links,
             watches,
             next_reads: HashMap::new(),
-            deleted: HashSet::new(),
+            deleted,
             read: HashMap::new(),
             account: 0,
             changes: 0,
@@ -472,6 +473,9 @@ impl State {
         self.issues
             .deleted
             .insert((site.to_owned(), key.to_owned()));
+        if let Err(error) = self.store.save_deleted_issue(site, key) {
+            eprintln!("hoshi: failed to keep that an issue was deleted: {error}");
+        }
         let linked: Vec<String> = self
             .issues
             .links

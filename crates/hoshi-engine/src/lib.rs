@@ -807,6 +807,7 @@ impl Engine {
         let pull_requests = PullRequestSync::new(known);
         let pull_request_links = store.pull_request_links()?.into_iter().collect();
         let issue_links = store.issue_links()?;
+        let deleted_issues = store.deleted_issues()?;
         let issue_watches = store.issue_watches()?;
         let watches: HashMap<String, _> = store.pull_request_watches()?.into_iter().collect();
         let restored_pull_requests: HashSet<String> = snapshot
@@ -868,6 +869,7 @@ impl Engine {
             issues: issues::Issues::new(
                 issue_links,
                 issue_watches,
+                deleted_issues,
                 data_dir.join("caches").join("issues"),
             ),
             link_requests: HashMap::new(),

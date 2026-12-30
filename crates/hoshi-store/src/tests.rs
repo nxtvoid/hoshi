@@ -1968,6 +1968,19 @@ fn a_message_search_finds_the_latest_match_of_each_thread_among_the_newest_messa
             NOW,
         )
         .unwrap();
+    let update = serde_json::json!({
+        "kind": "userMessage", "text": "invoice news", "attachments": [],
+        "issueUpdate": { "key": "SHOP-142", "comments": 1, "gone": false, "stopped": false },
+    });
+    let update: ItemContent = serde_json::from_value(update).unwrap();
+    store.append(&[item("c", "c2", update)], NOW).unwrap();
+    let c = ["c".to_owned()];
+    let of_c = store.search_messages(&c, "invoice", 100, 10).unwrap();
+    assert_eq!(
+        of_c[0].item_id, "c1",
+        "the news of an issue isn't the user's"
+    );
+
     let threads = ["a".to_owned(), "b".to_owned()];
     let found = |scan: usize, limit: usize| -> Vec<String> {
         store
@@ -1980,7 +1993,7 @@ fn a_message_search_finds_the_latest_match_of_each_thread_among_the_newest_messa
 
     assert_eq!(found(100, 10), ["b2", "a2"]);
     assert_eq!(found(100, 1), ["b2"]);
-    assert_eq!(found(3, 10), ["b2"]);
+    assert_eq!(found(4, 10), ["b2"]);
     assert_eq!(store.latest_messages("b", 10).unwrap().0.len(), 2);
 }
 
