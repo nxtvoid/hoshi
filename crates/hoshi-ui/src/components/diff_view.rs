@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use super::diff_syntax::{LineSyntax, highlight_diff};
+use super::line_selection::SelectableLine;
 use crate::theme::{ActiveTheme, Colors};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::highlighter::HighlightTheme;
@@ -198,9 +199,10 @@ impl RenderOnce for DiffView {
                 state.read(cx).lines.clone()
             }
         };
+        let selection = cx.theme().selection;
         let lines = lines
             .iter()
-            .map(|line| render_line(line, wrap, None, &colors, &syntax))
+            .map(|line| render_line(line, wrap, None, &colors, &syntax, selection))
             .collect::<Vec<_>>();
         div()
             .id(self.id)
@@ -225,7 +227,7 @@ impl RenderOnce for DiffView {
 #[derive(IntoElement)]
 pub struct DiffLineRow {
     line: DiffLine,
-    selectable: Option<(ElementId, u64)>,
+    selectable: Option<SelectableLine>,
 }
 
 impl DiffLineRow {
@@ -236,10 +238,9 @@ impl DiffLineRow {
         }
     }
 
-    /// Lets the window's text selection take the line's text, without its numbers and sign.
-    /// `id` must be stable while the line shows; `order` places it among the other lines.
-    pub fn selectable(mut self, id: impl Into<ElementId>, order: u64) -> Self {
-        self.selectable = Some((id.into(), order));
+    /// Lets the list's selection take the line's text, without its numbers and sign.
+    pub fn selectable(mut self, line: SelectableLine) -> Self {
+        self.selectable = Some(line);
         self
     }
 }
@@ -251,19 +252,28 @@ impl RenderOnce for DiffLineRow {
         let wrap = crate::theme::fonts(cx).word_wrap;
         let colors = cx.hoshi().clone();
         let syntax = cx.theme().highlight_theme.clone();
-        render_line(&self.line, wrap, self.selectable, &colors, &syntax)
-            .font_family(mono)
-            .text_size(size)
-            .when(!wrap, |row| row.min_w_full())
+        let selection = cx.theme().selection;
+        render_line(
+            &self.line,
+            wrap,
+            self.selectable,
+            &colors,
+            &syntax,
+            selection,
+        )
+        .font_family(mono)
+        .text_size(size)
+        .when(!wrap, |row| row.min_w_full())
     }
 }
 
 fn render_line(
     line: &DiffLine,
     wrap: bool,
-    selectable: Option<(ElementId, u64)>,
+    selectable: Option<SelectableLine>,
     colors: &Colors,
     syntax: &HighlightTheme,
+    selection: Hsla,
 ) -> Div {
     let number = |number: Option<u32>| {
         div()
@@ -285,10 +295,15 @@ fn render_line(
         .collect::<Vec<_>>();
     let text = SharedString::from(line.text.clone());
     let text = match selectable {
-        Some((id, order)) => gpui_kit::base::SelectableText::new(id, text)
-            .highlights(highlights)
-            .document_order(order)
-            .into_any_element(),
+        Some(line) => {
+            let styled = StyledText::new(text.clone()).with_highlights(highlights);
+            let layout = styled.layout().clone();
+            div()
+                .relative()
+                .child(line.behind(text, layout, selection))
+                .child(styled)
+                .into_any_element()
+        }
         None if text.is_empty() => " ".into_any_element(),
         None => StyledText::new(text)
             .with_highlights(highlights)

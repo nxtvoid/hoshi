@@ -1,5 +1,6 @@
 use super::{DEFAULT_WIDTH, MAX_WIDTH, RightPanel, SurfaceKind, SurfaceView};
 use crate::state::{self, Workspace};
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::{
     AppContext as _, Bounds, ClipboardItem, Context, Entity, IntoElement, Modifiers, MouseButton,
@@ -27,7 +28,9 @@ impl Render for Shell {
         div()
             .size_full()
             .flex()
-            .when(!maximized, |this| this.child(div().flex_1()))
+            .when(!maximized, |this| {
+                this.child(div().flex_1().child(SelectableText::new("chat", "chat")))
+            })
             .when(thread_open, |this| this.child(self.panel.clone()))
     }
 }
@@ -1197,6 +1200,503 @@ fn a_pull_requests_diff_pins_its_header_too(cx: &mut TestAppContext) {
 
     let pinned = h.cx.debug_bounds("pinned-file-src/other.rs").unwrap();
     assert_eq!(pinned.top(), top);
+}
+
+fn selected(h: &mut Harness) -> String {
+    h.cx.update(gpui_kit::base::TextSelection::selected_text)
+}
+
+fn drag(h: &mut Harness, to: Point<gpui_kit::Pixels>) {
+    h.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    redraw(&mut h.cx);
+}
+
+fn press_at(h: &mut Harness, at: Point<gpui_kit::Pixels>) {
+    h.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    redraw(&mut h.cx);
+}
+
+/// Checks that `text` is whole lines of the old side of `big.txt` in a row, up to `last`.
+fn assert_old_lines(text: &str, last: usize, at_least: usize) {
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() >= at_least, "{text}");
+    let first = last + 1 - lines.len();
+    for (line, number) in lines.iter().zip(first..) {
+        assert_eq!(*line, format!("old {number}"));
+    }
+}
+
+/// Presses past the end of a line near the bottom, which is `old {number}`.
+fn press_low(h: &mut Harness, top: gpui_kit::Pixels) -> (Point<gpui_kit::Pixels>, usize) {
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    let from = point(left + px(300.), top + px(400.));
+    press_at(h, from);
+    drag(h, point(left + px(94.), from.y));
+    let line = selected(h);
+    let number = line.trim_start_matches("old ").parse().expect("a line");
+    (from, number)
+}
+
+#[gpui_kit::test]
+fn a_selection_dragged_past_the_top_keeps_the_lines_that_left_the_view(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-far");
+    scroll_down(&mut h, 900.);
+    let (from, last) = press_low(&mut h, top);
+    drag(&mut h, point(from.x - px(206.), top - px(30.)));
+    for _ in 0..60 {
+        advance(&mut h, Duration::from_millis(50));
+    }
+
+    let text = selected(&mut h);
+    assert!(text.ends_with(&format!("\nold {last}")), "{text}");
+    assert!(text.contains("old 0\nold 1\n"), "{text}");
+    assert_eq!(text.matches("\nold ").count(), last + 1, "{text}");
+}
+
+#[gpui_kit::test]
+fn a_selection_stays_after_its_lines_scroll_away(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-scrolled");
+    scroll_down(&mut h, 600.);
+    let (from, last) = press_low(&mut h, top);
+    let to = point(from.x - px(206.), top + px(100.));
+    drag(&mut h, to);
+    h.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    redraw(&mut h.cx);
+    let before = selected(&mut h);
+    assert_old_lines(&before, last, 10);
+
+    scroll_down(&mut h, 2000.);
+    assert_eq!(selected(&mut h), before);
+
+    std::fs::write(h.dir.join("project").join("a.txt"), "first\n").unwrap();
+    let files = diff_files(&h);
+    files.update(&mut h.cx, |files, cx| files.reload(cx));
+    wait_until(&mut h, "the new file", |cx| {
+        files.read_with(cx, |files, _| files.has("a.txt"))
+    });
+    assert_eq!(
+        selected(&mut h),
+        before,
+        "a file listed before moves nothing"
+    );
+}
+
+#[gpui_kit::test]
+fn a_selection_dragged_onto_the_pinned_header_stops_below_it(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-pinned");
+    scroll_down(&mut h, 600.);
+    let (from, last) = press_low(&mut h, top);
+    let pinned = h.cx.debug_bounds("pinned-file-big.txt").unwrap();
+    let x = from.x - px(206.);
+    drag(&mut h, point(x, pinned.bottom() + px(1.)));
+    let below = selected(&mut h);
+    assert_old_lines(&below, last, 10);
+
+    drag(&mut h, point(x, pinned.bottom() - px(4.)));
+
+    assert_eq!(selected(&mut h), below);
+}
+
+#[gpui_kit::test]
+fn a_double_click_selects_a_word_and_dragging_it_extends_by_words(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-words");
+    scroll_down(&mut h, 600.);
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    let at = point(left + px(112.), top + px(200.));
+    h.cx.simulate_click(at, Modifiers::default());
+    redraw(&mut h.cx);
+    h.cx.simulate_event(gpui_kit::MouseDownEvent {
+        position: at,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    redraw(&mut h.cx);
+    assert_eq!(selected(&mut h), "old");
+
+    drag(&mut h, point(at.x, at.y + px(60.)));
+    let text = selected(&mut h);
+    assert!(
+        text.starts_with("old ") && text.ends_with("\nold"),
+        "{text}"
+    );
+}
+
+fn double_press(h: &mut Harness, at: Point<gpui_kit::Pixels>) {
+    h.cx.simulate_click(at, Modifiers::default());
+    redraw(&mut h.cx);
+    h.cx.simulate_event(gpui_kit::MouseDownEvent {
+        position: at,
+        button: MouseButton::Left,
+        click_count: 2,
+        ..Default::default()
+    });
+    redraw(&mut h.cx);
+}
+
+#[gpui_kit::test]
+fn the_wheel_keeps_the_word_a_selection_by_words_began_in(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-words-wheel");
+    scroll_down(&mut h, 600.);
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    let at = point(left + px(112.), top + px(200.));
+    double_press(&mut h, at);
+    let to = point(at.x, at.y + px(60.));
+    drag(&mut h, to);
+    let first = |text: &str| text.lines().next().unwrap().to_owned();
+    let before = selected(&mut h);
+
+    for _ in 0..4 {
+        h.cx.simulate_event(gpui_kit::ScrollEvent {
+            position: to,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-45.))),
+            ..Default::default()
+        });
+        redraw(&mut h.cx);
+        assert_eq!(first(&selected(&mut h)), first(&before));
+    }
+    drag(&mut h, point(to.x, to.y + px(1.)));
+    let after = selected(&mut h);
+    assert_eq!(first(&after), first(&before));
+    assert!(
+        after.lines().count() > before.lines().count() + 6,
+        "{after}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_selection_from_a_comment_takes_only_the_lines_below_it(cx: &mut TestAppContext) {
+    use super::pull_request::Tab;
+    let mut h = harness(cx, "select-remark", 0);
+    let surface = pull_request_surface(&mut h, Arc::new(FakeForge::default()));
+    surface.update(&mut h.cx, |surface, cx| surface.select(Tab::Code, cx));
+    h.cx.run_until_parked();
+    let files = surface.read_with(&h.cx, |surface, _| surface.changed_files().unwrap());
+    let added: String = (1..9).map(|n| format!("+line {n}\n")).collect();
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("src/panel.rs", &format!("@@ -0,0 +1,8 @@\n{added}"), cx)
+    });
+    redraw(&mut h.cx);
+    let reply = h.cx.debug_bounds("reply-r1").unwrap();
+    let row = |h: &mut Harness, line: u32| {
+        let selector: &'static str =
+            Box::leak(format!("comment-line-src/panel.rs:New:{line}").into_boxed_str());
+        h.cx.debug_bounds(selector).unwrap()
+    };
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    let mut y = row(&mut h, 3).bottom() + px(8.);
+    let from = loop {
+        assert!(y < reply.top(), "the comment has text");
+        let at = (0..30)
+            .map(|step| point(left + px(20. + 6. * step as f32), y))
+            .find(|at| {
+                h.cx.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                            position: *at,
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                    gpui_kit::base::TextSelection::is_selectable_at(*at, window, cx)
+                })
+            });
+        if let Some(at) = at {
+            break at;
+        }
+        y += px(4.);
+    };
+    press_at(&mut h, from);
+    let below = row(&mut h, 5).center();
+
+    drag(&mut h, point(left + px(300.), below.y));
+
+    let text = selected(&mut h);
+    assert!(text.contains("line 4\nline 5"), "{text}");
+    for above in ["line 1", "line 2", "line 3", "line 6"] {
+        assert!(!text.contains(above), "{text}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_selection_goes_with_the_line_it_ended_in(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-lost");
+    scroll_down(&mut h, 600.);
+    let (from, _) = press_low(&mut h, top);
+    let to = point(from.x - px(206.), top + px(100.));
+    drag(&mut h, to);
+    h.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    redraw(&mut h.cx);
+    assert!(!selected(&mut h).is_empty());
+    let files = diff_files(&h);
+    let big = h.dir.join("project").join("big.txt");
+    let changed = std::fs::read_to_string(&big).unwrap();
+    let kept: String = (0..60).map(|n| format!("old {n}\n")).collect();
+
+    for text in [format!("new\n{kept}"), changed] {
+        std::fs::write(&big, text).unwrap();
+        let shown = rows(&h);
+        files.update(&mut h.cx, |files, cx| files.reload(cx));
+        wait_until(&mut h, "the diff read again", |cx| {
+            files.read_with(cx, |files, _| {
+                files.is_current("big.txt") && files.row_count() != shown
+            })
+        });
+        assert_eq!(selected(&mut h), "");
+    }
+}
+
+#[gpui_kit::test]
+fn a_line_picked_before_is_not_picked_under_the_pinned_header(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-covered");
+    scroll_down(&mut h, 600.);
+    let (from, last) = press_low(&mut h, top);
+    let pinned = h.cx.debug_bounds("pinned-file-big.txt").unwrap();
+    let at = point(from.x - px(206.), pinned.bottom() + px(30.));
+    drag(&mut h, at);
+    h.cx.simulate_event(gpui_kit::ScrollEvent {
+        position: at,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+        ..Default::default()
+    });
+    redraw(&mut h.cx);
+    drag(&mut h, point(at.x, pinned.bottom() + px(1.)));
+    let below = selected(&mut h);
+    assert_old_lines(&below, last, 5);
+
+    drag(&mut h, point(at.x, at.y - px(40.)));
+
+    assert_eq!(selected(&mut h), below);
+}
+
+#[gpui_kit::test]
+fn a_double_click_works_on_a_line_the_pinned_header_covers_in_part(cx: &mut TestAppContext) {
+    let (mut h, _) = two_long_diffs(cx, "select-half");
+    scroll_down(&mut h, 600.);
+    let pinned = h.cx.debug_bounds("pinned-file-big.txt").unwrap();
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    for _ in 0..7 {
+        scroll_down(&mut h, 3.);
+        let at = point(left + px(112.), pinned.bottom() + px(2.));
+        double_press(&mut h, at);
+        assert_eq!(selected(&mut h), "old");
+        h.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        redraw(&mut h.cx);
+    }
+}
+
+fn release(h: &mut Harness, at: Point<gpui_kit::Pixels>) {
+    h.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    redraw(&mut h.cx);
+}
+
+fn shift_click(h: &mut Harness, at: Point<gpui_kit::Pixels>) {
+    h.cx.simulate_click(at, Modifiers::shift());
+    redraw(&mut h.cx);
+}
+
+fn wheel_at(h: &mut Harness, at: Point<gpui_kit::Pixels>, x: f32, y: f32) {
+    h.cx.simulate_event(gpui_kit::ScrollEvent {
+        position: at,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(x), px(y))),
+        ..Default::default()
+    });
+    redraw(&mut h.cx);
+}
+
+fn set_word_wrap(h: &mut Harness, word_wrap: bool) {
+    h.cx.update(|_, cx| {
+        let fonts = hoshi_ui::theme::Fonts {
+            word_wrap,
+            ..Default::default()
+        };
+        hoshi_ui::theme::set_fonts(fonts, cx)
+    });
+}
+
+/// Writes `big.txt` and waits for its open diff to show it.
+fn rewrite_big(h: &mut Harness, text: &str) {
+    let files = diff_files(h);
+    let shown = rows(h);
+    std::fs::write(h.dir.join("project").join("big.txt"), text).unwrap();
+    files.update(&mut h.cx, |files, cx| files.reload(cx));
+    wait_until(h, "the diff read again", |cx| {
+        files.read_with(cx, |files, _| {
+            files.is_current("big.txt") && files.row_count() != shown
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn a_selection_released_after_the_wheel_ends_under_the_pointer(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-wheel-release");
+    scroll_down(&mut h, 900.);
+    let (from, last) = press_low(&mut h, top);
+    let to = point(from.x - px(206.), top + px(200.));
+    drag(&mut h, to);
+    let before = selected(&mut h).lines().count();
+
+    wheel_at(&mut h, to, 0., 100.);
+    release(&mut h, to);
+
+    let text = selected(&mut h);
+    assert_old_lines(&text, last, before + 4);
+}
+
+#[gpui_kit::test]
+fn dragging_by_words_onto_the_pinned_header_stops_below_it(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-words-pinned");
+    scroll_down(&mut h, 600.);
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    let at = point(left + px(112.), top + px(200.));
+    double_press(&mut h, at);
+    let pinned = h.cx.debug_bounds("pinned-file-big.txt").unwrap();
+    drag(&mut h, point(at.x, pinned.bottom() + px(1.)));
+    let below = selected(&mut h);
+    assert!(below.lines().count() > 4, "{below}");
+
+    for y in [12., 8., 4., 1.] {
+        drag(&mut h, point(at.x, pinned.top() + px(y)));
+        let text = selected(&mut h);
+        assert_eq!(text.lines().count(), below.lines().count(), "{text}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_selection_does_not_pass_to_the_line_that_takes_its_place(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-replaced");
+    let changed: String = (0..60).map(|n| format!("new {n}\n")).collect();
+    let partly: String = (0..60)
+        .map(|n| format!("{} {n}\n", if n < 10 { "old" } else { "new" }))
+        .collect();
+    scroll_down(&mut h, 600.);
+    let (from, _) = press_low(&mut h, top);
+    release(&mut h, from);
+    assert!(!selected(&mut h).is_empty());
+    rewrite_big(&mut h, &partly);
+    assert_eq!(selected(&mut h), "");
+
+    let at = point(from.x, top + px(300.));
+    h.cx.simulate_click(at, Modifiers::default());
+    redraw(&mut h.cx);
+    rewrite_big(&mut h, &changed);
+    shift_click(&mut h, point(at.x, at.y - px(100.)));
+    assert_eq!(selected(&mut h), "");
+}
+
+#[gpui_kit::test]
+fn a_selection_from_the_chat_stays_when_the_diff_scrolls(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-chat");
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    press_at(&mut h, point(px(4.), px(8.)));
+    let to = point(left + px(300.), top + px(200.));
+    drag(&mut h, to);
+    release(&mut h, to);
+    let before = selected(&mut h);
+    assert!(
+        before.contains("chat") && before.contains("old 0\nold 1\n"),
+        "{before}"
+    );
+
+    for _ in 0..3 {
+        scroll_down(&mut h, 60.);
+        assert_eq!(selected(&mut h), before);
+    }
+}
+
+#[gpui_kit::test]
+fn a_shift_click_after_scrolling_sideways_selects_what_passed(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "select-sideways", 0);
+    let long = "0123456789".repeat(40);
+    std::fs::write(
+        h.dir.join("project").join("notes.txt"),
+        format!("one\n{long}\n"),
+    )
+    .unwrap();
+    set_word_wrap(&mut h, false);
+    open_notes(&mut h, 5);
+    let header = h.cx.debug_bounds("changed-file-notes.txt").unwrap();
+    let left = header.left() + px(200.);
+    let at = (0..12)
+        .map(|step| point(left, header.bottom() + px(10. * step as f32 + 5.)))
+        .find(|at| {
+            press_at(&mut h, *at);
+            drag(&mut h, point(at.x + px(60.), at.y));
+            release(&mut h, *at + point(px(60.), px(0.)));
+            let text = selected(&mut h);
+            !text.is_empty() && long.contains(&text)
+        })
+        .expect("the long line");
+    h.cx.simulate_click(at, Modifiers::default());
+    redraw(&mut h.cx);
+    assert_eq!(selected(&mut h), "");
+
+    wheel_at(&mut h, at, -120., 0.);
+    shift_click(&mut h, at);
+
+    let text = selected(&mut h);
+    assert!(text.len() > 5 && long.contains(&text), "{text:?}");
+}
+
+#[gpui_kit::test]
+fn a_selection_by_words_extends_after_a_long_jump_and_back(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "select-words-jump");
+    scroll_down(&mut h, 600.);
+    let left = h.cx.debug_bounds("right-panel").unwrap().left();
+    let at = point(left + px(112.), top + px(300.));
+    let above = point(at.x, at.y - px(100.));
+    double_press(&mut h, at);
+    release(&mut h, at);
+    shift_click(&mut h, above);
+    let expected = selected(&mut h);
+    assert!(expected.lines().count() > 4, "{expected}");
+
+    double_press(&mut h, at);
+    release(&mut h, at);
+    assert_eq!(selected(&mut h), "old");
+    scroll_down(&mut h, 2000.);
+    scroll_down(&mut h, -2000.);
+    shift_click(&mut h, above);
+
+    let text = selected(&mut h);
+    let ending = expected.lines().rev().take(2).collect::<Vec<_>>();
+    assert_eq!(text.lines().rev().take(2).collect::<Vec<_>>(), ending);
+    press_at(&mut h, point(left + px(94.), above.y));
+    drag(&mut h, point(left + px(300.), above.y));
+    assert_eq!(text.lines().next().unwrap(), selected(&mut h));
+}
+
+#[gpui_kit::test]
+fn a_drag_below_the_panel_leaves_the_unseen_rest_of_a_long_line(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "select-long-line", 3);
+    let long = "word ".repeat(1200);
+    std::fs::write(h.dir.join("project").join("big.txt"), &long).unwrap();
+    set_word_wrap(&mut h, true);
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Diff, cx);
+        panel.set_width(super::MIN_WIDTH, cx);
+    });
+    wait_until(&mut h, "the changed files", |cx| {
+        cx.debug_bounds("changed-file-big.txt").is_some()
+    });
+    click(&mut h, "changed-file-big.txt");
+    wait_for_rows(&mut h, 6);
+    let header = h.cx.debug_bounds("changed-file-big.txt").unwrap();
+    let panel = h.cx.debug_bounds("right-panel").unwrap();
+    press_at(
+        &mut h,
+        point(header.left() + px(94.), header.bottom() + px(30.)),
+    );
+
+    drag(
+        &mut h,
+        point(header.left() + px(120.), panel.bottom() + px(2.)),
+    );
+
+    let text = selected(&mut h);
+    let taken = text.lines().last().unwrap().len();
+    assert!(taken > 200 && taken < long.len() / 2, "{taken}");
 }
 
 /// The forge as far as the panel's actions go: it records each change.
