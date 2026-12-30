@@ -365,6 +365,12 @@ pub struct ChangedFiles {
     /// Where each file's header is in `rows`, in order.
     headers: Vec<usize>,
     list: ListState,
+    selection: LineSelection,
+    /// What is selected, as of the last render.
+    selected: Option<Range<LinePoint>>,
+    /// Each file's number in the selection, which stays while the files around it change.
+    numbers: HashMap<Rc<str>, u64>,
+    next_number: u64,
     /// How many times the files were asked to be read again.
     asked: usize,
     /// The files being read, one read at a time: asked again meanwhile, they are read once
@@ -395,8 +401,10 @@ pub struct ChangedFiles {
 struct ThumbDrag;
 
 /// Where diff lines sit in the window's reading order: after anything ordered by painting,
-/// such as the transcript, then by file and line.
+/// such as the transcript.
 const SELECTION_ORDER: u64 = 1 << 48;
+/// How much of a line's number in the selection is its place in its file.
+const LINE_BITS: u32 = 24;
 
 /// The scroll an offset may reach for content `content` wide in a `viewport` wide view.
 pub fn max_scroll(content: Pixels, viewport: Pixels) -> Pixels {
@@ -428,6 +436,20 @@ impl ChangedFiles {
         focus_path: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let list = ListState::new(0, ListAlignment::Top, px(400.));
+        let (copied, changed) = (cx.weak_entity(), cx.weak_entity());
+        let selection = LineSelection::new(
+            list.clone(),
+            move |cx| {
+                copied
+                    .read_with(cx, |this, cx| this.selected_text(cx))
+                    .unwrap_or_default()
+            },
+            move |cx| {
+                changed.update(cx, |_, cx| cx.notify()).ok();
+            },
+            cx,
+        );
         let mut this = Self {
             engine,
             thread_id,
@@ -441,7 +463,11 @@ impl ChangedFiles {
             outdated: HashSet::new(),
             rows: Vec::new(),
             headers: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(400.)),
+            list,
+            selection,
+            selected: None,
+            numbers: HashMap::new(),
+            next_number: 0,
             asked: 0,
             listing: None,
             relist: false,
@@ -543,6 +569,8 @@ impl ChangedFiles {
         self.widths.clear();
         self.rows.clear();
         self.headers.clear();
+        self.selection.rows_changed();
+        self.numbers.clear();
         self.list.reset(0);
         self.reload(cx);
     }
@@ -781,6 +809,11 @@ impl ChangedFiles {
             if !matches!(state, FileDiffState::Ready { .. }) {
                 self.texts.remove(path);
             }
+            let lines = match &state {
+                FileDiffState::Ready { lines, .. } => Some(lines.clone()),
+                _ => None,
+            };
+            self.drop_lost_ends(path, lines.as_ref().map(|lines| lines.as_slice()));
             self.diffs.insert(path.to_owned(), state);
             self.widths.remove(path);
             self.rebuild(cx);
@@ -880,6 +913,7 @@ impl ChangedFiles {
         };
         if let Some((range, count)) = changed_rows(&self.rows, &rows) {
             self.list.splice(range, count);
+            self.selection.rows_changed();
         }
         self.headers = rows
             .iter()
@@ -889,6 +923,68 @@ impl ChangedFiles {
             .collect();
         self.rows = rows;
         cx.notify();
+    }
+
+    /// The number of a line in the selection.
+    fn line_number(&mut self, path: &Rc<str>, line: usize) -> u64 {
+        let file = *self.numbers.entry(path.clone()).or_insert_with(|| {
+            self.next_number += 1;
+            self.next_number
+        });
+        file << LINE_BITS | line as u64
+    }
+
+    /// Ends a selection held by a line of `path` that is not the same in `lines`, so that it
+    /// doesn't go on over other text.
+    fn drop_lost_ends(&mut self, path: &str, lines: Option<&[DiffLine]>) {
+        let Some(number) = self.numbers.get(path) else {
+            return;
+        };
+        let before = self.lines_of(path);
+        let same = |index: usize| {
+            let (Some(old), Some(new)) = (
+                before.and_then(|lines| lines.get(index)),
+                lines.and_then(|lines| lines.get(index)),
+            ) else {
+                return false;
+            };
+            (old.kind, &old.text, old.old_line, old.new_line)
+                == (new.kind, &new.text, new.old_line, new.new_line)
+        };
+        let lost = self.selection.ends().into_iter().any(|end| {
+            end >> LINE_BITS == *number && !same((end & ((1 << LINE_BITS) - 1)) as usize)
+        });
+        if lost {
+            self.numbers.remove(path);
+        }
+    }
+
+    /// What is selected, by the lines' order in the list.
+    fn selected(&self, cx: &App) -> Option<Range<LinePoint>> {
+        let order = |number: u64| {
+            let file = number >> LINE_BITS;
+            let (path, _) = self.numbers.iter().find(|(_, number)| **number == file)?;
+            let position = *self.positions.get(&**path)? as u64;
+            Some(position << LINE_BITS | number & ((1 << LINE_BITS) - 1))
+        };
+        self.selection.selected(order, cx)
+    }
+
+    fn selected_text(&self, cx: &App) -> String {
+        let Some(selected) = self.selected(cx) else {
+            return String::new();
+        };
+        let lines = self.rows.iter().filter_map(|row| {
+            let RowKind::Line(line) = row.kind else {
+                return None;
+            };
+            let position = *self.positions.get(&*row.path)? as u64;
+            let text = &self.lines_of(&row.path)?.get(line)?.text;
+            let order = position << LINE_BITS | line as u64;
+            let taken = &text[selected_in_line(&selected, order, text)?];
+            (!taken.is_empty() || text.is_empty()).then_some(taken)
+        });
+        lines.collect::<Vec<_>>().join("\n")
     }
 
     fn header_index(&self, path: &str) -> Option<usize> {
@@ -963,6 +1059,7 @@ impl ChangedFiles {
         let next = scrolled(offset, delta, max);
         cx.stop_propagation();
         if next != offset {
+            self.moved_sideways(path, offset - next);
             self.scroll_x.insert(path.to_owned(), next);
             cx.notify();
         }
@@ -980,8 +1077,37 @@ impl ChangedFiles {
             return;
         }
         let next = (from + (pointer - start) * (max / track)).clamp(px(0.), max);
-        self.scroll_x.insert(path.to_string(), next);
+        let shown = self.scroll_x.insert(path.to_string(), next);
+        self.moved_sideways(&path, shown.unwrap_or_default() - next);
         cx.notify();
+    }
+
+    fn moved_sideways(&self, path: &str, by: Pixels) {
+        if let Some(file) = self.numbers.get(path) {
+            let lines = file << LINE_BITS..(file + 1) << LINE_BITS;
+            self.selection.moved_sideways(lines, by);
+        }
+    }
+
+    /// The line at `index` of a file's diff, in the list's row `row`.
+    fn selectable_line(
+        &mut self,
+        path: &Rc<str>,
+        line: DiffLine,
+        row: usize,
+        index: usize,
+    ) -> DiffLineRow {
+        let file = self.positions.get(&**path).copied().unwrap_or_default() as u64;
+        let selected = self.selected.as_ref().and_then(|selected| {
+            selected_in_line(selected, file << LINE_BITS | index as u64, &line.text)
+        });
+        let number = self.line_number(path, index);
+        DiffLineRow::new(line).selectable(SelectableLine {
+            selection: self.selection.clone(),
+            row,
+            line: number,
+            selected,
+        })
     }
 
     /// One line of a file's diff; without wrapping it is as wide as the widest line and moves
@@ -989,17 +1115,12 @@ impl ChangedFiles {
     fn line_row(
         &mut self,
         path: Rc<str>,
-        line: DiffLine,
+        row: DiffLineRow,
         index: usize,
         last: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let file = self.positions.get(&*path).copied().unwrap_or_default() as u64;
-        let row = DiffLineRow::new(line).selectable(
-            SharedString::from(format!("{path}:{index}")),
-            SELECTION_ORDER + (file << 24) + index as u64,
-        );
         if hoshi_ui::theme::fonts(cx).word_wrap {
             return div().child(row).into_any_element();
         }
@@ -1133,19 +1254,13 @@ impl ChangedFiles {
                     let group = SharedString::from(format!("diff-line:{}:{line}", row.path));
                     let comment =
                         self.comment_button(&row.path, &diff_line, group.clone(), &colors);
+                    let text = self.selectable_line(&row.path, diff_line, index, line);
                     div()
                         .relative()
                         .group(group)
                         .when(last_line, |row| row.pb_1())
                         .when(line == 0, |row| row.pt_0p5())
-                        .child(self.line_row(
-                            row.path.clone(),
-                            diff_line,
-                            line,
-                            last_line,
-                            window,
-                            cx,
-                        ))
+                        .child(self.line_row(row.path.clone(), text, line, last_line, window, cx))
                         .children(comment)
                         .into_any_element()
                 }
@@ -1326,13 +1441,13 @@ impl ChangedFiles {
     }
 
     /// Lays the pinned header over the list, which must have been laid out already: the next
-    /// file's header pushes it out of view.
+    /// file's header pushes it out of view. Also gives how much of the list it covers.
     fn lay_pinned_header(
         &mut self,
         bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Option<(AnyElement, Pixels)> {
         let (header, next) = self.pinned_header(bounds.top())?;
         let colors = cx.hoshi().clone();
         let file = self.file(&self.rows[header].path)?;
@@ -1358,7 +1473,7 @@ impl ChangedFiles {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             element.prepaint_at(point(bounds.left(), top), window, cx);
         });
-        Some(element)
+        Some((element, top + height - bounds.top()))
     }
 }
 
@@ -1404,6 +1519,8 @@ fn list_placeholder(colors: &Colors) -> AnyElement {
 impl Render for ChangedFiles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport = self.list.viewport_bounds().size.width;
+        self.selected = self.selected(cx);
+        let selection = self.selection.clone();
         let colors = cx.hoshi().clone();
         let message = |text| Some(panel_message(text, &colors).into_any_element());
         let body = match &self.files {
@@ -1432,8 +1549,20 @@ impl Render for ChangedFiles {
                 this.child(list(self.list.clone(), cx.processor(Self::render_row)).size_full())
                     .child(
                         canvas(
-                            cx.processor(Self::lay_pinned_header),
-                            |bounds, header, window, cx| {
+                            cx.processor(|this, bounds, window, cx| {
+                                let header = this.lay_pinned_header(bounds, window, cx);
+                                let (header, covered) = header.unzip();
+                                let hitbox = this.selection.register(
+                                    bounds,
+                                    covered.unwrap_or_default(),
+                                    SELECTION_ORDER,
+                                    window,
+                                    cx,
+                                );
+                                (header, hitbox)
+                            }),
+                            move |bounds, (header, hitbox), window, cx| {
+                                selection.paint(hitbox, window, cx);
                                 if let Some(mut header) = header {
                                     window.with_content_mask(
                                         Some(ContentMask { bounds }),
