@@ -28,8 +28,9 @@ const PROJECT_PAGES: usize = 20;
 const PROJECTS_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const FIELDS: &str = "summary,status,issuetype,priority,project,assignee,updated";
 const MORE_FIELDS: &str = "reporter,labels,parent,subtasks,attachment,description";
-/// Pages of comments read back to those already known.
-const COMMENT_PAGES: usize = 10;
+/// Pages of comments read back to those already known: 500 comments or more, as each page
+/// repeats one of the page before.
+const COMMENT_PAGES: usize = 11;
 /// Issues Jira ranks at once.
 const RANKED_AT_ONCE: usize = 50;
 const RANK_SCOPE: &str = "write:issue:jira-software";
