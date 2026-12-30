@@ -36,6 +36,7 @@ fn message(id: &str, seconds: u32, steer: bool) -> ThreadItem {
             steer,
             task_result: None,
             pull_request_update: None,
+            issue_update: None,
             resumed: None,
             rewind: None,
             dropped: false,

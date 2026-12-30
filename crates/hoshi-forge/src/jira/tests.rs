@@ -10,6 +10,8 @@ const ISSUE: &str = r#"{"key":"SHOP-142","fields":{
     "assignee":{"accountId":"a1","displayName":"Ana Lee"},
     "reporter":null,"labels":["web"],
     "parent":{"key":"SHOP-90","fields":{"summary":"Sessions"}},
+    "subtasks":[{"id":"201","key":"SHOP-201","fields":{"summary":"Test","status":{"name":"To Do"}}},
+        {"id":"202","key":"SHOP-202","fields":{"summary":"Fix","status":{"name":"To Do"}}}],
     "attachment":[{"id":"7","filename":"shot 1.png","mimeType":"image/png","size":9}],
     "description":{"type":"doc","content":[
         {"type":"paragraph","content":[{"type":"text","text":"It loops."}]}]},
@@ -89,7 +91,7 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
             r#"[{"id":"summary"},{"id":"customfield_10020","schema":{"custom":"com.pyxis.greenhopper.jira:gh-sprint"}}]"#,
         ),
         (
-            "GET /rest/api/3/issue/SHOP-142?fields=summary,status,issuetype,priority,project,assignee,updated,reporter,labels,parent,attachment,description,customfield_10020&expand=transitions",
+            "GET /rest/api/3/issue/SHOP-142?fields=summary,status,issuetype,priority,project,assignee,updated,reporter,labels,parent,subtasks,attachment,description,customfield_10020&expand=transitions",
             200,
             ISSUE,
         ),
@@ -111,7 +113,17 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
             200,
             r#"{"accountId":"a1","displayName":"Ana Lee"}"#,
         ),
+        (
+            "POST /rest/api/3/search/jql",
+            200,
+            r#"{"issues":[{"key":"SHOP-201"}]}"#,
+        ),
     ]);
+    api.answer_once(
+        "POST /rest/api/3/search/jql",
+        200,
+        r#"{"issues":[{"key":"SHOP-202"}],"nextPageToken":"p2"}"#,
+    );
 
     let detail = api.jira().issue("SHOP-142").unwrap();
 
@@ -124,6 +136,16 @@ fn an_issue_reads_with_its_sprint_moves_and_latest_comments_in_order() {
     assert_eq!(detail.issue.kind_icon.as_deref(), Some("10303"));
     assert_eq!(detail.sprint.as_deref(), Some("Sprint 12"));
     assert_eq!(detail.parent.unwrap().title, "Sessions");
+    let subtasks: Vec<&str> = detail
+        .subtasks
+        .iter()
+        .map(|each| each.key.as_str())
+        .collect();
+    assert_eq!(subtasks, ["SHOP-202", "SHOP-201"]);
+    let ranked = wrote(&api, "POST /rest/api/3/search/jql");
+    assert_eq!(ranked["jql"], "parent = SHOP-142 ORDER BY Rank ASC");
+    assert_eq!(ranked["reconcileIssues"], json!([201, 202]));
+    assert_eq!(ranked["nextPageToken"], "p2");
     let moves: Vec<&str> = detail
         .moves
         .iter()
@@ -164,7 +186,7 @@ fn a_picture_without_a_name_gets_its_files() {
     let api = FakeApi::start([
         ("GET /rest/api/3/field", 200, "[]"),
         (
-            "GET /rest/api/3/issue/SHOP-142?fields=summary,status,issuetype,priority,project,assignee,updated,reporter,labels,parent,attachment,description&expand=transitions",
+            "GET /rest/api/3/issue/SHOP-142?fields=summary,status,issuetype,priority,project,assignee,updated,reporter,labels,parent,subtasks,attachment,description&expand=transitions",
             200,
             &issue,
         ),
@@ -284,6 +306,175 @@ fn a_comment_is_written_over_only_whole_and_stays_internal() {
     jira.act("SHOP-142", &IssueAction::DeleteComment { id: "7".into() })
         .unwrap();
     assert!(api.requests().iter().any(|(request, _)| request == gone));
+}
+
+#[test]
+fn subtasks_are_ordered_whole_or_not_at_all() {
+    let read = "GET /rest/api/3/issue/SHOP-142?fields=subtasks";
+    let sent = "PUT /rest/agile/1.0/issue/rank";
+    let api = FakeApi::start([
+        (
+            read,
+            200,
+            r#"{"fields":{"subtasks":[{"key":"SHOP-1"},{"key":"SHOP-2"},{"key":"SHOP-3"}]}}"#,
+        ),
+        (sent, 204, ""),
+    ]);
+    let jira = api.jira();
+    let order = |keys: &[&str]| {
+        let subtasks = keys.iter().map(|key| (*key).to_owned()).collect();
+        jira.act("SHOP-142", &IssueAction::OrderSubtasks { subtasks })
+    };
+
+    order(&["SHOP-3", "SHOP-1", "SHOP-2"]).unwrap();
+    assert_eq!(
+        wrote(&api, sent),
+        json!({ "issues": ["SHOP-1", "SHOP-2"], "rankAfterIssue": "SHOP-3" })
+    );
+
+    let ranked = || {
+        let requests = api.requests();
+        requests.iter().filter(|(each, _)| each == sent).count()
+    };
+    for wrong in [
+        &["SHOP-3", "SHOP-1"][..],
+        &["SHOP-3", "SHOP-1", "SHOP-1"],
+        &["SHOP-3", "SHOP-1", "SHOP-9"],
+        &[],
+    ] {
+        let Err(ForgeError::Rejected(said)) = order(wrong) else {
+            panic!("ordered {wrong:?}");
+        };
+        assert!(said.contains("SHOP-1, SHOP-2, SHOP-3"), "{said}");
+    }
+    assert_eq!(ranked(), 1);
+
+    api.answer(
+        sent,
+        207,
+        r#"{"entries":[{"issueId":1,"issueKey":"SHOP-1","status":200},{"issueId":2,"issueKey":"SHOP-2","status":503,"errors":["Try later."]}]}"#,
+    );
+    let refused = order(&["SHOP-3", "SHOP-1", "SHOP-2"]);
+    assert_eq!(
+        refused,
+        Err(ForgeError::Rejected(
+            "not every subtask moved. SHOP-2: Try later.".into()
+        ))
+    );
+    api.answer(sent, 401, "{}");
+    let refused = |jira: &Jira| {
+        let subtasks = ["SHOP-3", "SHOP-1", "SHOP-2"].map(str::to_owned).to_vec();
+        jira.act("SHOP-142", &IssueAction::OrderSubtasks { subtasks })
+    };
+    assert_eq!(refused(&jira), Err(ForgeError::Unauthorized));
+    let mut scoped = Jira::new(|| {
+        let mut credentials = JiraCredentials::new("acme", "ana@example.com", "token")?;
+        credentials.cloud_id = Some("c1".into());
+        Some(credentials)
+    });
+    scoped.api = Some(api.url.clone());
+    assert!(matches!(
+        refused(&scoped),
+        Err(ForgeError::Forbidden { .. })
+    ));
+    api.answer(read, 200, r#"{"fields":{"subtasks":null}}"#);
+    assert!(matches!(order(&["SHOP-1"]), Err(ForgeError::Rejected(_))));
+    api.answer(read, 200, r#"{"fields":{"subtasks":[]}}"#);
+    assert!(matches!(order(&[]), Err(ForgeError::Rejected(_))));
+}
+
+#[test]
+fn many_subtasks_are_ranked_fifty_at_a_time() {
+    let keys: Vec<String> = (1..=60).map(|number| format!("SHOP-{number}")).collect();
+    let subtasks: Vec<Value> = keys.iter().map(|key| json!({ "key": key })).collect();
+    let read = json!({ "fields": { "subtasks": subtasks } }).to_string();
+    let sent = "PUT /rest/agile/1.0/issue/rank";
+    let api = FakeApi::start([
+        (
+            "GET /rest/api/3/issue/SHOP-142?fields=subtasks",
+            200,
+            read.as_str(),
+        ),
+        (sent, 204, ""),
+    ]);
+    api.jira()
+        .act("SHOP-142", &IssueAction::OrderSubtasks { subtasks: keys })
+        .unwrap();
+    let last = wrote(&api, sent);
+    assert_eq!(last["rankAfterIssue"], "SHOP-51");
+    assert_eq!(last["issues"].as_array().unwrap().len(), 9);
+
+    api.answer_once(sent, 204, "");
+    api.answer(sent, 429, "{}");
+    let subtasks = (1..=60).map(|number| format!("SHOP-{number}")).collect();
+    let Err(ForgeError::Rejected(said)) = api
+        .jira()
+        .act("SHOP-142", &IssueAction::OrderSubtasks { subtasks })
+    else {
+        panic!("a change made in part must say so");
+    };
+    assert!(said.contains("only the first 51"), "{said}");
+}
+
+#[test]
+fn comments_are_read_back_to_a_known_one() {
+    let page = |ids: std::ops::RangeInclusive<u32>| {
+        let comments: Vec<Value> = ids
+            .rev()
+            .map(|id| {
+                json!({ "id": id.to_string(), "created": "2026-11-07T12:00:00.000+0000",
+                    "author": { "accountId": if id == 11 { "b1" } else { "a1" } } })
+            })
+            .collect();
+        json!({ "total": 100, "comments": comments }).to_string()
+    };
+    let (latest, before) = (page(51..=100), page(1..=50));
+    let api = FakeApi::start([
+        (
+            "GET /rest/api/3/myself",
+            200,
+            r#"{"accountId":"a1","displayName":"Ana Lee"}"#,
+        ),
+        (
+            "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50",
+            200,
+            latest.as_str(),
+        ),
+        (
+            "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50&startAt=50",
+            200,
+            before.as_str(),
+        ),
+    ]);
+    let jira = api.jira();
+    let (comments, older) = jira.comments("SHOP-142", None).unwrap();
+    assert_eq!((comments.len(), older), (50, 50));
+    let (comments, older) = jira.comments("SHOP-142", Some(&[])).unwrap();
+    assert_eq!((comments.len(), older), (100, 0), "none known, so all");
+    let (comments, _) = jira.comments("SHOP-142", Some(&["60".into()])).unwrap();
+    assert_eq!(comments.len(), 50);
+    let (comments, older) = jira.comments("SHOP-142", Some(&["10".into()])).unwrap();
+    assert_eq!((comments.len(), older), (100, 0));
+    let others: Vec<&str> = comments
+        .iter()
+        .filter(|comment| !comment.mine)
+        .map(|comment| comment.id.as_str())
+        .collect();
+    assert_eq!(others, ["11"]);
+
+    let next = "GET /rest/api/3/issue/SHOP-142/comment?orderBy=-created&maxResults=50&startAt=50";
+    let moved = before.replace(r#""total":100"#, r#""total":101"#);
+    api.answer(next, 200, &moved);
+    api.answer(
+        &next.replace("startAt=50", "startAt=100"),
+        200,
+        r#"{"total":101,"comments":[{"id":"1","created":"2026-11-07T12:00:00.000+0000"}]}"#,
+    );
+    let (_, older) = jira.comments("SHOP-142", Some(&[])).unwrap();
+    assert_eq!(older, 1, "one came while the pages were read");
+    api.answer(next, 200, r#"{"total":50,"comments":[]}"#);
+    let (comments, older) = jira.comments("SHOP-142", Some(&[])).unwrap();
+    assert_eq!((comments.len(), older), (50, 0), "the rest were deleted");
 }
 
 #[test]
@@ -454,4 +645,18 @@ fn another_account_starts_anew_and_leaves_the_one_before_as_it_was() {
     api.answer("GET /rest/api/3/myself", 401, "");
     assert_eq!(jira.me(), Err(ForgeError::Unauthorized));
     assert_eq!(on(&*jira), None, "it never becomes the other account");
+}
+
+#[test]
+fn an_issue_is_deleted_without_its_subtasks() {
+    let sent = "DELETE /rest/api/3/issue/SHOP-143?deleteSubtasks=false";
+    let api = FakeApi::start([(sent, 204, "")]);
+    let jira = api.jira();
+    assert_eq!(jira.delete("SHOP-143"), Ok(()));
+    assert_eq!(jira.delete("../SHOP-143"), Err(ForgeError::NotFound));
+    api.answer(sent, 403, r#"{"errorMessages":["No permission"]}"#);
+    assert!(matches!(
+        jira.delete("SHOP-143"),
+        Err(ForgeError::Forbidden { .. })
+    ));
 }

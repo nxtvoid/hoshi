@@ -170,6 +170,35 @@ fn a_thread_s_recovery_is_kept_until_forgotten_or_its_thread_goes() {
 }
 
 #[test]
+fn an_issue_watch_is_kept_until_it_ends_or_its_thread_goes() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .append(&[project_created("p"), thread_created("t", "p")], NOW)
+        .unwrap();
+    let watch = hoshi_core::IssueWatch {
+        site: "acme.atlassian.net".into(),
+        key: "SHOP-142".into(),
+        told: vec!["1".into()],
+        ..hoshi_core::IssueWatch::default()
+    };
+    store.save_issue_watch("t", Some(&watch)).unwrap();
+    assert_eq!(store.issue_watches().unwrap()["t"], watch);
+    store.save_issue_watch("t", None).unwrap();
+    assert!(store.issue_watches().unwrap().is_empty());
+
+    store.save_issue_watch("t", Some(&watch)).unwrap();
+    store
+        .append(
+            &[Event::ThreadDeleted {
+                thread_id: "t".into(),
+            }],
+            NOW,
+        )
+        .unwrap();
+    assert!(store.issue_watches().unwrap().is_empty());
+}
+
+#[test]
 fn a_pull_request_watch_is_kept_until_its_thread_goes() {
     let mut store = Store::open_in_memory().unwrap();
     store
@@ -516,7 +545,7 @@ fn events_and_what_changes_of_a_pull_request_with_them_are_saved_together_or_not
         number: 3,
         ..PullRequestWatch::default()
     };
-    let told = PullRequestWrite::Told {
+    let told = ThreadWrite::Told {
         thread_id: "t",
         watch: &watch,
     };
@@ -529,7 +558,7 @@ fn events_and_what_changes_of_a_pull_request_with_them_are_saved_together_or_not
             "CREATE TRIGGER reject BEFORE DELETE ON pull_request_watches BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
         )
         .unwrap();
-    let unlinked = PullRequestWrite::Link {
+    let unlinked = ThreadWrite::Link {
         thread_id: "t",
         pr: None,
     };
@@ -1442,6 +1471,7 @@ fn message_with(thread_id: &str, id: &str, attachments: Vec<MessageAttachment>) 
             steer: false,
             task_result: None,
             pull_request_update: None,
+            issue_update: None,
             resumed: None,
             rewind: None,
             dropped: false,
@@ -2124,4 +2154,31 @@ fn open_compactions_context_usage_deletion_and_legacy_compaction_json() {
             unsupported: false,
         }
     );
+}
+
+#[test]
+fn an_issue_is_known_as_created_by_its_thread_alone_until_it_goes() {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .append(&[project_created("p"), thread_created("t", "p")], NOW)
+        .unwrap();
+    let site = "acme.atlassian.net";
+    store.save_created_issue("t", site, "SHOP-143").unwrap();
+    store.save_created_issue("t", site, "SHOP-143").unwrap();
+    let created = |store: &Store, thread: &str, site: &str, key: &str| {
+        store.created_issue(thread, site, key).unwrap()
+    };
+    assert!(created(&store, "t", site, "SHOP-143"));
+    assert!(!created(&store, "u", site, "SHOP-143"));
+    assert!(!created(&store, "t", "other.atlassian.net", "SHOP-143"));
+    assert!(!created(&store, "t", site, "SHOP-142"));
+    store
+        .append(
+            &[Event::ThreadDeleted {
+                thread_id: "t".into(),
+            }],
+            NOW,
+        )
+        .unwrap();
+    assert!(!created(&store, "t", site, "SHOP-143"));
 }

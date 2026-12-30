@@ -1,11 +1,11 @@
-//! News on a pull request the thread watches, which woke its agent: one line that opens to
-//! what the agent was told.
+//! News on a pull request or an issue the thread watches, which woke its agent: one line that
+//! opens to what the agent was told.
 
 use crate::m;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use hoshi_core::PullRequestUpdate;
+use hoshi_core::{IssueUpdate, PullRequestUpdate};
 use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::{Colors, PressSelectsNothing as _};
 
@@ -44,8 +44,69 @@ pub fn pull_request_update_row(
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     colors: &Colors,
 ) -> AnyElement {
-    let alarming = !update.failed_checks.is_empty() || update.conflicting;
-    let selector = format!("pr-update-{id}");
+    let news = News {
+        selector: format!("pr-update-{id}"),
+        about: format!("#{}", update.number),
+        summary: update_summary(update),
+        alarming: !update.failed_checks.is_empty() || update.conflicting,
+        text,
+    };
+    news_row(news, open, on_toggle, colors)
+}
+
+pub fn issue_update_row(
+    id: &str,
+    update: &IssueUpdate,
+    text: &str,
+    open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    colors: &Colors,
+) -> AnyElement {
+    let news = News {
+        selector: format!("issue-update-{id}"),
+        about: update.key.clone(),
+        summary: issue_update_summary(update),
+        alarming: false,
+        text,
+    };
+    news_row(news, open, on_toggle, colors)
+}
+
+fn issue_update_summary(update: &IssueUpdate) -> String {
+    let mut parts = Vec::new();
+    if update.comments > 0 {
+        parts.push(m::pr_update_comments(update.comments as usize));
+    }
+    if update.gone {
+        parts.push(m::issue_update_gone());
+    } else if update.stopped {
+        parts.push(m::pr_update_stopped());
+    }
+    parts.join(", ")
+}
+
+struct News<'a> {
+    selector: String,
+    about: String,
+    summary: String,
+    alarming: bool,
+    /// What the agent was told.
+    text: &'a str,
+}
+
+fn news_row(
+    news: News,
+    open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    colors: &Colors,
+) -> AnyElement {
+    let News {
+        selector,
+        about,
+        summary,
+        alarming,
+        text,
+    } = news;
     let foreground = colors.foreground;
     let line = div()
         .id(SharedString::from(selector.clone()))
@@ -76,9 +137,9 @@ pub fn pull_request_update_row(
                 .flex_none()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(colors.foreground)
-                .child(format!("#{}", update.number)),
+                .child(about),
         )
-        .child(div().min_w_0().truncate().child(update_summary(update)))
+        .child(div().min_w_0().truncate().child(summary))
         .child(
             Icon::new(IconName::ChevronRight)
                 .size_3p5()
@@ -109,8 +170,28 @@ pub fn pull_request_update_row(
 
 #[cfg(test)]
 mod tests {
-    use super::update_summary;
-    use hoshi_core::PullRequestUpdate;
+    use super::{issue_update_summary, update_summary};
+    use hoshi_core::{IssueUpdate, PullRequestUpdate};
+
+    #[test]
+    fn an_issue_summary_names_what_changed() {
+        let mut update = IssueUpdate {
+            key: "SHOP-142".into(),
+            comments: 2,
+            gone: false,
+            stopped: true,
+        };
+        assert_eq!(
+            issue_update_summary(&update),
+            "2 new comments, stopped watching"
+        );
+        update.comments = 0;
+        update.gone = true;
+        assert_eq!(
+            issue_update_summary(&update),
+            "no longer visible, stopped watching"
+        );
+    }
 
     #[test]
     fn a_summary_names_what_changed() {

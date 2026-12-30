@@ -723,6 +723,7 @@ pub(super) enum Origin {
     /// The answer of the task child thread `0` worked on.
     TaskResult(String),
     PullRequest(PullRequestUpdate),
+    Issue(IssueUpdate),
     /// What the agent left to go on with in the worktree it moved the thread to.
     Worktree,
 }
@@ -787,7 +788,7 @@ pub(super) fn message_events(
     events.extend(switch);
     let author = match origin {
         Origin::User(author) => author,
-        Origin::TaskResult(_) | Origin::PullRequest(_) => MessageAuthor::Hoshi,
+        Origin::TaskResult(_) | Origin::PullRequest(_) | Origin::Issue(_) => MessageAuthor::Hoshi,
         Origin::Worktree => MessageAuthor::Agent,
     };
     let resumed = matches!(origin, Origin::Worktree).then_some(Resumption::Worktree);
@@ -805,8 +806,12 @@ pub(super) fn message_events(
                     Origin::TaskResult(child) => Some(child.clone()),
                     _ => None,
                 },
-                pull_request_update: match origin {
-                    Origin::PullRequest(update) => Some(update),
+                pull_request_update: match &origin {
+                    Origin::PullRequest(update) => Some(update.clone()),
+                    _ => None,
+                },
+                issue_update: match origin {
+                    Origin::Issue(update) => Some(update),
                     _ => None,
                 },
                 resumed,

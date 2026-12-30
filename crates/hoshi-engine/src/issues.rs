@@ -2,8 +2,8 @@
 
 use crate::{Engine, Notification, State, forge_error, internal, lock, secrets};
 use hoshi_core::{
-    CommandError, Issue, IssueAction, IssueAttachment, IssueDetail, IssuePerson, TrackerAccount,
-    issue_key_in,
+    CommandError, Issue, IssueAction, IssueAttachment, IssueDetail, IssuePerson, IssueWatch,
+    TrackerAccount, issue_key_in,
 };
 use hoshi_forge::{
     ForgeError, IssueTracker, Jira, JiraCredentials, parse_issue_url, place_pictures,
@@ -36,10 +36,16 @@ pub(crate) struct Issues {
     pub tracker: Option<Arc<dyn IssueTracker>>,
     /// The site and key of the issue each thread was started on or told about, by thread id.
     pub links: HashMap<String, (String, String)>,
+    /// The issue each thread's agent waits for comments on, by thread id.
+    pub watches: HashMap<String, IssueWatch>,
+    /// The site and key of those an agent deleted, which branches can still name.
+    deleted: HashSet<(String, String)>,
+    /// When each watched issue is next read, by thread id; at once without it.
+    pub next_reads: HashMap<String, Instant>,
     /// As last read, by key.
     read: HashMap<String, (Instant, IssueDetail)>,
     /// Counts the changes of account, so an answer for the previous one is let go.
-    account: u64,
+    pub(crate) account: u64,
     /// Counts the changes made from here, so a read they overtook is made again.
     changes: u64,
     files: PathBuf,
@@ -51,10 +57,17 @@ pub(crate) struct Issues {
 }
 
 impl Issues {
-    pub fn new(links: HashMap<String, (String, String)>, files: PathBuf) -> Self {
+    pub fn new(
+        links: HashMap<String, (String, String)>,
+        watches: HashMap<String, IssueWatch>,
+        files: PathBuf,
+    ) -> Self {
         Self {
             tracker: None,
             links,
+            watches,
+            next_reads: HashMap::new(),
+            deleted: HashSet::new(),
             read: HashMap::new(),
             account: 0,
             changes: 0,
@@ -375,14 +388,24 @@ pub(crate) fn show(weak: &Weak<Mutex<State>>, read: Read) -> IssueDetail {
     shown
 }
 
-/// Changes an issue and reads it again; `None` when the change was made and that read failed,
+/// Changes an issue and reads it again, unless the account is no longer the one of number
+/// `asked_under`; `None` when the change was made and that read failed,
 /// as making it again would say everything twice.
 pub(crate) fn act(
     shared: &Mutex<State>,
     key: &str,
     action: &IssueAction,
+    asked_under: Option<u64>,
 ) -> Result<Option<Read>, ForgeError> {
-    let tracker = lock(shared).issue_tracker()?;
+    let tracker = {
+        let state = lock(shared);
+        if asked_under.is_some_and(|account| account != state.issues.account) {
+            return Err(ForgeError::Conflict(
+                "the Jira account changed meanwhile".into(),
+            ));
+        }
+        state.issue_tracker()?
+    };
     let done = tracker.act(key, action);
     {
         let issues = &mut lock(shared).issues;
@@ -431,12 +454,51 @@ pub(crate) fn of_thread(
         return Ok(None);
     }
     let projects = tracker.projects()?;
+    let Some(site) = tracker.account().map(|account| account.site) else {
+        return Ok(None);
+    };
+    let state = lock(shared);
     Ok(names
         .into_iter()
-        .find_map(|name| issue_key_in(name, &projects)))
+        .filter_map(|name| issue_key_in(name, &projects))
+        .find(|key| !state.issues.deleted.contains(&(site.clone(), key.clone()))))
 }
 
 impl State {
+    /// Lets go of what threads had of an issue that is no more.
+    pub(crate) fn forget_issue(&mut self, site: &str, key: &str) {
+        self.issues.read.remove(key);
+        self.issues.changes += 1;
+        self.issues
+            .deleted
+            .insert((site.to_owned(), key.to_owned()));
+        let linked: Vec<String> = self
+            .issues
+            .links
+            .iter()
+            .filter(|(_, (on, linked))| on == site && linked == key)
+            .map(|(thread_id, _)| thread_id.clone())
+            .collect();
+        for thread_id in linked {
+            if let Err(error) = self.link_issue(&thread_id, None) {
+                eprintln!("hoshi: kept a deleted issue on its thread: {error:?}");
+            }
+        }
+        let projects: Vec<String> = key
+            .rsplit_once('-')
+            .map(|(project, _)| project.to_owned())
+            .into_iter()
+            .collect();
+        let names_it = |name: &str| issue_key_in(name, &projects).as_deref() == Some(key);
+        for thread in self.model.threads() {
+            let title = self.pull_requests.get(&thread.id).map(|each| &each.title);
+            let mut names = thread.branch.iter().chain(title);
+            if names.any(|name| names_it(name)) {
+                (self.notify)(Notification::ThreadIssue(thread.id.clone()));
+            }
+        }
+    }
+
     pub(crate) fn issue_tracker(&self) -> Result<Arc<dyn IssueTracker>, ForgeError> {
         self.issues.tracker.clone().ok_or(ForgeError::Unauthorized)
     }
@@ -562,6 +624,7 @@ impl Engine {
         state.issues.tracker = tracker;
         state.issues.account += 1;
         state.issues.read.clear();
+        state.issues.next_reads.clear();
         crate::hold(&state.issues.missed).clear();
         (state.notify)(Notification::IssueAccount);
     }
@@ -592,7 +655,7 @@ impl Engine {
         key: &str,
         action: &IssueAction,
     ) -> Result<Option<IssueDetail>, CommandError> {
-        act(&self.state, key, action)
+        act(&self.state, key, action, None)
             .map(|read| read.map(|read| show(&Arc::downgrade(&self.state), read)))
             .map_err(forge_error)
     }

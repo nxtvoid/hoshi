@@ -616,7 +616,7 @@ impl State {
             } else {
                 Vec::new()
             };
-            let cleared = PullRequestWrite::Link {
+            let cleared = ThreadWrite::Link {
                 thread_id: &id,
                 pr: None,
             };

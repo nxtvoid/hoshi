@@ -612,3 +612,28 @@ fn hoshis_copy_can_be_installed_again_or_removed_but_never_the_users(cx: &mut Te
         "only a download stops"
     );
 }
+
+#[gpui_kit::test]
+fn what_a_jira_token_needs_stays_inside_the_form(cx: &mut TestAppContext) {
+    let mut h = harness(cx, Section::Forges);
+    h.view.update(&mut h.cx, |view, cx| {
+        view.jira.open = true;
+        cx.notify();
+    });
+    h.cx.run_until_parked();
+    let wide = h.cx.debug_bounds("jira-token-help").unwrap();
+    h.cx.simulate_resize(size(px(560.), px(800.)));
+    h.cx.run_until_parked();
+    let help = h.cx.debug_bounds("jira-token-help").unwrap();
+    assert!(help.size.width < wide.size.width);
+    assert!(help.size.height > wide.size.height, "it takes more lines");
+    for scope in [
+        "scope-read:jira-work",
+        "scope-write:jira-work",
+        "scope-read:jira-user",
+        "scope-write:issue:jira-software",
+    ] {
+        let chip = h.cx.debug_bounds(scope).unwrap();
+        assert!(chip.right() <= help.right(), "{scope}");
+    }
+}

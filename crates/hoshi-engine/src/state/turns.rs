@@ -514,6 +514,8 @@ impl State {
         self.restored_pull_requests.remove(thread_id);
         self.branch_checks.remove(thread_id);
         self.issues.links.remove(thread_id);
+        self.issues.watches.remove(thread_id);
+        self.issues.next_reads.remove(thread_id);
         self.link_requests.remove(thread_id);
         self.pull_request_cache.forget(thread_id);
         self.queued.remove(thread_id);

@@ -622,6 +622,7 @@
   "pr_update_conflicting": "tiene conflictos con su base",
   "pr_update_closed": "cerrado, ya no se vigila",
   "pr_update_stopped": "ya no se vigila",
+  "issue_watching_tooltip": "Vigilando: el agente se reactiva cuando alguien comenta",
   "pr_watching_tooltip": "Vigilando: el agente se reactiva cuando terminan las comprobaciones, alguien comenta o la rama tiene conflictos",
   "image_request_title": [
     {
@@ -2075,6 +2076,11 @@
   "request_plan_implement": "Implementar",
   "request_plan_keep_planning": "Seguir planificando",
   "request_plan_placeholder": "Dile al agente qué cambiar del plan",
+  "request_delete_issue_title": "¿Eliminar {key}?",
+  "request_delete_issue_allowed": "Permitiste eliminar {key}",
+  "request_delete_issue_declined": "Rechazaste eliminar {key}",
+  "request_delete_issue_unanswered": "Eliminar {key} quedó sin respuesta",
+  "request_delete_issue_note": "Se elimina para siempre, con sus comentarios y adjuntos. Este hilo no lo creó, o alguien más lo comentó.",
   "request_allowed": "{tool} permitido",
   "request_allowed_session": "{tool} permitido en esta sesión",
   "request_declined": "{tool} rechazado",
@@ -2376,7 +2382,8 @@
   "jira": "Jira Cloud",
   "settings_issues": "Issues",
   "jira_description": "Los issues en los que trabajan tus hilos, leídos con un token de API de Atlassian guardado en el almacén de credenciales del sistema",
-  "jira_token_help": "Crea un token de API sin permisos marcados, o uno para Jira con read:jira-work, write:jira-work y read:jira-user.",
+  "jira_token_help": "Crea un token de API sin permisos marcados, o uno para Jira con estos permisos.",
+  "jira_order_scopes": "Opcional, para que los agentes reordenen subtareas:",
   "jira_site": "Sitio de Jira",
   "jira_signed_in": "{name} en {site}",
   "jira_error_credentials": "Jira no aceptó ese correo y token. Revísalos, y también los permisos del token.",
@@ -2463,6 +2470,64 @@
       "match": {
         "countPlural=one": "actualizó un issue",
         "countPlural=*": "actualizó issues {count} veces"
+      }
+    }
+  ],
+  "hoshi_tool_live_delete_issue": "Eliminando un issue",
+  "hoshi_tool_done_delete_issue": "Eliminó un issue",
+  "hoshi_summary_delete_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "eliminó {count} issue",
+        "countPlural=*": "eliminó {count} issues"
+      }
+    }
+  ],
+  "hoshi_summary_ask_to_delete_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "pidió eliminar {count} issue",
+        "countPlural=*": "pidió eliminar {count} issues"
+      }
+    }
+  ],
+  "hoshi_tool_done_keep_issue": "No eliminó un issue",
+  "hoshi_summary_keep_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "no eliminó {count} issue",
+        "countPlural=*": "no eliminó {count} issues"
+      }
+    }
+  ],
+  "hoshi_tool_live_watch_issue": "Vigilando un issue",
+  "hoshi_tool_done_watch_issue": "Vigila un issue",
+  "hoshi_tool_live_unwatch_issue": "Dejando de vigilar un issue",
+  "hoshi_tool_done_unwatch_issue": "Dejó de vigilar un issue",
+  "issue_update_gone": "ya no es visible, ya no se vigila",
+  "hoshi_summary_watch_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "vigila {count} issue",
+        "countPlural=*": "vigila {count} issues"
+      }
+    }
+  ],
+  "hoshi_summary_unwatch_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "dejó de vigilar {count} issue",
+        "countPlural=*": "dejó de vigilar {count} issues"
       }
     }
   ]

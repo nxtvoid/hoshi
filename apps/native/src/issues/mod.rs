@@ -5,7 +5,10 @@ mod card;
 mod parts;
 
 pub use card::chip;
-pub use parts::{error_message, external_button, key_and_kind, kind_icon, moves_menu, status_tag};
+pub use parts::{
+    error_message, external_button, key_and_kind, kind_icon, moves_menu, stage_color, status_tag,
+    watching_mark,
+};
 
 use crate::state::Workspace;
 use gpui_kit::*;
@@ -19,6 +22,16 @@ use std::time::{Duration, Instant};
 const REFRESH_AFTER: Duration = Duration::from_secs(5);
 /// The same once one failed, as without a connection or past the tracker's limit.
 const REFRESH_AFTER_FAILURE: Duration = Duration::from_secs(2 * 60);
+
+/// An issue to show for a thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadIssue {
+    pub key: String,
+    /// The thread works on it, so the panel can show it.
+    pub own: bool,
+    /// The thread's agent waits for comments on it.
+    pub watched: bool,
+}
 
 /// What is known of an issue.
 #[derive(Clone, Debug, Default)]
@@ -118,6 +131,8 @@ pub struct Issues {
     followed: Option<Followed>,
     /// Each thread's issue, by thread id, once looked up.
     keys: HashMap<String, String>,
+    /// The issue each thread's agent waits for comments on, by thread id, once looked up.
+    watched: HashMap<String, String>,
     issues: HashMap<String, Shown>,
     /// By issue, until its panel shows again.
     drafts: HashMap<String, Draft>,
@@ -134,6 +149,7 @@ impl Issues {
             look_up: None,
             followed: None,
             keys: HashMap::new(),
+            watched: HashMap::new(),
             issues: HashMap::new(),
             drafts: HashMap::new(),
             generation: 0,
@@ -151,8 +167,37 @@ impl Issues {
         self.keys.get(thread_id).map(String::as_str)
     }
 
+    /// The issue the thread works on, then the one its agent watches when it is another.
+    pub fn of_thread(&self, thread_id: &str) -> Vec<ThreadIssue> {
+        if self.account.is_none() {
+            return Vec::new();
+        }
+        let own = self.keys.get(thread_id);
+        let watched = self.watched.get(thread_id);
+        let other = watched.filter(|key| own != Some(*key));
+        own.into_iter()
+            .chain(other)
+            .map(|key| ThreadIssue {
+                key: key.clone(),
+                own: own == Some(key),
+                watched: watched == Some(key),
+            })
+            .collect()
+    }
+
     pub fn shown(&self, key: &str) -> Shown {
         self.issues.get(key).cloned().unwrap_or_default()
+    }
+
+    /// Opens an issue the panel can't show, as it isn't its thread's, in the browser.
+    pub fn browse(issues: &Entity<Self>, key: &str, cx: &mut App) {
+        let known = issues.read(cx);
+        let url = match (known.shown(key).detail, known.account()) {
+            (Some(detail), _) => detail.issue.url,
+            (None, Some(account)) => format!("https://{}/browse/{key}", account.site),
+            (None, None) => return,
+        };
+        cx.open_url(&url);
     }
 
     pub fn generation(&self) -> usize {
@@ -194,6 +239,7 @@ impl Issues {
         }
         if self.account != account {
             self.keys.clear();
+            self.watched.clear();
             self.issues.clear();
             self.drafts.clear();
             self.generation += 1;
@@ -220,8 +266,12 @@ impl Issues {
             .is_some_and(|followed| followed.thread_id == thread_id)
         {
             self.look_up(cx);
-        } else if self.keys.remove(thread_id).is_some() {
-            cx.notify();
+        } else {
+            let own = self.keys.remove(thread_id);
+            let watched = self.watched.remove(thread_id);
+            if own.or(watched).is_some() {
+                cx.notify();
+            }
         }
     }
 
@@ -232,6 +282,23 @@ impl Issues {
         };
         let engine = self.engine.clone();
         self.look_up = Some(cx.spawn(async move |this, cx| {
+            let (asked, id) = (engine.clone(), followed.thread_id.clone());
+            let watched = cx
+                .background_spawn(async move { asked.watched_issue(&id) })
+                .await;
+            this.update(cx, |this, cx| {
+                match watched {
+                    Some(key) => {
+                        this.watched.insert(followed.thread_id.clone(), key.clone());
+                        this.read(&key, false, cx);
+                    }
+                    None => {
+                        this.watched.remove(&followed.thread_id);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
             let id = followed.thread_id.clone();
             let found = cx
                 .background_spawn(async move { engine.thread_issue(&id) })
@@ -328,13 +395,11 @@ impl Issues {
 
     /// Looks again at the open thread's issue, as when the user comes back to the window.
     pub fn refresh_open(&mut self, cx: &mut Context<Self>) {
-        let key = self
-            .followed
-            .as_ref()
-            .and_then(|followed| self.key_of(&followed.thread_id))
-            .map(str::to_owned);
-        if let Some(key) = key {
-            self.refresh(&key, cx);
+        let Some(followed) = &self.followed else {
+            return;
+        };
+        for issue in self.of_thread(&followed.thread_id) {
+            self.refresh(&issue.key, cx);
         }
     }
 

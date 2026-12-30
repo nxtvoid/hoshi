@@ -1,4 +1,5 @@
 use super::SettingsView;
+use super::forges::scope_chips;
 use crate::m;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -10,7 +11,7 @@ use hoshi_ui::prelude::*;
 const TOKENS_PAGE: &str = "https://id.atlassian.com/manage-profile/security/api-tokens";
 
 pub(super) struct JiraForm {
-    open: bool,
+    pub(super) open: bool,
     site: Entity<InputState>,
     email: Entity<InputState>,
     token: Entity<InputState>,
@@ -158,12 +159,17 @@ impl SettingsView {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
+                    .items_start()
                     .gap_1()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(m::jira_token_help())
+                    .child(
+                        div()
+                            .debug_selector(|| "jira-token-help".into())
+                            .w_full()
+                            .child(m::jira_token_help()),
+                    )
                     .child(
                         div()
                             .id("jira-create-token")
@@ -174,6 +180,14 @@ impl SettingsView {
                             .child(m::bitbucket_create_token()),
                     ),
             )
+            .child(scope_chips(&hoshi_engine::JIRA_SCOPES, colors, cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(m::jira_order_scopes()),
+            )
+            .child(scope_chips(&hoshi_engine::JIRA_ORDER_SCOPES, colors, cx))
             .child(field(m::jira_site(), &form.site))
             .child(field(m::bitbucket_email(), &form.email))
             .child(field(m::bitbucket_api_token(), &form.token))

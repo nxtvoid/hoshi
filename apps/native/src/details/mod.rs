@@ -16,6 +16,7 @@ mod place_rows;
 mod servers_view;
 mod view_state;
 
+use crate::issues::{Issues, ThreadIssue};
 use crate::m;
 use crate::panel::check_look;
 use crate::sections::{relative_time, short_age};
@@ -207,6 +208,8 @@ impl ThreadDetails {
             }
             cx.notify();
         });
+        let issues = workspace.read(cx).issues.clone();
+        let observe_issues = cx.observe(&issues, |_, _, cx| cx.notify());
         let mut this = Self {
             workspace,
             inline: true,
@@ -241,7 +244,7 @@ impl ThreadDetails {
             stopping: None,
             error: None,
             server_error: None,
-            _subscriptions: vec![keys, observe],
+            _subscriptions: vec![keys, observe, observe_issues],
         };
         if pruned {
             this.save_prefs(cx);
@@ -393,6 +396,52 @@ fn pull_request_row(
                     .justify_center()
                     .child(Icon::new(name).size_3p5().text_color(color))
                     .with_tooltip(Tooltip::new(checks_label(checks))),
+            )
+        })
+}
+
+fn issue_row(
+    ThreadIssue { key, own, watched }: &ThreadIssue,
+    issue: Option<&hoshi_core::Issue>,
+    colors: &Colors,
+) -> Stateful<Div> {
+    let selector = if *own {
+        "details-issue"
+    } else {
+        "details-watched-issue"
+    };
+    let mark = issue.and_then(crate::issues::kind_icon);
+    row(selector, colors)
+        .debug_selector(move || selector.into())
+        .child(match mark {
+            Some(mark) => mark.into_any_element(),
+            None => icon(IconName::Ticket, colors).into_any_element(),
+        })
+        .child(div().flex_none().child(key.clone()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::NORMAL)
+                .text_color(colors.muted_foreground)
+                .children(issue.map(|issue| issue.title.clone())),
+        )
+        .when(*watched, |this| {
+            this.child(crate::issues::watching_mark(px(16.), colors))
+        })
+        .when_some(issue, |this, issue| {
+            let color = crate::issues::stage_color(issue.status.stage, colors);
+            this.child(
+                div()
+                    .id("details-issue-status")
+                    .flex_none()
+                    .size_4()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size_1p5().rounded_full().bg(color))
+                    .with_tooltip(Tooltip::new(issue.status.name.clone())),
             )
         })
 }

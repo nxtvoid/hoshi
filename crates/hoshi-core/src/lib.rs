@@ -42,8 +42,8 @@ pub use idle_compaction::{
 };
 pub use issue::{
     Issue, IssueAction, IssueAttachment, IssueComment, IssueDetail, IssueMove, IssueParent,
-    IssuePermissions, IssuePerson, IssueStage, IssueStatus, NewIssue, TrackerAccount, issue_branch,
-    issue_key_in,
+    IssuePermissions, IssuePerson, IssueStage, IssueStatus, IssueUpdate, IssueWatch, NewIssue,
+    Subtask, TrackerAccount, issue_branch, issue_key_in,
 };
 pub use model::{DEFAULT_PROVIDER, ModelInfo, ProviderModels, default_provider};
 pub use orchestration::{
@@ -54,8 +54,9 @@ pub use orchestration::{
     fork_without_native, may_continue_alone, record_between_turn_compaction, record_branch,
     record_conversation_cursor, record_delegation, record_output, record_pull_request_watch,
     record_title, record_turn_changes, record_worktree, record_worktree_left, reopen_task,
-    restore_session, retry_settled, send_pull_request_update, send_task_result, start_queued_turn,
-    start_resumed_turn, start_woken_turn, subagent_thread_id, task_preview, turn_failed,
+    restore_session, retry_settled, send_issue_update, send_pull_request_update, send_task_result,
+    start_queued_turn, start_resumed_turn, start_woken_turn, subagent_thread_id, task_preview,
+    turn_failed,
 };
 pub use project::{
     EffectiveSetting, FolderListing, Project, ProjectSettings, RemoteRepository, SettingSource,

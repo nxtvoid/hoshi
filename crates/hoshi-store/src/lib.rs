@@ -5,7 +5,7 @@
 //! thread projection must match `ReadModel::apply`; a test checks that.
 
 use hoshi_core::{
-    ContextUsage, Effort, Event, MessageAttachment, ModelChoice, OpenToolCall, Project,
+    ContextUsage, Effort, Event, IssueWatch, MessageAttachment, ModelChoice, OpenToolCall, Project,
     PullRequestDetail, PullRequestWatch, Snapshot, TaskPreview, Thread, ThreadContextUsage,
     ThreadItem, ThreadPullRequest, ThreadStatus, TurnOutcome, UsageLimits, task_preview,
 };
@@ -280,6 +280,20 @@ const MIGRATIONS: &[&str] = &[
         issue_key TEXT NOT NULL
     );
     ",
+    r"
+    CREATE TABLE IF NOT EXISTS issue_watches (
+        thread_id TEXT PRIMARY KEY,
+        watch_json TEXT NOT NULL
+    );
+    ",
+    r"
+    CREATE TABLE IF NOT EXISTS created_issues (
+        thread_id TEXT NOT NULL,
+        site TEXT NOT NULL,
+        issue_key TEXT NOT NULL,
+        PRIMARY KEY (thread_id, site, issue_key)
+    );
+    ",
 ];
 
 const CREATE_PULL_REQUEST_LINKS: &str = "CREATE TABLE IF NOT EXISTS pull_request_links (
@@ -427,9 +441,9 @@ pub struct MessageMatch {
     pub text: String,
 }
 
-/// What changes of a thread's pull request along with the events of [`Store::append_with`].
+/// What changes of a thread's pull request or issue along with the events of [`Store::append_with`].
 #[derive(Debug, Clone, Copy)]
-pub enum PullRequestWrite<'a> {
+pub enum ThreadWrite<'a> {
     /// See [`Store::save_pull_request_watch`].
     Told {
         thread_id: &'a str,
@@ -439,6 +453,11 @@ pub enum PullRequestWrite<'a> {
     Link {
         thread_id: &'a str,
         pr: Option<&'a hoshi_core::PullRequest>,
+    },
+    /// See [`Store::save_issue_watch`].
+    IssueWatch {
+        thread_id: &'a str,
+        watch: Option<&'a IssueWatch>,
     },
 }
 
@@ -528,7 +547,7 @@ impl Store {
         &mut self,
         events: &[Event],
         occurred_at: &str,
-        write: Option<PullRequestWrite<'_>>,
+        write: Option<ThreadWrite<'_>>,
     ) -> Result<Vec<u64>, StoreError> {
         let tx = self.conn.transaction()?;
         let mut sequences = Vec::with_capacity(events.len());
@@ -544,11 +563,14 @@ impl Store {
             project(&tx, event, sequence)?;
         }
         match write {
-            Some(PullRequestWrite::Told { thread_id, watch }) => {
+            Some(ThreadWrite::Told { thread_id, watch }) => {
                 Self::write_watch(&tx, thread_id, watch)?;
             }
-            Some(PullRequestWrite::Link { thread_id, pr }) => {
+            Some(ThreadWrite::Link { thread_id, pr }) => {
                 Self::replace_link(&tx, thread_id, pr)?;
+            }
+            Some(ThreadWrite::IssueWatch { thread_id, watch }) => {
+                Self::write_issue_watch(&tx, thread_id, watch)?;
             }
             None => {}
         }
@@ -899,6 +921,71 @@ impl Store {
         Ok(stmt
             .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
             .collect::<Result<_, _>>()?)
+    }
+
+    /// The issue each thread's agent waits for comments on, by thread id.
+    pub fn issue_watches(&self) -> Result<HashMap<String, IssueWatch>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_id, watch_json FROM issue_watches")?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, json_document_column(row, 1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// `None` ends the watch. Not an event, as what it told changes on reads of the tracker.
+    pub fn save_issue_watch(
+        &self,
+        thread_id: &str,
+        watch: Option<&IssueWatch>,
+    ) -> Result<(), StoreError> {
+        Self::write_issue_watch(&self.conn, thread_id, watch)
+    }
+
+    fn write_issue_watch(
+        conn: &Connection,
+        thread_id: &str,
+        watch: Option<&IssueWatch>,
+    ) -> Result<(), StoreError> {
+        match watch {
+            Some(watch) => conn.execute(
+                "INSERT OR REPLACE INTO issue_watches (thread_id, watch_json) VALUES (?1, ?2)",
+                params![thread_id, serde_json::to_string(watch)?],
+            )?,
+            None => conn.execute(
+                "DELETE FROM issue_watches WHERE thread_id = ?1",
+                [thread_id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Keeps that the thread's agent created the issue.
+    pub fn save_created_issue(
+        &self,
+        thread_id: &str,
+        site: &str,
+        key: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO created_issues (thread_id, site, issue_key) VALUES (?1, ?2, ?3)",
+            [thread_id, site, key],
+        )?;
+        Ok(())
+    }
+
+    pub fn created_issue(
+        &self,
+        thread_id: &str,
+        site: &str,
+        key: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM created_issues
+             WHERE thread_id = ?1 AND site = ?2 AND issue_key = ?3)",
+            [thread_id, site, key],
+            |row| row.get(0),
+        )?)
     }
 
     /// `issue` is its site and its key.
@@ -1340,6 +1427,16 @@ fn forget_thread(tx: &Transaction, thread_id: &str, sequence: i64) -> Result<(),
     execute(
         tx,
         "DELETE FROM thread_issues WHERE thread_id = ?1",
+        [thread_id],
+    )?;
+    execute(
+        tx,
+        "DELETE FROM issue_watches WHERE thread_id = ?1",
+        [thread_id],
+    )?;
+    execute(
+        tx,
+        "DELETE FROM created_issues WHERE thread_id = ?1",
         [thread_id],
     )?;
     execute(tx, DELETE_THREAD_ITEMS, [thread_id])?;

@@ -427,6 +427,7 @@ mod tests {
                 steer: true,
                 task_result: None,
                 pull_request_update: None,
+                issue_update: None,
                 resumed: None,
                 rewind: None,
                 dropped: false,

@@ -351,7 +351,7 @@ impl State {
         &mut self,
         events: &[Event],
         now: &str,
-        write: Option<PullRequestWrite<'_>>,
+        write: Option<ThreadWrite<'_>>,
     ) -> Result<(), CommandError> {
         if events.is_empty() && write.is_none() {
             return Ok(());
@@ -627,7 +627,14 @@ impl State {
                 }
             }
         }
-        if let Some((thread_id, request_id, response, groups)) = answer
+        let waiter = answer
+            .as_ref()
+            .and_then(|(_, request_id, ..)| self.approval_waits.remove(request_id));
+        if let Some(waiter) = waiter {
+            if let Some((_, _, response, _)) = answer {
+                let _ = waiter.send(response);
+            }
+        } else if let Some((thread_id, request_id, response, groups)) = answer
             && !by_message
             && let Some(turn) = self.turns.get(&thread_id)
         {
@@ -754,6 +761,7 @@ impl State {
                                     attachments,
                                     task_result,
                                     pull_request_update,
+                                    issue_update,
                                     resumed,
                                     author,
                                     ..
@@ -767,6 +775,7 @@ impl State {
                         attachments: attachments.clone(),
                         from_user: task_result.is_none()
                             && pull_request_update.is_none()
+                            && issue_update.is_none()
                             && resumed.is_none(),
                         author: *author,
                         held: false,

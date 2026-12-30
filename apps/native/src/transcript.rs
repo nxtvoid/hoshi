@@ -1325,6 +1325,18 @@ fn render_item(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
         ),
         ItemContent::UserMessage {
             text,
+            issue_update: Some(update),
+            ..
+        } => crate::pull_request_update::issue_update_row(
+            &item.id,
+            update,
+            text,
+            ctx.open.contains(&item.id),
+            ctx.toggle(&item.id),
+            colors,
+        ),
+        ItemContent::UserMessage {
+            text,
             attachments,
             steer,
             rewind,

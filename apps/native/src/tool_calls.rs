@@ -45,6 +45,11 @@ pub enum HoshiTool {
     SearchIssues,
     ReadIssue,
     ActOnIssue,
+    DeleteIssue,
+    KeepIssue,
+    AskToDeleteIssue,
+    WatchIssue,
+    UnwatchIssue,
     WatchPullRequest,
     UnwatchPullRequest,
     BackgroundWait,
@@ -52,6 +57,27 @@ pub enum HoshiTool {
 }
 
 const HOSHI_PREFIX: &str = "mcp__hoshi__";
+
+/// What a call that didn't get to delete its issue goes by; see [`named_by_outcome`].
+const KEPT_ISSUE: &str = "jira_delete_issue:kept";
+
+/// The name a call is told by. One that deletes an issue and failed, as when the user didn't
+/// allow it, has one of its own, so nothing says that the issue is gone.
+pub fn named_by_outcome(name: &str, is_error: bool, interrupted: bool) -> &str {
+    if (is_error || interrupted) && name == "mcp__hoshi__jira_delete_issue" {
+        return "mcp__hoshi__jira_delete_issue:kept";
+    }
+    name
+}
+
+/// The name a call is counted by in a summary, where one still waiting for the user to allow
+/// it hasn't deleted anything.
+pub fn named_in_summary(name: &str, answered: bool, is_error: bool, interrupted: bool) -> &str {
+    if !answered && !is_error && !interrupted && name == "mcp__hoshi__jira_delete_issue" {
+        return "mcp__hoshi__jira_delete_issue:asked";
+    }
+    named_by_outcome(name, is_error, interrupted)
+}
 
 /// One of hoshi's own tools, by its name without the server.
 fn hoshi_tool(name: &str) -> Option<&str> {
@@ -84,7 +110,12 @@ fn hoshi_group(tool: &str) -> Option<HoshiTool> {
         "pipeline_rerun" => HoshiTool::PipelineRerun,
         "jira_search" => HoshiTool::SearchIssues,
         "jira_read" => HoshiTool::ReadIssue,
-        "jira_act" => HoshiTool::ActOnIssue,
+        "jira_act" | "jira_order_subtasks" => HoshiTool::ActOnIssue,
+        "jira_delete_issue" => HoshiTool::DeleteIssue,
+        KEPT_ISSUE => HoshiTool::KeepIssue,
+        "jira_delete_issue:asked" => HoshiTool::AskToDeleteIssue,
+        "jira_watch" => HoshiTool::WatchIssue,
+        "jira_unwatch" => HoshiTool::UnwatchIssue,
         "watch_pull_request" => HoshiTool::WatchPullRequest,
         "unwatch_pull_request" => HoshiTool::UnwatchPullRequest,
         "await_background_tasks" => HoshiTool::BackgroundWait,
@@ -196,9 +227,25 @@ pub fn hoshi_label(name: &str, running: bool) -> Option<String> {
             m::hoshi_tool_live_read_issue(),
             m::hoshi_tool_done_read_issue(),
         ),
-        "jira_act" => (
+        "jira_act" | "jira_order_subtasks" => (
             m::hoshi_tool_live_act_on_issue(),
             m::hoshi_tool_done_act_on_issue(),
+        ),
+        KEPT_ISSUE => (
+            m::hoshi_tool_live_delete_issue(),
+            m::hoshi_tool_done_keep_issue(),
+        ),
+        "jira_delete_issue" => (
+            m::hoshi_tool_live_delete_issue(),
+            m::hoshi_tool_done_delete_issue(),
+        ),
+        "jira_watch" => (
+            m::hoshi_tool_live_watch_issue(),
+            m::hoshi_tool_done_watch_issue(),
+        ),
+        "jira_unwatch" => (
+            m::hoshi_tool_live_unwatch_issue(),
+            m::hoshi_tool_done_unwatch_issue(),
         ),
         "watch_pull_request" => (
             m::hoshi_tool_live_watch_pull_request(),
@@ -1316,6 +1363,11 @@ fn hoshi_summary(tool: HoshiTool, count: usize) -> String {
         HoshiTool::SearchIssues => m::hoshi_summary_search_issues(count),
         HoshiTool::ReadIssue => m::hoshi_summary_read_issue(count),
         HoshiTool::ActOnIssue => m::hoshi_summary_act_on_issue(count),
+        HoshiTool::AskToDeleteIssue => m::hoshi_summary_ask_to_delete_issue(count),
+        HoshiTool::KeepIssue => m::hoshi_summary_keep_issue(count),
+        HoshiTool::DeleteIssue => m::hoshi_summary_delete_issue(count),
+        HoshiTool::WatchIssue => m::hoshi_summary_watch_issue(count),
+        HoshiTool::UnwatchIssue => m::hoshi_summary_unwatch_issue(count),
         HoshiTool::WatchPullRequest => m::hoshi_summary_watch_pull_request(count),
         HoshiTool::UnwatchPullRequest => m::hoshi_summary_unwatch_pull_request(count),
         HoshiTool::BackgroundWait => m::hoshi_summary_background_wait(count),
@@ -1405,9 +1457,9 @@ pub fn thought_line(thought: &str) -> String {
 mod tests {
     use super::{
         CallStatus, HoshiTool, SummaryPart, ToolAction, ToolName, call_status, command_preview,
-        command_syntax, hoshi_label, input_lines, is_empty_input, reasoning_preview, relative_path,
-        summarize, summary_text, task_title, thought_line, tool_action, tool_name, tool_target,
-        verb,
+        command_syntax, hoshi_label, input_lines, is_empty_input, named_by_outcome,
+        named_in_summary, reasoning_preview, relative_path, summarize, summary_text, task_title,
+        thought_line, tool_action, tool_name, tool_target, verb,
     };
 
     #[test]
@@ -1661,6 +1713,25 @@ mod tests {
             hoshi_label("mcp__hoshi__preview_open", true).as_deref(),
             Some("Opening a page in the preview browser")
         );
+        let delete = "mcp__hoshi__jira_delete_issue";
+        let label = |is_error, interrupted| {
+            hoshi_label(named_by_outcome(delete, is_error, interrupted), false).unwrap()
+        };
+        assert_eq!(label(false, false), "Deleted an issue");
+        assert_eq!(label(true, false), "Didn't delete an issue");
+        assert_eq!(label(false, true), "Didn't delete an issue");
+        assert_eq!(
+            summary_text(&summarize([(named_by_outcome(delete, true, false), "{}")])),
+            "Didn't delete 1 issue"
+        );
+        assert_eq!(
+            summary_text(&summarize([(
+                named_in_summary(delete, false, false, false),
+                "{}"
+            )])),
+            "Asked to delete 1 issue"
+        );
+        assert_eq!(named_in_summary(delete, true, false, false), delete);
         assert_eq!(hoshi_label("mcp__hoshi__unknown", false), None);
         assert_eq!(hoshi_label("mcp__other__html_preview", false), None);
         assert_eq!(

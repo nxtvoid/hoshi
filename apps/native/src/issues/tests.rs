@@ -1,8 +1,10 @@
+use crate::HoshiWindow;
 use crate::palette::Mode;
 use crate::panel::SurfaceKind;
 use crate::thread_header::tests::{open_thread, redraw};
 use gpui_kit::{
-    ImageSource, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+    Entity, ImageSource, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, TestAppContext,
+    VisualTestContext,
 };
 use hoshi_core::{
     Issue, IssueAction, IssueAttachment, IssueComment, IssueDetail, IssueMove, IssuePermissions,
@@ -109,6 +111,8 @@ impl IssueTracker for FakeTracker {
             labels: vec!["web".into()],
             sprint: Some("Sprint 12".into()),
             parent: None,
+            subtasks: Vec::new(),
+            subtasks_unranked: false,
             moves: vec![IssueMove {
                 id: "11".into(),
                 name: "Start".into(),
@@ -126,6 +130,14 @@ impl IssueTracker for FakeTracker {
                 delete_comments: true,
             },
         })
+    }
+    fn comments(
+        &self,
+        key: &str,
+        _: Option<&[String]>,
+    ) -> Result<(Vec<IssueComment>, u32), ForgeError> {
+        self.issue(key)
+            .map(|detail| (detail.comments, detail.older_comments))
     }
     fn people(&self, _: &str, _: &str) -> Result<Vec<IssuePerson>, ForgeError> {
         if *self.hides_people.lock().unwrap() {
@@ -149,6 +161,9 @@ impl IssueTracker for FakeTracker {
         Ok(())
     }
     fn create(&self, _: &NewIssue) -> Result<(String, String), ForgeError> {
+        Err(ForgeError::NotFound)
+    }
+    fn delete(&self, _: &str) -> Result<(), ForgeError> {
         Err(ForgeError::NotFound)
     }
     fn attachment(&self, _: &str, _: u64) -> Result<Vec<u8>, ForgeError> {
@@ -176,6 +191,13 @@ fn wait_until(
     }
 }
 
+/// The header has the issue only without them.
+fn hide_details(cx: &mut VisualTestContext, shown: &Entity<HoshiWindow>) {
+    let details = cx.read(|cx| shown.read(cx).details.clone());
+    details.update(cx, |details, cx| details.set_open(false, cx));
+    redraw(cx);
+}
+
 fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let bounds = cx
         .debug_bounds(selector)
@@ -188,6 +210,7 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 fn the_card_sums_the_issue_up_and_the_panel_shows_and_changes_it(cx: &mut TestAppContext) {
     let (mut cx, shown) = open_thread(cx);
     let cx = &mut cx;
+    hide_details(cx, &shown);
     let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
     let engine = cx.read(|cx| workspace.read(cx).engine.clone());
     assert!(cx.debug_bounds("header-issue").is_none());
@@ -420,6 +443,7 @@ fn an_issue_is_edited_and_its_comments_answered_edited_and_deleted(cx: &mut Test
 fn what_is_written_in_the_tracker_shows_without_asking_for_it(cx: &mut TestAppContext) {
     let (mut cx, shown) = open_thread(cx);
     let cx = &mut cx;
+    hide_details(cx, &shown);
     let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
     let engine = cx.read(|cx| workspace.read(cx).engine.clone());
     let tracker = Arc::new(FakeTracker::default());
@@ -697,4 +721,72 @@ fn picking_an_issue_starts_its_thread_once_with_the_ask_written(cx: &mut TestApp
     workspace.update(cx, |workspace, cx| workspace.open_thread("t", cx));
     redraw(cx);
     assert_eq!(pick(cx).1, Some(started));
+}
+
+#[gpui_kit::test]
+fn a_watched_issue_shows_in_the_details_or_else_in_the_header(cx: &mut TestAppContext) {
+    let (mut cx, shown) = open_thread(cx);
+    let cx = &mut cx;
+    let workspace = cx.read(|cx| shown.read(cx).workspace.clone());
+    let engine = cx.read(|cx| workspace.read(cx).engine.clone());
+    engine.set_issue_tracker(Arc::new(FakeTracker::default()));
+    engine.link_issue("t", Some("SHOP-142")).unwrap();
+    let issues = cx.read(|cx| workspace.read(cx).issues.clone());
+    let details = cx.read(|cx| shown.read(cx).details.clone());
+    issues.update(cx, |issues, cx| issues.reload_account(cx));
+    let open = |cx: &mut VisualTestContext, open: bool| {
+        details.update(cx, |details, cx| details.set_open(open, cx));
+        redraw(cx);
+        assert_eq!(cx.read(|cx| details.read(cx).shows_card(cx)), open);
+    };
+    let watch = |cx: &mut VisualTestContext, key: &str| {
+        issues.update(cx, |issues, cx| {
+            issues.watched.insert("t".into(), key.into());
+            issues.read(key, false, cx);
+        });
+        redraw(cx);
+    };
+    open(cx, true);
+    wait_until(cx, "the details show the issue", |cx| {
+        cx.debug_bounds("details-issue").is_some()
+    });
+    assert!(cx.debug_bounds("header-issue").is_none());
+    assert!(cx.debug_bounds("issue-watching").is_none());
+
+    watch(cx, "SHOP-142");
+    let row = cx.debug_bounds("details-issue").unwrap();
+    let mark = cx.debug_bounds("issue-watching").unwrap();
+    assert!(row.contains(&mark.center()));
+    assert!(cx.debug_bounds("details-watched-issue").is_none());
+
+    watch(cx, "SHOP-7");
+    let other = cx.debug_bounds("details-watched-issue").unwrap();
+    let mark = cx.debug_bounds("issue-watching").unwrap();
+    assert!(other.contains(&mark.center()));
+    wait_until(cx, "the other issue is read", |cx| {
+        cx.read(|cx| issues.read(cx).shown("SHOP-7").detail.is_some())
+    });
+
+    open(cx, false);
+    assert!(cx.debug_bounds("details-issue").is_none());
+    assert!(cx.debug_bounds("header-issue").is_some());
+    let chip = cx.debug_bounds("header-watched-issue").unwrap();
+    let mark = cx.debug_bounds("issue-watching").unwrap();
+    assert!(chip.contains(&mark.center()));
+
+    open(cx, true);
+    click(cx, "details-watched-issue");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://acme.atlassian.net/browse/SHOP-7")
+    );
+    click(cx, "details-issue");
+    wait_until(cx, "the panel shows the thread's issue", |cx| {
+        cx.debug_bounds("issue-body").is_some()
+    });
+
+    issues.update(cx, |issues, cx| issues.reload_account(cx));
+    wait_until(cx, "what the engine doesn't watch goes", |cx| {
+        cx.debug_bounds("issue-watching").is_none()
+    });
 }

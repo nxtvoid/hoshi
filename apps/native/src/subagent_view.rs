@@ -50,6 +50,7 @@ pub fn subagent_items(
             steer: false,
             task_result: None,
             pull_request_update: None,
+            issue_update: None,
             resumed: None,
             rewind: None,
             dropped: false,
