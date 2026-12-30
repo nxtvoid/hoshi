@@ -156,6 +156,12 @@ impl PullRequestSync {
         self.next_check.remove(thread_id);
     }
 
+    /// After a change to the pull request: a read already on its way may be of before it.
+    pub fn note_change(&mut self, thread_id: &str) {
+        self.advance_revision(thread_id);
+        self.check_soon(thread_id);
+    }
+
     /// On window focus: everything not read in the last few seconds is due.
     pub fn check_stale(&mut self, now: Instant) {
         let stale: Vec<String> = self

@@ -208,7 +208,8 @@ impl Engine {
                 None => None,
             };
             state.show_pull_request_detail(thread_id, shown);
-            state.pull_requests.check_soon(thread_id);
+            state.pull_requests.note_change(thread_id);
+            state.wake_sync();
         }
         drop(turn);
         let _ = self.pull_request_detail(thread_id);

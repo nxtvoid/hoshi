@@ -937,12 +937,20 @@ impl Bitbucket {
                 return Err(ForgeError::SameName(name.clone()));
             }
         }
-        let current_uuids: Vec<String> = current
-            .reviewers
-            .iter()
-            .filter_map(|user| user.uuid.clone())
-            .collect();
-        let body = actions::reviewer_list(&current_uuids, add, &removed);
+        let body = actions::reviewer_list(&current.reviewer_uuids(), add, &removed);
+        self.request(Method::Put, &path, Some(&body)).map(drop)
+    }
+
+    fn set_draft(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+        draft: bool,
+    ) -> Result<(), ForgeError> {
+        let path = pull_request_path(repository, number);
+        let current: RawPullRequest = self.get(&path)?;
+        let mut body = actions::reviewer_list(&current.reviewer_uuids(), &[], &[]);
+        body["draft"] = json!(draft);
         self.request(Method::Put, &path, Some(&body)).map(drop)
     }
 }
@@ -1164,7 +1172,7 @@ impl Forge for Bitbucket {
         Ok(PullRequestDetail {
             supports: PullRequestSupport {
                 labels: false,
-                draft: false,
+                draft: true,
                 reopen: false,
                 tasks: true,
                 edit_comments: true,
@@ -1246,6 +1254,7 @@ impl Forge for Bitbucket {
             Plan::Reviewers { add, remove } => {
                 self.change_reviewers(repository, number, &add, &remove)
             }
+            Plan::Draft(draft) => self.set_draft(repository, number, draft),
             Plan::SubmitReview { verdict, body } => {
                 self.submit_review(repository, number, verdict, &body)
             }
@@ -1825,6 +1834,37 @@ mod tests {
             serde_json::from_str::<Value>(&body).unwrap(),
             json!({ "reviewers": [{ "uuid": "{3}" }, { "uuid": "{2}" }] })
         );
+    }
+
+    #[test]
+    fn moving_in_and_out_of_draft_keeps_the_reviewers() {
+        let path = "/repositories/acme/shop/pullrequests/3";
+        let (get, put) = (format!("GET {path}"), format!("PUT {path}"));
+        for (reviewers, draft) in [
+            (json!([{ "uuid": "{2}" }, { "uuid": "{3}" }]), false),
+            (json!([]), true),
+        ] {
+            let read = json!({
+                "id": 3, "title": "Fix", "state": "OPEN", "draft": !draft,
+                "updated_on": "2026-11-07T10:00:00+00:00",
+                "source": { "branch": { "name": "fix" } },
+                "destination": { "branch": { "name": "main" } },
+                "reviewers": reviewers,
+            })
+            .to_string();
+            let api = crate::fake::FakeApi::start([
+                (get.as_str(), 200, read.as_str()),
+                (put.as_str(), 200, "{}"),
+            ]);
+            let action = PullRequestAction::SetDraft { draft };
+            api.bitbucket()
+                .act(&crate::fake::repository(), 3, "3", &action)
+                .unwrap();
+            assert_eq!(
+                sent(&api, &put),
+                [json!({ "draft": draft, "reviewers": reviewers })]
+            );
+        }
     }
 
     #[test]
