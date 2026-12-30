@@ -431,12 +431,14 @@ fn an_issue_update_is_one_line_that_opens_to_what_the_agent_was_told(cx: &mut Te
     }
     let (mut cx, view) = open(cx, vec![update, answer("a1")], false);
     assert!(!shows(&mut cx, "rewind-i1"));
+    assert!(!shows(&mut cx, "issue-update-i1-text"));
     let line = cx
         .debug_bounds("issue-update-i1")
         .expect("the update shows");
     cx.simulate_click(line.center(), Modifiers::default());
     redraw(&mut cx);
     assert!(cx.update(|_, cx| view.read(cx).open.contains("i1")));
+    assert!(shows(&mut cx, "issue-update-i1-text"));
 }
 
 #[gpui_kit::test]

@@ -108,6 +108,7 @@ fn news_row(
         text,
     } = news;
     let foreground = colors.foreground;
+    let text_selector = format!("{selector}-text");
     let line = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -156,6 +157,7 @@ fn news_row(
         .when(open, |row| {
             row.child(
                 div()
+                    .debug_selector(move || text_selector)
                     .ml_2()
                     .pl_4()
                     .border_l_1()
