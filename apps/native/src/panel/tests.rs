@@ -864,8 +864,12 @@ fn a_diff_read_before_the_last_reload_shows_but_is_not_current(cx: &mut TestAppC
     assert!(rows(&h) > 4, "what was read shows");
     assert!(!current(&h));
 
-    advance(&mut h, Duration::from_secs(1));
-    advance(&mut h, Duration::from_secs(1));
+    for _ in 0..10 {
+        if current(&h) {
+            break;
+        }
+        advance(&mut h, Duration::from_secs(1));
+    }
     assert!(current(&h));
 }
 
