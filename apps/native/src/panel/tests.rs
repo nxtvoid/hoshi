@@ -1009,6 +1009,196 @@ fn a_read_of_what_showed_before_does_not_land_on_another_list(cx: &mut TestAppCo
     });
 }
 
+fn scroll_down(h: &mut Harness, by: f32) {
+    let panel = h.cx.debug_bounds("right-panel").unwrap();
+    h.cx.simulate_event(gpui_kit::ScrollEvent {
+        position: panel.center(),
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-by))),
+        ..Default::default()
+    });
+    redraw(&mut h.cx);
+}
+
+/// Two files open, both longer than the view, and where the list begins.
+fn two_long_diffs(cx: &mut TestAppContext, name: &str) -> (Harness, gpui_kit::Pixels) {
+    let mut h = harness(cx, name, 60);
+    let long: String = (0..80).map(|n| format!("note {n}\n")).collect();
+    std::fs::write(h.dir.join("project").join("notes.txt"), long).unwrap();
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Diff, cx)
+    });
+    wait_until(&mut h, "the changed files", |cx| {
+        cx.debug_bounds("changed-file-notes.txt").is_some()
+    });
+    let top = h.cx.debug_bounds("changed-file-big.txt").unwrap().top();
+    click(&mut h, "changed-file-notes.txt");
+    wait_for_rows(&mut h, 80);
+    click(&mut h, "changed-file-big.txt");
+    wait_for_rows(&mut h, 200);
+    redraw(&mut h.cx);
+    (h, top)
+}
+
+#[gpui_kit::test]
+fn the_header_of_the_file_in_view_stays_until_the_next_one_pushes_it(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "pinned");
+    assert!(h.cx.debug_bounds("pinned-file-big.txt").is_none());
+
+    scroll_down(&mut h, 300.);
+    let pinned = h.cx.debug_bounds("pinned-file-big.txt").unwrap();
+    assert_eq!(pinned.top(), top);
+
+    for _ in 0..100 {
+        let next = h.cx.debug_bounds("changed-file-notes.txt");
+        if next.is_some_and(|next| next.top() < top + px(200.)) {
+            break;
+        }
+        scroll_down(&mut h, 100.);
+    }
+    let next = h.cx.debug_bounds("changed-file-notes.txt").unwrap();
+    scroll_down(&mut h, f32::from(next.top() - top) - 10.);
+    let next = h.cx.debug_bounds("changed-file-notes.txt").unwrap();
+    let pushed = h.cx.debug_bounds("pinned-file-big.txt").unwrap();
+    assert!((next.top() - top - px(10.)).abs() < px(1.), "{next:?}");
+    assert!((pushed.bottom() - next.top()).abs() < px(1.), "{pushed:?}");
+
+    scroll_down(&mut h, 100.);
+    assert!(h.cx.debug_bounds("pinned-file-big.txt").is_none());
+    let pinned = h.cx.debug_bounds("pinned-file-notes.txt").unwrap();
+    assert_eq!(pinned.top(), top);
+}
+
+#[gpui_kit::test]
+fn closing_a_file_from_its_pinned_header_keeps_it_in_view(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "pinned-close");
+    scroll_down(&mut h, 600.);
+    let before = rows(&h);
+
+    click(&mut h, "pinned-file-big.txt");
+
+    assert!(rows(&h) < before - 100, "the file closed");
+    assert!(h.cx.debug_bounds("pinned-file-big.txt").is_none());
+    let header = h.cx.debug_bounds("changed-file-big.txt").unwrap();
+    assert_eq!(header.top(), top);
+    let next = h.cx.debug_bounds("changed-file-notes.txt").unwrap();
+    assert!(next.top() < header.bottom() + px(2.));
+}
+
+#[gpui_kit::test]
+fn a_wider_panel_pins_the_file_that_its_shorter_lines_bring_to_the_top(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "pinned-resize", 1);
+    let project = h.dir.join("project");
+    std::fs::write(project.join("big.txt"), "word ".repeat(600)).unwrap();
+    let long: String = (0..80).map(|n| format!("note {n}\n")).collect();
+    std::fs::write(project.join("notes.txt"), long).unwrap();
+    h.cx.update(|_, cx| {
+        hoshi_ui::theme::set_fonts(
+            hoshi_ui::theme::Fonts {
+                word_wrap: true,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_surface("t", SurfaceKind::Diff, cx);
+        panel.set_width(super::MIN_WIDTH, cx);
+    });
+    wait_until(&mut h, "the changed files", |cx| {
+        cx.debug_bounds("changed-file-notes.txt").is_some()
+    });
+    let top = h.cx.debug_bounds("changed-file-big.txt").unwrap().top();
+    click(&mut h, "changed-file-notes.txt");
+    wait_for_rows(&mut h, 80);
+    click(&mut h, "changed-file-big.txt");
+    wait_for_rows(&mut h, 86);
+    for _ in 0..100 {
+        let next = h.cx.debug_bounds("changed-file-notes.txt");
+        if next.is_some_and(|next| next.top() < top + px(100.)) {
+            break;
+        }
+        scroll_down(&mut h, 50.);
+    }
+    assert!(h.cx.debug_bounds("pinned-file-big.txt").is_some());
+
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.set_width(MAX_WIDTH, cx));
+    redraw(&mut h.cx);
+
+    let next = h.cx.debug_bounds("changed-file-notes.txt");
+    assert!(next.is_none_or(|next| next.top() < top), "{next:?}");
+    let pinned = h.cx.debug_bounds("pinned-file-notes.txt").unwrap();
+    assert_eq!(pinned.top(), top);
+}
+
+#[gpui_kit::test]
+fn the_wheel_over_a_pinned_header_scrolls_the_list_and_not_what_it_covers(cx: &mut TestAppContext) {
+    let (mut h, top) = two_long_diffs(cx, "pinned-wheel");
+    h.cx.update(|_, cx| {
+        hoshi_ui::theme::set_fonts(
+            hoshi_ui::theme::Fonts {
+                word_wrap: false,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    let long = "x".repeat(400);
+    let added: String = (0..80).map(|_| format!("+{long}\n")).collect();
+    let files = diff_files(&h);
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("a.txt", &format!("@@ -0,0 +1,80 @@\n{added}"), cx)
+    });
+    redraw(&mut h.cx);
+    scroll_down(&mut h, 300.);
+    let wheel = |h: &mut Harness, x: f32, y: f32| {
+        let pinned = h.cx.debug_bounds("pinned-file-a.txt").unwrap();
+        h.cx.simulate_event(gpui_kit::ScrollEvent {
+            position: pinned.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(x), px(y))),
+            ..Default::default()
+        });
+        redraw(&mut h.cx);
+    };
+
+    wheel(&mut h, -120., 0.);
+    assert_eq!(
+        files.read_with(&h.cx, |files, _| files.scroll_of("a.txt")),
+        px(0.)
+    );
+
+    wheel(&mut h, 0., 295.);
+    assert!(h.cx.debug_bounds("pinned-file-a.txt").is_some());
+    wheel(&mut h, 0., 50.);
+    assert!(h.cx.debug_bounds("pinned-file-a.txt").is_none());
+    let header = h.cx.debug_bounds("changed-file-a.txt").unwrap();
+    assert_eq!(header.top(), top);
+}
+
+#[gpui_kit::test]
+fn a_pull_requests_diff_pins_its_header_too(cx: &mut TestAppContext) {
+    use super::pull_request::Tab;
+    let mut h = harness(cx, "pr-pinned", 0);
+    let surface = pull_request_surface(&mut h, Arc::new(FakeForge::default()));
+    surface.update(&mut h.cx, |surface, cx| surface.select(Tab::Code, cx));
+    h.cx.run_until_parked();
+    let files = surface.read_with(&h.cx, |surface, _| surface.changed_files().unwrap());
+    let added: String = (0..80).map(|n| format!("+line {n}\n")).collect();
+    files.update(&mut h.cx, |files, cx| {
+        files.show_diff("src/other.rs", &format!("@@ -0,0 +1,80 @@\n{added}"), cx)
+    });
+    redraw(&mut h.cx);
+    let top =
+        h.cx.debug_bounds("changed-file-src/other.rs")
+            .unwrap()
+            .top();
+
+    scroll_down(&mut h, 300.);
+
+    let pinned = h.cx.debug_bounds("pinned-file-src/other.rs").unwrap();
+    assert_eq!(pinned.top(), top);
+}
+
 /// The forge as far as the panel's actions go: it records each change.
 #[derive(Default)]
 struct FakeForge {
