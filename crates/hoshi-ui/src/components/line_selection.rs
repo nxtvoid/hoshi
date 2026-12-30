@@ -86,6 +86,8 @@ struct Drawn {
     scrolled: Point<Pixels>,
     /// How far they are to move sideways in the next frame.
     sideways: Pixels,
+    /// Whether any line is to move sideways in the next frame.
+    aside: bool,
     /// The list's own measure of its scroll in the last frame.
     list_offset: Pixels,
     /// Where the rows in view were in the last frame.
@@ -195,6 +197,7 @@ impl Drawn {
         });
         self.list_offset = list_offset;
         let sideways = std::mem::take(&mut self.sideways);
+        let aside = std::mem::take(&mut self.aside);
         self.scrolled += point(sideways, moved);
         let first = list.logical_scroll_top().item_ix;
         self.tops = (first..list.item_count())
@@ -209,7 +212,7 @@ impl Drawn {
                 .retain(|row, _| *row + KEPT_ROWS >= first && *row <= last + KEPT_ROWS);
         }
         self.settle();
-        moved != px(0.) || sideways != px(0.)
+        moved != px(0.) || aside
     }
 
     /// Corrects what was scrolled by where the word or line held is, if in view: rows not
@@ -356,9 +359,16 @@ impl LineSelection {
         drawn.tops.clear();
     }
 
-    /// Tells that lines are to be drawn moved sideways by `by`.
-    pub fn moved_sideways(&self, by: Pixels) {
-        self.drawn.borrow_mut().sideways += by;
+    /// Tells that `lines` are to be drawn moved sideways by `by`. The selection moves along only
+    /// when it began in one of them.
+    pub fn moved_sideways(&self, lines: Range<u64>, by: Pixels) {
+        let mut drawn = self.drawn.borrow_mut();
+        drawn.aside = true;
+        let held = drawn.held.first().map(|(_, key)| *key);
+        let anchor = held.or(drawn.marks.first().copied());
+        if anchor.is_some_and(|key| lines.contains(&LinePoint::of_key(key).line)) {
+            drawn.sideways += by;
+        }
     }
 
     /// What is selected, with each line's number replaced by its `order` in the list; `None`

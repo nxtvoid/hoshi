@@ -1059,7 +1059,7 @@ impl ChangedFiles {
         let next = scrolled(offset, delta, max);
         cx.stop_propagation();
         if next != offset {
-            self.selection.moved_sideways(offset - next);
+            self.moved_sideways(path, offset - next);
             self.scroll_x.insert(path.to_owned(), next);
             cx.notify();
         }
@@ -1078,9 +1078,15 @@ impl ChangedFiles {
         }
         let next = (from + (pointer - start) * (max / track)).clamp(px(0.), max);
         let shown = self.scroll_x.insert(path.to_string(), next);
-        self.selection
-            .moved_sideways(shown.unwrap_or_default() - next);
+        self.moved_sideways(&path, shown.unwrap_or_default() - next);
         cx.notify();
+    }
+
+    fn moved_sideways(&self, path: &str, by: Pixels) {
+        if let Some(file) = self.numbers.get(path) {
+            let lines = file << LINE_BITS..(file + 1) << LINE_BITS;
+            self.selection.moved_sideways(lines, by);
+        }
     }
 
     /// The line at `index` of a file's diff, in the list's row `row`.

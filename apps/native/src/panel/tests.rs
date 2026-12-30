@@ -1640,6 +1640,49 @@ fn a_shift_click_after_scrolling_sideways_selects_what_passed(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn scrolling_another_file_sideways_keeps_where_a_selection_began(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "select-other-sideways", 1);
+    let words = |letter: &str| {
+        (0..100)
+            .map(|n| format!("{letter}{n:03} "))
+            .collect::<String>()
+    };
+    let project = h.dir.join("project");
+    std::fs::write(project.join("big.txt"), words("b")).unwrap();
+    std::fs::write(project.join("notes.txt"), words("w")).unwrap();
+    set_word_wrap(&mut h, false);
+    open_notes(&mut h, 4);
+    click(&mut h, "changed-file-big.txt");
+    wait_for_rows(&mut h, 8);
+    let left = h.cx.debug_bounds("right-panel").unwrap().left() + px(300.);
+    let top = h.cx.debug_bounds("changed-file-big.txt").unwrap().bottom();
+    let mut row_of = |letter: &str| {
+        (0..40)
+            .map(|step| point(left, top + px(8. * step as f32 + 4.)))
+            .find(|at| {
+                double_press(&mut h, *at);
+                release(&mut h, *at);
+                let text = selected(&mut h);
+                text.len() == 4 && text.starts_with(letter)
+            })
+            .expect("the long line")
+    };
+    let (other, at) = (row_of("b"), row_of("w"));
+    let word = selected(&mut h);
+
+    wheel_at(&mut h, other, -120., 0.);
+    shift_click(&mut h, point(at.x - px(80.), at.y));
+    let text = selected(&mut h);
+    assert!(text.len() > 4 && text.ends_with(&word), "{text:?}");
+
+    h.cx.simulate_click(at, Modifiers::default());
+    redraw(&mut h.cx);
+    wheel_at(&mut h, other, -120., 0.);
+    shift_click(&mut h, point(at.x - px(120.), at.y));
+    assert!(selected(&mut h).len() > 5);
+}
+
+#[gpui_kit::test]
 fn a_selection_by_words_extends_after_a_long_jump_and_back(cx: &mut TestAppContext) {
     let (mut h, top) = two_long_diffs(cx, "select-words-jump");
     scroll_down(&mut h, 600.);
