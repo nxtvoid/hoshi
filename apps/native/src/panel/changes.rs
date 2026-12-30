@@ -362,6 +362,8 @@ pub struct ChangedFiles {
     /// The files whose diff shows as it was, while it is read again.
     outdated: HashSet<String>,
     rows: Vec<Row>,
+    /// Where each file's header is in `rows`, in order.
+    headers: Vec<usize>,
     list: ListState,
     /// How many times the files were asked to be read again.
     asked: usize,
@@ -438,6 +440,7 @@ impl ChangedFiles {
             texts: HashMap::new(),
             outdated: HashSet::new(),
             rows: Vec::new(),
+            headers: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(400.)),
             asked: 0,
             listing: None,
@@ -539,6 +542,7 @@ impl ChangedFiles {
         self.scroll_x.clear();
         self.widths.clear();
         self.rows.clear();
+        self.headers.clear();
         self.list.reset(0);
         self.reload(cx);
     }
@@ -877,14 +881,21 @@ impl ChangedFiles {
         if let Some((range, count)) = changed_rows(&self.rows, &rows) {
             self.list.splice(range, count);
         }
+        self.headers = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.kind == RowKind::File)
+            .map(|(index, _)| index)
+            .collect();
         self.rows = rows;
         cx.notify();
     }
 
     fn header_index(&self, path: &str) -> Option<usize> {
-        self.rows
+        self.headers
             .iter()
-            .position(|row| row.kind == RowKind::File && &*row.path == path)
+            .copied()
+            .find(|index| &*self.rows[*index].path == path)
     }
 
     fn file_rows(&self, path: &str) -> Option<Range<usize>> {
@@ -1112,7 +1123,7 @@ impl ChangedFiles {
                 else {
                     return div().into_any_element();
                 };
-                self.file_header(index, file, &colors, cx)
+                self.file_header(index, file, false, &colors, cx)
             }
             RowKind::Line(line) => match self.diffs.get(&*row.path) {
                 Some(FileDiffState::Ready { lines, .. }) if *line < lines.len() => {
@@ -1182,6 +1193,7 @@ impl ChangedFiles {
         &self,
         index: usize,
         file: &DiffFile,
+        pinned: bool,
         colors: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1203,10 +1215,15 @@ impl ChangedFiles {
         };
         let (icon, tint) = file_path_icon(&file.path);
         let path = file.path.clone();
-        let selector = format!("changed-file-{}", file.path);
+        let name_id = if pinned {
+            "pinned-file"
+        } else {
+            "changed-file"
+        };
+        let selector = format!("{name_id}-{}", file.path);
         let mono = cx.theme().mono_font_family.clone();
         div()
-            .id(("changed-file", index))
+            .id((name_id, index))
             .debug_selector(move || selector)
             .flex()
             .items_center()
@@ -1276,8 +1293,72 @@ impl ChangedFiles {
                     row.child(DiffStat::new(additions, deletions.unwrap_or(0)))
                 }
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&path, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if pinned {
+                    this.list.scroll_to(ListOffset {
+                        item_ix: index,
+                        offset_in_item: px(0.),
+                    });
+                }
+                this.toggle(&path, cx);
+            }))
             .into_any_element()
+    }
+
+    /// The header of the file whose diff is at the top of the list, once its own row is
+    /// scrolled past, and where the next file begins. After a resize the list's offset may
+    /// reach past its row, so what is at the top is told by where the headers are.
+    fn pinned_header(&self, top: Pixels) -> Option<(usize, Option<Pixels>)> {
+        let offset = self.list.logical_scroll_top();
+        let top_of = |index: usize| Some(self.list.bounds_for_item(index)?.top());
+        let mut after = self
+            .headers
+            .partition_point(|index| *index <= offset.item_ix);
+        while let Some(next) = self.headers.get(after)
+            && top_of(*next).is_some_and(|next| next <= top)
+        {
+            after += 1;
+        }
+        let header = *self.headers.get(after.checked_sub(1)?)?;
+        let next = self.headers.get(after).copied().unwrap_or(self.rows.len());
+        let passed = top_of(header).is_none_or(|header| header < top);
+        (passed && header + 1 < next).then(|| (header, top_of(next)))
+    }
+
+    /// Lays the pinned header over the list, which must have been laid out already: the next
+    /// file's header pushes it out of view.
+    fn lay_pinned_header(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (header, next) = self.pinned_header(bounds.top())?;
+        let colors = cx.hoshi().clone();
+        let file = self.file(&self.rows[header].path)?;
+        let mut element = div()
+            .w(bounds.size.width)
+            .bg(colors.background.alpha(1.))
+            .occlude()
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                this.list.scroll_by(-event.delta.pixel_delta(px(20.)).y);
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                gpui_kit::base::GlobalState::suppress_text_selection(cx);
+            })
+            .child(self.file_header(header, file, true, &colors, cx))
+            .into_any_element();
+        let available = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::MinContent,
+        );
+        let height = element.layout_as_root(available, window, cx).height;
+        let top = next.map_or(bounds.top(), |next| bounds.top().min(next - height));
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            element.prepaint_at(point(bounds.left(), top), window, cx);
+        });
+        Some(element)
     }
 }
 
@@ -1349,6 +1430,21 @@ impl Render for ChangedFiles {
             .children(body)
             .when(ready, |this| {
                 this.child(list(self.list.clone(), cx.processor(Self::render_row)).size_full())
+                    .child(
+                        canvas(
+                            cx.processor(Self::lay_pinned_header),
+                            |bounds, header, window, cx| {
+                                if let Some(mut header) = header {
+                                    window.with_content_mask(
+                                        Some(ContentMask { bounds }),
+                                        |window| header.paint(window, cx),
+                                    );
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .vertical_scrollbar(&self.list)
             })
     }
