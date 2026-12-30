@@ -1,7 +1,7 @@
 use super::*;
 use hoshi_core::{
     Issue, IssueAction, IssueAttachment, IssueComment, IssueDetail, IssueMove, IssuePermissions,
-    IssuePerson, IssueStage, IssueStatus, NewIssue, TrackerAccount,
+    IssuePerson, IssueStage, IssueStatus, NewIssue, Subtask, TrackerAccount,
 };
 use hoshi_forge::IssueTracker;
 
@@ -21,6 +21,17 @@ struct FakeTracker {
     created: Mutex<Vec<NewIssue>>,
     reads: AtomicUsize,
     downloads: AtomicUsize,
+    /// The comments a watch reads; `None` once the issue is gone.
+    said: Mutex<Option<Vec<IssueComment>>>,
+    comment_reads: AtomicUsize,
+    /// How many comments older than those said there are.
+    unread: AtomicUsize,
+    deleted: Mutex<Vec<String>>,
+    /// Issues without subtasks, and whether someone else wrote on them.
+    alone: Mutex<HashMap<String, bool>>,
+    limited: Mutex<bool>,
+    /// Signed in as someone else on the same site.
+    another: Mutex<bool>,
     /// Holds downloads back while it is locked.
     download: Mutex<()>,
 }
@@ -51,6 +62,12 @@ fn detail(key: &str) -> IssueDetail {
         labels: Vec::new(),
         sprint: None,
         parent: None,
+        subtasks_unranked: false,
+        subtasks: vec![Subtask {
+            key: "SHOP-201".into(),
+            title: "Test".into(),
+            status: status("To Do", IssueStage::ToDo),
+        }],
         moves: vec![IssueMove {
             id: "11".into(),
             name: "Start".into(),
@@ -118,7 +135,26 @@ impl IssueTracker for FakeTracker {
         }
         let mut detail = detail(key);
         detail.older_comments = self.acted.lock().unwrap().len() as u32;
+        if let Some(written) = self.alone.lock().unwrap().get(key) {
+            detail.subtasks.clear();
+            detail.comments.retain(|_| *written);
+        }
         Ok(detail)
+    }
+    fn comments(
+        &self,
+        _: &str,
+        _: Option<&[String]>,
+    ) -> Result<(Vec<IssueComment>, u32), ForgeError> {
+        self.comment_reads.fetch_add(1, Ordering::SeqCst);
+        if *self.limited.lock().unwrap() {
+            return Err(ForgeError::RateLimited {
+                retry_after_secs: 120,
+            });
+        }
+        let said = self.said.lock().unwrap().clone();
+        let older = self.unread.load(Ordering::SeqCst) as u32;
+        said.map(|said| (said, older)).ok_or(ForgeError::NotFound)
     }
     fn people(&self, _: &str, _: &str) -> Result<Vec<IssuePerson>, ForgeError> {
         let person = |id: &str, name: &str| IssuePerson {
@@ -132,7 +168,11 @@ impl IssueTracker for FakeTracker {
         Ok(people)
     }
     fn me(&self) -> Result<IssuePerson, ForgeError> {
-        Err(ForgeError::NotFound)
+        let another = *self.another.lock().unwrap();
+        Ok(IssuePerson {
+            id: if another { "b1" } else { "a1" }.into(),
+            name: "Ana Lee".into(),
+        })
     }
     fn act(&self, _: &str, action: &IssueAction) -> Result<(), ForgeError> {
         self.acted.lock().unwrap().push(action.clone());
@@ -141,6 +181,10 @@ impl IssueTracker for FakeTracker {
     fn create(&self, issue: &NewIssue) -> Result<(String, String), ForgeError> {
         self.created.lock().unwrap().push(issue.clone());
         Ok(("SHOP-143".into(), String::new()))
+    }
+    fn delete(&self, key: &str) -> Result<(), ForgeError> {
+        self.deleted.lock().unwrap().push(key.into());
+        Ok(())
     }
     fn attachment(&self, _: &str, _: u64) -> Result<Vec<u8>, ForgeError> {
         self.downloads.fetch_add(1, Ordering::SeqCst);
@@ -487,6 +531,26 @@ fn an_agent_reads_and_changes_its_threads_issue_within_its_permissions() {
             },
         ]
     );
+    assert_eq!(read["subtasks"][0]["key"], "SHOP-201");
+    let order = |subtasks: serde_json::Value| {
+        call(
+            "jira_order_subtasks",
+            serde_json::json!({ "subtasks": subtasks }),
+        )
+    };
+    assert!(order(serde_json::json!([])).is_err());
+    let ordered = order(serde_json::json!(["shop-202", "SHOP-201"])).unwrap();
+    assert_eq!(
+        ordered["subtasks"],
+        serde_json::json!(["SHOP-202", "SHOP-201"])
+    );
+    assert!(ordered["note"].as_str().unwrap().contains("jira_read"));
+    assert_eq!(
+        tracker.acted.lock().unwrap().last(),
+        Some(&IssueAction::OrderSubtasks {
+            subtasks: vec!["SHOP-202".into(), "SHOP-201".into()]
+        })
+    );
     act(serde_json::json!({ "action": "create", "project": "SHOP", "title": "Crash", "type": "Bug" }))
         .unwrap();
     assert_eq!(
@@ -505,4 +569,409 @@ fn an_agent_reads_and_changes_its_threads_issue_within_its_permissions() {
     assert!(comment(false).unwrap_err().contains("planning"));
     *tracker.disconnected.lock().unwrap() = true;
     assert!(!lock(&harness.engine.state).offers_tool("t", "jira_read"));
+}
+
+/// Reads the watched issues as if their time had come.
+fn check_issues(harness: &Harness) {
+    lock(&harness.engine.state).issues.next_reads.clear();
+    crate::issue_watch::check(&harness.engine.state);
+}
+
+fn issue_update(harness: &Harness) -> (hoshi_core::IssueUpdate, String) {
+    harness.wait_for(|event| match event {
+        Event::ItemAdded { item } => match item.content {
+            ItemContent::UserMessage {
+                issue_update: Some(update),
+                text,
+                ..
+            } => Some((update, text)),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+#[test]
+fn an_answer_on_a_watched_issue_wakes_its_thread_once() {
+    let (harness, tracker) = connected("issue-watch");
+    let state = Arc::downgrade(&harness.engine.state);
+    let call =
+        |tool: &str, arguments: serde_json::Value| jira_tools::call(&state, "t", tool, &arguments);
+    let mine = IssueComment {
+        mine: true,
+        ..comment("1", None)
+    };
+    let say = |comments: &[IssueComment]| {
+        *tracker.said.lock().unwrap() = Some(comments.to_vec());
+    };
+    let updates = || {
+        let items = lock(&harness.engine.state).store.thread_items("t").unwrap();
+        let is_update = |item: &&ThreadItem| {
+            matches!(
+                item.content,
+                ItemContent::UserMessage {
+                    issue_update: Some(_),
+                    ..
+                }
+            )
+        };
+        items.iter().filter(is_update).count()
+    };
+    assert!(lock(&harness.engine.state).offers_tool("t", "jira_watch"));
+
+    say(std::slice::from_ref(&mine));
+    let key = serde_json::json!({ "key": "SHOP-142" });
+    let watched = call("jira_watch", key.clone()).unwrap();
+    assert_eq!(watched["wasWatching"], false);
+    assert_eq!(watched["lastComment"]["byUser"], true);
+    check_issues(&harness);
+    assert_eq!(updates(), 0);
+
+    let answered = [mine, comment("2", Some("1"))];
+    say(&answered);
+    let again = call("jira_watch", key.clone()).unwrap();
+    assert_eq!(again["wasWatching"], true);
+    let queue_held = |held: bool| {
+        let mut state = lock(&harness.engine.state);
+        match held {
+            true => state.hold_queue("t"),
+            false => state.release_queue("t"),
+        }
+    };
+    queue_held(true);
+    check_issues(&harness);
+    assert_eq!(updates(), 0, "a stopped thread waits for the user");
+    queue_held(false);
+    check_issues(&harness);
+    let (update, text) = issue_update(&harness);
+    assert_eq!((update.key.as_str(), update.comments), ("SHOP-142", 1));
+    assert!(text.contains("Which browser?"), "{text}");
+    harness.wait_for_turn_end();
+    check_issues(&harness);
+    assert_eq!(updates(), 1);
+    let saved = lock(&harness.engine.state).store.issue_watches().unwrap();
+    assert_eq!(saved["t"].told, ["1", "2"]);
+
+    call("jira_unwatch", serde_json::json!({})).unwrap();
+    say(&[comment("3", None)]);
+    check_issues(&harness);
+    assert_eq!(updates(), 1);
+
+    call("jira_watch", key).unwrap();
+    *tracker.said.lock().unwrap() = None;
+    check_issues(&harness);
+    assert!(issue_update(&harness).0.gone);
+    let saved = lock(&harness.engine.state).store.issue_watches().unwrap();
+    assert!(saved.is_empty());
+}
+
+#[test]
+fn an_answer_from_while_hoshi_was_closed_wakes_its_thread() {
+    let dir = scratch_dir("issue-watch-restart");
+    let database = dir.join("state.sqlite");
+    let tracker = Arc::new(FakeTracker::default());
+    *tracker.said.lock().unwrap() = Some(Vec::new());
+    let harness = Harness::new(
+        "issue-watch-restart",
+        dir,
+        Store::open(&database).unwrap(),
+        completed_turn(),
+    );
+    harness.engine.set_issue_tracker(tracker.clone());
+    let key = serde_json::json!({ "key": "SHOP-142" });
+    let state = Arc::downgrade(&harness.engine.state);
+    jira_tools::call(&state, "t", "jira_watch", &key).unwrap();
+    drop(harness);
+
+    *tracker.said.lock().unwrap() = Some(vec![comment("1", None)]);
+    let engine = Engine::from_store(
+        Store::open(&database).unwrap(),
+        &scratch_dir("issue-watch-restarted"),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    engine.set_issue_tracker(tracker);
+    crate::issue_watch::check(&engine.state);
+    let wakes = || lock(&engine.state).store.issue_watches().unwrap()["t"].wakes;
+    assert_eq!(wakes(), 0, "without its provider, nothing would be told");
+    let adapter = Arc::new(FakeAdapter {
+        requests: Mutex::new(Vec::new()),
+        script: completed_turn(),
+        title: None,
+        responses: Arc::default(),
+        steers: None,
+        finishers: Mutex::default(),
+    });
+    engine.set_adapter(Some(adapter.clone()));
+    crate::issue_watch::check(&engine.state);
+    assert_eq!(wakes(), 1);
+    let started = Instant::now();
+    while adapter.requests.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "never told");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let prompt = adapter.requests.lock().unwrap()[0].prompt.clone();
+    assert!(prompt.contains("Which browser?"), "{prompt}");
+}
+
+/// A thread that watches an issue where someone answered since.
+fn answered(name: &str) -> (Harness, Arc<FakeTracker>) {
+    let (harness, tracker) = connected(name);
+    *tracker.said.lock().unwrap() = Some(Vec::new());
+    let state = Arc::downgrade(&harness.engine.state);
+    let key = serde_json::json!({ "key": "SHOP-142" });
+    jira_tools::call(&state, "t", "jira_watch", &key).unwrap();
+    *tracker.said.lock().unwrap() = Some(vec![comment("1", None)]);
+    (harness, tracker)
+}
+
+fn wakes(harness: &Harness) -> Option<u32> {
+    let watches = lock(&harness.engine.state).store.issue_watches().unwrap();
+    watches.get("t").map(|watch| watch.wakes)
+}
+
+#[test]
+fn an_answer_waits_while_its_thread_cannot_take_it() {
+    let (harness, tracker) = answered("issue-watch-waits");
+    let state = || lock(&harness.engine.state);
+    state().thread_ops.insert("t".into(), Vec::new());
+    check_issues(&harness);
+    assert_eq!(wakes(&harness), Some(0), "git works on its folder");
+    state().thread_ops.clear();
+
+    state().recovery.quitting = true;
+    check_issues(&harness);
+    assert_eq!(wakes(&harness), Some(0), "hoshi is closing");
+    state().recovery.quitting = false;
+
+    *tracker.another.lock().unwrap() = true;
+    check_issues(&harness);
+    assert_eq!(
+        wakes(&harness),
+        Some(0),
+        "another account sees other things"
+    );
+    *tracker.another.lock().unwrap() = false;
+
+    check_issues(&harness);
+    assert_eq!(wakes(&harness), Some(1));
+}
+
+#[test]
+fn a_watched_issue_is_told_while_its_account_is_connected() {
+    let (harness, tracker) = answered("issue-watch-told");
+    let watched = || harness.engine.watched_issue("t");
+    assert_eq!(watched().as_deref(), Some("SHOP-142"));
+    *tracker.another.lock().unwrap() = true;
+    assert_eq!(watched(), None);
+    *tracker.another.lock().unwrap() = false;
+    let state = Arc::downgrade(&harness.engine.state);
+    jira_tools::call(&state, "t", "jira_unwatch", &serde_json::json!({})).unwrap();
+    assert_eq!(watched(), None);
+}
+
+#[test]
+fn a_limited_tracker_is_left_alone_by_every_watch() {
+    let (harness, tracker) = answered("issue-watch-limited");
+    let state = Arc::downgrade(&harness.engine.state);
+    harness.create_thread("u", ThreadWorkspace::Local).unwrap();
+    let key = serde_json::json!({ "key": "SHOP-7" });
+    jira_tools::call(&state, "u", "jira_watch", &key).unwrap();
+    *tracker.limited.lock().unwrap() = true;
+    let before = tracker.comment_reads.load(Ordering::SeqCst);
+    check_issues(&harness);
+    crate::issue_watch::check(&harness.engine.state);
+    assert_eq!(tracker.comment_reads.load(Ordering::SeqCst), before + 1);
+}
+
+#[test]
+fn watching_again_does_not_lift_the_limit_of_updates() {
+    let (harness, tracker) = answered("issue-watch-limit");
+    let state = Arc::downgrade(&harness.engine.state);
+    let key = serde_json::json!({ "key": "SHOP-142" });
+    for number in 1..=10 {
+        *tracker.said.lock().unwrap() = Some(vec![comment(&number.to_string(), None)]);
+        jira_tools::call(&state, "t", "jira_watch", &key).unwrap();
+        check_issues(&harness);
+        assert_eq!(issue_update(&harness).0.stopped, number == 10);
+        harness.wait_for_turn_end();
+    }
+    assert_eq!(wakes(&harness), None);
+}
+
+/// The issue the card in "t" asks to delete, once it shows.
+fn asked_to_delete(harness: &Harness) -> (String, String) {
+    let started = Instant::now();
+    loop {
+        let state = lock(&harness.engine.state);
+        if let Some(item) = state.model.pending_requests("t").first() {
+            let ItemContent::Approval { input, .. } = &item.content else {
+                panic!("another card: {:?}", item.content);
+            };
+            let input: serde_json::Value = serde_json::from_str(input).unwrap();
+            return (item.id.clone(), input["key"].as_str().unwrap().to_owned());
+        }
+        drop(state);
+        assert!(started.elapsed() < Duration::from_secs(10), "never asked");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn an_agent_deletes_what_it_created_and_asks_for_the_rest() {
+    let harness = Harness::in_memory("issue-delete", Vec::new());
+    let tracker = Arc::new(FakeTracker::default());
+    harness.engine.set_issue_tracker(tracker.clone());
+    harness.send("t", "m1", "clean up");
+    let state = Arc::downgrade(&harness.engine.state);
+    let delete = |key: &str| {
+        let (state, key) = (state.clone(), serde_json::json!({ "key": key }));
+        thread::spawn(move || jira_tools::call(&state, "t", "jira_delete_issue", &key))
+    };
+    let answer = |decision: ApprovalDecision| {
+        let (request_id, key) = asked_to_delete(&harness);
+        harness
+            .engine
+            .dispatch(Command::RequestRespond {
+                thread_id: "t".into(),
+                request_id,
+                response: RequestResponse::Decision {
+                    decision,
+                    feedback: None,
+                },
+                answer_attachments: Vec::new(),
+            })
+            .unwrap();
+        key
+    };
+    let deleted = || tracker.deleted.lock().unwrap().clone();
+    let alone = |key: &str, written: bool| {
+        tracker.alone.lock().unwrap().insert(key.into(), written);
+    };
+    let created = serde_json::json!({ "action": "create", "project": "SHOP", "title": "Crash" });
+    jira_tools::call(&state, "t", "jira_act", &created).unwrap();
+
+    alone("SHOP-143", false);
+    *tracker.said.lock().unwrap() = Some(vec![comment("9", None)]);
+    let asked = delete("SHOP-143");
+    assert_eq!(answer(ApprovalDecision::Decline), "SHOP-143");
+    assert!(asked.join().unwrap().is_err(), "a comment came meanwhile");
+    assert!(deleted().is_empty());
+
+    let mine = IssueComment {
+        mine: true,
+        ..comment("9", None)
+    };
+    *tracker.said.lock().unwrap() = Some(vec![mine]);
+    tracker.unread.store(1, Ordering::SeqCst);
+    let asked = delete("SHOP-143");
+    assert_eq!(answer(ApprovalDecision::Decline), "SHOP-143");
+    assert!(asked.join().unwrap().is_err(), "who wrote the rest?");
+    tracker.unread.store(0, Ordering::SeqCst);
+    assert!(delete("SHOP-143").join().unwrap().is_ok());
+    assert_eq!(deleted(), ["SHOP-143"], "its own goes at once");
+
+    alone("SHOP-143", true);
+    let asked = delete("SHOP-143");
+    assert_eq!(answer(ApprovalDecision::Decline), "SHOP-143");
+    assert!(asked.join().unwrap().is_err(), "someone else wrote on it");
+
+    alone("SHOP-7", false);
+    let asked = delete("shop-7");
+    assert_eq!(answer(ApprovalDecision::Decline), "SHOP-7");
+    assert!(asked.join().unwrap().unwrap_err().contains("didn't allow"));
+    let asked = delete("SHOP-7");
+    let (_, key) = asked_to_delete(&harness);
+    assert_eq!(key, "SHOP-7", "a refusal isn't kept, nor an approval");
+    lock(&harness.engine.state).issues.account += 1;
+    answer(ApprovalDecision::Accept);
+    assert!(asked.join().unwrap().unwrap_err().contains("changed"));
+    assert_eq!(deleted().len(), 1);
+
+    harness
+        .engine
+        .dispatch(Command::ThreadAccessSet {
+            thread_id: "t".into(),
+            access_mode: AccessMode::FullAccess,
+            plan_mode: false,
+        })
+        .unwrap();
+    harness.engine.link_issue("t", Some("SHOP-7")).unwrap();
+    let watched = serde_json::json!({ "key": "SHOP-7" });
+    jira_tools::call(&state, "t", "jira_watch", &watched).unwrap();
+    assert_eq!(harness.engine.watched_issue("t").as_deref(), Some("SHOP-7"));
+    let asked = delete("SHOP-7");
+    answer(ApprovalDecision::Accept);
+    assert_eq!(asked.join().unwrap().unwrap()["deleted"], true);
+    assert_eq!(deleted(), ["SHOP-143", "SHOP-7"]);
+    assert_eq!(harness.engine.thread_issue("t").unwrap(), None);
+    assert_eq!(harness.engine.watched_issue("t"), None);
+    assert!(lock(&harness.engine.state).approval_waits.is_empty());
+
+    let refused = delete("SHOP-142").join().unwrap().unwrap_err();
+    assert!(refused.contains("SHOP-201"), "{refused}");
+    let without = jira_tools::call(&state, "t", "jira_delete_issue", &serde_json::json!({}));
+    assert!(without.is_err());
+}
+
+#[test]
+fn nothing_is_deleted_once_the_turn_that_asked_was_stopped() {
+    let harness = Harness::in_memory("issue-delete-stopped", Vec::new());
+    let tracker = Arc::new(FakeTracker::default());
+    harness.engine.set_issue_tracker(tracker.clone());
+    harness.send("t", "m1", "clean up");
+    let state = Arc::downgrade(&harness.engine.state);
+    let created = serde_json::json!({ "action": "create", "project": "SHOP", "title": "Crash" });
+    jira_tools::call(&state, "t", "jira_act", &created).unwrap();
+    let alone = HashMap::from([("SHOP-143".to_owned(), false)]);
+    *tracker.alone.lock().unwrap() = alone;
+    *tracker.said.lock().unwrap() = Some(Vec::new());
+
+    let held = tracker.reading.lock().unwrap();
+    let before = tracker.reads.load(Ordering::SeqCst);
+    let asked = thread::spawn(move || {
+        let key = serde_json::json!({ "key": "SHOP-143" });
+        jira_tools::call(&state, "t", "jira_delete_issue", &key)
+    });
+    let started = Instant::now();
+    while tracker.reads.load(Ordering::SeqCst) == before {
+        assert!(started.elapsed() < Duration::from_secs(10), "never read");
+        thread::sleep(Duration::from_millis(10));
+    }
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+    drop(held);
+    assert!(asked.join().unwrap().unwrap_err().contains("stopped"));
+    assert!(tracker.deleted.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_deleted_issue_leaves_the_threads_whose_branch_names_it() {
+    let (harness, _) = connected("issue-deleted-branch");
+    let named = ThreadWorkspace::NamedWorktree {
+        branch: "SHOP-142-login-loops".into(),
+    };
+    harness.create_thread("a1234567-rest", named).unwrap();
+    let engine = &harness.engine;
+    let issue = || engine.thread_issue("a1234567-rest").unwrap();
+    assert_eq!(issue().as_deref(), Some("SHOP-142"));
+
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let heard = told.clone();
+    let mut state = lock(&engine.state);
+    state.notify = Arc::new(move |notification| {
+        if let Notification::ThreadIssue(thread_id) = notification {
+            heard.lock().unwrap().push(thread_id);
+        }
+    });
+    state.forget_issue("acme.atlassian.net", "SHOP-142");
+    drop(state);
+    assert_eq!(*told.lock().unwrap(), ["a1234567-rest"]);
+    assert_eq!(issue(), None);
+    let kept = lock(&engine.state).store.deleted_issues().unwrap();
+    assert!(kept.contains(&("acme.atlassian.net".into(), "SHOP-142".into())));
 }

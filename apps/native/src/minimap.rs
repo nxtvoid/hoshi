@@ -42,6 +42,7 @@ pub fn marks(rows: &[Row], items: &[ThreadItem]) -> Vec<Mark> {
                 text,
                 resumed: None,
                 pull_request_update: None,
+                issue_update: None,
                 task_result: None,
                 ..
             }) => marks.push(Mark {
@@ -448,6 +449,7 @@ mod tests {
                 steer,
                 task_result: None,
                 pull_request_update: None,
+                issue_update: None,
                 resumed: None,
                 rewind: None,
                 dropped: false,

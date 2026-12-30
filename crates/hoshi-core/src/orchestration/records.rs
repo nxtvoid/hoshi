@@ -103,6 +103,27 @@ pub fn send_pull_request_update(
     )
 }
 
+/// Tells a thread's agent what is new on the issue it watches, as a message from hoshi that
+/// starts its turn.
+pub fn send_issue_update(
+    model: &ReadModel,
+    thread_id: &str,
+    message_id: &str,
+    text: &str,
+    update: IssueUpdate,
+    now: &str,
+) -> Result<Vec<Event>, CommandError> {
+    message_events(
+        model,
+        thread_id.to_owned(),
+        message_id.to_owned(),
+        text.to_owned(),
+        Vec::new(),
+        Origin::Issue(update),
+        now,
+    )
+}
+
 /// Starts or stops waking the thread's agent on its pull request's news. Delegated tasks
 /// never watch: their parent owns the pull request.
 pub fn record_pull_request_watch(model: &ReadModel, thread_id: &str, watching: bool) -> Vec<Event> {

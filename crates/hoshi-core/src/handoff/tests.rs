@@ -19,6 +19,7 @@ fn user(id: &str, text: &str, rewind: Option<Rewind>) -> ThreadItem {
             steer: false,
             task_result: None,
             pull_request_update: None,
+            issue_update: None,
             rewind,
             dropped: false,
             resumed: None,

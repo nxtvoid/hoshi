@@ -182,6 +182,9 @@ pub(crate) const BITBUCKET_INSTRUCTIONS: &str = "- On Bitbucket, open pull reque
 /// Added after the rest of [`instructions`] while Jira is connected.
 pub(crate) const JIRA_INSTRUCTIONS: &str = "- Jira is connected. When asked about an issue, a key such as SHOP-142 or a Jira link: jira_read, which without a key reads this thread's; jira_search to find one; jira_act to change one, only as asked. Never look for or use a Jira token, nor call its API yourself.";
 
+/// Added to [`JIRA_INSTRUCTIONS`] for threads the user started.
+const JIRA_WATCH: &str = "- Waiting for an answer on a Jira issue: jira_watch, then end your turn.";
+
 /// Added to the system prompt of agents that have hoshi's tools, of a thread `depth`
 /// delegations deep.
 /// `in_project` is false for a chat, which has no repository to open pull requests on;
@@ -213,6 +216,9 @@ pub(crate) fn instructions(
     }
     if jira {
         parts.push(JIRA_INSTRUCTIONS.to_owned());
+        if depth == 0 {
+            parts.push(JIRA_WATCH.to_owned());
+        }
     }
     if depth > 0 {
         parts.push(TASK_INSTRUCTIONS.to_owned());
@@ -368,6 +374,13 @@ impl State {
         match tool {
             crate::pull_request_tool::TOOL => self.opens_pull_requests(caller),
             tool if crate::bitbucket_tools::is_tool(tool) => self.opens_pull_requests(caller),
+            crate::issue_watch::WATCH | crate::issue_watch::UNWATCH => {
+                self.issues.account().is_some()
+                    && self
+                        .model
+                        .thread(caller)
+                        .is_some_and(|thread| thread.parent_thread_id.is_none())
+            }
             tool if crate::jira_tools::is_tool(tool) => self.issues.account().is_some(),
             "link_pull_request"
             | "unlink_pull_request"
@@ -1050,6 +1063,8 @@ mod tests {
         assert!(!instructions(0, false, false, false, true).contains("watch_pull_request"));
         assert!(!instructions(1, true, false, false, true).contains("watch_pull_request"));
         assert!(instructions(1, true, false, false, true).ends_with(TASK_INSTRUCTIONS));
+        assert!(instructions(0, false, false, true, true).contains("jira_watch"));
+        assert!(!instructions(1, true, false, true, true).contains("jira_watch"));
         assert!(instructions(0, true, false, false, true).contains("preview_open"));
         assert!(!instructions(0, true, false, false, false).contains("preview_"));
         assert!(instructions(0, true, false, false, false).contains("html_render"));

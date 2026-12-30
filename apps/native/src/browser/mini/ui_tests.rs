@@ -132,6 +132,7 @@ fn harness(cx: &mut TestAppContext) -> Harness {
                             steer: false,
                             task_result: None,
                             pull_request_update: None,
+                            issue_update: None,
                             resumed: None,
                             rewind: Some(Rewind::Start),
                             dropped: false,

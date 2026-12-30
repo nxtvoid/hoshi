@@ -559,10 +559,15 @@ pub fn start_queued_turn(
         Some(ItemContent::UserMessage {
             task_result,
             pull_request_update,
+            issue_update,
             resumed,
             ..
         }) => {
-            task_result.is_none() && pull_request_update.is_none() && resumed.is_none() && !compacts
+            task_result.is_none()
+                && pull_request_update.is_none()
+                && issue_update.is_none()
+                && resumed.is_none()
+                && !compacts
         }
         Some(_) => false,
         None => true,
@@ -642,6 +647,7 @@ pub fn start_resumed_turn(
                 steer: false,
                 task_result: None,
                 pull_request_update: None,
+                issue_update: None,
                 resumed: Some(resumed),
                 rewind: None,
                 dropped: false,

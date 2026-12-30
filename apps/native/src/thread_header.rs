@@ -2,6 +2,7 @@
 //! its branch and pull request while the details card doesn't show them.
 
 use crate::details::Surface;
+use crate::issues::Issues;
 use crate::sections::View;
 use crate::sidebar::{
     Sidebar, checks_color, initials, project_mark, pull_request_mark, thread_menu,
@@ -56,6 +57,7 @@ impl HoshiWindow {
         let heading = div()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .h_full()
             .flex()
             .items_center()
@@ -117,8 +119,8 @@ impl HoshiWindow {
             })
             .when(!card, |this| {
                 this.children(self.git_chip(&thread, &colors, window, cx))
+                    .children(self.issue_chips(&thread, &colors, cx))
             })
-            .children(self.issue_chip(&thread, &colors, cx))
             .child(drag_space())
     }
 
@@ -215,22 +217,32 @@ impl HoshiWindow {
             .child(menu)
     }
 
-    fn issue_chip(
+    fn issue_chips(
         &self,
         thread: &Thread,
         colors: &Colors,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
+    ) -> Vec<AnyElement> {
         let issues = self.workspace.read(cx).issues.clone();
-        let key = issues.read(cx).key_of(&thread.id)?.to_owned();
-        let (this, thread_id) = (cx.weak_entity(), thread.id.clone());
-        let open_panel = move |_: &mut Window, cx: &mut App| {
-            this.update(cx, |this, cx| {
-                this.show_surface(&thread_id, Surface::Issue, cx)
+        let of_thread = issues.read(cx).of_thread(&thread.id);
+        of_thread
+            .into_iter()
+            .map(|issue| {
+                let (this, thread_id) = (cx.weak_entity(), thread.id.clone());
+                let (issues, shown) = (issues.clone(), issue.clone());
+                let open = move |_: &mut Window, cx: &mut App| {
+                    if !shown.own {
+                        return Issues::browse(&issues, &shown.key, cx);
+                    }
+                    this.update(cx, |this, cx| {
+                        this.show_surface(&thread_id, Surface::Issue, cx)
+                    })
+                    .ok();
+                };
+                let issues = &self.workspace.read(cx).issues;
+                crate::issues::chip(issues, &issue, open, colors, cx).into_any_element()
             })
-            .ok();
-        };
-        Some(crate::issues::chip(&issues, &key, open_panel, colors, cx))
+            .collect()
     }
 
     /// The branch, copied on click, and the pull request, opened in the panel, as one chip.

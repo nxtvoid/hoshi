@@ -1,9 +1,14 @@
 //! What agents read and do on Jira's issues, with the user's stored credentials, which they
 //! never see.
 
+use crate::issue_watch::{self, UNWATCH, WATCH};
 use crate::pull_request_tool::text;
+use crate::secret_requests::{Asked, DEFAULT_WAIT, ask};
 use crate::{State, issues, lock};
-use hoshi_core::{AccessMode, Issue, IssueAction, IssueDetail, NewIssue};
+use hoshi_core::{
+    AccessMode, Issue, IssueAction, IssueComment, IssueDetail, ItemContent, NewIssue,
+    RequestResponse, RequestStatus,
+};
 use hoshi_forge::{ForgeError, is_issue_key, parse_issue_url};
 use serde_json::{Value, json};
 use std::sync::{Mutex, Weak};
@@ -11,6 +16,12 @@ use std::sync::{Mutex, Weak};
 const SEARCH: &str = "jira_search";
 const READ: &str = "jira_read";
 const ACT: &str = "jira_act";
+/// Apart from [`ACT`]: a resumed conversation keeps the tools it loaded as they were then, so it
+/// only finds out about new ones.
+const ORDER: &str = "jira_order_subtasks";
+const DELETE: &str = "jira_delete_issue";
+/// What the app knows the card that asks to delete an issue by.
+const DELETE_APPROVAL: &str = "mcp__hoshi__jira_delete_issue";
 
 const FOUND: usize = 30;
 const DESCRIPTION_CHARS: usize = 12_000;
@@ -19,7 +30,7 @@ const BROUGHT_FILES: usize = 10;
 const FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub(crate) fn is_tool(tool: &str) -> bool {
-    matches!(tool, SEARCH | READ | ACT)
+    matches!(tool, SEARCH | READ | ACT | ORDER | DELETE | WATCH | UNWATCH)
 }
 
 /// The tools as agents see them.
@@ -37,7 +48,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": READ,
-            "description": "Read a Jira issue: description, status and the moves it can take, comments, and its attachments, each with the path of a local copy to read.",
+            "description": "Read a Jira issue: description, status and the moves it can take, subtasks in order, comments, and its attachments, each with the path of a local copy to read.",
             "inputSchema": { "type": "object", "properties": { "key": key } },
         }),
         json!({
@@ -56,6 +67,31 @@ pub(crate) fn definitions() -> Vec<Value> {
                 "type": { "type": "string" },
                 "parent": { "type": "string" },
             }, "required": ["action"] },
+        }),
+        json!({
+            "name": ORDER,
+            "description": "Reorder a Jira issue's subtasks, when the user asks for it.",
+            "inputSchema": { "type": "object", "properties": {
+                "key": key,
+                "subtasks": { "type": "array", "items": { "type": "string" }, "description": "The keys of all of them, first to last." },
+            }, "required": ["subtasks"] },
+        }),
+        json!({
+            "name": DELETE,
+            "description": "Delete a Jira issue for good, when the user asks for it. For one this thread didn't create, hoshi itself asks the user first: don't ask too.",
+            "inputSchema": { "type": "object", "properties": {
+                "key": { "type": "string" },
+            }, "required": ["key"] },
+        }),
+        json!({
+            "name": WATCH,
+            "description": "Watch a Jira issue when asked to, or when your work waits for an answer there: hoshi wakes you with a message when someone other than the user comments. One issue per thread. Handle the comments already there first. After this call, end your turn. The watch stays on after each wake.",
+            "inputSchema": { "type": "object", "properties": { "key": key } },
+        }),
+        json!({
+            "name": UNWATCH,
+            "description": "Stop watching the Jira issue, once nothing is left to wait for.",
+            "inputSchema": { "type": "object", "properties": {} },
         }),
     ]
 }
@@ -76,15 +112,20 @@ pub(crate) fn call(
             issues::show(weak, read);
             Ok(answer)
         }
-        ACT => {
+        ACT | ORDER => {
             let customer = arguments["to_customer"].as_bool().unwrap_or(false);
             allow(&lock(&shared), caller, customer)?;
-            if text(arguments, "action") == Some("create") {
-                return create(&shared, arguments);
+            if tool == ACT && text(arguments, "action") == Some("create") {
+                return create(&shared, caller, arguments);
             }
+            let account = lock(&shared).issues.account;
             let key = key(&shared, caller, arguments)?;
-            let action = action(&shared, &key, arguments)?;
-            let read = issues::act(&shared, &key, &action).map_err(|error| said(&error, &key))?;
+            let action = match tool {
+                ORDER => order(arguments)?,
+                _ => action(&shared, &key, arguments)?,
+            };
+            let read = issues::act(&shared, &key, &action, Some(account))
+                .map_err(|error| said(&error, &key))?;
             let Some(read) = read else {
                 return Ok(json!({
                     "key": key,
@@ -93,12 +134,45 @@ pub(crate) fn call(
                 }));
             };
             let detail = issues::show(weak, read);
-            Ok(json!({
+            let mut answer = json!({
                 "key": key,
                 "status": detail.issue.status.name,
                 "assignee": detail.issue.assignee,
-            }))
+            });
+            if let IssueAction::OrderSubtasks { subtasks } = &action {
+                answer["subtasks"] = json!(subtasks);
+                let shown: Vec<&String> = detail.subtasks.iter().map(|each| &each.key).collect();
+                if detail.subtasks_unranked || !shown.iter().copied().eq(subtasks) {
+                    answer["note"] = json!(
+                        "Jira took this order but doesn't show it yet: check with jira_read before changing it again"
+                    );
+                }
+            }
+            Ok(answer)
         }
+        DELETE => {
+            allow(&lock(&shared), caller, false)?;
+            text(arguments, "key").ok_or("`key` is required")?;
+            let from = {
+                let state = lock(&shared);
+                let thread = state.model.thread(caller);
+                DeleteCall {
+                    turn_id: thread
+                        .and_then(|thread| thread.active_turn_id.clone())
+                        .ok_or("this turn is over")?,
+                    account: state.issues.account,
+                }
+            };
+            let key = key(&shared, caller, arguments)?;
+            drop(shared);
+            delete(weak, caller, &key, &from)
+        }
+        WATCH => {
+            let account = lock(&shared).issues.account;
+            let key = key(&shared, caller, arguments)?;
+            issue_watch::watch(&shared, caller, &key, account)
+        }
+        UNWATCH => issue_watch::unwatch(&shared, caller),
         _ => Err(format!("unknown tool {tool}")),
     }
 }
@@ -144,7 +218,7 @@ fn key(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<String,
 }
 
 /// What a failure means to the agent, and who can fix it.
-fn said(error: &ForgeError, about: &str) -> String {
+pub(crate) fn said(error: &ForgeError, about: &str) -> String {
     match error {
         ForgeError::Unauthorized => "hoshi isn't signed in to Jira, or the user's API token no longer works. Tell the user to connect Jira in hoshi's Settings › Source control. Never look for, ask for or use a token yourself.".into(),
         ForgeError::Forbidden { message, .. } => {
@@ -165,7 +239,7 @@ fn said(error: &ForgeError, about: &str) -> String {
     }
 }
 
-fn cut(text: &str, chars: usize) -> String {
+pub(crate) fn cut(text: &str, chars: usize) -> String {
     match text.char_indices().nth(chars) {
         Some((at, _)) => format!("{}… [cut]", &text[..at]),
         None => text.to_owned(),
@@ -244,6 +318,14 @@ fn shown(shared: &Mutex<State>, detail: IssueDetail) -> Value {
     answer["labels"] = json!(detail.labels);
     answer["sprint"] = json!(detail.sprint);
     answer["parent"] = json!(detail.parent);
+    answer["subtasks"] = detail
+        .subtasks
+        .iter()
+        .map(|each| json!({ "key": each.key, "title": each.title, "status": each.status.name }))
+        .collect();
+    if detail.subtasks_unranked {
+        answer["subtasksInOrder"] = json!(false);
+    }
     answer["description"] = json!(cut(&detail.description, DESCRIPTION_CHARS));
     answer["moves"] = detail
         .moves
@@ -344,6 +426,20 @@ fn action(shared: &Mutex<State>, key: &str, arguments: &Value) -> Result<IssueAc
     }
 }
 
+fn order(arguments: &Value) -> Result<IssueAction, String> {
+    let subtasks: Vec<String> = arguments["subtasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|each| Some(each.as_str()?.trim().to_uppercase()))
+        .collect::<Option<_>>()
+        .ok_or("`subtasks` takes keys, such as SHOP-142")?;
+    if subtasks.is_empty() {
+        return Err("`subtasks` is required".into());
+    }
+    Ok(IssueAction::OrderSubtasks { subtasks })
+}
+
 /// Jira only takes answers to the comment that starts a thread, not to those in it.
 fn thread_of(shared: &Mutex<State>, key: &str, id: &str) -> Result<String, String> {
     let read = issues::read(shared, key, false).map_err(|error| said(&error, key))?;
@@ -380,7 +476,122 @@ fn pick_move(detail: &IssueDetail, to: &str) -> Result<IssueAction, String> {
     }
 }
 
-fn create(shared: &Mutex<State>, arguments: &Value) -> Result<Value, String> {
+/// What a deletion was asked under, and only goes on under.
+struct DeleteCall {
+    turn_id: String,
+    account: u64,
+}
+
+impl DeleteCall {
+    fn goes_on(&self, state: &State, caller: &str) -> Result<(), String> {
+        allow(state, caller, false)?;
+        if !state.turn_goes_on(caller, &self.turn_id) {
+            return Err("the turn was stopped: nothing was deleted".into());
+        }
+        if state.issues.account != self.account {
+            return Err("the Jira account changed meanwhile: nothing was deleted".into());
+        }
+        Ok(())
+    }
+}
+
+/// Deletes an issue: at once when the thread's agent created it and nobody else wrote on it,
+/// and otherwise once the user allows it, whatever the thread's permissions.
+fn delete(
+    weak: &Weak<Mutex<State>>,
+    caller: &str,
+    asked: &str,
+    from: &DeleteCall,
+) -> Result<Value, String> {
+    let closing = "hoshi is closing";
+    let (tracker, detail, created) = {
+        let shared = weak.upgrade().ok_or(closing)?;
+        let tracker = {
+            let state = lock(&shared);
+            from.goes_on(&state, caller)?;
+            state.issue_tracker().map_err(|error| said(&error, asked))?
+        };
+        let detail = tracker.issue(asked).map_err(|error| said(&error, asked))?;
+        let created = lock(&shared)
+            .store
+            .created_issue(caller, issues::site_of(&detail.issue), &detail.issue.key)
+            .map_err(|error| error.to_string())?;
+        (tracker, detail, created)
+    };
+    // Its key now, as an issue moved to another project answers to the one it had.
+    let (key, site) = (detail.issue.key.as_str(), issues::site_of(&detail.issue));
+    if !detail.subtasks.is_empty() {
+        let subtasks: Vec<&str> = detail
+            .subtasks
+            .iter()
+            .map(|each| each.key.as_str())
+            .collect();
+        return Err(format!(
+            "{key} has subtasks, which would go with it: {}. Nothing was deleted; if the user wants them gone too, delete them first.",
+            subtasks.join(", ")
+        ));
+    }
+    let others_wrote = |comments: &[IssueComment]| comments.iter().any(|comment| !comment.mine);
+    let mut goes_at_once = created && !others_wrote(&detail.comments);
+    if goes_at_once {
+        // Someone can have written while the rest of the issue was read.
+        let (comments, older) = tracker
+            .comments(key, None)
+            .map_err(|error| said(&error, key))?;
+        goes_at_once = older == 0 && !others_wrote(&comments);
+    }
+    from.goes_on(&lock(&*weak.upgrade().ok_or(closing)?), caller)?;
+    if !goes_at_once {
+        let content = ItemContent::Approval {
+            tool_call_id: None,
+            tool_name: DELETE_APPROVAL.into(),
+            input: json!({ "key": key, "title": detail.issue.title }).to_string(),
+            reason: None,
+            can_accept_for_session: false,
+            status: RequestStatus::Pending,
+            decision: None,
+            feedback: None,
+        };
+        let answer = ask(weak, caller, content, DEFAULT_WAIT, |state| {
+            &mut state.approval_waits
+        })?;
+        match answer {
+            Asked::Answered(RequestResponse::Decision { decision, .. }) if decision.accepts() => {}
+            Asked::Answered(RequestResponse::Decision {
+                feedback: Some(feedback),
+                ..
+            }) => {
+                return Err(format!(
+                    "The user didn't allow deleting {key}, and said: {feedback}"
+                ));
+            }
+            Asked::Answered(_) => {
+                return Err(format!(
+                    "The user didn't allow deleting {key}. Don't try again unless they ask."
+                ));
+            }
+            Asked::Cancelled => return Err(format!("The card closed with the turn: {key} stays.")),
+            Asked::TimedOut => {
+                return Err(format!(
+                    "The user didn't answer in time: {key} stays. Tell them, and don't try again unless they ask."
+                ));
+            }
+        }
+    }
+    let shared = weak.upgrade().ok_or(closing)?;
+    from.goes_on(&lock(&shared), caller)?;
+    tracker.delete(key).map_err(|error| said(&error, key))?;
+    let mut state = lock(&shared);
+    state.end_issue_watch(caller, site, key);
+    state.forget_issue(site, key);
+    if asked != key {
+        state.end_issue_watch(caller, site, asked);
+        state.forget_issue(site, asked);
+    }
+    Ok(json!({ "key": key, "deleted": true }))
+}
+
+fn create(shared: &Mutex<State>, caller: &str, arguments: &Value) -> Result<Value, String> {
     let given = |name: &str| text(arguments, name).map(str::to_owned);
     let issue = NewIssue {
         project: given("project").ok_or("`project` is required")?,
@@ -395,5 +606,13 @@ fn create(shared: &Mutex<State>, arguments: &Value) -> Result<Value, String> {
     let (key, url) = tracker
         .create(&issue)
         .map_err(|error| said(&error, &format!("project {}", issue.project)))?;
+    // Without this, deleting it asks the user.
+    if let Some(account) = tracker.account()
+        && let Err(error) = lock(shared)
+            .store
+            .save_created_issue(caller, &account.site, &key)
+    {
+        eprintln!("hoshi: didn't keep that a thread created {key}: {error}");
+    }
     Ok(json!({ "key": key, "url": url }))
 }

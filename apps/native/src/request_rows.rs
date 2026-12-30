@@ -95,6 +95,29 @@ pub fn approval_label(
     }
 }
 
+/// The key and title of the issue an approval asks to delete, when it is one of those.
+pub fn issue_to_delete(tool: &str, input: &str) -> Option<(String, String)> {
+    if tool != "mcp__hoshi__jira_delete_issue" {
+        return None;
+    }
+    let input: serde_json::Value = serde_json::from_str(input).ok()?;
+    let text = |name: &str| input[name].as_str().map(str::to_owned);
+    Some((text("key")?, text("title")?))
+}
+
+fn delete_issue_label(
+    key: &str,
+    status: RequestStatus,
+    decision: Option<ApprovalDecision>,
+) -> String {
+    match status {
+        RequestStatus::Pending => m::request_delete_issue_title(key),
+        RequestStatus::Cancelled => m::request_delete_issue_unanswered(key),
+        RequestStatus::Resolved if declined(decision) => m::request_delete_issue_declined(key),
+        RequestStatus::Resolved => m::request_delete_issue_allowed(key),
+    }
+}
+
 /// What the user answered an approval that held back no call, as an MCP server's own question,
 /// which cancelling answers without stopping the turn.
 fn standalone_approval_label(
@@ -164,26 +187,31 @@ pub fn request_row(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement
             decision,
             feedback: said,
             ..
-        } => div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                title_row(
-                    status_icon(*status, declined(*decision), colors),
+        } => {
+            let (label, on) = match issue_to_delete(tool_name, input) {
+                Some((key, title)) => (delete_issue_label(&key, *status, *decision), title),
+                None => (
                     standalone_approval_label(tool_name, *status, *decision),
-                    colors,
-                )
-                .child(target(
                     tool_target(tool_name, input, ctx.thread.cwd.as_deref()),
-                    colors,
-                    cx,
-                )),
-            )
-            .when_some(said.as_deref(), |row, said| {
-                row.child(feedback(said, colors))
-            })
-            .into_any_element(),
+                ),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    title_row(
+                        status_icon(*status, declined(*decision), colors),
+                        label,
+                        colors,
+                    )
+                    .child(target(on, colors, cx)),
+                )
+                .when_some(said.as_deref(), |row, said| {
+                    row.child(feedback(said, colors))
+                })
+                .into_any_element()
+        }
         ItemContent::Questions {
             questions,
             status,
@@ -917,8 +945,9 @@ pub fn hook_stopped(
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_label, failure_message, handoff_text, hook_stopped_text, mcp_server_failed_text,
-        provider_recovered_text, resumed_text, standalone_approval_label,
+        approval_label, delete_issue_label, failure_message, handoff_text, hook_stopped_text,
+        issue_to_delete, mcp_server_failed_text, provider_recovered_text, resumed_text,
+        standalone_approval_label,
     };
     use crate::m;
     use chrono::{TimeZone, Utc};
@@ -1045,6 +1074,24 @@ mod tests {
         assert_eq!(
             hook_stopped_text("preToolUse", None, "no pushes"),
             "A preToolUse hook stopped the turn: no pushes"
+        );
+    }
+
+    #[test]
+    fn deleting_an_issue_is_asked_by_its_key() {
+        let input = r#"{"key":"SHOP-142","title":"Login loops"}"#;
+        let asked = issue_to_delete("mcp__hoshi__jira_delete_issue", input);
+        assert_eq!(asked, Some(("SHOP-142".into(), "Login loops".into())));
+        assert_eq!(issue_to_delete("Bash", input), None);
+        let label = |status, decision| delete_issue_label("SHOP-142", status, decision);
+        assert_eq!(label(RequestStatus::Pending, None), "Delete SHOP-142?");
+        assert_eq!(
+            label(RequestStatus::Resolved, Some(ApprovalDecision::Decline)),
+            "Declined deleting SHOP-142"
+        );
+        assert_eq!(
+            label(RequestStatus::Resolved, Some(ApprovalDecision::Accept)),
+            "Allowed deleting SHOP-142"
         );
     }
 

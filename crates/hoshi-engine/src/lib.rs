@@ -21,6 +21,7 @@ mod handoffs;
 mod html_pages;
 mod image_requests;
 pub use image_requests::PastedImage;
+mod issue_watch;
 mod issues;
 mod jira_tools;
 mod keep_awake;
@@ -104,8 +105,9 @@ use hoshi_forge::{
     parse_remote, parse_repository_name, parse_repository_page,
 };
 pub use hoshi_forge::{
-    ForgeError, IssueTracker, PIPELINE_SCOPES as BITBUCKET_PIPELINE_SCOPES,
-    REQUIRED_SCOPES as BITBUCKET_SCOPES, create_token_url as bitbucket_token_url,
+    ForgeError, IssueTracker, JIRA_ORDER_SCOPES, JIRA_SCOPES,
+    PIPELINE_SCOPES as BITBUCKET_PIPELINE_SCOPES, REQUIRED_SCOPES as BITBUCKET_SCOPES,
+    create_token_url as bitbucket_token_url,
 };
 pub use hoshi_providers::MCP_SERVER_NAME;
 use hoshi_providers::{
@@ -113,7 +115,7 @@ use hoshi_providers::{
     TitleRequest, TurnAttachment, TurnRequest, UpdateOptions, UpdateProgress, Updater,
     codex_account, run_update,
 };
-use hoshi_store::{CachedPullRequestDetail, PullRequestWrite, Store, StoreError};
+use hoshi_store::{CachedPullRequestDetail, Store, StoreError, ThreadWrite};
 use html_pages::Pages;
 pub use issues::default_issue_tracker;
 pub use keep_awake::SUPPORTED as KEEP_AWAKE_SUPPORTED;
@@ -443,6 +445,8 @@ struct State {
     /// The `pull_request_images` calls waiting for the user: they are told once the
     /// images are saved.
     image_waits: secret_requests::Waits<()>,
+    /// The calls of hoshi's own tools waiting for the user to allow them, by request id.
+    approval_waits: secret_requests::Waits<hoshi_core::RequestResponse>,
     /// Images of comments the user pasted for agents.
     comment_images_dir: PathBuf,
     /// What each thread's agent was told about its pull request, watched now or before.
@@ -803,6 +807,8 @@ impl Engine {
         let pull_requests = PullRequestSync::new(known);
         let pull_request_links = store.pull_request_links()?.into_iter().collect();
         let issue_links = store.issue_links()?;
+        let deleted_issues = store.deleted_issues()?;
+        let issue_watches = store.issue_watches()?;
         let watches: HashMap<String, _> = store.pull_request_watches()?.into_iter().collect();
         let restored_pull_requests: HashSet<String> = snapshot
             .pull_requests
@@ -860,7 +866,12 @@ impl Engine {
             pull_requests,
             pull_request_links,
             restored_pull_requests,
-            issues: issues::Issues::new(issue_links, data_dir.join("caches").join("issues")),
+            issues: issues::Issues::new(
+                issue_links,
+                issue_watches,
+                deleted_issues,
+                data_dir.join("caches").join("issues"),
+            ),
             link_requests: HashMap::new(),
             pull_request_cache: PullRequestCache::default(),
             linked_pull_requests: HashMap::new(),
@@ -902,6 +913,7 @@ impl Engine {
             secrets_dir: data_dir.join("secrets"),
             secret_waits: HashMap::new(),
             image_waits: HashMap::new(),
+            approval_waits: HashMap::new(),
             comment_images_dir: data_dir.join("caches").join("comment-images"),
             watches,
             watch_reads: HashMap::new(),
@@ -1068,6 +1080,7 @@ impl Engine {
             .collect();
         watch_projects(Arc::downgrade(&shared), projects);
         sync_pull_requests(Arc::downgrade(&shared));
+        issue_watch::run(Arc::downgrade(&shared));
         let maintenance = Arc::<Mutex<()>>::default();
         watch_provider_version(Arc::downgrade(&shared), maintenance.clone());
         thread::spawn(editors::installed);

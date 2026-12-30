@@ -26,6 +26,20 @@ pub fn stage_color(stage: IssueStage, colors: &Colors) -> Hsla {
     }
 }
 
+/// Says that the thread's agent waits for comments on the issue.
+pub fn watching_mark(size: Pixels, colors: &Colors) -> impl IntoElement + use<> {
+    div()
+        .id("issue-watching")
+        .debug_selector(|| "issue-watching".into())
+        .flex_none()
+        .child(
+            Icon::new(IconName::Eye)
+                .size(size)
+                .text_color(colors.muted_foreground),
+        )
+        .with_tooltip(Tooltip::new(m::issue_watching_tooltip()))
+}
+
 const STATUS_NAME_WIDTH: f32 = 160.;
 
 /// The status by name, on the color of where it stands.

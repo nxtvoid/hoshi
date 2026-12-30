@@ -24,6 +24,31 @@ fn connect_error_message(error: &CommandError) -> String {
     }
 }
 
+/// The permissions a token needs, by the names its page lists them with.
+pub(super) fn scope_chips(
+    scopes: &[&'static str],
+    colors: &Colors,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let mono = cx.theme().mono_font_family.clone();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .children(scopes.iter().map(|scope| {
+            div()
+                .debug_selector(|| format!("scope-{scope}"))
+                .px_1p5()
+                .py(px(2.))
+                .rounded_sm()
+                .bg(colors.muted)
+                .text_color(colors.foreground)
+                .text_size(rems(0.6875))
+                .font_family(mono.clone())
+                .child(*scope)
+        }))
+}
+
 impl SettingsView {
     fn login(&self, forge: ForgeKind) -> Option<String> {
         self.accounts
@@ -110,26 +135,8 @@ impl SettingsView {
         let form = &self.bitbucket;
         let ready = !form.email.read(cx).value().trim().is_empty()
             && !form.token.read(cx).value().trim().is_empty();
-        let mono = cx.theme().mono_font_family.clone();
         let label = |text: String| div().text_xs().font_weight(FontWeight::MEDIUM).child(text);
         let foreground = colors.foreground;
-        let chips = |scopes: &[&'static str]| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .children(scopes.iter().map(|scope| {
-                    div()
-                        .px_1p5()
-                        .py(px(2.))
-                        .rounded_sm()
-                        .bg(colors.muted)
-                        .text_color(colors.muted_foreground)
-                        .text_size(rems(0.6875))
-                        .font_family(mono.clone())
-                        .child(*scope)
-                }))
-        };
         div()
             .mt_3()
             .flex()
@@ -142,12 +149,12 @@ impl SettingsView {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .items_center()
+                    .flex_col()
+                    .items_start()
                     .gap_1()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(m::bitbucket_token_help())
+                    .child(div().w_full().child(m::bitbucket_token_help()))
                     .child(
                         div()
                             .id("bitbucket-create-token")
@@ -158,14 +165,18 @@ impl SettingsView {
                             .child(m::bitbucket_create_token()),
                     ),
             )
-            .child(chips(&hoshi_engine::BITBUCKET_SCOPES))
+            .child(scope_chips(&hoshi_engine::BITBUCKET_SCOPES, colors, cx))
             .child(
                 div()
                     .text_xs()
                     .text_color(colors.muted_foreground)
                     .child(m::bitbucket_pipeline_scopes()),
             )
-            .child(chips(&hoshi_engine::BITBUCKET_PIPELINE_SCOPES))
+            .child(scope_chips(
+                &hoshi_engine::BITBUCKET_PIPELINE_SCOPES,
+                colors,
+                cx,
+            ))
             .child(
                 div()
                     .flex()

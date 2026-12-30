@@ -622,6 +622,7 @@
   "pr_update_conflicting": "conflicts with its base",
   "pr_update_closed": "closed, stopped watching",
   "pr_update_stopped": "stopped watching",
+  "issue_watching_tooltip": "Watching: the agent wakes when someone comments",
   "pr_watching_tooltip": "Watching: the agent wakes when checks finish, someone comments, or the branch conflicts",
   "image_request_title": [
     {
@@ -2075,6 +2076,11 @@
   "request_plan_implement": "Implement",
   "request_plan_keep_planning": "Keep planning",
   "request_plan_placeholder": "Tell the agent what to change in the plan",
+  "request_delete_issue_title": "Delete {key}?",
+  "request_delete_issue_allowed": "Allowed deleting {key}",
+  "request_delete_issue_declined": "Declined deleting {key}",
+  "request_delete_issue_unanswered": "Deleting {key} went unanswered",
+  "request_delete_issue_note": "It is deleted for good, with its comments and attachments. This thread didn't create it, or someone else commented on it.",
   "request_allowed": "Allowed {tool}",
   "request_allowed_session": "Allowed {tool} for this session",
   "request_declined": "Declined {tool}",
@@ -2376,7 +2382,8 @@
   "jira": "Jira Cloud",
   "settings_issues": "Issues",
   "jira_description": "The issues your threads work on, read with an Atlassian API token kept in the system's credential store",
-  "jira_token_help": "Create an API token without scopes, or one for Jira with read:jira-work, write:jira-work and read:jira-user.",
+  "jira_token_help": "Create an API token without scopes, or one for Jira with these scopes.",
+  "jira_order_scopes": "Optional, for agents to reorder subtasks:",
   "jira_site": "Jira site",
   "jira_signed_in": "{name} on {site}",
   "jira_error_credentials": "Jira didn't accept that email and token. Check them and the token's scopes.",
@@ -2463,6 +2470,64 @@
       "match": {
         "countPlural=one": "updated an issue",
         "countPlural=*": "updated issues {count} times"
+      }
+    }
+  ],
+  "hoshi_tool_live_delete_issue": "Deleting an issue",
+  "hoshi_tool_done_delete_issue": "Deleted an issue",
+  "hoshi_summary_delete_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "deleted {count} issue",
+        "countPlural=*": "deleted {count} issues"
+      }
+    }
+  ],
+  "hoshi_summary_ask_to_delete_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "asked to delete {count} issue",
+        "countPlural=*": "asked to delete {count} issues"
+      }
+    }
+  ],
+  "hoshi_tool_done_try_to_delete_issue": "Tried to delete an issue",
+  "hoshi_summary_try_to_delete_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "tried to delete {count} issue",
+        "countPlural=*": "tried to delete {count} issues"
+      }
+    }
+  ],
+  "hoshi_tool_live_watch_issue": "Watching an issue",
+  "hoshi_tool_done_watch_issue": "Watching an issue",
+  "hoshi_tool_live_unwatch_issue": "Unwatching an issue",
+  "hoshi_tool_done_unwatch_issue": "Stopped watching an issue",
+  "issue_update_gone": "no longer visible, stopped watching",
+  "hoshi_summary_watch_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "watching {count} issue",
+        "countPlural=*": "watching {count} issues"
+      }
+    }
+  ],
+  "hoshi_summary_unwatch_issue": [
+    {
+      "declarations": ["input count", "local countPlural = count: plural"],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "stopped watching {count} issue",
+        "countPlural=*": "stopped watching {count} issues"
       }
     }
   ]

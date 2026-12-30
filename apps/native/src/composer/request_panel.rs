@@ -3,6 +3,7 @@
 
 use super::Composer;
 use crate::m;
+use crate::request_rows::issue_to_delete;
 use crate::requests::{
     QuestionProgress, answer_question, answer_text, approval_choices, previous_question,
     toggle_option,
@@ -335,8 +336,16 @@ impl Composer {
                 if target.is_empty() {
                     target = input.to_owned();
                 }
-                let choices = approval_choices(tool_call_id.is_some(), *can_accept_for_session);
-                self.approval_panel(request, tool_name, target, reason.as_deref(), &choices, cx)
+                let mut choices = approval_choices(tool_call_id.is_some(), *can_accept_for_session);
+                let mut title = m::request_approval_title(tool_name);
+                let mut reason = reason.clone();
+                if let Some((key, name)) = issue_to_delete(tool_name, input) {
+                    choices.retain(|choice| *choice != ApprovalDecision::Cancel);
+                    title = m::request_delete_issue_title(key);
+                    target = name;
+                    reason = Some(m::request_delete_issue_note());
+                }
+                self.approval_panel(request, title, target, reason.as_deref(), &choices, cx)
             }
             ItemContent::ProposedPlan { plan, .. } => {
                 let task = task.map(|task| task.id.clone());
@@ -364,7 +373,7 @@ impl Composer {
     fn approval_panel(
         &mut self,
         request: &ThreadItem,
-        tool_name: &str,
+        title: String,
         target: String,
         reason: Option<&str>,
         choices: &[ApprovalDecision],
@@ -396,12 +405,7 @@ impl Composer {
                 )
         });
         Panel::new()
-            .child(panel_title(
-                IconName::ShieldUser,
-                m::request_approval_title(tool_name),
-                None,
-                &colors,
-            ))
+            .child(panel_title(IconName::ShieldUser, title, None, &colors))
             .child(
                 div()
                     .id("approval-target")

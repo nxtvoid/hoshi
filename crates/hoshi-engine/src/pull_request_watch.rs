@@ -10,7 +10,7 @@ use hoshi_core::{
     send_pull_request_update,
 };
 use hoshi_forge::RepositoryRef;
-use hoshi_store::PullRequestWrite;
+use hoshi_store::ThreadWrite;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -625,7 +625,7 @@ impl State {
         let watch = self.watches.get(thread_id).cloned();
         let told = watch
             .as_ref()
-            .map(|watch| PullRequestWrite::Told { thread_id, watch });
+            .map(|watch| ThreadWrite::Told { thread_id, watch });
         if let Err(error) = self.commit_with(&events, &now, told) {
             eprintln!("hoshi: failed to wake a thread on its pull request: {error}");
             self.keep_wake(thread_id, wake);

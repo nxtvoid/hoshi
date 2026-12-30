@@ -1,5 +1,6 @@
 use crate::{
-    ApprovalDecision, DiffFile, MessageAttachment, PullRequestUpdate, Question, RequestStatus,
+    ApprovalDecision, DiffFile, IssueUpdate, MessageAttachment, PullRequestUpdate, Question,
+    RequestStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -504,6 +505,9 @@ pub enum ItemContent {
         /// News on a pull request the thread watches, sent by hoshi, not the user.
         #[serde(default)]
         pull_request_update: Option<PullRequestUpdate>,
+        /// News on an issue the thread watches, sent by hoshi, not the user.
+        #[serde(default)]
+        issue_update: Option<IssueUpdate>,
         /// Sent by hoshi to go on with the thread by itself, as after a restart.
         #[serde(default)]
         resumed: Option<Resumption>,

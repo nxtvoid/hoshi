@@ -4,8 +4,8 @@ use crate::request_rows::{CallApproval, approval_badge};
 use crate::state::ThreadState;
 use crate::tool_calls::{
     CallStatus, HoshiTool, ToolAction, call_status, command_syntax, hoshi_label, input_lines,
-    is_empty_input, is_workflow, reasoning_preview, summarize, summary_text, thought_line,
-    tool_action, tool_name, tool_target, verb,
+    is_empty_input, is_workflow, named_by_outcome, named_in_summary, reasoning_preview, summarize,
+    summary_text, thought_line, tool_action, tool_name, tool_target, verb,
 };
 use crate::transcript::TranscriptView;
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -77,7 +77,14 @@ fn action_icon(action: ToolAction, colors: &Colors) -> AnyElement {
             | HoshiTool::UnwatchPullRequest,
         ) => IconName::GitPullRequest,
         ToolAction::Hoshi(
-            HoshiTool::SearchIssues | HoshiTool::ReadIssue | HoshiTool::ActOnIssue,
+            HoshiTool::SearchIssues
+            | HoshiTool::ReadIssue
+            | HoshiTool::ActOnIssue
+            | HoshiTool::DeleteIssue
+            | HoshiTool::TryToDeleteIssue
+            | HoshiTool::AskToDeleteIssue
+            | HoshiTool::WatchIssue
+            | HoshiTool::UnwatchIssue,
         ) => IconName::Ticket,
         ToolAction::Hoshi(_) => {
             return svg()
@@ -271,7 +278,17 @@ fn summary_line(entries: &[&ThreadItem], colors: &Colors) -> Vec<AnyElement> {
     let calls: Vec<(&str, &str)> = entries
         .iter()
         .filter_map(|item| match &item.content {
-            ItemContent::ToolCall { name, input, .. } => Some((name.as_str(), input.as_str())),
+            ItemContent::ToolCall {
+                name,
+                input,
+                output,
+                is_error,
+                interrupted,
+                ..
+            } => Some((
+                named_in_summary(name, output.is_some(), *is_error, *interrupted),
+                input.as_str(),
+            )),
             _ => None,
         })
         .collect();
@@ -316,6 +333,7 @@ fn live_line(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> Vec<AnyElement> 
             ..
         } => {
             let status = call_status(output.is_some(), *is_error, *interrupted);
+            let name = named_by_outcome(name, *is_error, *interrupted);
             let action = tool_action(name);
             let running = status == CallStatus::Running;
             let shown = verb(action, running)
@@ -458,7 +476,7 @@ pub fn tool_call(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
         CallStatus::Failed => icon(IconName::CircleX, Some(colors.destructive)).into_any_element(),
         _ => action_icon(action, colors),
     };
-    let own = hoshi_label(name, running);
+    let own = hoshi_label(named_by_outcome(name, *is_error, *interrupted), running);
     let hoshi = own.is_some();
     let words = verb(action, running)
         .or(own)

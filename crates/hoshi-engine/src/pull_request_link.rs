@@ -221,7 +221,7 @@ impl State {
             pull_request: pr,
         };
         if changed || update.pull_request.is_none() {
-            let link = PullRequestWrite::Link {
+            let link = ThreadWrite::Link {
                 thread_id: caller,
                 pr: update.pull_request.as_ref(),
             };

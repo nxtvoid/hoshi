@@ -1578,6 +1578,7 @@ fn a_context_handoff_reaches_a_new_session_ahead_of_the_message() {
             steer: false,
             task_result: None,
             pull_request_update: None,
+            issue_update: None,
             resumed: None,
             rewind: None,
             dropped: false,

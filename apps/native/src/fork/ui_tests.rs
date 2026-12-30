@@ -33,6 +33,7 @@ fn user(thread_id: &str, id: &str) -> ThreadItem {
             steer: false,
             task_result: None,
             pull_request_update: None,
+            issue_update: None,
             resumed: None,
             rewind: Some(Rewind::Start),
             dropped: false,

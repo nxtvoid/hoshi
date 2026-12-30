@@ -446,6 +446,7 @@ mod tests {
                 steer: false,
                 task_result: Some("task".into()),
                 pull_request_update: None,
+                issue_update: None,
                 resumed: None,
                 rewind: None,
                 dropped: false,

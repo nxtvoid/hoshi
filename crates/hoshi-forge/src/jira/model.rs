@@ -3,7 +3,7 @@
 use super::adf;
 use hoshi_core::{
     Issue, IssueAttachment, IssueComment, IssueDetail, IssueMove, IssueParent, IssuePermissions,
-    IssuePerson, IssueStage, IssueStatus,
+    IssuePerson, IssueStage, IssueStatus, Subtask,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -173,6 +173,19 @@ struct ParentFields {
 }
 
 #[derive(Deserialize)]
+struct RawSubtask {
+    id: String,
+    key: String,
+    fields: SubtaskFields,
+}
+
+#[derive(Deserialize)]
+struct SubtaskFields {
+    summary: Option<String>,
+    status: RawStatus,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawAttachment {
     id: String,
@@ -213,6 +226,8 @@ struct Fields {
     labels: Option<Vec<String>>,
     parent: Option<RawParent>,
     #[serde(default)]
+    subtasks: Option<Vec<RawSubtask>>,
+    #[serde(default)]
     attachment: Option<Vec<RawAttachment>>,
     #[serde(default)]
     description: Value,
@@ -238,6 +253,56 @@ pub struct RawComments {
     comments: Vec<RawComment>,
     #[serde(default)]
     total: u32,
+}
+
+impl RawComments {
+    pub fn len(&self) -> usize {
+        self.comments.len()
+    }
+
+    pub fn oldest(&self) -> Option<&str> {
+        self.comments.last().map(|comment| comment.id.as_str())
+    }
+
+    pub fn has_any(&self, ids: &[String]) -> bool {
+        self.comments
+            .iter()
+            .any(|comment| ids.contains(&comment.id))
+    }
+
+    /// Takes in the page after it, without what a comment made meanwhile pushed there again.
+    /// That comment isn't among these, so it counts as one left to read.
+    pub fn extend(&mut self, page: Self) {
+        self.total = page.total;
+        for comment in page.comments {
+            if !self.comments.iter().any(|known| known.id == comment.id) {
+                self.comments.push(comment);
+            }
+        }
+    }
+
+    pub fn older(&self) -> u32 {
+        self.total.saturating_sub(self.comments.len() as u32)
+    }
+
+    /// Oldest first. `me` is the signed-in account's id.
+    pub fn read(self, has_customer: bool, me: Option<&str>) -> Vec<IssueComment> {
+        self.comments
+            .into_iter()
+            .rev()
+            .map(|comment| IssueComment {
+                id: comment.id,
+                reply_to: comment.parent_id.map(|id| id.to_string()),
+                mine: me.is_some()
+                    && comment.author.as_ref().map(|user| user.account_id.as_str()) == me,
+                locked: adf::is_lossy(&comment.body),
+                author: comment.author.map(|user| user.name()),
+                body: adf::to_markdown(&comment.body),
+                created_at: moment(&comment.created),
+                internal: has_customer && comment.jsd_public == Some(false),
+            })
+            .collect()
+    }
 }
 
 /// Jira writes `+0000` where RFC 3339 has `+00:00`.
@@ -309,6 +374,21 @@ impl RawIssue {
         for comment in &mut comments.comments {
             adf::name_media(&mut comment.body, &names);
         }
+    }
+
+    pub fn subtask_ids(&self) -> Vec<&str> {
+        let subtasks = self.fields.subtasks.iter().flatten();
+        subtasks.map(|each| each.id.as_str()).collect()
+    }
+
+    /// Puts its subtasks in the order of `keys`, and those it lacks last.
+    pub fn order_subtasks(&mut self, keys: &[String]) {
+        self.fields.subtasks.iter_mut().for_each(|subtasks| {
+            subtasks.sort_by_key(|each| {
+                let at = keys.iter().position(|key| *key == each.key);
+                at.unwrap_or(keys.len())
+            })
+        });
     }
 
     /// A comment on it can reach the customer who opened it.
@@ -383,25 +463,19 @@ impl RawIssue {
                 to: each.to.status(),
             })
             .collect();
-        let older_comments = comments
-            .total
-            .saturating_sub(comments.comments.len() as u32);
-        let comments = comments
-            .comments
+        let subtasks = self
+            .fields
+            .subtasks
+            .take()
+            .unwrap_or_default()
             .into_iter()
-            .rev()
-            .map(|comment| IssueComment {
-                id: comment.id,
-                reply_to: comment.parent_id.map(|id| id.to_string()),
-                mine: me.is_some()
-                    && comment.author.as_ref().map(|user| user.account_id.as_str()) == me,
-                locked: adf::is_lossy(&comment.body),
-                author: comment.author.map(|user| user.name()),
-                body: adf::to_markdown(&comment.body),
-                created_at: moment(&comment.created),
-                internal: has_customer && comment.jsd_public == Some(false),
+            .map(|each| Subtask {
+                key: each.key,
+                title: each.fields.summary.unwrap_or_default(),
+                status: each.fields.status.status(),
             })
             .collect();
+        let older_comments = comments.older();
         IssueDetail {
             description: adf::to_markdown(&description),
             description_locked: adf::is_lossy(&description),
@@ -409,9 +483,11 @@ impl RawIssue {
             labels,
             sprint,
             parent,
+            subtasks,
+            subtasks_unranked: false,
             moves,
             attachments,
-            comments,
+            comments: comments.read(has_customer, me),
             older_comments,
             has_customer,
             allowed,

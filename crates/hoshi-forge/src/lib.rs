@@ -19,7 +19,8 @@ use hoshi_core::{
     PullRequestLabel, RemoteRepository, ReviewerCandidate,
 };
 pub use jira::{
-    IssueTracker, Jira, JiraCredentials, is_key as is_issue_key, parse_issue_url, place_pictures,
+    IssueTracker, JIRA_ORDER_SCOPES, JIRA_SCOPES, Jira, JiraCredentials, is_key as is_issue_key,
+    parse_issue_url, place_pictures,
 };
 pub use remote::{
     RepositoryRef, parse_pull_request_url, parse_remote, parse_repository_name,

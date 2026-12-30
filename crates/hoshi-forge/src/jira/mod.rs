@@ -7,8 +7,8 @@ use crate::ForgeError;
 use adf::ATTACHMENT_SCHEME;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hoshi_core::{
-    Issue, IssueAction, IssueAttachment, IssueDetail, IssuePermissions, IssuePerson, NewIssue,
-    TrackerAccount,
+    Issue, IssueAction, IssueAttachment, IssueComment, IssueDetail, IssuePermissions, IssuePerson,
+    NewIssue, TrackerAccount,
 };
 use model::{RawComments, RawIssue, RawKind, RawUser};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,17 @@ const PAGE: usize = 50;
 const PROJECT_PAGES: usize = 20;
 const PROJECTS_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const FIELDS: &str = "summary,status,issuetype,priority,project,assignee,updated";
-const MORE_FIELDS: &str = "reporter,labels,parent,attachment,description";
+const MORE_FIELDS: &str = "reporter,labels,parent,subtasks,attachment,description";
+/// Pages of comments read back to those already known: 500 comments or more, as each page
+/// repeats one of the page before.
+const COMMENT_PAGES: usize = 11;
+/// Issues Jira ranks at once.
+const RANKED_AT_ONCE: usize = 50;
+const RANK_SCOPE: &str = "write:issue:jira-software";
+/// What a token with scopes needs.
+pub const JIRA_SCOPES: [&str; 3] = ["read:jira-work", "write:jira-work", "read:jira-user"];
+/// What it needs besides for agents to order subtasks.
+pub const JIRA_ORDER_SCOPES: [&str; 1] = [RANK_SCOPE];
 const SPRINT_FIELD: &str = "com.pyxis.greenhopper.jira:gh-sprint";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +157,11 @@ pub fn is_key(text: &str) -> bool {
     })
 }
 
+#[derive(Deserialize)]
+struct Keyed {
+    key: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
     Get,
@@ -170,12 +185,21 @@ pub trait IssueTracker: Send + Sync {
     /// The issues of a query in the tracker's own language.
     fn query(&self, query: &str, limit: usize) -> Result<Vec<Issue>, ForgeError>;
     fn issue(&self, key: &str) -> Result<IssueDetail, ForgeError>;
+    /// The latest comments of `key`, oldest first, and how many older ones it has. With `known`,
+    /// back to one of those, or to the first there is. Doesn't tell internal ones apart.
+    fn comments(
+        &self,
+        key: &str,
+        known: Option<&[String]>,
+    ) -> Result<(Vec<IssueComment>, u32), ForgeError>;
     /// Whom `key` can be assigned to, by name.
     fn people(&self, key: &str, query: &str) -> Result<Vec<IssuePerson>, ForgeError>;
     fn me(&self) -> Result<IssuePerson, ForgeError>;
     fn act(&self, key: &str, action: &IssueAction) -> Result<(), ForgeError>;
     /// Creates an issue and returns its key and page.
     fn create(&self, issue: &NewIssue) -> Result<(String, String), ForgeError>;
+    /// Deletes an issue for good. One with subtasks is refused.
+    fn delete(&self, key: &str) -> Result<(), ForgeError>;
     /// A file attached to an issue, up to `limit` bytes.
     fn attachment(&self, id: &str, limit: u64) -> Result<Vec<u8>, ForgeError>;
     /// The picture of a kind of issue, by [`Issue::kind_icon`].
@@ -516,6 +540,144 @@ impl Jira {
         Ok(raw.fields.issuetype.level())
     }
 
+    fn latest_comments(&self, key: &str) -> Result<RawComments, ForgeError> {
+        self.get(&format!(
+            "/rest/api/3/issue/{key}/comment?orderBy=-created&maxResults={PAGE}"
+        ))
+    }
+
+    fn comments_before(&self, key: &str, start: usize) -> Result<RawComments, ForgeError> {
+        self.get(&format!(
+            "/rest/api/3/issue/{key}/comment?orderBy=-created&maxResults={PAGE}&startAt={start}"
+        ))
+    }
+
+    /// The keys of the subtasks of `key` as Jira ranks them. `ids` are those a search could
+    /// not know of yet.
+    fn ranked_subtasks(&self, key: &str, ids: &[&str]) -> Result<Vec<String>, ForgeError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Found {
+            issues: Vec<Keyed>,
+            next_page_token: Option<String>,
+        }
+        let expected = ids.len();
+        let ids: Vec<u64> = ids.iter().filter_map(|id| id.parse().ok()).collect();
+        let mut body = json!({
+            "jql": format!("parent = {key} ORDER BY Rank ASC"),
+            "maxResults": 100,
+            "fields": ["summary"],
+            "reconcileIssues": &ids[..ids.len().min(RANKED_AT_ONCE)],
+        });
+        let mut keys = Vec::new();
+        loop {
+            let text = self.request(Method::Post, "/rest/api/3/search/jql", Some(&body))?;
+            let found: Found = parsed(&text)?;
+            let read = found.issues.len();
+            keys.extend(found.issues.into_iter().map(|each| each.key));
+            match found.next_page_token {
+                Some(token) if read > 0 && keys.len() < expected => {
+                    body["nextPageToken"] = json!(token);
+                }
+                _ => return Ok(keys),
+            }
+        }
+    }
+
+    /// Ranks the subtasks of `key` as `order` has them: each one after the one before it.
+    fn order_subtasks(&self, key: &str, order: &[String]) -> Result<(), ForgeError> {
+        #[derive(Deserialize)]
+        struct Raw {
+            fields: Fields,
+        }
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default)]
+            subtasks: Option<Vec<Keyed>>,
+        }
+        let raw: Raw = self.get(&format!("/rest/api/3/issue/{key}?fields=subtasks"))?;
+        let has: Vec<String> = raw
+            .fields
+            .subtasks
+            .unwrap_or_default()
+            .into_iter()
+            .map(|each| each.key)
+            .collect();
+        let whole = has.len() == order.len() && has.iter().all(|key| order.contains(key));
+        let Some((first, rest)) = order.split_first().filter(|_| whole) else {
+            return Err(ForgeError::Rejected(format!(
+                "the order must have each subtask of {key} once: {}",
+                match has.is_empty() {
+                    true => "it has none".to_owned(),
+                    false => has.join(", "),
+                }
+            )));
+        };
+        let mut after = first;
+        for (index, some) in rest.chunks(RANKED_AT_ONCE).enumerate() {
+            self.rank(some, after).map_err(|error| match index {
+                0 => error,
+                _ => ForgeError::Rejected(format!(
+                    "only the first {} subtasks were ordered, read them again before going on: {error}",
+                    index * RANKED_AT_ONCE + 1
+                )),
+            })?;
+            after = &some[some.len() - 1];
+        }
+        Ok(())
+    }
+
+    fn rank(&self, issues: &[String], after: &str) -> Result<(), ForgeError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            entries: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Entry {
+            #[serde(default)]
+            issue_key: String,
+            status: u16,
+            #[serde(default)]
+            errors: Vec<String>,
+        }
+        let body = json!({ "issues": issues, "rankAfterIssue": after });
+        let has_scopes = self.credentials()?.cloud_id.is_some();
+        let answer = self.request(Method::Put, "/rest/agile/1.0/issue/rank", Some(&body));
+        let text = answer.map_err(|error| match error {
+            // The issue was just read, so what is missing is what ranks it.
+            ForgeError::NotFound => ForgeError::Rejected(
+                "Jira found nothing to rank: the site doesn't rank issues, or a subtask is gone"
+                    .into(),
+            ),
+            ForgeError::Unauthorized if has_scopes => ForgeError::Forbidden {
+                message: format!("the API token lacks the scope {RANK_SCOPE}"),
+                scopes: vec![RANK_SCOPE.into()],
+            },
+            error => error,
+        })?;
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        let refused: Vec<String> = parsed::<Answer>(&text)?
+            .entries
+            .into_iter()
+            .filter(|entry| !(200..300).contains(&entry.status))
+            .map(|entry| match entry.errors.is_empty() {
+                true => format!("{}: HTTP {}", entry.issue_key, entry.status),
+                false => format!("{}: {}", entry.issue_key, entry.errors.join(" ")),
+            })
+            .collect();
+        match refused.is_empty() {
+            true => Ok(()),
+            false => Err(ForgeError::Rejected(format!(
+                "not every subtask moved. {}",
+                refused.join("; ")
+            ))),
+        }
+    }
+
     fn has_customer(&self, key: &str) -> Result<bool, ForgeError> {
         let raw: RawIssue = self.get(&format!("/rest/api/3/issue/{key}?fields={FIELDS}"))?;
         Ok(raw.has_customer())
@@ -647,11 +809,7 @@ impl IssueTracker for Jira {
         let site = self.credentials()?.site;
         let sprint = self.sprint_field();
         let (raw, comments, allowed, me) = std::thread::scope(|scope| {
-            let comments = scope.spawn(|| {
-                self.get::<RawComments>(&format!(
-                    "/rest/api/3/issue/{key}/comment?orderBy=-created&maxResults={PAGE}"
-                ))
-            });
+            let comments = scope.spawn(|| self.latest_comments(key));
             let allowed = scope.spawn(|| self.permissions(key));
             let me = scope.spawn(|| self.me().ok());
             let sprint = sprint.as_deref().map(|id| format!(",{id}"));
@@ -677,8 +835,57 @@ impl IssueTracker for Jira {
         });
         let (mut raw, mut comments) = (raw?, comments?);
         raw.name_pictures(&mut comments, |id| self.media_id(id));
+        let subtasks = raw.subtask_ids();
+        let order = match subtasks.len() {
+            0 | 1 => None,
+            _ => Some(self.ranked_subtasks(key, &subtasks).unwrap_or_default()),
+        };
+        if let Some(order) = &order {
+            raw.order_subtasks(order);
+        }
         let me = me.as_ref().map(|me| me.id.as_str());
-        Ok(raw.detail(&site, comments, sprint.as_deref(), allowed, me))
+        let mut detail = raw.detail(&site, comments, sprint.as_deref(), allowed, me);
+        detail.subtasks_unranked = order.is_some_and(|order| {
+            let mut subtasks = detail.subtasks.iter();
+            !subtasks.all(|each| order.contains(&each.key))
+        });
+        Ok(detail)
+    }
+
+    fn comments(
+        &self,
+        key: &str,
+        known: Option<&[String]>,
+    ) -> Result<(Vec<IssueComment>, u32), ForgeError> {
+        if !is_key(key) {
+            return Err(ForgeError::NotFound);
+        }
+        let me = self.me()?;
+        let mut comments = self.latest_comments(key)?;
+        for _ in 1..COMMENT_PAGES {
+            let reached = known.is_none_or(|known| comments.has_any(known));
+            if reached || comments.older() == 0 {
+                break;
+            }
+            let read = comments.len();
+            let page = self.comments_before(key, read.saturating_sub(1))?;
+            // Each page starts with the last one read: without it, some were deleted meanwhile
+            // and the page skipped others.
+            let follows = comments
+                .oldest()
+                .is_some_and(|oldest| page.has_any(&[oldest.to_owned()]));
+            if !follows {
+                return Err(ForgeError::Unexpected(
+                    "the comments changed while they were read".into(),
+                ));
+            }
+            comments.extend(page);
+            if comments.len() == read {
+                break;
+            }
+        }
+        let older = comments.older();
+        Ok((comments.read(false, Some(&me.id)), older))
     }
 
     fn people(&self, key: &str, query: &str) -> Result<Vec<IssuePerson>, ForgeError> {
@@ -740,6 +947,7 @@ impl IssueTracker for Jira {
                 let path = format!("{path}/comment/{}", comment_id(id)?);
                 return self.request(Method::Delete, &path, None).map(drop);
             }
+            IssueAction::OrderSubtasks { subtasks } => return self.order_subtasks(key, subtasks),
             IssueAction::Move { id } => (
                 Method::Post,
                 format!("{path}/transitions"),
@@ -821,6 +1029,14 @@ impl IssueTracker for Jira {
         let key = parsed::<Created>(&text)?.key;
         let url = format!("https://{site}/browse/{key}");
         Ok((key, url))
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ForgeError> {
+        if !is_key(key) {
+            return Err(ForgeError::NotFound);
+        }
+        let path = format!("/rest/api/3/issue/{key}?deleteSubtasks=false");
+        self.request(Method::Delete, &path, None).map(drop)
     }
 
     fn attachment(&self, id: &str, limit: u64) -> Result<Vec<u8>, ForgeError> {

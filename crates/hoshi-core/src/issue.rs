@@ -90,6 +90,47 @@ pub struct IssueParent {
     pub title: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subtask {
+    pub key: String,
+    pub title: String,
+    pub status: IssueStatus,
+}
+
+/// What an update on a watched issue told the agent, for the UI to name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueUpdate {
+    pub key: String,
+    /// Comments since the last update.
+    pub comments: u32,
+    /// It was deleted, or the account no longer sees it.
+    pub gone: bool,
+    /// The watch ended with this update.
+    pub stopped: bool,
+}
+
+/// The issue a thread's agent waits for comments on, and what it was told so far. Kept across
+/// restarts, so comments from while hoshi was closed still wake the agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueWatch {
+    pub site: String,
+    /// The id of the account it was asked with. Another one sees other comments, and other
+    /// ones are its own.
+    #[serde(default)]
+    pub account: String,
+    pub key: String,
+    /// The ids of the comments last read, which are the latest ones.
+    pub told: Vec<String>,
+    /// When the oldest of them was made, if there are older ones, which aren't news when a
+    /// deleted comment brings them back into the latest. RFC 3339.
+    pub since: Option<String>,
+    /// Updates since the agent asked to watch it.
+    pub wakes: u32,
+}
+
 /// An account an issue can be assigned to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +165,12 @@ pub struct IssueDetail {
     pub labels: Vec<String>,
     pub sprint: Option<String>,
     pub parent: Option<IssueParent>,
+    /// In the order Jira ranks them.
+    #[serde(default)]
+    pub subtasks: Vec<Subtask>,
+    /// Jira didn't tell the order of all of them.
+    #[serde(default)]
+    pub subtasks_unranked: bool,
     /// Empty when the account can't move it.
     pub moves: Vec<IssueMove>,
     pub attachments: Vec<IssueAttachment>,
@@ -165,6 +212,10 @@ pub enum IssueAction {
         title: Option<String>,
         /// Markdown.
         description: Option<String>,
+    },
+    /// Every subtask of it, by key, first to last.
+    OrderSubtasks {
+        subtasks: Vec<String>,
     },
 }
 

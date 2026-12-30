@@ -332,6 +332,21 @@ impl ThreadDetails {
                 place = place.child(pr_row);
             }
         }
+        let issues = self.workspace.read(cx).issues.clone();
+        for issue in issues.read(cx).of_thread(thread_id) {
+            let detail = issues.read(cx).shown(&issue.key).detail;
+            let row = issue_row(&issue, detail.as_ref().map(|detail| &detail.issue), &colors);
+            let issues = issues.clone();
+            place = place.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                if issue.own {
+                    this.show(Surface::Issue, cx);
+                } else {
+                    Issues::browse(&issues, &issue.key, cx);
+                    this.popover_open = false;
+                    cx.notify();
+                }
+            })));
+        }
         if let Some(changes) = changes.filter(|changes| changes.files > 0) {
             place = place.child(
                 row("details-diff", &colors)
