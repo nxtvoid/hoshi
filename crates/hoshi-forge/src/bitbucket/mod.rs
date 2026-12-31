@@ -49,9 +49,10 @@ const COMMENTS_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const REVIEW_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long a workspace's members are kept while someone types a name.
 const MEMBERS_FRESH_FOR: Duration = Duration::from_secs(60);
-/// A merge Bitbucket hasn't finished when it answers is asked about this often, this many times.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A merge Bitbucket hasn't finished when it answers is asked about this often, for this long.
 const MERGE_POLL_EVERY: Duration = Duration::from_secs(1);
-const MERGE_POLLS: usize = 15;
+const MERGE_FOLLOWED_FOR: Duration = Duration::from_secs(15);
 /// Diffs past this size come without patches, like GitHub's.
 const MAX_DIFF_BYTES: u64 = 8 * 1024 * 1024;
 const ALL_STATES: &str = "state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED";
@@ -250,7 +251,7 @@ impl Bitbucket {
     pub fn new(source: impl Fn() -> Option<BitbucketCredentials> + Send + Sync + 'static) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .max_idle_age(Duration::from_secs(90))
             // Diffs redirect within the API; private repositories need the header there too.
             .redirect_auth_headers(RedirectAuthHeaders::SameHost)
@@ -299,6 +300,17 @@ impl Bitbucket {
     }
 
     fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Answer, ForgeError> {
+        self.call_within(REQUEST_TIMEOUT, method, path, body)
+    }
+
+    fn call_within(
+        &self,
+        timeout: Duration,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Answer, ForgeError> {
+        let timeout = Some(timeout);
         let url = if path.starts_with('/') {
             format!("{}{path}", self.api)
         } else if path.starts_with(&format!("{}/", self.api)) {
@@ -315,11 +327,17 @@ impl Bitbucket {
             Method::Get => self
                 .agent
                 .get(&url)
+                .config()
+                .timeout_global(timeout)
+                .build()
                 .header("Authorization", &authorization)
                 .call(),
             Method::Delete => self
                 .agent
                 .delete(&url)
+                .config()
+                .timeout_global(timeout)
+                .build()
                 .header("Authorization", &authorization)
                 .call(),
             // Bitbucket refuses JSON that is empty, so a request without a body says nothing
@@ -329,6 +347,9 @@ impl Bitbucket {
                     Method::Post => self.agent.post(&url),
                     _ => self.agent.put(&url),
                 }
+                .config()
+                .timeout_global(timeout)
+                .build()
                 .header("Authorization", &authorization);
                 match &payload {
                     Some(payload) => request
@@ -515,33 +536,29 @@ impl Bitbucket {
     }
 
     /// Waits a while for a merge Bitbucket took but hadn't finished, to tell why it failed.
-    /// One in a merge queue, or still running after that, is left to show in the pull request.
+    /// One in a merge queue, still running after that, or whose state can't be read, is left
+    /// to show in the pull request.
     fn follow_merge(&self, task: &str) -> Result<(), ForgeError> {
-        #[derive(Deserialize)]
-        struct MergeTask {
-            #[serde(default)]
-            task_status: String,
-            queued_pullrequest: Option<Value>,
-        }
-        for poll in 0..MERGE_POLLS {
-            if poll > 0 {
-                std::thread::sleep(MERGE_POLL_EVERY);
+        let until = Instant::now() + MERGE_FOLLOWED_FOR;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
             }
-            match self.get::<MergeTask>(task) {
-                Ok(task) if task.task_status == "SUCCESS" || task.queued_pullrequest.is_some() => {
-                    return Ok(());
-                }
-                Err(error @ (ForgeError::Rejected(_) | ForgeError::Conflict(_))) => {
-                    return Err(error);
-                }
-                Ok(_) | Err(ForgeError::Network(_)) => {}
+            let reply = self
+                .call_within(left, Method::Get, task, None)
+                .and_then(read_reply);
+            match reply.map(merge_progress) {
+                Ok(MergeProgress::Failed(error)) => return Err(error),
+                Ok(MergeProgress::Left) => return Ok(()),
+                Ok(MergeProgress::Running) | Err(ForgeError::Network(_)) => {}
                 Err(error) => {
                     eprintln!("hoshi: following a Bitbucket merge failed: {error}");
                     return Ok(());
                 }
             }
+            std::thread::sleep(MERGE_POLL_EVERY);
         }
-        Ok(())
     }
 
     fn diffstat(
@@ -998,6 +1015,40 @@ impl Bitbucket {
         let mut body = actions::reviewer_list(&current.reviewer_uuids(), &[], &[]);
         body["draft"] = json!(draft);
         self.request(Method::Put, &path, Some(&body)).map(drop)
+    }
+}
+
+enum MergeProgress {
+    Running,
+    Failed(ForgeError),
+    /// Done, queued, or not told.
+    Left,
+}
+
+/// What Bitbucket says of a merge it took. A failed one answers with an error, which is not
+/// to be taken for a failure to read it.
+fn merge_progress(reply: Reply) -> MergeProgress {
+    match reply.status {
+        200..=299 => {
+            let task: Value = serde_json::from_str(&reply.text).unwrap_or_default();
+            if task.get("error").is_some() {
+                MergeProgress::Failed(ForgeError::Rejected(rejection_message(
+                    &reply.text,
+                    reply.status,
+                )))
+            } else if task["task_status"] == "PENDING" && task["queued_pullrequest"].is_null() {
+                MergeProgress::Running
+            } else {
+                MergeProgress::Left
+            }
+        }
+        400 | 403 | 409 | 422 => match reply.into_result() {
+            Err(ForgeError::Forbidden { scopes, .. }) if !scopes.is_empty() => MergeProgress::Left,
+            Err(error) => MergeProgress::Failed(error),
+            Ok(_) => MergeProgress::Left,
+        },
+        408 | 500..=599 => MergeProgress::Running,
+        _ => MergeProgress::Left,
     }
 }
 
@@ -1888,7 +1939,7 @@ mod tests {
         let read = format!("GET {path}?{WITH_STRATEGIES}");
         let task = format!("{path}/merge/task-status/9");
         let asked = format!("GET {task}");
-        let merge = |first: Option<&str>, status: u16, then: &str| {
+        let merge = |first: Option<(u16, &str)>, status: u16, then: &str| {
             let api = crate::fake::FakeApi::start([
                 (
                     read.as_str(),
@@ -1903,8 +1954,8 @@ mod tests {
                 202,
                 &format!("{}{task}", api.url),
             );
-            if let Some(first) = first {
-                api.answer_once(&asked, 200, first);
+            if let Some((status, first)) = first {
+                api.answer_once(&asked, status, first);
             }
             let action = PullRequestAction::Merge {
                 method: MergeMethod::Merge,
@@ -1919,10 +1970,25 @@ mod tests {
                 .count();
             (done, polls)
         };
-        let pending = r#"{"task_status":"PENDING"}"#;
+        let pending = (200, r#"{"task_status":"PENDING"}"#);
+        for first in [pending, (408, ""), (503, "")] {
+            assert_eq!(
+                merge(Some(first), 200, r#"{"task_status":"SUCCESS"}"#),
+                (Ok(()), 2)
+            );
+        }
+        for (status, unknown) in [(404, "{}"), (429, "{}"), (200, "{}")] {
+            assert_eq!(merge(None, status, unknown), (Ok(()), 1));
+        }
         assert_eq!(
-            merge(Some(pending), 200, r#"{"task_status":"SUCCESS"}"#),
-            (Ok(()), 2)
+            merge(None, 403, r#"{"error":{"message":"Branch restricted"}}"#),
+            (
+                Err(ForgeError::Forbidden {
+                    message: "Branch restricted".into(),
+                    scopes: Vec::new(),
+                }),
+                1
+            )
         );
         assert_eq!(
             merge(

@@ -5936,6 +5936,8 @@ fn a_git_action_commits_on_a_new_branch_and_pushes_it() {
 struct FakeBitbucket {
     /// Merges wait in a queue instead of landing.
     queues: std::sync::atomic::AtomicBool,
+    /// Pull requests can't be read once something was done to them.
+    unreadable_after: std::sync::atomic::AtomicBool,
     opened: Mutex<Vec<hoshi_forge::NewPullRequest>>,
     opened_in: Mutex<Vec<RepositoryRef>>,
     /// The detail of every opened pull request, when they have one.
@@ -6025,6 +6027,9 @@ impl Forge for FakeBitbucket {
             .map(Self::pull_request))
     }
     fn pull_request(&self, _: &RepositoryRef, number: u32) -> Result<PullRequest, ForgeError> {
+        if self.unreadable_after.load(Ordering::Relaxed) && !self.acted.lock().unwrap().is_empty() {
+            return Err(ForgeError::Network("timed out".into()));
+        }
         self.opened
             .lock()
             .unwrap()
@@ -9472,7 +9477,22 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
     approve("feedfacefeed").unwrap();
     *forge.pushed.lock().unwrap() = Some("0123456789ab".into());
     let merged = act(serde_json::json!({ "action": "merge", "head": "feedfacefeed" })).unwrap();
-    assert!(merged["warning"].as_str().unwrap().contains("0123456789ab"));
+    let warning = merged["warning"].as_str().unwrap();
+    assert!(warning.contains("0123456789ab") && warning.contains("was merged"));
+
+    forge.unreadable_after.store(true, Ordering::Relaxed);
+    forge.acted.lock().unwrap().clear();
+    let merged = act(serde_json::json!({ "action": "merge", "head": "0123456789ab" })).unwrap();
+    assert!(merged.get("unconfirmed").is_some());
+    assert!(merged.get("done").is_none() && merged.get("pending").is_none());
+    forge.acted.lock().unwrap().clear();
+    let approved = approve("0123456789ab").unwrap();
+    assert!(
+        approved["warning"]
+            .as_str()
+            .unwrap()
+            .contains("couldn't be read")
+    );
 }
 
 #[test]

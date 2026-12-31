@@ -531,12 +531,23 @@ fn act(
     ready()?;
     act(&action)?;
     let mut answer = json!({ "done": true, "number": target.number });
-    let after = decided.then(|| target.summary().ok()).flatten();
+    let after = decided.then(|| target.summary());
+    let unread = matches!(after, Some(Err(_)));
+    let after = after.and_then(Result::ok);
     let merges = matches!(action, PullRequestAction::Merge { .. });
     let merged = after
         .as_ref()
         .is_some_and(|summary| summary.state == PullRequestState::Merged);
-    if merges && !merged {
+    if merges && unread {
+        answer = json!({
+            "number": target.number,
+            "unconfirmed": "Bitbucket accepted the merge, but the pull request couldn't be read afterwards, so it isn't known whether it merged. Check with pull_request_read before telling the user, and don't merge again until then.",
+        });
+    } else if unread {
+        answer["warning"] = json!(
+            "the pull request couldn't be read after approving it, so a push may have come in between: check its head with pull_request_read, and tell the user if it isn't the commit you read"
+        );
+    } else if merges && !merged {
         answer["done"] = json!(false);
         answer["pending"] = json!(
             "Bitbucket accepted the merge but doesn't show it as merged yet: it may be in a merge queue, and it can still fail. Tell the user it isn't merged yet, and don't merge again; pull_request_read shows its state."
