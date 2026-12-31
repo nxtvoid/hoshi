@@ -28,8 +28,10 @@ pub struct Changes {
 
 static DEFAULT_BRANCHES_SEEN: Mutex<Option<HashMap<String, (String, Instant)>>> = Mutex::new(None);
 
-/// What each folder's branch last changed.
-static BRANCHES_COMPARED: Mutex<Option<HashMap<String, BranchComparison>>> = Mutex::new(None);
+/// What a folder's branch last changed, locked while it is compared.
+type LastComparison = Arc<Mutex<Option<BranchComparison>>>;
+
+static BRANCHES_COMPARED: Mutex<Option<HashMap<String, LastComparison>>> = Mutex::new(None);
 
 /// What a branch changed between two commits, which never varies.
 #[derive(Clone, Debug)]
@@ -98,14 +100,18 @@ pub fn branch_changes(dir: &str) -> Result<Option<BranchChanges>, String> {
     }))
 }
 
-/// Reads the same two commits only once, since a huge branch takes seconds.
+/// Reads the same two commits only once, even when asked twice at the same time, since a huge
+/// branch takes seconds.
 fn compare_branch(dir: &str, checkout: &Checkout, base: &Base) -> Result<BranchComparison, String> {
-    let seen = || {
-        BRANCHES_COMPARED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    };
-    if let Some(compared) = seen().get_or_insert_with(HashMap::new).get(dir)
+    let last = BRANCHES_COMPARED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .entry(dir.to_owned())
+        .or_default()
+        .clone();
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(compared) = last.as_ref()
         && compared.head == checkout.head
         && compared.against == base.commit
     {
@@ -122,9 +128,7 @@ fn compare_branch(dir: &str, checkout: &Checkout, base: &Base) -> Result<BranchC
         merge_base,
         files: Arc::new(files),
     };
-    seen()
-        .get_or_insert_with(HashMap::new)
-        .insert(dir.to_owned(), compared.clone());
+    *last = Some(compared.clone());
     Ok(compared)
 }
 
@@ -258,38 +262,53 @@ fn branch_base(dir: &str, checkout: &Checkout) -> Result<Option<Base>, String> {
         .as_deref()
         .and_then(|branch| git::branch_config(dir, branch, git::BASE_CONFIG));
     if let Some(name) = recorded
-        && let Some(base) = find_branch(dir, &[format!("origin/{name}"), name])?
+        && let Some(base) = find_branch(
+            dir,
+            &[
+                (
+                    format!("origin/{name}"),
+                    format!("refs/remotes/origin/{name}"),
+                ),
+                (name.clone(), format!("refs/heads/{name}")),
+            ],
+        )?
     {
         return Ok(Some(base));
     }
     let Ok(name) = default_branch(dir) else {
         return Ok(None);
     };
-    if let Some(base) = find_branch(dir, &[name])? {
+    if let Some(base) = find_branch(dir, &[default_reference(name)])? {
         return Ok(Some(base));
     }
     forget_default_branch(dir);
     match default_branch(dir) {
-        Ok(name) => find_branch(dir, &[name]),
+        Ok(name) => find_branch(dir, &[default_reference(name)]),
         Err(_) => Ok(None),
     }
 }
 
-/// The first of `names` that exists, read by its full ref: a tag may share a branch's name.
-fn find_branch(dir: &str, names: &[String]) -> Result<Option<Base>, String> {
-    let reference = |name: &str| match name.strip_prefix("origin/") {
-        Some(_) => format!("refs/remotes/{name}"),
-        None => format!("refs/heads/{name}"),
+/// The default branch with its full ref: origin's, unless it only exists here.
+fn default_reference(name: String) -> (String, String) {
+    let reference = if name.starts_with("origin/") {
+        format!("refs/remotes/{name}")
+    } else {
+        format!("refs/heads/{name}")
     };
-    let references: Vec<String> = names.iter().map(|name| reference(name)).collect();
+    (name, reference)
+}
+
+/// The first of `candidates`, each a name and its full ref, that exists. A tag may share a
+/// branch's name, so the name alone won't do.
+fn find_branch(dir: &str, candidates: &[(String, String)]) -> Result<Option<Base>, String> {
     let mut args = vec!["for-each-ref", "--format=%(refname) %(objectname)"];
-    args.extend(references.iter().map(String::as_str));
+    args.extend(candidates.iter().map(|(_, reference)| reference.as_str()));
     let found = git::stdout(dir, &args)?;
     let commits: HashMap<&str, &str> = found
         .lines()
         .filter_map(|line| line.trim().split_once(' '))
         .collect();
-    Ok(names.iter().zip(&references).find_map(|(name, reference)| {
+    Ok(candidates.iter().find_map(|(name, reference)| {
         commits.get(reference.as_str()).map(|commit| Base {
             name: name.clone(),
             commit: (*commit).to_owned(),
@@ -692,6 +711,48 @@ mod tests {
         git::set_branch_config(&dir, "feature", git::BASE_CONFIG, "dev").unwrap();
 
         assert!(branch_changes(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_local_base_named_like_one_of_origin_is_found() {
+        let (repo, dir) = repository("diff-origin-like-base");
+        commit(&repo, "notes.txt", "one\n");
+        git::stdout(&dir, &["switch", "-c", "origin/dev"]).unwrap();
+        commit(&repo, "base.txt", "x\n");
+        git::stdout(&dir, &["switch", "-c", "feature"]).unwrap();
+        commit(&repo, "feature.txt", "x\n");
+        git::set_branch_config(&dir, "feature", git::BASE_CONFIG, "origin/dev").unwrap();
+
+        let changes = branch_changes(&dir).unwrap().unwrap();
+
+        assert_eq!(
+            (changes.base.as_str(), changes.summary.files),
+            ("origin/dev", 1)
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn comparisons_asked_at_the_same_time_share_one_read() {
+        let (repo, dir) = repository("diff-shared-read");
+        commit(&repo, "notes.txt", "one\n");
+        git::stdout(&dir, &["switch", "-c", "feature"]).unwrap();
+        commit(&repo, "notes.txt", "two\n");
+        let at = checkout(&dir).unwrap().unwrap();
+        let base = branch_base(&dir, &at).unwrap().unwrap();
+        let start = std::sync::Barrier::new(2);
+        let read = || {
+            start.wait();
+            compare_branch(&dir, &at, &base).unwrap().files
+        };
+
+        let (first, second) = thread::scope(|threads| {
+            let first = threads.spawn(read);
+            (read(), first.join().unwrap())
+        });
+
+        assert!(Arc::ptr_eq(&first, &second));
         let _ = std::fs::remove_dir_all(&repo);
     }
 

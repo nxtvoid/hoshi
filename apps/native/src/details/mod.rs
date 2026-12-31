@@ -32,8 +32,7 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 use hoshi_core::{
     BranchChanges, ChangesSummary, CommandError, DiffScope, Editor, GitAction, GitActionRequest,
-    GitActionResult, GitStatus, LocalServer, PullRequest, PullRequestState, Thread, ThreadItem,
-    UsageLimits,
+    GitActionResult, GitStatus, LocalServer, PullRequestState, Thread, ThreadItem, UsageLimits,
 };
 use hoshi_ui::prelude::*;
 use prefs::{Prefs, editor_label, open_shortcut, open_target};

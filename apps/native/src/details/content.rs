@@ -316,7 +316,7 @@ impl ThreadDetails {
                 _ if removed => None,
                 Some(Some(changes)) if changes.branch.as_deref() != shown => None,
                 Some(Some(changes)) => {
-                    let changes = place_rows::still_to_merge(changes, pull_request.as_ref());
+                    let changes = changes.still_to_merge(pull_request.as_ref());
                     Some(self.branch_total(&changes, &colors, cx))
                 }
                 Some(None) if clean => Some(place_rows::clean_label(&colors)),

@@ -232,24 +232,3 @@ pub(super) fn clean_label(colors: &Colors) -> AnyElement {
         .child(m::checkout_clean())
         .into_any_element()
 }
-
-/// What the branch still has to give: nothing once a pull request merged the commit it is at,
-/// even squashed, which git alone can't tell.
-pub(super) fn still_to_merge(
-    changes: &BranchChanges,
-    pull_request: Option<&PullRequest>,
-) -> BranchChanges {
-    let merged = pull_request.is_some_and(|pull_request| {
-        pull_request.state == PullRequestState::Merged
-            && pull_request.head_sha.as_deref() == Some(changes.head.as_str())
-    });
-    let mut changes = changes.clone();
-    if merged {
-        changes.summary = ChangesSummary {
-            files: 0,
-            additions: 0,
-            deletions: 0,
-        };
-    }
-    changes
-}

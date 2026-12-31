@@ -1,3 +1,4 @@
+use crate::{PullRequest, PullRequestState};
 use serde::{Deserialize, Serialize};
 
 /// Where hoshi can open a thread's folder: a code editor, or the system's file manager.
@@ -80,4 +81,73 @@ pub struct BranchChanges {
     /// The commit the branch is at.
     pub head: String,
     pub summary: ChangesSummary,
+}
+
+impl BranchChanges {
+    /// What the branch still has to give: nothing once a pull request merged the commit it is
+    /// at, even squashed, which git alone can't tell.
+    pub fn still_to_merge(&self, pull_request: Option<&PullRequest>) -> Self {
+        let merged = pull_request.is_some_and(|pull_request| {
+            pull_request.state == PullRequestState::Merged
+                && pull_request.head_sha.as_deref() == Some(self.head.as_str())
+        });
+        let mut changes = self.clone();
+        if merged {
+            changes.summary = ChangesSummary {
+                files: 0,
+                additions: 0,
+                deletions: 0,
+            };
+        }
+        changes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ForgeKind;
+
+    #[test]
+    fn a_branch_merged_where_it_stands_has_nothing_left_to_give() {
+        let changes = BranchChanges {
+            branch: Some("fix/cache-key".into()),
+            base: "origin/main".into(),
+            head: "abc".into(),
+            summary: ChangesSummary {
+                files: 2,
+                additions: 5,
+                deletions: 1,
+            },
+        };
+        let pull_request = |state, head: &str| PullRequest {
+            forge: ForgeKind::Github,
+            number: 42,
+            title: "Fix cache key".into(),
+            url: "https://github.com/acme/shop/pull/42".into(),
+            author: None,
+            head_branch: "fix/cache-key".into(),
+            head_sha: Some(head.into()),
+            base_branch: "main".into(),
+            state,
+            checks: None,
+            unresolved_comments: 0,
+            open_tasks: 0,
+            changes_requested: false,
+            turn: None,
+            conflicts: false,
+            additions: 5,
+            deletions: 1,
+            updated_at: "2026-12-08T12:00:00Z".into(),
+        };
+        let files = |state, head| {
+            changes
+                .still_to_merge(Some(&pull_request(state, head)))
+                .summary
+                .files
+        };
+        assert_eq!(files(PullRequestState::Merged, "abc"), 0);
+        assert_eq!(files(PullRequestState::Merged, "older"), 2);
+        assert_eq!(files(PullRequestState::Open, "abc"), 2);
+    }
 }
