@@ -282,10 +282,11 @@ pub(crate) fn call(
             done
         }
         IMAGES => {
+            let open = image_requests::cards_open_now(&mut lock(&shared), caller);
             let target = target(&shared, caller, arguments, reads())?;
             let (summary, detail) = (target.summary()?, target.detail()?);
             drop(shared);
-            image_requests::request_images(weak, caller, &summary, &detail, arguments)
+            image_requests::request_images(weak, caller, &asked, open, &summary, &detail, arguments)
         }
         LOGS => logs(&target(&shared, caller, arguments, reads())?, arguments),
         RERUN => {

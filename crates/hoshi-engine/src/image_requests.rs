@@ -1,9 +1,10 @@
 //! Images of a Bitbucket pull request's comments an agent asks the user for, who pastes them
 //! in a card. Each one is kept by its address, so nobody is asked for it again.
 
+use crate::agent_repository::Moment;
 use crate::attachments::MAX_BYTES;
 use crate::comment_images::{self, address_hash};
-use crate::secret_requests::{Asked, DEFAULT_WAIT, ask};
+use crate::secret_requests::{Asked, Card, DEFAULT_WAIT, Waits, join, open, settle, wait_all};
 use crate::{Engine, State, delegation, lock};
 use hoshi_core::{
     Command, CommandError, CommentImage, ImageComment, ItemContent, PullRequest, PullRequestDetail,
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The most images one card asks for.
 const MAX_IMAGES: usize = 12;
@@ -87,13 +88,18 @@ fn quote(mut marked: String, images: &[CommentImage]) -> String {
     }
 }
 
-/// The file of the image at `url`, once the user pasted it, kept for another month.
-fn kept(folder: &Path, url: &str) -> Option<PathBuf> {
+/// The file of the image at `url`, once the user pasted it.
+fn file_of(folder: &Path, url: &str) -> Option<PathBuf> {
     let stem = address_hash(url);
-    let path = EXTENSIONS
+    EXTENSIONS
         .iter()
         .map(|extension| folder.join(format!("{stem}.{extension}")))
-        .find(|path| path.is_file())?;
+        .find(|path| path.is_file())
+}
+
+/// The file of the image at `url`, once the user pasted it, kept for another month.
+fn kept(folder: &Path, url: &str) -> Option<PathBuf> {
+    let path = file_of(folder, url)?;
     let _ = std::fs::File::options()
         .write(true)
         .open(&path)
@@ -164,11 +170,100 @@ fn write(folder: &Path, url: &str, image: &PastedImage) -> Result<Unpublished, S
     Ok(written)
 }
 
-/// The `pull_request_images` tool: shows a card with a slot for each image not kept yet and
-/// waits for the user.
+pub(crate) fn image_waits(state: &mut State) -> &mut Waits<()> {
+    &mut state.image_waits
+}
+
+/// The comments of `found` with an image of `ids`, with only those images.
+fn comments_with(
+    found: &[(ImageComment, Vec<CommentImage>)],
+    ids: &HashSet<&str>,
+) -> Vec<ImageComment> {
+    found
+        .iter()
+        .filter_map(|(comment, images)| {
+            let images: Vec<CommentImage> = images
+                .iter()
+                .filter(|image| ids.contains(image.id.as_str()))
+                .cloned()
+                .collect();
+            (!images.is_empty()).then(|| ImageComment {
+                images,
+                ..comment.clone()
+            })
+        })
+        .collect()
+}
+
+/// A card for images a call waits for, and the addresses of the images it asks for.
+pub(crate) struct SharedCard {
+    card: Card<()>,
+    asks_for: HashSet<String>,
+}
+
+/// The cards for images open in the caller's thread, to learn how they end. They stay open no
+/// longer for it.
+pub(crate) fn cards_open_now(state: &mut State, caller: &str) -> Vec<SharedCard> {
+    join_open_cards(state, caller, Duration::ZERO, |_| true)
+}
+
+/// Waits for the cards open in the caller's thread that ask for an image `wanted`, which stay
+/// open for `wait` from now at least.
+fn join_open_cards(
+    state: &mut State,
+    caller: &str,
+    wait: Duration,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<SharedCard> {
+    let State {
+        model, image_waits, ..
+    } = state;
+    model
+        .pending_requests(caller)
+        .into_iter()
+        .filter_map(|item| {
+            let ItemContent::ImageRequest { comments, .. } = &item.content else {
+                return None;
+            };
+            let asks_for: HashSet<String> = comments
+                .iter()
+                .flat_map(|comment| &comment.images)
+                .map(|image| image.url.clone())
+                .collect();
+            if !asks_for.iter().any(|url| wanted(url)) {
+                return None;
+            }
+            let card = join(image_waits, &item.id, wait)?;
+            Some(SharedCard { card, asks_for })
+        })
+        .collect()
+}
+
+/// The cards among `shared` that ask for images of `missing`, which keeps the rest.
+fn covering(
+    shared: Vec<SharedCard>,
+    urls: &HashMap<&str, &str>,
+    missing: &mut HashSet<&str>,
+) -> Vec<Card<()>> {
+    shared
+        .into_iter()
+        .filter_map(|SharedCard { card, asks_for }| {
+            let before = missing.len();
+            missing.retain(|id| !asks_for.contains(urls[id]));
+            (missing.len() < before).then_some(card)
+        })
+        .collect()
+}
+
+/// The `pull_request_images` tool: shows a card with a slot for each image not kept yet nor
+/// asked for in a card, and waits for the user. `earlier` are the cards open when the agent
+/// `asked`: what the user skipped in them since isn't asked for again. Nothing once the
+/// conversation left that moment or the user stopped its turn.
 pub(crate) fn request_images(
     weak: &Weak<Mutex<State>>,
     caller: &str,
+    asked: &Moment,
+    earlier: Vec<SharedCard>,
     pull_request: &PullRequest,
     detail: &PullRequestDetail,
     arguments: &Value,
@@ -201,46 +296,56 @@ pub(crate) fn request_images(
             pull_request.number
         ));
     }
-    let folder = {
-        let shared = weak.upgrade().ok_or("hoshi is closing")?;
-        lock(&shared).comment_images_dir.clone()
-    };
-    let mut asked = HashSet::new();
-    let missing: HashSet<&str> = wanted
-        .iter()
-        .copied()
-        .filter(|id| kept(&folder, urls[id]).is_none() && asked.insert(urls[id]))
-        .collect();
-    let comments: Vec<ImageComment> = found
-        .iter()
-        .filter_map(|(comment, images)| {
-            let images: Vec<CommentImage> = images
-                .iter()
-                .filter(|image| missing.contains(image.id.as_str()))
-                .cloned()
-                .collect();
-            (!images.is_empty()).then(|| ImageComment {
-                images,
-                ..comment.clone()
-            })
-        })
-        .collect();
-    let status = if comments.is_empty() {
-        "answered"
-    } else {
-        let content = ItemContent::ImageRequest {
-            number: pull_request.number,
-            comments,
-            status: RequestStatus::Pending,
-            given: None,
-        };
-        match ask(weak, caller, content, DEFAULT_WAIT, |state| {
-            &mut state.image_waits
-        })? {
-            Asked::Answered(()) => "answered",
-            Asked::Cancelled => "cancelled",
-            Asked::TimedOut => "timed_out",
+    let closing = "hoshi is closing";
+    let folder = lock(&*weak.upgrade().ok_or(closing)?)
+        .comment_images_dir
+        .clone();
+    for id in &wanted {
+        // The sweep of old files must not take it while the user answers.
+        kept(&folder, urls[id]);
+    }
+    let cards = {
+        let shared = weak.upgrade().ok_or(closing)?;
+        let mut state = lock(&shared);
+        if !state.agent_goes_on(caller, asked) {
+            return Err("the turn that asked for these images is over".into());
         }
+        let mut seen = HashSet::new();
+        let mut missing: HashSet<&str> = wanted
+            .iter()
+            .copied()
+            .filter(|id| file_of(&folder, urls[id]).is_none() && seen.insert(urls[id]))
+            .collect();
+        let still_open = join_open_cards(&mut state, caller, DEFAULT_WAIT, |url| {
+            missing.iter().any(|id| urls[id] == url)
+        });
+        let mut cards = covering(still_open, &urls, &mut missing);
+        cards.extend(covering(earlier, &urls, &mut missing));
+        let comments = comments_with(&found, &missing);
+        if !comments.is_empty() {
+            let content = ItemContent::ImageRequest {
+                number: pull_request.number,
+                comments,
+                status: RequestStatus::Pending,
+                given: None,
+            };
+            cards.push(open(
+                &mut state,
+                caller,
+                content,
+                DEFAULT_WAIT,
+                image_waits,
+            )?);
+        }
+        cards
+    };
+    let endings = wait_all(&cards, weak, caller, image_waits)?;
+    let status = if endings.iter().any(|how| matches!(how, Asked::Cancelled)) {
+        "cancelled"
+    } else if endings.iter().any(|how| matches!(how, Asked::TimedOut)) {
+        "timed_out"
+    } else {
+        "answered"
     };
     let (mut images, mut not_seen) = (Vec::new(), Vec::new());
     for id in wanted {
@@ -310,9 +415,7 @@ impl Engine {
             written.iter().for_each(Unpublished::withdraw);
             return Err(error);
         }
-        if let Some(waiter) = state.image_waits.remove(request_id) {
-            let _ = waiter.send(());
-        }
+        settle(&mut state.image_waits, request_id, &Asked::Answered(()));
         Ok(())
     }
 }
