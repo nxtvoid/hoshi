@@ -150,11 +150,11 @@ pub fn startup_row(phase: StartupPhase, provider: &str, colors: &Colors) -> AnyE
         .gap_2()
         .text_sm()
         .child(
-            svg()
-                .path(crate::composer::provider_mark(provider))
-                .size_4()
-                .flex_none()
-                .text_color(crate::composer::provider_tint(provider, colors)),
+            crate::providers::ProviderLogo::new(
+                crate::composer::provider_mark(provider),
+                crate::composer::provider_tint(provider, colors),
+            )
+            .size_4(),
         )
         .child(
             Shimmer::new(text)

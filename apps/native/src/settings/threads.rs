@@ -716,7 +716,7 @@ fn picker_trigger(
         .border_1()
         .border_color(colors.border)
         .text_sm()
-        .child(svg().path(mark).size_3p5().flex_none().text_color(tint))
+        .child(crate::providers::ProviderLogo::new(mark, tint).size_3p5())
         .child(div().font_weight(FontWeight::MEDIUM).child(name))
         .when_some(effort, |trigger, effort| {
             trigger.child(

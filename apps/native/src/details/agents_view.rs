@@ -218,11 +218,13 @@ impl ThreadDetails {
                 .flex()
                 .flex_none()
                 .child(
-                    svg()
-                        .debug_selector(move || mark_selector)
-                        .path(crate::composer::provider_mark(&agent.provider))
-                        .size_4()
-                        .text_color(crate::composer::provider_tint(&agent.provider, colors)),
+                    div().debug_selector(move || mark_selector).child(
+                        crate::providers::ProviderLogo::new(
+                            crate::composer::provider_mark(&agent.provider),
+                            crate::composer::provider_tint(&agent.provider, colors),
+                        )
+                        .size_4(),
+                    ),
                 )
                 .child(
                     div()

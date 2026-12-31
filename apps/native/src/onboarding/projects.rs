@@ -544,10 +544,8 @@ fn folder_row(
     let logos = folder.providers.iter().filter_map(|id| {
         let provider = crate::providers::known(id)?;
         Some(
-            svg()
-                .path(provider.mark)
-                .size(px(12.))
-                .text_color((provider.tint)(colors)),
+            crate::providers::ProviderLogo::new(provider.mark, (provider.tint)(colors))
+                .size(px(12.)),
         )
     });
     let path = folder.path.clone();

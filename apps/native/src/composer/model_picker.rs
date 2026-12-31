@@ -375,7 +375,7 @@ impl Composer {
             .cursor_pointer()
             .text_xs()
             .hover(|style| style.bg(colors.muted))
-            .child(svg().path(mark).size_3().flex_none().text_color(tint))
+            .child(crate::providers::ProviderLogo::new(mark, tint).size_3())
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
@@ -735,11 +735,17 @@ fn rail_button<H: PickerHost>(
                     .hover(move |style| style.text_color(foreground))
             }
         })
-        .child(svg().path(icon).size_4().text_color(if active {
-            tint
+        .child(if active {
+            crate::providers::ProviderLogo::new(icon, tint)
+                .size_4()
+                .into_any_element()
         } else {
-            colors.muted_foreground
-        }))
+            svg()
+                .path(icon)
+                .size_4()
+                .text_color(colors.muted_foreground)
+                .into_any_element()
+        })
         .on_click(move |_, window, cx| {
             let tab = tab.clone();
             this.update(cx, |this, cx| {
@@ -803,7 +809,7 @@ fn model_row<H: PickerHost>(
                         .justify_center()
                         .rounded_md()
                         .bg(tint.opacity(0.15))
-                        .child(svg().path(mark).size_3p5().text_color(tint)),
+                        .child(crate::providers::ProviderLogo::new(mark, tint).size_3p5()),
                 )
                 .child(
                     div()

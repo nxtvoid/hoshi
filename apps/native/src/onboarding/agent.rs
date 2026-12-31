@@ -279,7 +279,7 @@ impl Onboarding {
                     .py_1()
                     .when(state == AgentState::Off, |this| this.opacity(0.6))
                     .child(row_icon(
-                        svg().path(provider.mark).size(px(17.)).text_color(tint),
+                        crate::providers::ProviderLogo::new(provider.mark, tint).size(px(17.)),
                     ))
                     .child(
                         div()

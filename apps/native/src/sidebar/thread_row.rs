@@ -143,11 +143,11 @@ impl Sidebar {
                     .gap_2()
                     .min_w_0()
                     .child(
-                        svg()
-                            .path(crate::composer::provider_mark(&thread.provider))
-                            .size(px(14.))
-                            .flex_none()
-                            .text_color(crate::composer::provider_tint(&thread.provider, colors)),
+                        crate::providers::ProviderLogo::new(
+                            crate::composer::provider_mark(&thread.provider),
+                            crate::composer::provider_tint(&thread.provider, colors),
+                        )
+                        .size(px(14.)),
                     )
                     .child(
                         div()

@@ -200,11 +200,8 @@ pub fn render_chip(
     };
     let attachment = attachment_key(id).and_then(|key| attachments.get(&key));
     let mark = provider.map(|provider| {
-        svg()
-            .path(provider_mark(provider))
+        crate::providers::ProviderLogo::new(provider_mark(provider), tint)
             .size_3()
-            .flex_none()
-            .text_color(tint)
             .into_any_element()
     });
     let leading: Option<AnyElement> = mark.or_else(|| {

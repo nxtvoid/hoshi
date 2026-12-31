@@ -1,7 +1,7 @@
 //! The providers hoshi can run, as the screens that list them name and draw them.
 
 use crate::m;
-use gpui_kit::Hsla;
+use gpui_kit::*;
 use hoshi_core::{
     AntigravitySignInMethod, ChatGptPlan, DEFAULT_PROVIDER, ProviderSettings, ProviderSignInFailure,
 };
@@ -34,6 +34,45 @@ pub struct KnownProvider {
     pub switches_mut: fn(&mut ProviderSettings) -> (&mut bool, &mut bool),
     /// Where its limits show, which may depend on how it signs in.
     pub usage: fn(&ProviderSettings) -> UsageReport,
+}
+
+/// A provider's logo: in its own colors when it has several, else its mark in the tint.
+#[derive(IntoElement)]
+pub struct ProviderLogo {
+    mark: &'static str,
+    tint: Hsla,
+    style: StyleRefinement,
+}
+
+impl ProviderLogo {
+    pub fn new(mark: &'static str, tint: Hsla) -> Self {
+        Self {
+            mark,
+            tint,
+            style: StyleRefinement::default(),
+        }
+    }
+}
+
+impl Styled for ProviderLogo {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for ProviderLogo {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let mut logo = div().flex_none();
+        logo.style().refine(&self.style);
+        logo.child(match self.mark {
+            brand::ANTIGRAVITY => img(brand::ANTIGRAVITY_COLOR).size_full().into_any_element(),
+            mark => svg()
+                .path(mark)
+                .size_full()
+                .text_color(self.tint)
+                .into_any_element(),
+        })
+    }
 }
 
 pub static KNOWN_PROVIDERS: [KnownProvider; 4] = [

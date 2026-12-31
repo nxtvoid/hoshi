@@ -745,7 +745,7 @@ impl UpdatesButton {
             .justify_center()
             .rounded_lg()
             .bg(tint.opacity(0.15))
-            .child(svg().path(known.mark).size_4().text_color(tint));
+            .child(crate::providers::ProviderLogo::new(known.mark, tint).size_4());
         let action = version
             .update_command
             .clone()

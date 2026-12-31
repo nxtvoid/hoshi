@@ -341,10 +341,8 @@ impl SettingsView {
                     subtitle,
                 )
                 .leading(
-                    svg()
-                        .path(provider.mark)
-                        .size_4()
-                        .text_color((provider.tint)(&colors)),
+                    crate::providers::ProviderLogo::new(provider.mark, (provider.tint)(&colors))
+                        .size_4(),
                 )
                 .status(dot)
                 .control(switch)
@@ -393,10 +391,8 @@ impl SettingsView {
                 .items_center()
                 .gap_2()
                 .child(
-                    svg()
-                        .path(provider.mark)
-                        .size_4()
-                        .text_color((provider.tint)(&colors)),
+                    crate::providers::ProviderLogo::new(provider.mark, (provider.tint)(&colors))
+                        .size_4(),
                 )
                 .child(div().flex_1().child((provider.name)()))
                 .child(
@@ -679,10 +675,11 @@ impl SettingsView {
                             (provider.name)(),
                         )
                         .leading(
-                            svg()
-                                .path(provider.mark)
-                                .size_4()
-                                .text_color((provider.tint)(&colors)),
+                            crate::providers::ProviderLogo::new(
+                                provider.mark,
+                                (provider.tint)(&colors),
+                            )
+                            .size_4(),
                         )
                         .on_select(move |_, cx| {
                             this.update(cx, |this, cx| this.add_provider(id, cx)).ok();

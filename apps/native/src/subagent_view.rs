@@ -263,11 +263,11 @@ impl SubagentView {
                         .text_sm()
                         .shadow_xs()
                         .child(
-                            svg()
-                                .path(crate::composer::provider_mark(&provider))
-                                .size_4()
-                                .flex_none()
-                                .text_color(crate::composer::provider_tint(&provider, &colors)),
+                            crate::providers::ProviderLogo::new(
+                                crate::composer::provider_mark(&provider),
+                                crate::composer::provider_tint(&provider, &colors),
+                            )
+                            .size_4(),
                         )
                         .child(
                             div()
