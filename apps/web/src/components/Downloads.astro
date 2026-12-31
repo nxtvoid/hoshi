@@ -18,6 +18,11 @@ const platforms: { id: Platform; button: string; link: string }[] = [
     link: 'Debian and Ubuntu'
   }
 ]
+
+const macNote =
+  'For Macs with Apple silicon. Not signed by Apple yet: the first time, allow it in System Settings → Privacy & Security.'
+const note =
+  'mx-auto mt-2 max-w-[30rem] text-sm text-balance text-muted-foreground'
 ---
 
 <div class="flex flex-wrap justify-center gap-2.5">
@@ -63,16 +68,10 @@ const platforms: { id: Platform; button: string; link: string }[] = [
     }
   </span>
 </p>
-<p
-  data-for-platform="macos"
-  hidden
-  class="mx-auto mt-2 max-w-[30rem] text-sm text-balance text-muted-foreground"
->
-  <span data-clear>
-    For Macs with Apple silicon. Not signed by Apple yet: the first time, allow it
-    in System Settings → Privacy & Security.
-  </span>
+<p data-for-platform="macos" hidden class={note}>
+  <span data-clear>{macNote}</span>
 </p>
+<noscript><p class={note}>{macNote}</p></noscript>
 
 <style>
   .download-other:not([hidden]) ~ .download-other:not([hidden])::before {
