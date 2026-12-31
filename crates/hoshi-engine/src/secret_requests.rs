@@ -115,6 +115,7 @@ pub(crate) fn request_secret(
 }
 
 /// How a card in a thread ended.
+#[derive(Clone)]
 pub(crate) enum Asked<T> {
     Answered(T),
     /// It closed with the turn.
@@ -122,62 +123,149 @@ pub(crate) enum Asked<T> {
     TimedOut,
 }
 
-/// The calls waiting for the user, by request id.
-pub(crate) type Waits<T> = HashMap<String, mpsc::Sender<T>>;
+/// The calls waiting for a card.
+pub(crate) struct Waiting<T> {
+    turn_id: String,
+    calls: Vec<mpsc::Sender<Asked<T>>>,
+    until: Instant,
+}
 
-/// Shows `content` as a card in the caller's thread and waits for the answer to reach the
-/// sender kept in `waits`. It holds on to nothing meanwhile, so hoshi can close.
-pub(crate) fn ask<T>(
+impl<T> Waiting<T> {
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.len()
+    }
+}
+
+/// The calls waiting for the user, by request id.
+pub(crate) type Waits<T> = HashMap<String, Waiting<T>>;
+
+/// Tells every call waiting for the card how it ended.
+pub(crate) fn settle<T: Clone>(waits: &mut Waits<T>, request_id: &str, how: &Asked<T>) {
+    for call in waits
+        .remove(request_id)
+        .into_iter()
+        .flat_map(|card| card.calls)
+    {
+        let _ = call.send(how.clone());
+    }
+}
+
+/// A call's place among those waiting for a card.
+pub(crate) struct Card<T> {
+    request_id: String,
+    ending: mpsc::Receiver<Asked<T>>,
+}
+
+/// Shows `content` as a card in the caller's thread, open for `wait`.
+pub(crate) fn open<T>(
+    state: &mut State,
+    caller: &str,
+    content: ItemContent,
+    wait: Duration,
+    waits: fn(&mut State) -> &mut Waits<T>,
+) -> Result<Card<T>, String> {
+    let turn_id = state
+        .model
+        .thread(caller)
+        .and_then(|thread| thread.active_turn_id.clone())
+        .ok_or("this thread has no running turn to ask in")?;
+    let request_id = delegation::new_id();
+    let (call, ending) = mpsc::channel();
+    let opened = ProviderOutput::RequestOpened {
+        request_id: request_id.clone(),
+        content,
+    };
+    state.record(caller, &turn_id, opened);
+    let waiting = Waiting {
+        turn_id,
+        calls: vec![call],
+        until: Instant::now() + wait,
+    };
+    waits(state).insert(request_id.clone(), waiting);
+    Ok(Card { request_id, ending })
+}
+
+/// Waits for a card another call opened, which stays open for `wait` from now at least.
+pub(crate) fn join<T>(waits: &mut Waits<T>, request_id: &str, wait: Duration) -> Option<Card<T>> {
+    let waiting = waits.get_mut(request_id)?;
+    let (call, ending) = mpsc::channel();
+    waiting.calls.push(call);
+    waiting.until = waiting.until.max(Instant::now() + wait);
+    Some(Card {
+        request_id: request_id.to_owned(),
+        ending,
+    })
+}
+
+impl<T: Clone> Card<T> {
+    /// Tells the calls waiting for the card that it closed with the turn, or closes it once
+    /// its time is over.
+    pub(crate) fn check(
+        &self,
+        state: &mut State,
+        caller: &str,
+        waits: fn(&mut State) -> &mut Waits<T>,
+        now: Instant,
+    ) {
+        if state.model.pending_request(&self.request_id).is_none() {
+            settle(waits(state), &self.request_id, &Asked::Cancelled);
+            return;
+        }
+        let expired = waits(state)
+            .get(&self.request_id)
+            .filter(|card| now >= card.until)
+            .map(|card| card.turn_id.clone());
+        if let Some(turn_id) = expired {
+            let withdrawn = ProviderOutput::RequestWithdrawn {
+                request_id: self.request_id.clone(),
+            };
+            state.record(caller, &turn_id, withdrawn);
+            settle(waits(state), &self.request_id, &Asked::TimedOut);
+        }
+    }
+}
+
+/// Waits for every card to end, each in its own time, and returns how they did. It holds on
+/// to nothing meanwhile, so hoshi can close.
+pub(crate) fn wait_all<T: Clone>(
+    cards: &[Card<T>],
+    weak: &Weak<Mutex<State>>,
+    caller: &str,
+    waits: fn(&mut State) -> &mut Waits<T>,
+) -> Result<Vec<Asked<T>>, String> {
+    let mut endings = Vec::with_capacity(cards.len());
+    while let Some(card) = cards.get(endings.len()) {
+        match card.ending.recv_timeout(CHECK_EVERY) {
+            Ok(how) => endings.push(how),
+            Err(RecvTimeoutError::Disconnected) => endings.push(Asked::Cancelled),
+            Err(RecvTimeoutError::Timeout) => {
+                let shared = weak.upgrade().ok_or("hoshi is closing")?;
+                let mut state = lock(&shared);
+                for card in &cards[endings.len()..] {
+                    card.check(&mut state, caller, waits, Instant::now());
+                }
+            }
+        }
+    }
+    Ok(endings)
+}
+
+/// Shows `content` as a card in the caller's thread and waits for the user.
+pub(crate) fn ask<T: Clone>(
     weak: &Weak<Mutex<State>>,
     caller: &str,
     content: ItemContent,
     wait: Duration,
     waits: fn(&mut State) -> &mut Waits<T>,
 ) -> Result<Asked<T>, String> {
-    let request_id = delegation::new_id();
-    let (sender, receiver) = mpsc::channel();
-    let turn_id = {
+    let card = {
         let shared = weak.upgrade().ok_or("hoshi is closing")?;
         let mut state = lock(&shared);
-        let turn_id = state
-            .model
-            .thread(caller)
-            .and_then(|thread| thread.active_turn_id.clone())
-            .ok_or("this thread has no running turn to ask in")?;
-        waits(&mut state).insert(request_id.clone(), sender);
-        let opened = ProviderOutput::RequestOpened {
-            request_id: request_id.clone(),
-            content,
-        };
-        state.record(caller, &turn_id, opened);
-        turn_id
+        open(&mut state, caller, content, wait, waits)?
     };
-    let deadline = Instant::now() + wait;
-    loop {
-        match receiver.recv_timeout(CHECK_EVERY) {
-            Ok(answer) => return Ok(Asked::Answered(answer)),
-            Err(RecvTimeoutError::Disconnected) => return Ok(Asked::Cancelled),
-            Err(RecvTimeoutError::Timeout) => {
-                let shared = weak.upgrade().ok_or("hoshi is closing")?;
-                let mut state = lock(&shared);
-                if state.model.pending_request(&request_id).is_none() {
-                    waits(&mut state).remove(&request_id);
-                    drop(state);
-                    return Ok(receiver
-                        .try_recv()
-                        .map_or(Asked::Cancelled, Asked::Answered));
-                }
-                if Instant::now() >= deadline {
-                    waits(&mut state).remove(&request_id);
-                    let withdrawn = ProviderOutput::RequestWithdrawn {
-                        request_id: request_id.clone(),
-                    };
-                    state.record(caller, &turn_id, withdrawn);
-                    return Ok(Asked::TimedOut);
-                }
-            }
-        }
-    }
+    let ended = wait_all(&[card], weak, caller, waits)?;
+    Ok(ended.into_iter().next().unwrap_or(Asked::Cancelled))
 }
 
 impl Engine {
@@ -206,9 +294,7 @@ impl Engine {
             None => None,
         };
         let saved = path.is_some();
-        if let Some(waiter) = state.secret_waits.remove(request_id) {
-            let _ = waiter.send(path);
-        }
+        settle(&mut state.secret_waits, request_id, &Asked::Answered(path));
         state.run_command(Command::RequestRespond {
             answer_attachments: Vec::new(),
             thread_id: thread_id.to_owned(),

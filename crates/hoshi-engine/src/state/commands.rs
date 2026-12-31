@@ -1,3 +1,4 @@
+use crate::secret_requests::{Asked, settle};
 use crate::*;
 use hoshi_core::RequestResponse;
 
@@ -627,12 +628,13 @@ impl State {
                 }
             }
         }
-        let waiter = answer
+        let tool_waits = answer
             .as_ref()
-            .and_then(|(_, request_id, ..)| self.approval_waits.remove(request_id));
-        if let Some(waiter) = waiter {
-            if let Some((_, _, response, _)) = answer {
-                let _ = waiter.send(response);
+            .is_some_and(|(_, request_id, ..)| self.approval_waits.contains_key(request_id));
+        if tool_waits {
+            if let Some((_, request_id, response, _)) = answer {
+                let answered = Asked::Answered(response);
+                settle(&mut self.approval_waits, &request_id, &answered);
             }
         } else if let Some((thread_id, request_id, response, groups)) = answer
             && !by_message

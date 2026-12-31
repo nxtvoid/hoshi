@@ -5657,10 +5657,9 @@ fn a_secret_the_user_saves_reaches_the_agent_as_a_file_only() {
     assert_eq!(harness.thread("t").status, ThreadStatus::Working);
 }
 
-#[test]
-fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
-    let harness = Harness::in_memory("comment-images", Vec::new());
-    harness.send("t", "m1", "address the comments");
+/// A pull request with a comment that has two images, `41-74286b` and `41-c4a0ad`, and
+/// another that repeats the first one, `42-74286b`.
+fn pull_request_with_images() -> (PullRequest, PullRequestDetail) {
     let pull_request = FakeBitbucket::pull_request(&hoshi_forge::NewPullRequest {
         head: "fix/login".into(),
         base: "main".into(),
@@ -5670,15 +5669,16 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
     });
     let image =
         |name: &str| format!("![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/{name}.png)");
-    let comment = hoshi_core::ReviewComment {
-        id: "41".into(),
+    let comment = |id: &str, body: String| hoshi_core::ReviewComment {
+        id: id.into(),
         author: Some("Ana Lee".into()),
-        body: format!("Cut off,\nbefore {} and after {}", image("1"), image("2")),
+        body,
         created_at: "2026-11-09T12:00:00Z".into(),
-        url: "https://bitbucket.org/acme/shop/pull-requests/12#comment-41".into(),
+        url: format!("https://bitbucket.org/acme/shop/pull-requests/12#comment-{id}"),
         source: String::new(),
         mentions: Vec::new(),
     };
+    let cut_off = format!("Cut off,\nbefore {} and after {}", image("1"), image("2"));
     let detail = PullRequestDetail {
         supports: hoshi_core::PullRequestSupport::github(),
         forge_id: "12".into(),
@@ -5698,39 +5698,217 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
             line: Some(18),
             side: hoshi_core::DiffSide::New,
             resolved: false,
-            comments: vec![comment],
+            comments: vec![comment("41", cut_off), comment("42", image("1"))],
         }],
         pending_comments: Vec::new(),
         timeline: Vec::new(),
         tasks: Vec::new(),
         merge_blockers: Vec::new(),
     };
-    let ask = |images: &'static [&'static str]| {
-        let state = Arc::downgrade(&harness.engine.state);
-        let (pull_request, detail) = (pull_request.clone(), detail.clone());
-        thread::spawn(move || {
-            let arguments = serde_json::json!({ "images": images });
-            image_requests::request_images(&state, "t", &pull_request, &detail, &arguments)
-        })
-    };
-    let opened = || {
-        harness.wait_for(|event| match event {
-            Event::ItemAdded { item } => match &item.content {
+    (pull_request, detail)
+}
+
+fn ask_for_images(
+    harness: &Harness,
+    thread_id: &'static str,
+    images: &'static [&'static str],
+) -> thread::JoinHandle<Result<serde_json::Value, String>> {
+    let state = Arc::downgrade(&harness.engine.state);
+    let asked = lock(&harness.engine.state).agent_moment(thread_id);
+    let (pull_request, detail) = pull_request_with_images();
+    thread::spawn(move || {
+        let arguments = serde_json::json!({ "images": images });
+        image_requests::request_images(
+            &state,
+            thread_id,
+            &asked,
+            Vec::new(),
+            &pull_request,
+            &detail,
+            &arguments,
+        )
+    })
+}
+
+/// The next card for images to open: its id and the ids of its images.
+fn opened_image_card(harness: &Harness) -> (String, Vec<hoshi_core::ImageComment>) {
+    std::iter::from_fn(|| harness.events.recv_timeout(Duration::from_secs(10)).ok())
+        .find_map(|event| match event {
+            Event::ItemAdded { item } => match item.content {
                 ItemContent::ImageRequest {
                     comments,
                     status: RequestStatus::Pending,
                     ..
-                } => Some((item.id.clone(), comments.clone())),
+                } => Some((item.id, comments)),
                 _ => None,
             },
             _ => None,
         })
-    };
-    let pasted = |id: &str, bytes: &[u8]| PastedImage {
+        .expect("a card for images")
+}
+
+fn pasted(id: &str, bytes: &[u8]) -> PastedImage {
+    PastedImage {
         id: id.into(),
         mime_type: "image/png".into(),
         bytes: bytes.to_vec(),
+    }
+}
+
+/// Waits until `calls` calls of `pull_request_images` wait for the user, and returns the
+/// cards on screen.
+fn image_cards_once_waiting(harness: &Harness, calls: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = lock(&harness.engine.state);
+        let waiting: usize = state.image_waits.values().map(|card| card.calls()).sum();
+        if waiting == calls {
+            return state.model.pending_requests("t").len();
+        }
+        drop(state);
+        assert!(Instant::now() < deadline, "the calls never waited");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn images_asked_for_again_while_their_card_is_open_share_it() {
+    let harness = Harness::in_memory("comment-images-again", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let first = ask_for_images(&harness, "t", &["41-74286b", "41-c4a0ad"]);
+    let (card, _) = opened_image_card(&harness);
+    let again = ask_for_images(&harness, "t", &["41-c4a0ad", "42-74286b"]);
+    assert_eq!(image_cards_once_waiting(&harness, 2), 1);
+
+    let images = [
+        pasted("41-74286b", b"before"),
+        pasted("41-c4a0ad", b"after"),
+    ];
+    harness
+        .engine
+        .answer_image_request("t", &card, &images)
+        .unwrap();
+
+    for call in [first, again] {
+        let answer = call.join().unwrap().unwrap();
+        assert_eq!(answer["status"], "answered");
+        assert_eq!(answer["images"].as_array().unwrap().len(), 2);
+        assert_eq!(answer.get("notSeen"), None);
+    }
+    assert_eq!(harness.thread("t").status, ThreadStatus::Working);
+}
+
+#[test]
+fn only_the_images_no_open_card_asks_for_get_a_new_one() {
+    let harness = Harness::in_memory("comment-images-overlap", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let first = ask_for_images(&harness, "t", &["41-74286b"]);
+    let (first_card, _) = opened_image_card(&harness);
+    let both = ask_for_images(&harness, "t", &["41-74286b", "41-c4a0ad"]);
+    let (second_card, comments) = opened_image_card(&harness);
+    let slots: Vec<&str> = comments[0].images.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(slots, ["41-c4a0ad"]);
+
+    let answer =
+        |card: &str, images: &[PastedImage]| harness.engine.answer_image_request("t", card, images);
+    assert_eq!(image_cards_once_waiting(&harness, 3), 2);
+    answer(&second_card, &[pasted("41-c4a0ad", b"after")]).unwrap();
+    assert_eq!(image_cards_once_waiting(&harness, 2), 1);
+    answer(&first_card, &[pasted("41-74286b", b"before")]).unwrap();
+
+    for (call, images) in [(first, 1), (both, 2)] {
+        let answer = call.join().unwrap().unwrap();
+        assert_eq!(answer["images"].as_array().unwrap().len(), images);
+        assert_eq!(answer.get("notSeen"), None);
+    }
+}
+
+#[test]
+fn an_image_skipped_while_the_pull_request_was_read_is_not_asked_for_again() {
+    let harness = Harness::in_memory("comment-images-skipped", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let first = ask_for_images(&harness, "t", &["41-74286b", "41-c4a0ad"]);
+    let (card, _) = opened_image_card(&harness);
+    let (asked, earlier) = {
+        let mut state = lock(&harness.engine.state);
+        let earlier = image_requests::join_open_cards(&mut state, "t", |_| true);
+        (state.agent_moment("t"), earlier)
     };
+    harness
+        .engine
+        .answer_image_request("t", &card, &[pasted("41-74286b", b"before")])
+        .unwrap();
+    first.join().unwrap().unwrap();
+
+    let state = Arc::downgrade(&harness.engine.state);
+    let (pull_request, detail) = pull_request_with_images();
+    let arguments = serde_json::json!({ "images": ["41-74286b", "41-c4a0ad"] });
+    let again = thread::spawn(move || {
+        image_requests::request_images(
+            &state,
+            "t",
+            &asked,
+            earlier,
+            &pull_request,
+            &detail,
+            &arguments,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !again.is_finished() {
+        let cards = lock(&harness.engine.state)
+            .model
+            .pending_requests("t")
+            .len();
+        assert_eq!(cards, 0, "it asked for the image again");
+        assert!(Instant::now() < deadline, "the call never ended");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let again = again.join().unwrap().unwrap();
+    assert_eq!(again["status"], "answered");
+    assert_eq!(again["images"][0]["id"], "41-74286b");
+    assert_eq!(again["notSeen"], serde_json::json!(["41-c4a0ad"]));
+}
+
+#[test]
+fn an_old_image_outlives_the_sweep_while_the_user_answers_for_another() {
+    let harness = Harness::in_memory("comment-images-swept", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let known = ask_for_images(&harness, "t", &["41-74286b"]);
+    let (card, _) = opened_image_card(&harness);
+    harness
+        .engine
+        .answer_image_request("t", &card, &[pasted("41-74286b", b"before")])
+        .unwrap();
+    let known = known.join().unwrap().unwrap();
+    let path = known["images"][0]["path"].as_str().unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * 86_400))
+        })
+        .unwrap();
+
+    let both = ask_for_images(&harness, "t", &["41-74286b", "41-c4a0ad"]);
+    let (card, _) = opened_image_card(&harness);
+    let folder = lock(&harness.engine.state).comment_images_dir.clone();
+    crate::issues::sweep(&folder);
+    harness
+        .engine
+        .answer_image_request("t", &card, &[pasted("41-c4a0ad", b"after")])
+        .unwrap();
+
+    let both = both.join().unwrap().unwrap();
+    assert_eq!(both["images"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
+    let harness = Harness::in_memory("comment-images", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let ask = |images| ask_for_images(&harness, "t", images);
+    let opened = || opened_image_card(&harness);
 
     let asking = ask(&["41-74286b", "41-c4a0ad"]);
     let (request_id, comments) = opened();
@@ -5776,16 +5954,25 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
 
     let known = ask(&["41-c4a0ad"]).join().unwrap().unwrap();
     assert_eq!(known["images"][0]["path"], path);
-    let two_cards = [ask(&["41-74286b"]), ask(&["41-74286b"])];
-    let cards = [opened().0, opened().0];
-    answer(&cards[0], &[pasted("41-74286b", b"png")]).unwrap();
+    harness
+        .create_thread("other", ThreadWorkspace::Local)
+        .unwrap();
+    harness.send("other", "m2", "address the comments");
+    let here = ask(&["41-74286b"]);
+    let here_card = opened().0;
+    let there = ask_for_images(&harness, "other", &["41-74286b"]);
+    let there_card = opened().0;
+    answer(&here_card, &[pasted("41-74286b", b"png")]).unwrap();
     let jpeg = PastedImage {
         mime_type: "image/jpeg".into(),
         ..pasted("41-74286b", b"jpeg")
     };
-    answer(&cards[1], &[jpeg]).unwrap();
-    for card in two_cards {
-        card.join().unwrap().unwrap();
+    harness
+        .engine
+        .answer_image_request("other", &there_card, &[jpeg])
+        .unwrap();
+    for call in [here, there] {
+        call.join().unwrap().unwrap();
     }
     let latest = ask(&["41-74286b"]).join().unwrap().unwrap();
     let latest = latest["images"][0]["path"].as_str().unwrap();
@@ -5805,7 +5992,7 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
             _ => None,
         })
         .collect();
-    assert_eq!(given, [Some(1), Some(0), Some(1), Some(1)]);
+    assert_eq!(given, [Some(1), Some(0), Some(1)]);
 }
 
 #[test]
@@ -5834,6 +6021,152 @@ fn a_card_nobody_answers_is_withdrawn() {
             ..
         }
     )));
+}
+
+/// A card for images opened in thread "t" for `wait`, and its id.
+fn image_card(state: &mut State, wait: Duration) -> (String, secret_requests::Card<()>) {
+    let content = ItemContent::ImageRequest {
+        number: 12,
+        comments: Vec::new(),
+        status: RequestStatus::Pending,
+        given: None,
+    };
+    let known: HashSet<String> = state.image_waits.keys().cloned().collect();
+    let card =
+        secret_requests::open(state, "t", content, wait, image_requests::image_waits).unwrap();
+    let id = state.image_waits.keys().find(|id| !known.contains(*id));
+    (id.unwrap().clone(), card)
+}
+
+fn wait_for_cards(
+    harness: &Harness,
+    cards: Vec<secret_requests::Card<()>>,
+) -> thread::JoinHandle<Vec<secret_requests::Asked<()>>> {
+    let state = Arc::downgrade(&harness.engine.state);
+    thread::spawn(move || {
+        secret_requests::wait_all(&cards, &state, "t", image_requests::image_waits).unwrap()
+    })
+}
+
+#[test]
+fn a_card_stays_open_for_the_last_call_that_joined_it() {
+    use secret_requests::{Asked, DEFAULT_WAIT, join};
+    let harness = Harness::in_memory("card-shared-timeout", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let waits = image_requests::image_waits;
+    let cards = {
+        let mut state = lock(&harness.engine.state);
+        let (id, first) = image_card(&mut state, Duration::ZERO);
+        let joined = join(&mut state.image_waits, &id, DEFAULT_WAIT).unwrap();
+        let brief = join(&mut state.image_waits, &id, Duration::ZERO).unwrap();
+        first.check(&mut state, "t", waits, Instant::now());
+        assert!(state.model.pending_request(&id).is_some());
+        first.check(&mut state, "t", waits, Instant::now() + DEFAULT_WAIT);
+        assert!(state.model.pending_request(&id).is_none());
+        assert!(state.image_waits.is_empty());
+        [first, joined, brief]
+    };
+
+    for card in cards {
+        let endings = wait_for_cards(&harness, vec![card]).join().unwrap();
+        assert!(matches!(endings[..], [Asked::TimedOut]));
+    }
+    assert_eq!(harness.thread("t").status, ThreadStatus::Working);
+}
+
+#[test]
+fn a_card_times_out_while_its_call_waits_for_another() {
+    use secret_requests::{Asked, DEFAULT_WAIT};
+    let harness = Harness::in_memory("cards-own-timeout", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let (open_id, cards) = {
+        let mut state = lock(&harness.engine.state);
+        let (id, open) = image_card(&mut state, DEFAULT_WAIT);
+        let (_, over) = image_card(&mut state, Duration::ZERO);
+        (id, vec![open, over])
+    };
+    let call = wait_for_cards(&harness, cards);
+
+    assert_eq!(image_cards_once_waiting(&harness, 1), 1);
+    harness
+        .engine
+        .answer_image_request("t", &open_id, &[])
+        .unwrap();
+
+    let endings = call.join().unwrap();
+    assert!(matches!(
+        endings[..],
+        [Asked::Answered(()), Asked::TimedOut]
+    ));
+}
+
+#[test]
+fn a_stopped_turn_ends_every_call_waiting_for_images_and_the_late_ones() {
+    let harness = Harness::in_memory("cards-stopped", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let asked = lock(&harness.engine.state).agent_moment("t");
+    let first = ask_for_images(&harness, "t", &["41-74286b"]);
+    opened_image_card(&harness);
+    let both = ask_for_images(&harness, "t", &["41-74286b", "41-c4a0ad"]);
+    assert_eq!(image_cards_once_waiting(&harness, 3), 2);
+
+    harness
+        .engine
+        .dispatch(Command::TurnInterrupt {
+            thread_id: "t".into(),
+        })
+        .unwrap();
+
+    for call in [first, both] {
+        assert_eq!(call.join().unwrap().unwrap()["status"], "cancelled");
+    }
+    assert!(lock(&harness.engine.state).image_waits.is_empty());
+
+    harness.send("t", "m2", "go on");
+    assert!(late_call(&harness, &asked).unwrap_err().contains("over"));
+    assert!(lock(&harness.engine.state).image_waits.is_empty());
+}
+
+/// Asks for an image in thread "t" for an agent that `asked` earlier.
+fn late_call(
+    harness: &Harness,
+    asked: &agent_repository::Moment,
+) -> Result<serde_json::Value, String> {
+    let (state, asked) = (Arc::downgrade(&harness.engine.state), asked.clone());
+    let (ended, answer) = mpsc::channel();
+    thread::spawn(move || {
+        let (pull_request, detail) = pull_request_with_images();
+        let arguments = serde_json::json!({ "images": ["41-74286b"] });
+        let _ = ended.send(image_requests::request_images(
+            &state,
+            "t",
+            &asked,
+            Vec::new(),
+            &pull_request,
+            &detail,
+            &arguments,
+        ));
+    });
+    answer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a late call must not wait for the user")
+}
+
+#[test]
+fn no_card_for_images_opens_while_the_turn_is_being_stopped() {
+    let harness = Harness::in_memory("cards-stopping", Vec::new());
+    harness.send("t", "m1", "address the comments");
+    let asked = {
+        let mut state = lock(&harness.engine.state);
+        let asked = state.agent_moment("t");
+        assert!(state.hold_for_stop("t"));
+        assert_eq!(state.agent_moment("t"), asked);
+        asked
+    };
+
+    assert!(late_call(&harness, &asked).unwrap_err().contains("over"));
+    assert!(lock(&harness.engine.state).image_waits.is_empty());
+    assert_eq!(harness.thread("t").status, ThreadStatus::Working);
 }
 
 #[test]

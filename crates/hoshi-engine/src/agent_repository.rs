@@ -68,6 +68,15 @@ impl State {
         )
     }
 
+    /// Whether the thread is still at the moment its agent `asked`, in a turn that goes on.
+    pub(crate) fn agent_goes_on(&self, thread_id: &str, asked: &Moment) -> bool {
+        self.agent_moment(thread_id) == *asked
+            && asked
+                .1
+                .as_deref()
+                .is_some_and(|turn_id| self.turn_goes_on(thread_id, turn_id))
+    }
+
     /// The agent read pull request `number` in `repository`, or read that its branch has none.
     /// Not when the conversation left the moment it `asked`: it never got the answer.
     pub(crate) fn agent_read(
