@@ -162,21 +162,19 @@ impl ThreadDetails {
     /// Reads the thread's checkout again when it may have changed: at once when its branch,
     /// worktree or status changes, and at most once a second while its agent works.
     pub(super) fn ensure_fresh(&mut self, thread: &Thread, cx: &mut Context<Self>) {
-        let branch_removed = {
+        let (branch_removed, root_branch) = {
             let workspace = self.workspace.read(cx);
             let pull_request = workspace.pull_requests.get(&thread.id);
-            let root_detached = thread
-                .project_id
-                .as_deref()
-                .and_then(|id| workspace.project_branches.get(id))
-                .is_some_and(Option::is_none);
-            thread.worktree_path.is_none()
+            let root_branch = workspace.root_branch(thread).cloned();
+            let root_detached = root_branch.as_ref().is_some_and(Option::is_none);
+            let branch_removed = thread.worktree_path.is_none()
                 && !root_detached
                 && crate::sections::shown_branch(thread, pull_request)
-                    .is_some_and(|branch| branch.removed)
+                    .is_some_and(|branch| branch.removed);
+            (branch_removed, root_branch)
         };
         let checkout = format!(
-            "{:?}|{:?}|{:?}|{branch_removed}",
+            "{:?}|{:?}|{:?}|{branch_removed}|{root_branch:?}",
             thread.branch, thread.worktree_path, thread.status
         );
         if let Some(fresh) = &self.fresh
@@ -211,6 +209,7 @@ impl ThreadDetails {
         });
         if branch_removed {
             self.changes.remove(&thread.id);
+            self.branch_changes.remove(&thread.id);
             self.statuses.remove(&thread.id);
             return;
         }
@@ -225,6 +224,9 @@ impl ThreadDetails {
     ) {
         let engine = self.engine(cx);
         let read_folder = !project && !self.chat_folders.contains_key(&thread_id);
+        if project {
+            self.load_branch_changes(thread_id.clone(), cx);
+        }
         cx.spawn(async move |this, cx| {
             let id = thread_id.clone();
             let (changes, status, folder) = cx
@@ -246,6 +248,35 @@ impl ThreadDetails {
                 };
                 if let Some(folder) = folder {
                     this.chat_folders.insert(thread_id, folder);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads what the branch committed, apart from the rest since a huge one takes a while, and
+    /// one read at a time.
+    fn load_branch_changes(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if let Some(again) = self.branch_reads.get_mut(&thread_id) {
+            *again = true;
+            return;
+        }
+        self.branch_reads.insert(thread_id.clone(), false);
+        let engine = self.engine(cx);
+        cx.spawn(async move |this, cx| {
+            let id = thread_id.clone();
+            let changes = cx
+                .background_spawn(async move { engine.thread_branch_changes(&id).ok() })
+                .await;
+            this.update(cx, |this, cx| {
+                match changes {
+                    Some(changes) => this.branch_changes.insert(thread_id.clone(), changes),
+                    None => this.branch_changes.remove(&thread_id),
+                };
+                if this.branch_reads.remove(&thread_id) == Some(true) {
+                    this.load_branch_changes(thread_id, cx);
                 }
                 cx.notify();
             })

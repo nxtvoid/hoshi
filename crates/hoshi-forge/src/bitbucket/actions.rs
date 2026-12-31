@@ -18,7 +18,7 @@ pub enum Plan {
     Reviewers {
         /// UUIDs.
         add: Vec<String>,
-        /// Logins.
+        /// Logins or UUIDs.
         remove: Vec<String>,
     },
     /// Bitbucket drops the reviewers an update leaves out, so the current ones go along.

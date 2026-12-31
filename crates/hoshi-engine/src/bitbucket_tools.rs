@@ -10,10 +10,13 @@ use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
     PullRequestAction, PullRequestCheck, PullRequestDetail, PullRequestState, ReviewThread,
+    ReviewerCandidate,
 };
 use hoshi_forge::{Forge, ForgeError, RepositoryRef};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Weak};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 const READ: &str = "pull_request_read";
 const ACT: &str = "pull_request_act";
@@ -25,6 +28,8 @@ const LISTED_THREADS: usize = 50;
 const COMMENT_CHARS: usize = 4_000;
 const DESCRIPTION_CHARS: usize = 8_000;
 const LOG_LINES: u64 = 200;
+/// People one refusal names.
+const LISTED_PEOPLE: usize = 10;
 const MAX_LOG_LINES: u64 = 1_000;
 /// Checks whose logs one call reads.
 const LOGGED_CHECKS: usize = 3;
@@ -47,10 +52,11 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": ACT,
-            "description": "Act on a Bitbucket pull request as the user: comment (body, and path with line for one on the diff); reply (id of a thread, body); resolve or reopen (id of a thread); complete_task (id); edit (title, body: the description). Only when the user asks for it: ready (out of draft), draft (back to it), approve, request_changes, decline, merge.",
+            "description": "Act on a Bitbucket pull request as the user: comment (body, and path with line for one on the diff); reply (id of a thread, body); resolve or reopen (id of a thread); complete_task (id); edit (title, body: the description). Only when the user asks for it: ready (out of draft), draft (back to it), add_reviewer and remove_reviewer (reviewer), approve, request_changes, decline, merge.",
             "inputSchema": { "type": "object", "properties": {
-                "action": { "type": "string", "enum": ["comment", "reply", "resolve", "reopen", "complete_task", "edit", "ready", "draft", "approve", "request_changes", "decline", "merge"] },
+                "action": { "type": "string", "enum": ["comment", "reply", "resolve", "reopen", "complete_task", "edit", "ready", "draft", "add_reviewer", "remove_reviewer", "approve", "request_changes", "decline", "merge"] },
                 "id": { "type": "string" },
+                "reviewer": { "type": "string", "description": "Name, @login or id." },
                 "title": { "type": "string" },
                 "path": { "type": "string" },
                 "line": { "type": "integer", "description": "In the new file." },
@@ -110,6 +116,25 @@ impl Target {
         self.forge
             .pull_request_detail(&self.repository, self.number)
             .map_err(|error| self.error(&error))
+    }
+
+    /// Everyone who can review it.
+    fn people(&self) -> Result<Vec<ReviewerCandidate>, String> {
+        self.forge
+            .reviewer_candidates(&self.repository, "")
+            .map_err(|error| match error {
+                ForgeError::Forbidden { scopes, .. } if !scopes.is_empty() => {
+                    self.error(&ForgeError::Forbidden {
+                        message: String::new(),
+                        scopes,
+                    })
+                }
+                ForgeError::NotFound | ForgeError::Forbidden { .. } => format!(
+                    "Bitbucket doesn't show the user's account the members of the workspace {}, so hoshi can't tell who to ask: tell the user to add the reviewer on Bitbucket",
+                    self.repository.owner
+                ),
+                error => self.error(&error),
+            })
     }
 
     fn summary(&self) -> Result<PullRequest, String> {
@@ -357,6 +382,8 @@ enum Asked {
         title: Option<String>,
         body: Option<String>,
     },
+    AddReviewer(String),
+    RemoveReviewer(String),
     Approve,
     Merge(Option<MergeMethod>),
 }
@@ -406,6 +433,17 @@ impl Asked {
             },
             Some("request_changes") => PullRequestAction::SetChangesRequested { requested: true },
             Some("decline") => PullRequestAction::SetOpen { open: false },
+            Some(action @ ("add_reviewer" | "remove_reviewer")) => {
+                let reviewer = text(arguments, "reviewer")
+                    .filter(|name| *name != "@")
+                    .map(str::to_owned)
+                    .ok_or("`reviewer` is empty")?;
+                return Ok(if action == "add_reviewer" {
+                    Self::AddReviewer(reviewer)
+                } else {
+                    Self::RemoveReviewer(reviewer)
+                });
+            }
             Some("approve") => return Ok(Self::Approve),
             Some("edit") => {
                 let title = text(arguments, "title").map(str::to_owned);
@@ -433,7 +471,7 @@ impl Asked {
     fn decides(&self) -> bool {
         match self {
             Self::Approve | Self::Merge(_) => true,
-            Self::Edit { .. } => false,
+            Self::Edit { .. } | Self::AddReviewer(_) | Self::RemoveReviewer(_) => false,
             Self::Ready(action) => matches!(
                 action,
                 PullRequestAction::SetOpen { .. } | PullRequestAction::SetChangesRequested { .. }
@@ -495,6 +533,7 @@ fn act(
         }
     };
     let decided = matches!(asked, Asked::Approve | Asked::Merge(_));
+    let mut changed = None;
     let action = match asked {
         Asked::Ready(action) => action,
         Asked::Approve => {
@@ -512,6 +551,24 @@ fn act(
                 None => *methods.first().ok_or("the base branch allows no merge")?,
             };
             PullRequestAction::Merge { method }
+        }
+        Asked::AddReviewer(name) => {
+            let person = pick_person(&target.people()?, &name, "in the workspace")?;
+            changed = Some(person_label(&person));
+            PullRequestAction::RequestReviewers {
+                ids: vec![person.id],
+            }
+        }
+        Asked::RemoveReviewer(name) => {
+            let reviewers = target
+                .forge
+                .reviewers(&target.repository, target.number)
+                .map_err(|error| target.error(&error))?;
+            let person = pick_person(&reviewers, &name, "among its reviewers")?;
+            changed = Some(person_label(&person));
+            PullRequestAction::RemoveReviewers {
+                names: vec![person.id],
+            }
         }
         Asked::Edit { title, body } => PullRequestAction::Edit {
             title: match title {
@@ -565,6 +622,9 @@ fn act(
             "Bitbucket accepted the merge but doesn't show it as merged yet: it may be in a merge queue, and it can still fail. Tell the user it isn't merged yet, and don't merge again; pull_request_read shows its state."
         );
     }
+    if let Some(changed) = changed {
+        answer["reviewer"] = json!(changed);
+    }
     // Bitbucket takes no commit to decide on, so a push can come in between.
     if decided
         && !(merges && closed)
@@ -592,6 +652,90 @@ fn act(
         ));
     }
     Ok(answer)
+}
+
+fn person_label(person: &ReviewerCandidate) -> String {
+    match &person.name {
+        Some(name) if *name != person.login => format!("{name} ({})", person.login),
+        _ => person.login.clone(),
+    }
+}
+
+/// The people `asked` names: by id, by `@login`, or by whole words of their login or name,
+/// accents aside, so that "ana" is never a Mariana. A name that fits several is all of them,
+/// even when it is the whole name of one.
+fn matching<'a>(people: &'a [ReviewerCandidate], asked: &str) -> Vec<&'a ReviewerCandidate> {
+    let find = |matches: &dyn Fn(&ReviewerCandidate) -> bool| -> Vec<&'a ReviewerCandidate> {
+        people.iter().filter(|person| matches(person)).collect()
+    };
+    let whole = |text: &str| text.to_lowercase().nfc().collect::<String>();
+    if let Some(login) = asked.strip_prefix('@') {
+        return find(&|person| whole(&person.login) == whole(login));
+    }
+    let by_id = find(&|person| person.id == asked);
+    if !by_id.is_empty() {
+        return by_id;
+    }
+    let named = |person: &ReviewerCandidate, matches: &dyn Fn(&str) -> bool| {
+        matches(&person.login) || person.name.as_deref().is_some_and(matches)
+    };
+    let wanted = words(asked);
+    if wanted.is_empty() {
+        return find(&|person| named(person, &|text| whole(text) == whole(asked)));
+    }
+    find(&|person| {
+        named(person, &|text| {
+            let mut left = words(text);
+            wanted.iter().all(|word| {
+                let at = left.iter().position(|each| each == word);
+                at.map(|at| left.swap_remove(at)).is_some()
+            })
+        })
+    })
+}
+
+/// The words of `text` in lowercase and without accents.
+fn words(text: &str) -> Vec<String> {
+    let plain: String = text
+        .to_lowercase()
+        .nfd()
+        .filter(|letter| !is_combining_mark(*letter))
+        .collect();
+    plain
+        .split(|letter: char| !letter.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The one of `people` that `asked` names; several are told apart by their ids, never guessed.
+/// `place` is where they were looked for.
+fn pick_person(
+    people: &[ReviewerCandidate],
+    asked: &str,
+    place: &str,
+) -> Result<ReviewerCandidate, String> {
+    match matching(people, asked).as_slice() {
+        [] => Err(format!(
+            "nobody {place} is named {asked}: ask the user who they mean"
+        )),
+        [person] => Ok((*person).clone()),
+        several => Err(format!(
+            "{} people match {asked}: ask the user which, then pass their id as `reviewer`. {}: {}",
+            several.len(),
+            if several.len() > LISTED_PEOPLE {
+                "The first ones"
+            } else {
+                "They are"
+            },
+            several
+                .iter()
+                .take(LISTED_PEOPLE)
+                .map(|person| format!("{} {}", person_label(person), person.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// Whether `read`, as an agent gives it, names the commit `head`; either may be short.
@@ -789,8 +933,65 @@ mod tests {
             assert_eq!(asked, Asked::Ready(PullRequestAction::SetDraft { draft }));
             assert!(!asked.decides(), "{action}");
         }
+        let add = asked(json!({ "action": "add_reviewer", "reviewer": "@ana" })).unwrap();
+        assert_eq!(add, Asked::AddReviewer("@ana".into()));
+        assert!(!add.decides());
+        assert!(asked(json!({ "action": "remove_reviewer", "reviewer": "@" })).is_err());
         let resolve = asked(json!({ "action": "resolve", "id": "9" })).unwrap();
         assert!(!resolve.decides());
+    }
+
+    #[test]
+    fn a_reviewer_is_picked_by_name_and_never_guessed() {
+        let person = |id: &str, login: &str, name: &str| ReviewerCandidate {
+            id: id.into(),
+            login: login.into(),
+            name: Some(name.into()),
+            shares_login: false,
+        };
+        let pick = |asked: &str| {
+            let people = vec![
+                person("{1}", "ana", "Ana Lee"),
+                person("{2}", "ana", "Ana Ruiz"),
+                person("{3}", "bo", "Bo Chen"),
+                person("{4}", "mariana", "Mariana Diaz"),
+                person("{5}", "alex", "Alex Kim"),
+                person("{6}", "akim", "Alex"),
+                person("{7}", "cleo", "Cleo Park"),
+                person("{8}", "cruz", "Cleo Cruz"),
+                person("{9}", "jgil", "José Gil"),
+                person("{10}", "jose.gil", "Jose Gil"),
+                person("{11}", "lchen", "Li Chen"),
+                person("{12}", "igarcia", "İrem García"),
+                person("{13}", "jperez", "Juan Perez"),
+                person("{14}", "jpg", "Juan Perez Gomez"),
+            ];
+            pick_person(&people, asked, "here").map(|person| person.id)
+        };
+        assert_eq!(pick("ana lee").as_deref(), Ok("{1}"));
+        assert_eq!(pick("ruiz").as_deref(), Ok("{2}"));
+        assert_eq!(pick("bo").as_deref(), Ok("{3}"));
+        assert_eq!(pick("{2}").as_deref(), Ok("{2}"));
+        let several = pick("ana").unwrap_err();
+        assert!(several.contains("Ana Lee (ana) {1}") && several.contains("Ana Ruiz (ana) {2}"));
+        for nobody in ["zoe", "mari", "@chen", "-", "Li Li", "garci", "@garcía"] {
+            assert!(pick(nobody).unwrap_err().contains("nobody"), "{nobody}");
+        }
+        for garcia in ["irem garcia", "García", "Garci\u{301}a"] {
+            assert_eq!(pick(garcia).as_deref(), Ok("{12}"), "{garcia}");
+        }
+        assert_eq!(pick("@Bo").as_deref(), Ok("{3}"));
+        assert_eq!(pick("@cleo").as_deref(), Ok("{7}"));
+        for (several, why) in [
+            ("@ana", "they share it"),
+            ("Alex", "one's login is another's name"),
+            ("Cleo", "one's login is another's first name"),
+            ("Jose Gil", "one has an accent"),
+            ("Jose\u{301} Gil", "the other has none"),
+            ("Juan Perez", "one's name starts another's"),
+        ] {
+            assert!(pick(several).unwrap_err().contains("2 people"), "{why}");
+        }
     }
 
     #[test]

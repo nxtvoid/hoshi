@@ -368,6 +368,35 @@ impl RightPanel {
         self.set_open(thread_id, true, cx);
     }
 
+    /// Reads the thread's diff again, if it has one open.
+    pub fn reload_diff(&self, thread_id: &str, cx: &mut Context<Self>) {
+        let Some(panel) = self.threads.get(thread_id) else {
+            return;
+        };
+        for surface in &panel.surfaces {
+            if let Some(SurfaceView::Diff { view, .. }) = self.views.get(&surface.id) {
+                view.update(cx, |view, cx| view.reload(cx));
+            }
+        }
+    }
+
+    /// Opens the panel on the thread's changes in `scope`.
+    pub fn open_scope_diff(
+        &mut self,
+        thread_id: &str,
+        scope: hoshi_core::DiffScope,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = self.threads.entry(thread_id.to_owned()).or_default();
+        panel.show_scope_diff(scope, new_id);
+        if let Some(id) = panel.active_id.clone()
+            && let Some(SurfaceView::Diff { view, .. }) = self.views.get(&id)
+        {
+            view.update(cx, |view, cx| view.show_scope(scope, cx));
+        }
+        self.set_open(thread_id, true, cx);
+    }
+
     /// Opens the panel on what a turn changed, at `focus_path` when given.
     pub fn open_turn_diff(
         &mut self,

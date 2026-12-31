@@ -12,6 +12,8 @@ use hoshi_ui::prelude::*;
 use std::time::Duration;
 
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
+/// More people than anyone reads through; a search finds the rest.
+const MAX_SHOWN_REVIEWERS: usize = 500;
 
 /// Searches the accounts that can review; the chosen one is asked.
 pub struct ReviewerPicker {
@@ -230,13 +232,14 @@ impl PullRequestSurface {
             .iter()
             .map(|reviewer| reviewer.name.as_str())
             .collect();
-        let shown = picker
+        let mut shown = picker
             .candidates
             .as_deref()
             .map(|candidates| {
                 reviewer_choices(candidates, pull_request.author.as_deref(), &current)
             })
             .unwrap_or_default();
+        shown.truncate(MAX_SHOWN_REVIEWERS);
         let note = if !shown.is_empty() {
             None
         } else if searching {

@@ -1,4 +1,6 @@
 use super::prefs::{EditorMark, editor_mark};
+use crate::format::{compact_count, grouped_number};
+use crate::m;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 use hoshi_core::{Editor, ForgeKind};
@@ -150,22 +152,50 @@ pub fn panel_header(
 
 /// `+12 −3`, as the card shows a diff's size.
 pub fn diff_count(additions: u32, deletions: u32, colors: &Colors) -> Div {
-    div()
-        .flex()
+    small_diff_count(additions, deletions, (colors.pr_open, colors.status_error))
+}
+
+/// The count of a comparison that found nothing, set back.
+pub fn no_diff_count(colors: &Colors) -> Div {
+    small_diff_count(0, 0, (colors.muted_foreground, colors.muted_foreground))
+}
+
+fn small_diff_count(additions: u32, deletions: u32, colors: (Hsla, Hsla)) -> Div {
+    diff_numbers(compact_count(additions), compact_count(deletions), colors)
         .flex_none()
-        .gap_1()
         .text_xs()
         .font_weight(FontWeight::NORMAL)
-        .child(
-            div()
-                .text_color(colors.pr_open)
-                .child(format!("+{additions}")),
-        )
-        .child(
-            div()
-                .text_color(colors.status_error)
-                .child(format!("−{deletions}")),
-        )
+}
+
+/// "12K changed files".
+pub fn changed_files(count: u32) -> String {
+    m::changed_files_written(count as usize, compact_count(count))
+}
+
+/// "12,345 changed files", for a tooltip.
+pub fn exact_changed_files(count: u32) -> String {
+    m::changed_files_written(
+        count as usize,
+        grouped_number(count, &m::thousands_separator()),
+    )
+}
+
+/// The same count with every digit, for a tooltip.
+pub fn exact_diff_count(additions: u32, deletions: u32, colors: &Colors) -> Div {
+    let exact = |count| grouped_number(count, &m::thousands_separator());
+    diff_numbers(
+        exact(additions),
+        exact(deletions),
+        (colors.pr_open, colors.status_error),
+    )
+}
+
+fn diff_numbers(additions: String, deletions: String, (added, deleted): (Hsla, Hsla)) -> Div {
+    div()
+        .flex()
+        .gap_1()
+        .child(div().text_color(added).child(format!("+{additions}")))
+        .child(div().text_color(deleted).child(format!("−{deletions}")))
 }
 
 pub fn error_line(text: impl Into<SharedString>, colors: &Colors) -> Div {

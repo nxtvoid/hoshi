@@ -68,8 +68,11 @@ fn checkout_of(workspace: &Workspace, thread_id: &str) -> (Option<String>, Strin
         .map(|thread| {
             (
                 Some(format!(
-                    "{:?}|{:?}|{:?}",
-                    thread.branch, thread.worktree_path, thread.status
+                    "{:?}|{:?}|{:?}|{:?}",
+                    thread.branch,
+                    thread.worktree_path,
+                    thread.status,
+                    workspace.root_branch(thread)
                 )),
                 thread.updated_at.clone(),
             )
@@ -84,7 +87,7 @@ pub enum DiffSurfaceEvent {
 
 impl EventEmitter<DiffSurfaceEvent> for DiffSurface {}
 
-/// What the thread's working tree changed: uncommitted, since the branch began, or in a turn.
+/// What the thread changed: uncommitted, in the commits of its branch, or in a turn.
 pub struct DiffSurface {
     workspace: Entity<Workspace>,
     thread_id: String,
@@ -161,6 +164,16 @@ impl DiffSurface {
         cx.notify();
     }
 
+    /// Shows `scope`, read again but staying where it is when it already does.
+    pub fn show_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+        let shown = DiffShown::Scope(scope);
+        if shown == self.shown {
+            self.reload(cx);
+        } else {
+            self.show(shown, self.turn_id.clone(), None, cx);
+        }
+    }
+
     fn workspace_changed(&mut self, workspace: Entity<Workspace>, cx: &mut Context<Self>) {
         let (checkout, activity) = checkout_of(workspace.read(cx), &self.thread_id);
         match self.key.observe(checkout, &activity) {
@@ -181,7 +194,7 @@ impl DiffSurface {
         }
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.files.update(cx, |files, cx| files.reload(cx));
     }
 

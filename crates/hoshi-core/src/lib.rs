@@ -113,4 +113,4 @@ pub use usage::{
     BankedGrant, BankedResetFailure, BankedResetSpend, BankedResets, ContextUsage, ExtraUsage,
     ResetKind, SpendUnit, ThreadContextUsage, UsageLimits, UsageWindow, UsageWindowKind,
 };
-pub use workspace::{ChangesSummary, Editor};
+pub use workspace::{BranchChanges, ChangesSummary, Editor};

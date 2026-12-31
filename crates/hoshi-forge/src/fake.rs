@@ -104,6 +104,10 @@ fn serve(mut stream: TcpStream, first: &Answers, answers: &Answers, requests: &R
     if reader.read_line(&mut line).unwrap_or(0) == 0 {
         return;
     }
+    // A hoshi running on this machine looks for servers in every open port.
+    if line.trim_end().ends_with("HTTP/9.9") {
+        return;
+    }
     let request = line
         .rsplit_once(' ')
         .map_or(line.as_str(), |(request, _)| request)

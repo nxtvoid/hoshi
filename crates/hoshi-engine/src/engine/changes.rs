@@ -20,16 +20,17 @@ impl Engine {
         diff::files(&cwd, scope).map_err(|detail| unreadable(cwd, detail))
     }
 
-    /// How one file listed by [`Self::thread_diff_files`] changed since the `base` it was
-    /// listed with.
+    /// How one file listed by [`Self::thread_diff_files`] changed between the `base` and
+    /// `tip` it was listed with.
     pub fn thread_file_diff(
         &self,
         thread_id: &str,
         base: &str,
+        tip: Option<&str>,
         file: &DiffFile,
     ) -> Result<FileDiff, CommandError> {
         let cwd = self.thread_cwd(thread_id)?;
-        diff::file(&cwd, base, file).map_err(|detail| CommandError::Internal { detail })
+        diff::file(&cwd, base, tip, file).map_err(|detail| CommandError::Internal { detail })
     }
 
     /// Takes the thread back to before `message_id`: the transcript from there on goes,
@@ -136,14 +137,18 @@ impl Engine {
 
     /// What the thread's working tree changed and has not committed.
     pub fn thread_changes(&self, thread_id: &str) -> Result<ChangesSummary, CommandError> {
-        let files = self
-            .thread_diff_files(thread_id, DiffScope::Uncommitted)?
-            .files;
-        Ok(ChangesSummary {
-            files: files.len() as u32,
-            additions: files.iter().filter_map(|file| file.additions).sum(),
-            deletions: files.iter().filter_map(|file| file.deletions).sum(),
-        })
+        self.thread_diff_files(thread_id, DiffScope::Uncommitted)
+            .map(|changes| diff::summarize(&changes.files))
+    }
+
+    /// What the commits of the thread's branch add up to; `None` before the first one
+    /// or with no branch to compare it with.
+    pub fn thread_branch_changes(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<BranchChanges>, CommandError> {
+        let cwd = self.thread_cwd(thread_id)?;
+        diff::branch_changes(&cwd).map_err(|detail| unreadable(cwd, detail))
     }
 
     /// Where the thread's agent runs; for a chat, its own folder.

@@ -8,7 +8,7 @@ use hoshi_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Deserialize)]
 pub struct Page<T> {
@@ -359,14 +359,15 @@ fn unescape_html(text: &str) -> String {
 /// notifies; code spans and blocks stay as written.
 pub fn encode_mentions(text: &str, users: &[User]) -> String {
     let mut names: Vec<(String, &str)> = Vec::new();
+    let mut known = HashSet::new();
     for user in users {
         let Some(id) = user.account_id.as_deref() else {
             continue;
         };
         for name in [&user.display_name, &user.nickname].into_iter().flatten() {
-            let name = name.trim();
-            if !name.is_empty() && !names.iter().any(|(known, _)| known == &name.to_lowercase()) {
-                names.push((name.to_lowercase(), id));
+            let name = name.trim().to_lowercase();
+            if !name.is_empty() && known.insert(name.clone()) {
+                names.push((name, id));
             }
         }
     }
