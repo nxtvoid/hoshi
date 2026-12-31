@@ -296,7 +296,13 @@ mod tests {
             let path = icon.path();
             assert!(Assets.load(&path).unwrap().is_some(), "{path}");
         }
-        assert!(Assets.load(super::brand::WORDMARK).unwrap().is_some());
+        for path in [
+            super::brand::WORDMARK,
+            super::brand::ANTIGRAVITY,
+            super::brand::ANTIGRAVITY_COLOR,
+        ] {
+            assert!(Assets.load(path).unwrap().is_some(), "{path}");
+        }
         assert!(Assets.load(&super::file_icon("rust")).unwrap().is_some());
         assert!(
             Assets
