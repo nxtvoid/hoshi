@@ -18,8 +18,8 @@ use hoshi_core::{
     ReviewVerdict, ReviewerCandidate,
 };
 use model::{
-    Page, RawActivity, RawComment, RawCommit, RawDiffStat, RawMergeCheck, RawPullRequest,
-    RawStatus, RawTask, Summary, User,
+    CurrentReviewers, Page, RawActivity, RawComment, RawCommit, RawDiffStat, RawMergeCheck,
+    RawPullRequest, RawStatus, RawTask, Summary, User,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -203,6 +203,9 @@ pub struct Bitbucket {
     /// What the reviews that failed halfway had published, for the next try, by the email of
     /// the account that sent them.
     unfinished: Mutex<HashMap<(String, PullRequestKey), SentReview>>,
+    /// One per pull request, held from reading its reviewers to sending the new list, so
+    /// changes made at once don't undo each other.
+    changing_reviewers: Mutex<HashMap<PullRequestKey, Arc<Mutex<()>>>>,
 }
 
 /// How far a review got.
@@ -269,6 +272,7 @@ impl Bitbucket {
             extras: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
             unfinished: Mutex::new(HashMap::new()),
+            changing_reviewers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -988,6 +992,18 @@ impl Bitbucket {
         action
     }
 
+    fn changing_reviewers(&self, repository: &RepositoryRef, number: u32) -> Arc<Mutex<()>> {
+        let key = (
+            repository.owner.to_lowercase(),
+            repository.name.to_lowercase(),
+            number,
+        );
+        lock(&self.changing_reviewers)
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
     fn change_reviewers(
         &self,
         repository: &RepositoryRef,
@@ -996,20 +1012,24 @@ impl Bitbucket {
         remove: &[String],
     ) -> Result<(), ForgeError> {
         let path = pull_request_path(repository, number);
-        let current: RawPullRequest = self.get(&path)?;
+        let changing = self.changing_reviewers(repository, number);
+        let _changing = lock(&changing);
+        let current: CurrentReviewers = self.get(&path)?;
+        let known = current.uuids().ok_or(ForgeError::UnknownReviewers)?;
         let author = current.author.as_ref().and_then(|user| user.uuid.as_ref());
         if author.is_some_and(|author| add.contains(author)) {
             return Err(ForgeError::AuthorAsReviewer);
         }
         let mut removed = Vec::new();
         for name in remove {
-            if current.reviewer_uuids().contains(name) {
+            if known.contains(name) {
                 removed.push(name.clone());
                 continue;
             }
             let mut named = current
                 .reviewers
                 .iter()
+                .flatten()
                 .filter(|user| user.login().as_deref() == Some(name.as_str()))
                 .filter_map(|user| user.uuid.clone());
             removed.extend(named.next());
@@ -1017,20 +1037,7 @@ impl Bitbucket {
                 return Err(ForgeError::SameName(name.clone()));
             }
         }
-        let body = actions::reviewer_list(&current.reviewer_uuids(), add, &removed);
-        self.request(Method::Put, &path, Some(&body)).map(drop)
-    }
-
-    fn set_draft(
-        &self,
-        repository: &RepositoryRef,
-        number: u32,
-        draft: bool,
-    ) -> Result<(), ForgeError> {
-        let path = pull_request_path(repository, number);
-        let current: RawPullRequest = self.get(&path)?;
-        let mut body = actions::reviewer_list(&current.reviewer_uuids(), &[], &[]);
-        body["draft"] = json!(draft);
+        let body = actions::reviewer_list(&known, add, &removed);
         self.request(Method::Put, &path, Some(&body)).map(drop)
     }
 }
@@ -1368,7 +1375,6 @@ impl Forge for Bitbucket {
             Plan::Reviewers { add, remove } => {
                 self.change_reviewers(repository, number, &add, &remove)
             }
-            Plan::Draft(draft) => self.set_draft(repository, number, draft),
             Plan::SubmitReview { verdict, body } => {
                 self.submit_review(repository, number, verdict, &body)
             }
@@ -2158,34 +2164,115 @@ mod tests {
     }
 
     #[test]
-    fn moving_in_and_out_of_draft_keeps_the_reviewers() {
+    fn a_draft_change_sends_nothing_else() {
         let path = "/repositories/acme/shop/pullrequests/3";
-        let (get, put) = (format!("GET {path}"), format!("PUT {path}"));
-        for (reviewers, draft) in [
-            (json!([{ "uuid": "{2}" }, { "uuid": "{3}" }]), false),
-            (json!([]), true),
-        ] {
-            let read = json!({
-                "id": 3, "title": "Fix", "state": "OPEN", "draft": !draft,
-                "updated_on": "2026-11-07T10:00:00+00:00",
-                "source": { "branch": { "name": "fix" } },
-                "destination": { "branch": { "name": "main" } },
-                "reviewers": reviewers,
-            })
-            .to_string();
-            let api = crate::fake::FakeApi::start([
-                (get.as_str(), 200, read.as_str()),
-                (put.as_str(), 200, "{}"),
-            ]);
-            let action = PullRequestAction::SetDraft { draft };
+        let put = format!("PUT {path}");
+        let api = crate::fake::FakeApi::start([(put.as_str(), 200, "{}")]);
+        for draft in [true, false] {
             api.bitbucket()
-                .act(&crate::fake::repository(), 3, "3", &action)
+                .act(
+                    &crate::fake::repository(),
+                    3,
+                    "3",
+                    &PullRequestAction::SetDraft { draft },
+                )
                 .unwrap();
-            assert_eq!(
-                sent(&api, &put),
-                [json!({ "draft": draft, "reviewers": reviewers })]
-            );
         }
+        let sent_alone = [true, false].map(|draft| json!({ "draft": draft }));
+        assert_eq!(sent(&api, &put), sent_alone);
+        assert_eq!(api.requests().len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_sent_when_a_reviewer_is_not_identified() {
+        let path = "/repositories/acme/shop/pullrequests/3";
+        let api = crate::fake::FakeApi::start([(format!("PUT {path}").as_str(), 200, "{}")]);
+        let add = PullRequestAction::RequestReviewers {
+            ids: vec!["{4}".into()],
+        };
+        let remove = PullRequestAction::RemoveReviewers {
+            names: vec!["{2}".into()],
+        };
+        for unknown in [
+            r#"{"id":3,"reviewers":[{"uuid":"{2}"},{"nickname":"bo"}]}"#,
+            r#"{"id":3}"#,
+        ] {
+            api.answer(&format!("GET {path}"), 200, unknown);
+            for action in [&add, &remove] {
+                let done = api
+                    .bitbucket()
+                    .act(&crate::fake::repository(), 3, "3", action);
+                assert_eq!(done, Err(ForgeError::UnknownReviewers));
+            }
+        }
+        let requests = api.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests
+                .iter()
+                .all(|(request, _)| request.starts_with("GET "))
+        );
+    }
+
+    #[test]
+    fn reviewer_changes_on_a_pull_request_take_turns() {
+        let path = "/repositories/acme/shop/pullrequests/3";
+        let api = crate::fake::FakeApi::start([
+            (
+                format!("GET {path}").as_str(),
+                200,
+                r#"{"id":3,"reviewers":[{"uuid":"{2}"}]}"#,
+            ),
+            (format!("PUT {path}").as_str(), 200, "{}"),
+        ]);
+        let bitbucket = api.bitbucket();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for turn in 0..8 {
+                let (bitbucket, start) = (&bitbucket, &start);
+                scope.spawn(move || {
+                    let action = PullRequestAction::RequestReviewers {
+                        ids: vec![format!("{{1{turn}}}")],
+                    };
+                    start.wait();
+                    bitbucket
+                        .act(&crate::fake::repository(), 3, "3", &action)
+                        .unwrap();
+                });
+            }
+        });
+        let requests = api.requests();
+        assert_eq!(requests.len(), 16);
+        for turn in requests.chunks(2) {
+            assert!(turn[0].0.starts_with("GET ") && turn[1].0.starts_with("PUT "));
+        }
+    }
+
+    #[test]
+    fn a_reviewer_change_does_not_wait_for_another_pull_requests() {
+        let path = "/repositories/acme/shop/pullrequests/4";
+        let api = crate::fake::FakeApi::start([
+            (
+                format!("GET {path}").as_str(),
+                200,
+                r#"{"id":4,"reviewers":[]}"#,
+            ),
+            (format!("PUT {path}").as_str(), 200, "{}"),
+        ]);
+        let bitbucket = api.bitbucket();
+        let repository = crate::fake::repository();
+        let other = bitbucket.changing_reviewers(&repository, 3);
+        let _held = lock(&other);
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ask = PullRequestAction::RequestReviewers {
+                ids: vec!["{2}".into()],
+            };
+            answered
+                .send(bitbucket.act(&repository, 4, "4", &ask))
+                .unwrap();
+        });
+        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
     }
 
     #[test]

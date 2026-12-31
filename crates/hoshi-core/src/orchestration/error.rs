@@ -98,6 +98,8 @@ pub enum CommandError {
     ForgeRejected { detail: String },
     #[error("several reviewers are named {name}")]
     ReviewersNamedAlike { name: String },
+    #[error("the forge didn't identify every reviewer")]
+    UnknownReviewers,
     #[error("a pull request's author can't review it")]
     AuthorAsReviewer,
     #[error("could not reach the forge: {detail}")]

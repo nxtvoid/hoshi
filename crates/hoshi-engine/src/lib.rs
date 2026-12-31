@@ -2909,6 +2909,7 @@ fn forge_error(error: ForgeError) -> CommandError {
             message: detail, ..
         } => CommandError::ForgeRejected { detail },
         ForgeError::SameName(name) => CommandError::ReviewersNamedAlike { name },
+        ForgeError::UnknownReviewers => CommandError::UnknownReviewers,
         ForgeError::AuthorAsReviewer => CommandError::AuthorAsReviewer,
         ForgeError::Network(detail) | ForgeError::Unexpected(detail) => {
             CommandError::ForgeUnreachable { detail }

@@ -21,8 +21,6 @@ pub enum Plan {
         /// Logins or UUIDs.
         remove: Vec<String>,
     },
-    /// Bitbucket drops the reviewers an update leaves out, so the current ones go along.
-    Draft(bool),
     /// Bitbucket's API keeps pending comments but can't publish them, so each is posted
     /// again and its pending copy deleted.
     SubmitReview {
@@ -51,7 +49,9 @@ pub fn plan(action: &PullRequestAction) -> Plan {
         PullRequestAction::SetOpen { open: true } => {
             Plan::Unsupported("Bitbucket can't reopen a declined pull request")
         }
-        PullRequestAction::SetDraft { draft } => Plan::Draft(*draft),
+        PullRequestAction::SetDraft { draft } => {
+            request(Method::Put, "", Some(json!({ "draft": draft })))
+        }
         PullRequestAction::Edit { title, body } => {
             let mut edited = json!({ "title": title });
             if let Some(body) = body {

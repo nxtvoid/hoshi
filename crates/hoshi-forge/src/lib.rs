@@ -79,6 +79,9 @@ pub enum ForgeError {
     /// Several reviewers go by this name, so it doesn't tell which to remove.
     #[error("several reviewers are named {0}")]
     SameName(String),
+    /// The forge didn't tell who every reviewer is, and the change would remove the others.
+    #[error("not every reviewer is known")]
+    UnknownReviewers,
     #[error("a pull request's author can't review it")]
     AuthorAsReviewer,
     #[error("network error: {0}")]
