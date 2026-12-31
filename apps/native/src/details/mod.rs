@@ -31,14 +31,15 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::*;
 use hoshi_core::{
-    ChangesSummary, CommandError, Editor, GitAction, GitActionRequest, GitActionResult, GitStatus,
-    LocalServer, PullRequestState, Thread, ThreadItem, UsageLimits,
+    BranchChanges, ChangesSummary, CommandError, DiffScope, Editor, GitAction, GitActionRequest,
+    GitActionResult, GitStatus, LocalServer, PullRequest, PullRequestState, Thread, ThreadItem,
+    UsageLimits,
 };
 use hoshi_ui::prelude::*;
 use prefs::{Prefs, editor_label, open_shortcut, open_target};
 use rows::{
     CARD_CLEARANCE, CARD_GAP, CARD_WIDTH, INLINE_MIN_WIDTH, SHADOW_ROOM, diff_count, editor_icon,
-    error_line, icon, panel, panel_header, row, row_static,
+    error_line, exact_diff_count, icon, panel, panel_header, row, row_static,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,7 +62,7 @@ const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
 /// What a row of the card asks the window to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
-    Diff,
+    Diff(DiffScope),
     PullRequest,
     Issue,
 }
@@ -80,6 +81,10 @@ pub enum DetailsEvent {
     ShowSurface {
         thread_id: String,
         surface: Surface,
+    },
+    /// A git action ran in the thread's checkout.
+    CheckoutChanged {
+        thread_id: String,
     },
     /// Scroll the transcript to the item, as a subagent's row asks.
     ShowItem {
@@ -128,6 +133,10 @@ pub struct ThreadDetails {
     editors: Option<Vec<Editor>>,
     /// Each thread's uncommitted changes and checkout, as last read.
     changes: HashMap<String, ChangesSummary>,
+    /// What each thread's branch committed, as last read; `None` with nothing to compare with.
+    branch_changes: HashMap<String, Option<BranchChanges>>,
+    /// Threads whose branch is being read, and whether to read it again after.
+    branch_reads: HashMap<String, bool>,
     statuses: HashMap<String, GitStatus>,
     chat_folders: HashMap<String, String>,
     running: HashMap<String, Instant>,
@@ -228,6 +237,8 @@ impl ThreadDetails {
             prefs_saving: None,
             editors: None,
             changes: HashMap::new(),
+            branch_changes: HashMap::new(),
+            branch_reads: HashMap::new(),
             statuses: HashMap::new(),
             chat_folders: HashMap::new(),
             running: HashMap::new(),

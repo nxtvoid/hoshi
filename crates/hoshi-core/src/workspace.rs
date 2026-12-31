@@ -60,11 +60,24 @@ impl Editor {
     }
 }
 
-/// What a thread's working tree changed and has not committed.
+/// How much a set of changes adds up to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangesSummary {
     pub files: u32,
     pub additions: u32,
     pub deletions: u32,
+}
+
+/// What the commits of a thread's branch changed since it left its base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchChanges {
+    /// The branch they are on; `None` on a detached HEAD.
+    pub branch: Option<String>,
+    /// The ref it is compared with, such as `origin/main`.
+    pub base: String,
+    /// The commit the branch is at.
+    pub head: String,
+    pub summary: ChangesSummary,
 }

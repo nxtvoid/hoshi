@@ -130,6 +130,9 @@ impl HoshiWindow {
                 DetailsEvent::ShowSurface { thread_id, surface } => {
                     this.show_surface(thread_id, *surface, cx)
                 }
+                DetailsEvent::CheckoutChanged { thread_id } => this
+                    .panel
+                    .update(cx, |panel, cx| panel.reload_diff(thread_id, cx)),
                 DetailsEvent::ShowItem { thread_id, item_id } => {
                     this.show_item(thread_id, item_id, cx)
                 }
@@ -525,7 +528,12 @@ impl HoshiWindow {
 
     fn show_surface(&mut self, thread_id: &str, surface: details::Surface, cx: &mut Context<Self>) {
         let kind = match surface {
-            details::Surface::Diff => panel::SurfaceKind::Diff,
+            details::Surface::Diff(scope) => {
+                self.panel
+                    .update(cx, |panel, cx| panel.open_scope_diff(thread_id, scope, cx));
+                cx.notify();
+                return;
+            }
             details::Surface::PullRequest => panel::SurfaceKind::PullRequest,
             details::Surface::Issue => panel::SurfaceKind::Issue,
         };

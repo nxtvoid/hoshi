@@ -311,7 +311,18 @@ impl ThreadDetails {
                 )
             });
             has_menu = menu.is_some();
-            place = place.child(self.branch_row(branch, &thread, clean, menu, removed, &colors));
+            let shown = (!detached).then_some(branch.as_str());
+            let total = match self.branch_changes.get(thread_id) {
+                _ if removed => None,
+                Some(Some(changes)) if changes.branch.as_deref() != shown => None,
+                Some(Some(changes)) => {
+                    let changes = place_rows::still_to_merge(changes, pull_request.as_ref());
+                    Some(self.branch_total(&changes, &colors, cx))
+                }
+                Some(None) if clean => Some(place_rows::clean_label(&colors)),
+                _ => None,
+            };
+            place = place.child(self.branch_row(branch, &thread, total, menu, removed, &colors));
         }
         if let Some(pull_request) = &pull_request {
             let pr_row = pull_request_row(pull_request, thread.watching_pull_request, &colors)
@@ -357,10 +368,32 @@ impl ThreadDetails {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(m::turn_changed_files(changes.files as usize)),
+                            .child(rows::changed_files(changes.files)),
                     )
                     .child(diff_count(changes.additions, changes.deletions, &colors))
-                    .on_click(cx.listener(|this, _, _, cx| this.show(Surface::Diff, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show(Surface::Diff(DiffScope::Uncommitted), cx);
+                    }))
+                    .with_tooltip({
+                        let colors = colors.clone();
+                        Tooltip::element(move |_, _| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(rows::exact_changed_files(changes.files))
+                                .child(exact_diff_count(
+                                    changes.additions,
+                                    changes.deletions,
+                                    &colors,
+                                ))
+                        })
+                        .side(Side::Left)
+                        .side_offset(px(rows::BESIDE_ROW))
+                        .disabled(
+                            changes.files.max(changes.additions).max(changes.deletions) < 1_000,
+                        )
+                    }),
             );
         }
         let place = place

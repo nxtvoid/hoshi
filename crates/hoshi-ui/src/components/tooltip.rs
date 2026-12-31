@@ -68,6 +68,8 @@ pub struct Tooltip {
     close_delay: Option<Duration>,
     max_width: AbsoluteLength,
     disabled: bool,
+    /// Shows only while its trigger is too narrow for this text.
+    truncates: Option<SharedString>,
     focus: Option<FocusHandle>,
 }
 
@@ -75,6 +77,15 @@ impl Tooltip {
     pub fn new(text: impl Into<SharedString>) -> Self {
         let text = text.into();
         Self::element(move |_, _| text.clone())
+    }
+
+    /// The whole `text` of a one-line trigger, only while it is cut short.
+    pub fn when_truncated(text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        Self {
+            truncates: Some(text.clone()),
+            ..Self::new(text)
+        }
     }
 
     /// Content of any shape, built only while the tooltip shows.
@@ -90,6 +101,7 @@ impl Tooltip {
             close_delay: None,
             max_width: rems(20.).into(),
             disabled: false,
+            truncates: None,
             focus: None,
         }
     }
@@ -219,6 +231,17 @@ impl IntoElement for TooltipTrigger {
     }
 }
 
+/// How wide `text` is on one line in the style around the trigger.
+fn line_width(text: &SharedString, window: &Window) -> Pixels {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let run = style.to_run(text.len());
+    window
+        .text_system()
+        .shape_line(text.clone(), size, &[run], None)
+        .width
+}
+
 impl Element for TooltipTrigger {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -251,6 +274,9 @@ impl Element for TooltipTrigger {
         cx: &mut App,
     ) -> Hitbox {
         self.child.prepaint(window, cx);
+        if let Some(text) = &self.tooltip.truncates {
+            self.tooltip.disabled |= line_width(text, window) <= bounds.size.width + px(0.5);
+        }
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let Some(id) = id else {
             return hitbox;
@@ -288,6 +314,9 @@ impl Element for TooltipTrigger {
         let shown = {
             let mut state = shared.borrow_mut();
             if self.tooltip.disabled {
+                if self.tooltip.truncates.is_some() {
+                    state.hovered.retain(|hovered| *hovered != key);
+                }
                 if state.machine.involves(&key) {
                     effects.push(state.machine.unmount(&key));
                 }
@@ -346,6 +375,7 @@ impl Element for TooltipTrigger {
         };
         let timing = self.tooltip.timing(TooltipProvider::global(cx));
         let disabled = self.tooltip.disabled;
+        let fits = disabled && self.tooltip.truncates.is_some();
 
         window.on_mouse_event({
             let (shared, key, hitbox) = (shared.clone(), key.clone(), hitbox.clone());
@@ -353,7 +383,7 @@ impl Element for TooltipTrigger {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                let hovered = hitbox.is_hovered(window);
+                let hovered = !fits && hitbox.is_hovered(window);
                 let now = cx.background_executor().now();
                 let effect = {
                     let mut state = shared.borrow_mut();

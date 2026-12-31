@@ -1667,3 +1667,94 @@ fn a_detached_head_with_a_finished_pull_request_keeps_git_actions_and_detached_l
     assert!(h.cx.debug_bounds("details-git-arrow").is_some());
     assert!(h.cx.debug_bounds("details-diff").is_some());
 }
+
+#[gpui_kit::test]
+fn the_branch_row_keeps_what_was_committed_apart_from_local_changes(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "details-branch-total", 1200.);
+    let committed = |details: &ThreadDetails| {
+        details
+            .branch_changes
+            .get("t")
+            .and_then(|changes| changes.as_ref())
+            .map(|changes| (changes.summary.additions, changes.summary.deletions))
+    };
+    wait_for(&mut h, "a branch without commits", |details| {
+        details.changes.contains_key("t") && committed(details) == Some((0, 0))
+    });
+    assert!(h.cx.debug_bounds("details-branch-total").is_some());
+    assert!(h.cx.debug_bounds("details-diff").is_some());
+
+    let project = h.details.read_with(&h.cx, |details, cx| {
+        let workspace = details.workspace.read(cx);
+        PathBuf::from(&workspace.model.project("p").unwrap().workspace_root)
+    });
+    git(&project, &["commit", "-qam", "second"]);
+    h.details.update(&mut h.cx, |details, cx| {
+        details.load_checkout("t".into(), true, cx)
+    });
+    wait_for(&mut h, "the commit counted on the branch", |details| {
+        details.changes["t"].files == 0 && committed(details) == Some((2, 1))
+    });
+    assert!(h.cx.debug_bounds("details-diff").is_none());
+
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = shown.clone();
+    let details = h.details.clone();
+    let _subscription = h.cx.update(|_, cx| {
+        cx.subscribe(&details, move |_, event: &super::DetailsEvent, _| {
+            seen.borrow_mut().push(event.clone())
+        })
+    });
+    let total = h.cx.debug_bounds("details-branch-total").unwrap();
+    h.cx.simulate_click(total.center(), Modifiers::default());
+    redraw(&mut h.cx);
+    assert_eq!(
+        *shown.borrow(),
+        [super::DetailsEvent::ShowSurface {
+            thread_id: "t".into(),
+            surface: super::Surface::Diff(hoshi_core::DiffScope::Branch),
+        }]
+    );
+}
+
+#[test]
+fn a_branch_merged_where_it_stands_has_nothing_left_to_give() {
+    let changes = hoshi_core::BranchChanges {
+        branch: Some("fix/cache-key".into()),
+        base: "origin/main".into(),
+        head: "abc".into(),
+        summary: hoshi_core::ChangesSummary {
+            files: 2,
+            additions: 5,
+            deletions: 1,
+        },
+    };
+    let pull_request = |state, head: &str| hoshi_core::PullRequest {
+        forge: hoshi_core::ForgeKind::Github,
+        number: 42,
+        title: "Fix cache key".into(),
+        url: "https://github.com/acme/shop/pull/42".into(),
+        author: None,
+        head_branch: "fix/cache-key".into(),
+        head_sha: Some(head.into()),
+        base_branch: "main".into(),
+        state,
+        checks: None,
+        unresolved_comments: 0,
+        open_tasks: 0,
+        changes_requested: false,
+        turn: None,
+        conflicts: false,
+        additions: 5,
+        deletions: 1,
+        updated_at: "2026-12-08T12:00:00Z".into(),
+    };
+    let files = |state, head| {
+        super::place_rows::still_to_merge(&changes, Some(&pull_request(state, head)))
+            .summary
+            .files
+    };
+    assert_eq!(files(hoshi_core::PullRequestState::Merged, "abc"), 0);
+    assert_eq!(files(hoshi_core::PullRequestState::Merged, "older"), 2);
+    assert_eq!(files(hoshi_core::PullRequestState::Open, "abc"), 2);
+}

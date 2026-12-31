@@ -776,6 +776,12 @@ fn without_word_wrap_a_long_diff_scrolls_sideways(cx: &mut TestAppContext) {
     );
 }
 
+fn commit_notes_on_a_branch(h: &Harness) {
+    let project = h.dir.join("project");
+    git(&project, &["checkout", "-q", "-b", "notes"]);
+    git(&project, &["commit", "-q", "-a", "-m", "notes"]);
+}
+
 #[gpui_kit::test]
 fn a_slow_read_still_shows_while_the_agent_keeps_changing_files(cx: &mut TestAppContext) {
     let mut h = harness(cx, "slow-reads", 0);
@@ -785,6 +791,7 @@ fn a_slow_read_still_shows_while_the_agent_keeps_changing_files(cx: &mut TestApp
     wait_until(&mut h, "the changed file", |cx| {
         cx.debug_bounds("changed-file-notes.txt").is_some()
     });
+    commit_notes_on_a_branch(&h);
     let files = diff_files(&h);
     files.update(&mut h.cx, |files, cx| {
         files.read_delay = Duration::from_secs(3);
@@ -807,6 +814,32 @@ fn a_slow_read_still_shows_while_the_agent_keeps_changing_files(cx: &mut TestApp
     click(&mut h, "changed-file-notes.txt");
     work(&mut h, 4);
     assert!(rows(&h) > 4, "the file's lines show: {} rows", rows(&h));
+}
+
+#[gpui_kit::test]
+fn an_open_branch_diff_shows_a_new_commit_once_its_checkout_changed(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "branch-commit", 0);
+    git(&h.dir.join("project"), &["checkout", "-q", "-b", "feature"]);
+    h.panel.update(&mut h.cx, |panel, cx| {
+        panel.open_scope_diff("t", hoshi_core::DiffScope::Branch, cx)
+    });
+    let files = diff_files(&h);
+    wait_until(&mut h, "an empty branch", |cx| {
+        files.read_with(cx, |files, _| {
+            matches!(files.files(), super::changes::Files::Ready(files) if files.is_empty())
+        })
+    });
+    git(
+        &h.dir.join("project"),
+        &["commit", "-q", "-a", "-m", "notes"],
+    );
+
+    h.panel
+        .update(&mut h.cx, |panel, cx| panel.reload_diff("t", cx));
+
+    wait_until(&mut h, "the committed file", |cx| {
+        cx.debug_bounds("changed-file-notes.txt").is_some()
+    });
 }
 
 #[gpui_kit::test]
@@ -899,7 +932,7 @@ fn a_file_to_show_that_is_not_listed_yet_opens_with_the_next_list(cx: &mut TestA
     use super::changes::Source;
     let (mut h, files) = slow_diff(cx, "focus-later");
     files.update(&mut h.cx, |files, cx| {
-        let source = Source::Thread(hoshi_core::DiffScope::Branch);
+        let source = Source::Thread(hoshi_core::DiffScope::Uncommitted);
         files.show(source, Some("later.txt".into()), cx);
         files.reload(cx);
     });
@@ -969,6 +1002,7 @@ fn placeholders_stand_in_only_for_reads_slow_to_come(cx: &mut TestAppContext) {
     wait_until(&mut h, "the changed file", |cx| {
         cx.debug_bounds("changed-file-notes.txt").is_some()
     });
+    commit_notes_on_a_branch(&h);
     let files = diff_files(&h);
     files.update(&mut h.cx, |files, cx| {
         files.read_delay = Duration::from_secs(1);

@@ -1,12 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-/// What a thread's diff compares its working tree against.
+/// Which of a thread's changes its diff shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DiffScope {
     /// Changes not committed yet: `HEAD` against the working tree.
     Uncommitted,
-    /// Everything the branch changed since it left the default branch, committed or not.
+    /// What the commits of the branch changed since it left its base.
     Branch,
 }
 

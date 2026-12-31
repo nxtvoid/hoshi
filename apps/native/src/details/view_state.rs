@@ -211,6 +211,7 @@ impl ThreadDetails {
         });
         if branch_removed {
             self.changes.remove(&thread.id);
+            self.branch_changes.remove(&thread.id);
             self.statuses.remove(&thread.id);
             return;
         }
@@ -225,6 +226,9 @@ impl ThreadDetails {
     ) {
         let engine = self.engine(cx);
         let read_folder = !project && !self.chat_folders.contains_key(&thread_id);
+        if project {
+            self.load_branch_changes(thread_id.clone(), cx);
+        }
         cx.spawn(async move |this, cx| {
             let id = thread_id.clone();
             let (changes, status, folder) = cx
@@ -246,6 +250,35 @@ impl ThreadDetails {
                 };
                 if let Some(folder) = folder {
                     this.chat_folders.insert(thread_id, folder);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads what the branch committed, apart from the rest since a huge one takes a while, and
+    /// one read at a time.
+    fn load_branch_changes(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        if let Some(again) = self.branch_reads.get_mut(&thread_id) {
+            *again = true;
+            return;
+        }
+        self.branch_reads.insert(thread_id.clone(), false);
+        let engine = self.engine(cx);
+        cx.spawn(async move |this, cx| {
+            let id = thread_id.clone();
+            let changes = cx
+                .background_spawn(async move { engine.thread_branch_changes(&id).ok() })
+                .await;
+            this.update(cx, |this, cx| {
+                match changes {
+                    Some(changes) => this.branch_changes.insert(thread_id.clone(), changes),
+                    None => this.branch_changes.remove(&thread_id),
+                };
+                if this.branch_reads.remove(&thread_id) == Some(true) {
+                    this.load_branch_changes(thread_id, cx);
                 }
                 cx.notify();
             })
