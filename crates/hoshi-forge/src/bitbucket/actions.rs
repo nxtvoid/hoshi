@@ -21,8 +21,9 @@ pub enum Plan {
         /// Logins.
         remove: Vec<String>,
     },
-    /// Bitbucket drops the reviewers an update leaves out, so the current ones go along.
-    Draft(bool),
+    /// New values for the pull request's own fields. Bitbucket drops the reviewers an update
+    /// leaves out, so the current ones go along.
+    Update(Value),
     /// Bitbucket's API keeps pending comments but can't publish them, so each is posted
     /// again and its pending copy deleted.
     SubmitReview {
@@ -51,13 +52,13 @@ pub fn plan(action: &PullRequestAction) -> Plan {
         PullRequestAction::SetOpen { open: true } => {
             Plan::Unsupported("Bitbucket can't reopen a declined pull request")
         }
-        PullRequestAction::SetDraft { draft } => Plan::Draft(*draft),
+        PullRequestAction::SetDraft { draft } => Plan::Update(json!({ "draft": draft })),
         PullRequestAction::Edit { title, body } => {
             let mut edited = json!({ "title": title });
             if let Some(body) = body {
                 edited["description"] = json!(body);
             }
-            request(Method::Put, "", Some(edited))
+            Plan::Update(edited)
         }
         PullRequestAction::RequestReviewers { ids } => Plan::Reviewers {
             add: ids.clone(),
@@ -275,17 +276,10 @@ mod tests {
                 body: body.map(str::to_owned),
             })
         };
-        assert_eq!(
-            edit(None),
-            request(Method::Put, "", Some(json!({ "title": "New" })))
-        );
+        assert_eq!(edit(None), Plan::Update(json!({ "title": "New" })));
         assert_eq!(
             edit(Some("Text")),
-            request(
-                Method::Put,
-                "",
-                Some(json!({ "title": "New", "description": "Text" }))
-            )
+            Plan::Update(json!({ "title": "New", "description": "Text" }))
         );
     }
 
