@@ -1357,6 +1357,49 @@ fn a_command_of_many_lines_is_one_line_in_the_pending_row_and_its_details(cx: &m
     assert!(shows(&mut cx, "code-block-c0:input"));
 }
 
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn the_pending_row_s_buttons_and_details_stay_in_place_as_its_time_runs(cx: &mut TestAppContext) {
+    let platform = gpui_kit::platform::current_platform(cfg!(not(windows)));
+    let mut cx =
+        TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, platform.text_system());
+    cx.update(hoshi_ui::theme::load_fonts);
+    let fonts = cx.text_system().all_font_names();
+    assert!(fonts.iter().any(|font| font == hoshi_ui::theme::SANS));
+    let (mut cx, view) = open(&mut cx, vec![answer("a1")], false);
+    let show_after = |seconds: u64, cx: &mut VisualTestContext| {
+        let task = BackgroundTask {
+            task_id: "0".into(),
+            tool_call_id: None,
+            description: "sleep 120".into(),
+            started_at: chrono::Utc::now().timestamp_millis() as u64 - seconds * 1000,
+        };
+        view.update(cx, |view, cx| {
+            let background = ThreadBackgroundTasks {
+                thread_id: "t".into(),
+                tasks: vec![task],
+                waiting: true,
+            };
+            view.set_background(Some(background), cx);
+        });
+        redraw(cx);
+    };
+    show_after(71, &mut cx);
+    let details = cx.debug_bounds("pending-work-details").unwrap().center();
+    cx.simulate_click(details, Modifiers::none());
+    let mut places_after = |seconds: u64| {
+        show_after(seconds, &mut cx);
+        ["pending-work-stop", "popover-popup"].map(|part| {
+            let bounds = cx.debug_bounds(part).unwrap();
+            (bounds.left(), bounds.right())
+        })
+    };
+    let first = places_after(71);
+    for seconds in 72..90 {
+        assert_eq!(places_after(seconds), first, "after {seconds} seconds");
+    }
+}
+
 #[gpui_kit::test]
 fn a_running_call_shows_its_output_once_it_prints_something(cx: &mut TestAppContext) {
     let items = vec![

@@ -6,7 +6,7 @@ use crate::m;
 use crate::state::ThreadState;
 use crate::tool_calls::{is_subagent, row_line};
 use crate::transcript::TranscriptView;
-use crate::turn_status::{elapsed, running_title};
+use crate::turn_status::{elapsed, running_time, running_title};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{Icon, Selectable as _};
 use gpui_kit::*;
@@ -277,8 +277,7 @@ pub fn pending_row(
             )
         })
         .when_some(since, |row, since| {
-            row.child(dot())
-                .child(div().flex_none().child(elapsed(now_millis() - since)))
+            row.child(dot()).child(running_time(now_millis() - since))
         })
         .child(details(work, view))
         .child(

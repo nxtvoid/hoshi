@@ -6,13 +6,14 @@ use crate::composer::effort_label;
 use crate::details::agents::{AgentState, subagent_state};
 use crate::m;
 use crate::transcript::TranscriptView;
-use crate::turn_status::elapsed;
+use crate::turn_status::{elapsed, running_time};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 use hoshi_core::{Command, ItemContent, StreamKind, ThreadItem, ToolDetail};
 use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::*;
+use hoshi_ui::theme::tabular_figures;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Asks to show a subagent in place of the thread, by the call that started it.
@@ -181,6 +182,7 @@ pub fn status(state: AgentState, started_at: &str, ended_at: Option<&str>, color
         .gap_1()
         .text_xs()
         .text_color(colors.muted_foreground)
+        .font_features(tabular_figures())
         .child(icon)
         .child(status_label(state, started_at, ended_at))
 }
@@ -498,11 +500,9 @@ pub fn agent_group(
                 ),
         )
         .children(started.map(|started| {
-            div()
-                .flex_none()
+            running_time(now - started)
                 .text_xs()
                 .text_color(colors.muted_foreground)
-                .child(elapsed(now - started))
         }))
         .child(
             Icon::new(IconName::ChevronDown)

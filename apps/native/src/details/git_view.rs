@@ -1,5 +1,6 @@
 use super::*;
 use hoshi_core::ForgeKind;
+use hoshi_ui::theme::tabular_figures;
 use rows::{forge_mark, icon_button};
 
 impl ThreadDetails {
@@ -40,6 +41,7 @@ impl ThreadDetails {
                             .text_xs()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(colors.muted_foreground)
+                            .font_features(tabular_figures())
                             .child(crate::format::format_duration(
                                 started.elapsed().as_millis() as i64,
                             )),
