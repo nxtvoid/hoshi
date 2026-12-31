@@ -224,6 +224,9 @@ pub(crate) fn agent_error(error: &ForgeError, repository: &RepositoryRef) -> Str
             format!("Bitbucket refused: {message}")
         }
         ForgeError::SameName(name) => format!("several reviewers are named {name}"),
+        ForgeError::AuthorAsReviewer => {
+            "that is the pull request's author, who can't review it".into()
+        }
         ForgeError::RateLimited { retry_after_secs } => format!(
             "Bitbucket is limiting requests: try again in {retry_after_secs} seconds"
         ),

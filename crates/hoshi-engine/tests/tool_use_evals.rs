@@ -1371,7 +1371,7 @@ fn reviewers(
             must_not: Vec::new(),
             order: &[],
             answer: &[],
-            at_most: &[],
+            at_most: &[("pull_request_act", 1)],
             effort: None,
         },
         Some(BitbucketPullRequest {

@@ -6064,6 +6064,10 @@ impl Forge for FakeBitbucket {
         _: &str,
         action: &PullRequestAction,
     ) -> Result<(), ForgeError> {
+        if matches!(action, PullRequestAction::RequestReviewers { ids } if ids.contains(&"{2}".into()))
+        {
+            return Err(ForgeError::AuthorAsReviewer);
+        }
         self.acted.lock().unwrap().push(action.clone());
         if let Some(head) = self.pushed.lock().unwrap().take() {
             *self.head.lock().unwrap() = Some(head);

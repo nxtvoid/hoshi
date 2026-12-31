@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::config::RedirectAuthHeaders;
 
@@ -183,8 +183,9 @@ struct Home {
     main_branch: Option<String>,
 }
 
-/// Accounts, and when they were read.
-type Members = (Instant, Vec<User>);
+/// A workspace's accounts, and when they were read. Locked while they are read, so whoever
+/// asks meanwhile waits for the same list.
+type Members = Arc<Mutex<Option<(Instant, Vec<User>)>>>;
 
 pub struct Bitbucket {
     pub(crate) api: String,
@@ -624,9 +625,9 @@ impl Bitbucket {
             user: User,
         }
         let workspace = repository.owner.to_lowercase();
-        // Held while reading, so whoever asks meanwhile waits for the same list.
-        let mut cached = lock(&self.members);
-        if let Some((read_at, members)) = cached.get(&workspace)
+        let known = lock(&self.members).entry(workspace).or_default().clone();
+        let mut known = lock(&known);
+        if let Some((read_at, members)) = &*known
             && read_at.elapsed() < MEMBERS_FRESH_FOR
         {
             return Ok(members.clone());
@@ -639,7 +640,7 @@ impl Bitbucket {
             MAX_MEMBER_PAGES,
         )?;
         let members: Vec<User> = members.into_iter().map(|member| member.user).collect();
-        cached.insert(workspace, (Instant::now(), members.clone()));
+        *known = Some((Instant::now(), members.clone()));
         Ok(members)
     }
 
@@ -932,6 +933,10 @@ impl Bitbucket {
     ) -> Result<(), ForgeError> {
         let path = pull_request_path(repository, number);
         let current: RawPullRequest = self.get(&path)?;
+        let author = current.author.as_ref().and_then(|user| user.uuid.as_ref());
+        if author.is_some_and(|author| add.contains(author)) {
+            return Err(ForgeError::AuthorAsReviewer);
+        }
         let mut removed = Vec::new();
         for name in remove {
             if current.reviewer_uuids().contains(name) {
@@ -1895,6 +1900,51 @@ mod tests {
             }
         });
         assert_eq!(api.requests().len(), 12);
+    }
+
+    #[test]
+    fn members_that_cannot_be_read_hold_nobody_back() {
+        let api =
+            crate::fake::FakeApi::start([("GET /workspaces/acme/members?pagelen=50", 401, "{}")]);
+        let (answered, answer) = std::sync::mpsc::channel();
+        let bitbucket = api.bitbucket();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let read = bitbucket.reviewer_candidates(&crate::fake::repository(), "");
+                answered.send(read).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let read = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(read, Err(ForgeError::Unauthorized));
+        }
+    }
+
+    #[test]
+    fn the_author_is_not_asked_but_who_shares_their_login_is() {
+        let api = crate::fake::FakeApi::start([
+            (
+                "GET /repositories/acme/shop/pullrequests/3",
+                200,
+                r#"{"id":3,"title":"Fix","state":"OPEN","updated_on":"2026-11-07T10:00:00+00:00",
+                    "source":{"branch":{"name":"fix"}},"destination":{"branch":{"name":"main"}},
+                    "author":{"uuid":"{1}","nickname":"ana"},"reviewers":[]}"#,
+            ),
+            ("PUT /repositories/acme/shop/pullrequests/3", 200, "{}"),
+        ]);
+        let bitbucket = api.bitbucket();
+        let ask = |id: &str| {
+            let action = PullRequestAction::RequestReviewers {
+                ids: vec![id.into()],
+            };
+            bitbucket.act(&crate::fake::repository(), 3, "3", &action)
+        };
+        assert_eq!(ask("{1}"), Err(ForgeError::AuthorAsReviewer));
+        ask("{2}").unwrap();
+        assert_eq!(
+            sent(&api, "PUT /repositories/acme/shop/pullrequests/3"),
+            [json!({ "reviewers": [{ "uuid": "{2}" }] })]
+        );
     }
 
     #[test]

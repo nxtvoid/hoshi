@@ -14,6 +14,8 @@ use hoshi_core::{
 use hoshi_forge::{Forge, ForgeError, RepositoryRef};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Weak};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 const READ: &str = "pull_request_read";
 const ACT: &str = "pull_request_act";
@@ -551,13 +553,6 @@ fn act(
         }
         Asked::AddReviewer(name) => {
             let person = pick_person(&target.people()?, &name, "in the workspace")?;
-            let author = target.summary()?.author;
-            if !person.shares_login && author.as_ref() == Some(&person.login) {
-                return Err(format!(
-                    "{} is the pull request's author, who can't review it",
-                    person_label(&person)
-                ));
-            }
             changed = Some(person_label(&person));
             PullRequestAction::RequestReviewers {
                 ids: vec![person.id],
@@ -625,23 +620,16 @@ fn person_label(person: &ReviewerCandidate) -> String {
     }
 }
 
-/// The people `asked` names: by id, by `@login`, or by whole words of their login or name, so
-/// that "ana" is never a Mariana. A full name goes before longer ones that hold it, but a
-/// single word doesn't: "Ana" can be anyone called that, whoever has it as login.
+/// The people `asked` names: by id, by `@login`, or by whole words of their login or name,
+/// accents aside, so that "ana" is never a Mariana. A name that fits several is all of them,
+/// even when it is the whole name of one.
 fn matching<'a>(people: &'a [ReviewerCandidate], asked: &str) -> Vec<&'a ReviewerCandidate> {
-    let wanted = asked.to_lowercase();
-    let words = |text: &str| -> Vec<String> {
-        text.to_lowercase()
-            .split(|letter: char| !letter.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
     let find = |matches: &dyn Fn(&ReviewerCandidate) -> bool| -> Vec<&'a ReviewerCandidate> {
         people.iter().filter(|person| matches(person)).collect()
     };
-    if let Some(login) = wanted.strip_prefix('@') {
-        return find(&|person| person.login.to_lowercase() == login);
+    let whole = |text: &str| text.to_lowercase().nfc().collect::<String>();
+    if let Some(login) = asked.strip_prefix('@') {
+        return find(&|person| whole(&person.login) == whole(login));
     }
     let by_id = find(&|person| person.id == asked);
     if !by_id.is_empty() {
@@ -650,17 +638,33 @@ fn matching<'a>(people: &'a [ReviewerCandidate], asked: &str) -> Vec<&'a Reviewe
     let named = |person: &ReviewerCandidate, matches: &dyn Fn(&str) -> bool| {
         matches(&person.login) || person.name.as_deref().is_some_and(matches)
     };
-    let whole = find(&|person| named(person, &|text| text.to_lowercase() == wanted));
-    let asked = words(asked);
-    if asked.is_empty() || (asked.len() > 1 && !whole.is_empty()) {
-        return whole;
+    let wanted = words(asked);
+    if wanted.is_empty() {
+        return find(&|person| named(person, &|text| whole(text) == whole(asked)));
     }
     find(&|person| {
         named(person, &|text| {
-            let text = words(text);
-            asked.iter().all(|word| text.contains(word))
+            let mut left = words(text);
+            wanted.iter().all(|word| {
+                let at = left.iter().position(|each| each == word);
+                at.map(|at| left.swap_remove(at)).is_some()
+            })
         })
     })
+}
+
+/// The words of `text` in lowercase and without accents.
+fn words(text: &str) -> Vec<String> {
+    let plain: String = text
+        .to_lowercase()
+        .nfd()
+        .filter(|letter| !is_combining_mark(*letter))
+        .collect();
+    plain
+        .split(|letter: char| !letter.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The one of `people` that `asked` names; several are told apart by their ids, never guessed.
@@ -914,6 +918,12 @@ mod tests {
                 person("{6}", "akim", "Alex"),
                 person("{7}", "cleo", "Cleo Park"),
                 person("{8}", "cruz", "Cleo Cruz"),
+                person("{9}", "jgil", "José Gil"),
+                person("{10}", "jose.gil", "Jose Gil"),
+                person("{11}", "lchen", "Li Chen"),
+                person("{12}", "igarcia", "İrem García"),
+                person("{13}", "jperez", "Juan Perez"),
+                person("{14}", "jpg", "Juan Perez Gomez"),
             ];
             pick_person(&people, asked, "here").map(|person| person.id)
         };
@@ -923,8 +933,11 @@ mod tests {
         assert_eq!(pick("{2}").as_deref(), Ok("{2}"));
         let several = pick("ana").unwrap_err();
         assert!(several.contains("Ana Lee (ana) {1}") && several.contains("Ana Ruiz (ana) {2}"));
-        for nobody in ["zoe", "mari", "@chen", "-"] {
+        for nobody in ["zoe", "mari", "@chen", "-", "Li Li", "garci", "@garcía"] {
             assert!(pick(nobody).unwrap_err().contains("nobody"), "{nobody}");
+        }
+        for garcia in ["irem garcia", "García", "Garci\u{301}a"] {
+            assert_eq!(pick(garcia).as_deref(), Ok("{12}"), "{garcia}");
         }
         assert_eq!(pick("@Bo").as_deref(), Ok("{3}"));
         assert_eq!(pick("@cleo").as_deref(), Ok("{7}"));
@@ -932,6 +945,9 @@ mod tests {
             ("@ana", "they share it"),
             ("Alex", "one's login is another's name"),
             ("Cleo", "one's login is another's first name"),
+            ("Jose Gil", "one has an accent"),
+            ("Jose\u{301} Gil", "the other has none"),
+            ("Juan Perez", "one's name starts another's"),
         ] {
             assert!(pick(several).unwrap_err().contains("2 people"), "{why}");
         }
