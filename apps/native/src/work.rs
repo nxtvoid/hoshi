@@ -4,8 +4,8 @@ use crate::request_rows::{CallApproval, approval_badge};
 use crate::state::ThreadState;
 use crate::tool_calls::{
     CallStatus, HoshiTool, ToolAction, call_status, command_syntax, hoshi_label, input_lines,
-    is_empty_input, is_workflow, named_by_outcome, named_in_summary, reasoning_preview, summarize,
-    summary_text, thought_line, tool_action, tool_name, tool_target, verb,
+    is_empty_input, is_workflow, named_by_outcome, named_in_summary, reasoning_preview, row_line,
+    summarize, summary_text, thought_line, tool_action, tool_name, tool_target, verb,
 };
 use crate::transcript::TranscriptView;
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -136,18 +136,14 @@ fn dot(colors: &Colors) -> Div {
 
 /// What a call acted on, after a dot that sets it apart from the call's name.
 pub fn target(text: String, colors: &Colors, cx: &App) -> impl IntoElement {
-    let shown = text
-        .char_indices()
-        .nth(1_000)
-        .map_or(text.len(), |(end, _)| end);
-    let text = text[..shown].replace(['\n', '\r'], " ");
+    let text = row_line(&text);
     div()
         .min_w_0()
         .flex_shrink(1.)
         .flex()
         .items_center()
         .gap_2()
-        .when(!text.trim().is_empty(), |row| row.child(dot(colors)))
+        .when(!text.is_empty(), |row| row.child(dot(colors)))
         .child(
             div()
                 .min_w_0()
@@ -468,9 +464,10 @@ pub fn tool_call(item: &ThreadItem, ctx: &WorkContext, cx: &App) -> AnyElement {
     let raw_input = (target_text.is_empty() && !is_empty_input(input)).then(|| input_lines(input));
     let has_output = output
         .as_deref()
+        .or_else(|| ctx.thread.live_output(&item.id))
         .is_some_and(|text| !text.trim().is_empty());
     let expandable =
-        !target_text.is_empty() || raw_input.is_some() || has_output || change.is_some() || running;
+        !target_text.is_empty() || raw_input.is_some() || has_output || change.is_some();
     let mark = match status {
         CallStatus::Stopped => icon(IconName::CircleStop, None).into_any_element(),
         CallStatus::Failed => icon(IconName::CircleX, Some(colors.destructive)).into_any_element(),
@@ -595,12 +592,16 @@ fn call_body(
                     .into_any_element(),
             )
         }
-        (None, None) => ctx.thread.live_output(id).map(|live| {
-            CodeBlock::new(SharedString::from(format!("{id}:live")), tail(live))
-                .muted(true)
-                .divided(has_input)
-                .into_any_element()
-        }),
+        (None, None) => ctx
+            .thread
+            .live_output(id)
+            .filter(|live| !live.trim().is_empty())
+            .map(|live| {
+                CodeBlock::new(SharedString::from(format!("{id}:live")), tail(live))
+                    .muted(true)
+                    .divided(has_input)
+                    .into_any_element()
+            }),
     };
     div().children(input_block).children(rest)
 }

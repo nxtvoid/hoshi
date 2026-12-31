@@ -280,16 +280,17 @@ thread_local! {
     static ENDED_TASKS: RefCell<VecDeque<EndedTask>> = RefCell::default();
 }
 
-/// A running task's title, by its thread, its id and its command's length.
-type RunningTitle = (String, String, usize, SharedString);
+/// A running task's title, by its thread, its id and its command.
+type RunningTitle = (String, String, String, SharedString);
 
-fn running_title(thread_id: &str, task_id: &str, command: &str) -> SharedString {
+/// A running command on one line, read again only when it changes.
+pub fn running_title(thread_id: &str, task_id: &str, command: &str) -> SharedString {
     let same = |(thread, task, _, _): &RunningTitle| thread == thread_id && task == task_id;
     RUNNING_TITLES.with(|titles| {
         let mut titles = titles.borrow_mut();
         if let Some((_, _, _, title)) = titles
             .iter()
-            .find(|title| same(title) && title.2 == command.len())
+            .find(|title| same(title) && title.2 == command)
         {
             return title.clone();
         }
@@ -301,7 +302,7 @@ fn running_title(thread_id: &str, task_id: &str, command: &str) -> SharedString 
         titles.push_back((
             thread_id.to_owned(),
             task_id.to_owned(),
-            command.len(),
+            command.to_owned(),
             title.clone(),
         ));
         title
@@ -452,8 +453,14 @@ pub fn task_ended_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{elapsed, retry_error, retry_label};
+    use super::{elapsed, retry_error, retry_label, running_title};
     use hoshi_core::TurnRetry;
+
+    #[test]
+    fn a_task_whose_command_changed_shows_the_new_one() {
+        assert_eq!(running_title("t", "b1", "cargo\ntest"), "cargo; test");
+        assert_eq!(running_title("t", "b1", "cargo\nlint"), "cargo; lint");
+    }
 
     #[test]
     fn a_retry_error_code_reads_as_words_and_an_empty_one_is_left_out() {
