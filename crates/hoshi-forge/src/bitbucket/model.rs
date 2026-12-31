@@ -137,15 +137,24 @@ pub struct RawPullRequest {
     pub task_count: Option<u32>,
 }
 
-impl RawPullRequest {
-    /// `None` when Bitbucket left one out: a list sent back without them would remove them.
-    pub fn reviewer_uuids(&self) -> Option<Vec<String>> {
+/// A pull request's reviewers, read to send them back with a change.
+#[derive(Debug, Deserialize)]
+pub struct CurrentReviewers {
+    pub reviewers: Option<Vec<User>>,
+}
+
+impl CurrentReviewers {
+    /// `None` when Bitbucket left any out: a list sent back without them would remove them.
+    pub fn uuids(&self) -> Option<Vec<String>> {
         self.reviewers
+            .as_ref()?
             .iter()
             .map(|user| user.uuid.clone())
             .collect()
     }
+}
 
+impl RawPullRequest {
     pub fn state(&self) -> PullRequestState {
         match self.state.trim().to_ascii_uppercase().as_str() {
             "MERGED" => PullRequestState::Merged,

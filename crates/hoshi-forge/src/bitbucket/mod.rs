@@ -18,14 +18,14 @@ use hoshi_core::{
     ReviewVerdict, ReviewerCandidate,
 };
 use model::{
-    Page, RawActivity, RawComment, RawCommit, RawDiffStat, RawMergeCheck, RawPullRequest,
-    RawStatus, RawTask, Summary, User,
+    CurrentReviewers, Page, RawActivity, RawComment, RawCommit, RawDiffStat, RawMergeCheck,
+    RawPullRequest, RawStatus, RawTask, Summary, User,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::config::RedirectAuthHeaders;
 
@@ -195,9 +195,9 @@ pub struct Bitbucket {
     /// What the reviews that failed halfway had published, for the next try, by the email of
     /// the account that sent them.
     unfinished: Mutex<HashMap<(String, PullRequestKey), SentReview>>,
-    /// Held from reading a pull request's reviewers to sending them back, so changes made at
-    /// once don't undo each other.
-    sending_reviewers: Mutex<()>,
+    /// One per pull request, held from reading its reviewers to sending them back, so changes
+    /// made at once don't undo each other.
+    sending_reviewers: Mutex<HashMap<PullRequestKey, Arc<Mutex<()>>>>,
 }
 
 /// How far a review got.
@@ -262,7 +262,7 @@ impl Bitbucket {
             extras: Mutex::new(HashMap::new()),
             members: Mutex::new(HashMap::new()),
             unfinished: Mutex::new(HashMap::new()),
-            sending_reviewers: Mutex::new(()),
+            sending_reviewers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -920,6 +920,18 @@ impl Bitbucket {
         action
     }
 
+    fn sending_reviewers(&self, repository: &RepositoryRef, number: u32) -> Arc<Mutex<()>> {
+        let key = (
+            repository.owner.to_lowercase(),
+            repository.name.to_lowercase(),
+            number,
+        );
+        lock(&self.sending_reviewers)
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+
     fn change_reviewers(
         &self,
         repository: &RepositoryRef,
@@ -928,13 +940,16 @@ impl Bitbucket {
         remove: &[String],
     ) -> Result<(), ForgeError> {
         let path = pull_request_path(repository, number);
-        let _sending = lock(&self.sending_reviewers);
-        let current: RawPullRequest = self.get(&path)?;
+        let sending = self.sending_reviewers(repository, number);
+        let _sending = lock(&sending);
+        let current: CurrentReviewers = self.get(&path)?;
+        let known = current.uuids().ok_or(ForgeError::UnknownReviewers)?;
         let mut removed = Vec::new();
         for name in remove {
             let mut named = current
                 .reviewers
                 .iter()
+                .flatten()
                 .filter(|user| user.login().as_deref() == Some(name.as_str()))
                 .filter_map(|user| user.uuid.clone());
             removed.extend(named.next());
@@ -942,7 +957,7 @@ impl Bitbucket {
                 return Err(ForgeError::SameName(name.clone()));
             }
         }
-        let body = actions::reviewer_list(&known_reviewers(&current)?, add, &removed);
+        let body = actions::reviewer_list(&known, add, &removed);
         self.request(Method::Put, &path, Some(&body)).map(drop)
     }
 
@@ -953,20 +968,14 @@ impl Bitbucket {
         mut fields: Value,
     ) -> Result<(), ForgeError> {
         let path = pull_request_path(repository, number);
-        let _sending = lock(&self.sending_reviewers);
-        let current: RawPullRequest = self.get(&path)?;
-        let mut reviewers = actions::reviewer_list(&known_reviewers(&current)?, &[], &[]);
+        let sending = self.sending_reviewers(repository, number);
+        let _sending = lock(&sending);
+        let current: CurrentReviewers = self.get(&path)?;
+        let known = current.uuids().ok_or(ForgeError::UnknownReviewers)?;
+        let mut reviewers = actions::reviewer_list(&known, &[], &[]);
         fields["reviewers"] = reviewers["reviewers"].take();
         self.request(Method::Put, &path, Some(&fields)).map(drop)
     }
-}
-
-fn known_reviewers(pull_request: &RawPullRequest) -> Result<Vec<String>, ForgeError> {
-    pull_request.reviewer_uuids().ok_or_else(|| {
-        ForgeError::Rejected(
-            "Bitbucket didn't identify every reviewer, so hoshi changed nothing".into(),
-        )
-    })
 }
 
 /// A read beside the main one: a refusal leaves the old value, but a rate limit or a lost
@@ -1899,16 +1908,8 @@ mod tests {
 
     #[test]
     fn nothing_is_sent_when_a_reviewer_is_not_identified() {
-        let api = crate::fake::FakeApi::start([
-            (
-                "GET /repositories/acme/shop/pullrequests/3",
-                200,
-                r#"{"id":3,"title":"Fix","state":"OPEN","updated_on":"2026-11-07T10:00:00+00:00",
-                    "source":{"branch":{"name":"fix"}},"destination":{"branch":{"name":"main"}},
-                    "reviewers":[{"uuid":"{2}"},{"nickname":"bo"}]}"#,
-            ),
-            ("PUT /repositories/acme/shop/pullrequests/3", 200, "{}"),
-        ]);
+        let path = "/repositories/acme/shop/pullrequests/3";
+        let api = crate::fake::FakeApi::start([(format!("PUT {path}").as_str(), 200, "{}")]);
         let edit = PullRequestAction::Edit {
             title: "New".into(),
             body: None,
@@ -1916,17 +1917,50 @@ mod tests {
         let ask = PullRequestAction::RequestReviewers {
             ids: vec!["{4}".into()],
         };
-        for action in [edit, ask] {
-            let done = api
-                .bitbucket()
-                .act(&crate::fake::repository(), 3, "3", &action);
-            assert!(matches!(done, Err(ForgeError::Rejected(_))), "{done:?}");
+        for unknown in [
+            r#"{"id":3,"reviewers":[{"uuid":"{2}"},{"nickname":"bo"}]}"#,
+            r#"{"id":3}"#,
+        ] {
+            api.answer(&format!("GET {path}"), 200, unknown);
+            for action in [&edit, &ask] {
+                let done = api
+                    .bitbucket()
+                    .act(&crate::fake::repository(), 3, "3", action);
+                assert_eq!(done, Err(ForgeError::UnknownReviewers));
+            }
         }
+        let requests = api.requests();
+        assert_eq!(requests.len(), 4);
         assert!(
-            api.requests()
+            requests
                 .iter()
                 .all(|(request, _)| request.starts_with("GET "))
         );
+    }
+
+    #[test]
+    fn a_change_waits_only_for_those_of_its_own_pull_request() {
+        let path = "/repositories/acme/shop/pullrequests/4";
+        let api = crate::fake::FakeApi::start([
+            (
+                format!("GET {path}").as_str(),
+                200,
+                r#"{"id":4,"reviewers":[]}"#,
+            ),
+            (format!("PUT {path}").as_str(), 200, "{}"),
+        ]);
+        let bitbucket = api.bitbucket();
+        let repository = crate::fake::repository();
+        let other = bitbucket.sending_reviewers(&repository, 3);
+        let _held = lock(&other);
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let draft = PullRequestAction::SetDraft { draft: true };
+            answered
+                .send(bitbucket.act(&repository, 4, "4", &draft))
+                .unwrap();
+        });
+        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
     }
 
     #[test]

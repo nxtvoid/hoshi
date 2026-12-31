@@ -98,6 +98,8 @@ pub enum CommandError {
     ForgeRejected { detail: String },
     #[error("several reviewers are named {name}")]
     ReviewersNamedAlike { name: String },
+    #[error("the forge didn't identify every reviewer")]
+    UnknownReviewers,
     #[error("could not reach the forge: {detail}")]
     ForgeUnreachable { detail: String },
     /// The token lacks these scopes, named as the forge names them.
