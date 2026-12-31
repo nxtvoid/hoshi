@@ -9377,7 +9377,7 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
         can_edit: true,
         body: "Done.".into(),
         changed_files: 1,
-        reviewers: ["dee", "bo"]
+        reviewers: ["dee", "bo", "gone"]
             .map(|name| hoshi_core::Reviewer {
                 name: name.into(),
                 state: hoshi_core::ReviewState::Requested,
@@ -9473,16 +9473,20 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
         ids: vec!["{2}".into()],
     };
     assert_eq!(last(), Some(asked));
-    review("remove_reviewer", "Dee Park").unwrap();
-    let removed = PullRequestAction::RemoveReviewers {
-        names: vec!["dee".into()],
+    let removed = |name: &str| PullRequestAction::RemoveReviewers {
+        names: vec![name.into()],
     };
-    assert_eq!(last(), Some(removed.clone()));
-    let stranger = review("remove_reviewer", "Ana Lee").unwrap_err();
-    assert!(stranger.contains("isn't a reviewer"));
-    let namesake = review("remove_reviewer", "Bo Ruiz").unwrap_err();
-    assert!(namesake.contains("can't tell"));
-    assert_eq!(last(), Some(removed));
+    review("remove_reviewer", "Dee Park").unwrap();
+    assert_eq!(last(), Some(removed("{3}")));
+    review("remove_reviewer", "Bo Ruiz").unwrap();
+    assert_eq!(last(), Some(removed("{5}")));
+    review("remove_reviewer", "gone").unwrap();
+    assert_eq!(last(), Some(removed("gone")), "they left the workspace");
+    let done = forge.acted.lock().unwrap().len();
+    for unclear in ["bo", "zoe"] {
+        assert!(review("remove_reviewer", unclear).is_err(), "{unclear}");
+    }
+    assert_eq!(forge.acted.lock().unwrap().len(), done);
     *forge.pushed.lock().unwrap() = Some("0123456789ab".into());
     let merged = act(serde_json::json!({ "action": "merge", "head": "feedfacefeed" })).unwrap();
     assert!(merged["warning"].as_str().unwrap().contains("0123456789ab"));

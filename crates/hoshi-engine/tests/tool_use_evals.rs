@@ -374,10 +374,12 @@ impl Forge for BitbucketPullRequest {
                 self.reviewers.lock().unwrap().extend(logins);
             }
             PullRequestAction::RemoveReviewers { names } => {
-                self.reviewers
-                    .lock()
-                    .unwrap()
-                    .retain(|login| !names.contains(login));
+                let named = |login: &String| {
+                    let person = PEOPLE.iter().find(|(_, known, _)| known == login);
+                    names.contains(login)
+                        || person.is_some_and(|(id, ..)| names.iter().any(|name| name == id))
+                };
+                self.reviewers.lock().unwrap().retain(|login| !named(login));
             }
             _ => {}
         }
@@ -1376,7 +1378,7 @@ fn a_reviewer_is_removed_when_asked() {
         "Take Ana Lee off the reviewers of this branch's pull request.",
         vec![Call {
             tool: "pull_request_act",
-            input: &["\"action\":\"remove_reviewer\""],
+            input: &["\"action\":\"remove_reviewer\"", "\"reviewer\":", "na"],
         }],
     );
 }

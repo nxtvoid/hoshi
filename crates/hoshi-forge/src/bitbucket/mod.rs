@@ -37,6 +37,8 @@ const PAGE_LEN: u32 = 50;
 const MAX_PAGES: usize = 10;
 /// Comments come oldest first, so a cut would lose the newest, pending ones among them.
 const MAX_COMMENT_PAGES: usize = 40;
+/// A cut would make a name two people share look like one person's.
+const MAX_MEMBER_PAGES: usize = 100;
 const SEARCH_LIMIT: u32 = 20;
 /// Without `Retry-After`, a rate limit is waited out this long.
 const DEFAULT_RETRY_SECS: u64 = 60;
@@ -627,10 +629,13 @@ impl Bitbucket {
         {
             return Ok(members.clone());
         }
-        let members: Vec<Membership> = self.get_all(&format!(
-            "/workspaces/{}/members?pagelen={PAGE_LEN}",
-            encode(&repository.owner)
-        ))?;
+        let members: Vec<Membership> = self.get_pages(
+            &format!(
+                "/workspaces/{}/members?pagelen={PAGE_LEN}",
+                encode(&repository.owner)
+            ),
+            MAX_MEMBER_PAGES,
+        )?;
         let members: Vec<User> = members.into_iter().map(|member| member.user).collect();
         lock(&self.members).insert(workspace, (Instant::now(), members.clone()));
         Ok(members)
@@ -926,7 +931,22 @@ impl Bitbucket {
         let path = pull_request_path(repository, number);
         let current: RawPullRequest = self.get(&path)?;
         let mut removed = Vec::new();
+        let author = current.author.as_ref().and_then(|user| user.uuid.as_ref());
+        if author.is_some_and(|author| add.contains(author)) {
+            return Err(ForgeError::Rejected(
+                "a pull request's author can't review it".into(),
+            ));
+        }
         for name in remove {
+            if name.starts_with('{') {
+                if !current.reviewer_uuids().contains(name) {
+                    return Err(ForgeError::Rejected(
+                        "they aren't a reviewer of this pull request".into(),
+                    ));
+                }
+                removed.push(name.clone());
+                continue;
+            }
             let mut named = current
                 .reviewers
                 .iter()
@@ -1833,6 +1853,36 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
             json!({ "reviewers": [{ "uuid": "{3}" }, { "uuid": "{2}" }] })
+        );
+    }
+
+    #[test]
+    fn a_reviewer_is_removed_by_id_whoever_shares_their_login() {
+        let api = crate::fake::FakeApi::start([
+            (
+                "GET /repositories/acme/shop/pullrequests/3",
+                200,
+                r#"{"id":3,"title":"Fix","state":"OPEN","updated_on":"2026-11-07T10:00:00+00:00",
+                    "source":{"branch":{"name":"fix"}},"destination":{"branch":{"name":"main"}},
+                    "author":{"uuid":"{9}","nickname":"cleo"},
+                    "reviewers":[{"uuid":"{1}","nickname":"ana"},{"uuid":"{3}","nickname":"ana"}]}"#,
+            ),
+            ("PUT /repositories/acme/shop/pullrequests/3", 200, "{}"),
+        ]);
+        let bitbucket = api.bitbucket();
+        let act = |action| bitbucket.act(&crate::fake::repository(), 3, "3", &action);
+        let remove = |id: &str| PullRequestAction::RemoveReviewers {
+            names: vec![id.into()],
+        };
+        assert!(matches!(act(remove("{2}")), Err(ForgeError::Rejected(_))));
+        let author = PullRequestAction::RequestReviewers {
+            ids: vec!["{9}".into()],
+        };
+        assert!(matches!(act(author), Err(ForgeError::Rejected(_))));
+        act(remove("{3}")).unwrap();
+        assert_eq!(
+            sent(&api, "PUT /repositories/acme/shop/pullrequests/3"),
+            [json!({ "reviewers": [{ "uuid": "{1}" }] })]
         );
     }
 
