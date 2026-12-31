@@ -565,6 +565,30 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `text` as a row draws it: on one line, its runs of spaces as one, cut at 1000 characters.
+pub fn row_line(text: &str) -> String {
+    let mut line = String::new();
+    let mut room = 1_000;
+    let mut gap = false;
+    for character in text.trim_start().chars() {
+        if character.is_whitespace() {
+            gap = true;
+            continue;
+        }
+        let taken = if gap { 2 } else { 1 };
+        if room < taken {
+            break;
+        }
+        room -= taken;
+        if gap {
+            line.push(' ');
+            gap = false;
+        }
+        line.push(character);
+    }
+    line
+}
+
 const HIDDEN_BODY: &str = "…";
 
 /// A command on one line: its lines joined as the shell runs them, the body of a heredoc or a
@@ -606,7 +630,12 @@ pub fn command_preview(name: &str, command: &str) -> String {
             } else {
                 line
             };
-            text.push_str(line.strip_suffix(continuation).unwrap_or(line));
+            let goes_on = index + 1 < command.lines.len();
+            text.push_str(
+                line.strip_suffix(continuation)
+                    .filter(|_| goes_on)
+                    .unwrap_or(line),
+            );
         } else {
             text.push_str(line);
         }
@@ -1459,9 +1488,21 @@ mod tests {
     use super::{
         CallStatus, HoshiTool, SummaryPart, ToolAction, ToolName, call_status, command_preview,
         command_syntax, hoshi_label, input_lines, is_empty_input, named_by_outcome,
-        named_in_summary, reasoning_preview, relative_path, summarize, summary_text, task_title,
-        thought_line, tool_action, tool_name, tool_target, verb,
+        named_in_summary, reasoning_preview, relative_path, row_line, summarize, summary_text,
+        task_title, thought_line, tool_action, tool_name, tool_target, verb,
     };
+
+    #[test]
+    fn a_row_reads_as_one_line_without_the_gaps_of_its_indentation() {
+        assert_eq!(
+            row_line("cd /home/dev/project\npython3 - <<'E'\nd='\t\t        set(1)\r\n'"),
+            "cd /home/dev/project python3 - <<'E' d=' set(1) '"
+        );
+        assert_eq!(row_line(" \n "), "");
+        assert_eq!(row_line(&"é".repeat(5_000)).chars().count(), 1_000);
+        let words = row_line(&"word ".repeat(5_000));
+        assert!((990..=1_000).contains(&words.chars().count()));
+    }
 
     #[test]
     fn a_command_reads_as_one_line_without_the_body_it_feeds_itself() {
@@ -1537,6 +1578,7 @@ mod tests {
             "cat <<EOF \"first second\" …; ls"
         );
         assert_eq!(command_preview("Bash", "ec\\\nho hi"), "echo hi");
+        assert_eq!(command_preview("", "dir C:\\"), "dir C:\\");
     }
 
     #[test]

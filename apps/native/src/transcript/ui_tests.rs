@@ -1,12 +1,13 @@
 use super::TranscriptView;
-use crate::state::ThreadState;
+use crate::state::{Streaming, ThreadState};
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Modifiers, Point, TestAppContext, VisualTestContext,
     WindowBounds, WindowOptions, point, px, size,
 };
 use hoshi_core::{
-    CompactionStatus, ItemContent, Rewind, Task, TaskStatus, ThreadItem, TurnFailure, TurnRetry,
+    BackgroundTask, CompactionStatus, ItemContent, Rewind, StreamKind, Task, TaskStatus,
+    ThreadBackgroundTasks, ThreadItem, TurnFailure, TurnRetry,
 };
 
 fn item(id: &str, content: ItemContent) -> ThreadItem {
@@ -1294,4 +1295,100 @@ fn an_answer_shows_a_model_chip_once_the_attached_workspace_lists_the_model(
     });
     redraw(&mut cx);
     assert!(!shows(&mut cx, chip), "the catalog no longer lists it");
+}
+
+#[gpui_kit::test]
+fn a_command_of_many_lines_is_one_line_in_the_pending_row_and_its_details(cx: &mut TestAppContext) {
+    let items = vec![
+        user("u1", "Run the checks", None),
+        call(
+            "c0",
+            "Bash",
+            r#"{"command":"cargo test"}"#,
+            Some("In the background"),
+        ),
+        answer("a1"),
+    ];
+    let (mut cx, view) = open(cx, items, false);
+    let started_at = chrono::Utc::now().timestamp_millis() as u64 - 23_000;
+    let command = "cd /home/dev/project\n".to_owned() + &"cargo test --workspace &\n".repeat(20);
+    let show = |tasks: &[&str], cx: &mut VisualTestContext| {
+        let tasks = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, description)| BackgroundTask {
+                task_id: index.to_string(),
+                tool_call_id: Some(format!("c{index}")),
+                description: (*description).into(),
+                started_at,
+            })
+            .collect();
+        view.update(cx, |view, cx| {
+            let background = ThreadBackgroundTasks {
+                thread_id: "t".into(),
+                tasks,
+                waiting: true,
+            };
+            view.set_background(Some(background), cx);
+        });
+        redraw(cx);
+    };
+
+    show(&["ls"], &mut cx);
+    let line = cx.debug_bounds("pending-work-title").unwrap().size.height;
+    show(&[&command], &mut cx);
+    let title = cx.debug_bounds("pending-work-title").unwrap();
+    assert_eq!(title.size.height, line);
+
+    show(&[&command, "ls"], &mut cx);
+    let details = cx.debug_bounds("pending-work-details").unwrap().center();
+    cx.simulate_click(details, Modifiers::none());
+    redraw(&mut cx);
+    let popup = cx.debug_bounds("popover-popup").unwrap();
+    assert!(popup.size.width <= px(420.), "{popup:?}");
+    let long = cx.debug_bounds("menu-item-pending-work-item-0").unwrap();
+    let short = cx.debug_bounds("menu-item-pending-work-item-1").unwrap();
+    assert_eq!(long.size, short.size);
+    let label = cx.debug_bounds("menu-label-pending-work-item-0").unwrap();
+    assert!(label.right() < long.right() - px(80.), "room for its state");
+    cx.simulate_click(long.center(), Modifiers::none());
+    redraw(&mut cx);
+    assert!(!shows(&mut cx, "popover-popup"));
+    assert!(shows(&mut cx, "code-block-c0:input"));
+}
+
+#[gpui_kit::test]
+fn a_running_call_shows_its_output_once_it_prints_something(cx: &mut TestAppContext) {
+    let items = vec![
+        user("u1", "Run the checks", None),
+        call("c0", "mcp__shop__sync", "{}", None),
+        call("c1", "Bash", r#"{"command":"cargo test"}"#, None),
+    ];
+    let (mut cx, view) = open(cx, items, true);
+    let print = |text: &str, cx: &mut VisualTestContext| {
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread.streaming = vec![Streaming {
+                item_id: "c1".into(),
+                kind: StreamKind::ToolOutput,
+                text: text.into(),
+            }];
+            cx.notify();
+        });
+        redraw(cx);
+    };
+    let gap = |cx: &mut VisualTestContext| {
+        let empty = cx.debug_bounds("disclosure-c0").unwrap();
+        cx.debug_bounds("disclosure-c1").unwrap().top() - empty.bottom()
+    };
+    view.update(&mut cx, |view, cx| view.reveal("c1", cx));
+    print("\n", &mut cx);
+    let closed = gap(&mut cx);
+    view.update(&mut cx, |view, cx| view.reveal("c0", cx));
+    redraw(&mut cx);
+    assert_eq!(gap(&mut cx), closed, "nothing to open");
+    assert!(shows(&mut cx, "code-block-c1:input"));
+    assert!(!shows(&mut cx, "code-block-c1:live"));
+    print("running 3 tests\n", &mut cx);
+    assert!(shows(&mut cx, "code-block-c1:live"));
 }

@@ -4,9 +4,9 @@
 use crate::delegations::TaskBoard;
 use crate::m;
 use crate::state::ThreadState;
-use crate::tool_calls::is_subagent;
+use crate::tool_calls::{is_subagent, row_line};
 use crate::transcript::TranscriptView;
-use crate::turn_status::elapsed;
+use crate::turn_status::{elapsed, running_title};
 use chrono::{DateTime, Utc};
 use gpui_kit::component::{Icon, Selectable as _};
 use gpui_kit::*;
@@ -34,7 +34,7 @@ pub enum Opens {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Work {
     pub kind: Kind,
-    /// Its own words for what it does; empty when it has none.
+    /// Its own words for what it does, on one line; empty when it has none.
     pub label: String,
     /// The thread waits for it to answer, rather than leaving it running.
     pub holds: bool,
@@ -165,7 +165,7 @@ pub fn pending_work(
             .into_iter()
             .map(|task| Work {
                 kind: Kind::Task,
-                label: task.title.clone(),
+                label: row_line(&task.title),
                 holds: true,
                 started_at: millis_of(&task.created_at),
                 activity: board.preview(&task.id).filter(|text| !text.is_empty()),
@@ -187,7 +187,12 @@ pub fn pending_work(
                 } else {
                     Kind::Command
                 },
-                label: task.description.clone(),
+                label: if subagent {
+                    row_line(&task.description)
+                } else {
+                    running_title(&background.thread_id, &task.task_id, &task.description)
+                        .to_string()
+                },
                 holds: subagent || background.waiting,
                 started_at: Some(task.started_at as i64),
                 activity: None,
@@ -275,7 +280,7 @@ pub fn pending_row(
             row.child(dot())
                 .child(div().flex_none().child(elapsed(now_millis() - since)))
         })
-        .child(details(work, view, colors))
+        .child(details(work, view))
         .child(
             div().debug_selector(|| "pending-work-stop".into()).child(
                 Button::new("pending-work-stop")
@@ -297,16 +302,18 @@ pub fn pending_row(
         .into_any_element()
 }
 
-/// Each piece of work, with whether the thread waits for it; a task opens its thread, a
+const DETAILS_MAX_WIDTH: Pixels = px(420.);
+
+/// Each piece of work, with whether the thread waits for it and since when; a task opens its thread, a
 /// command or subagent shows where it started.
-fn details(work: Vec<Work>, view: WeakEntity<TranscriptView>, colors: &Colors) -> AnyElement {
-    let muted = colors.muted_foreground;
+fn details(work: Vec<Work>, view: WeakEntity<TranscriptView>) -> AnyElement {
     div()
         .debug_selector(|| "pending-work-details".into())
         .child(
             Popover::new("pending-work-details")
                 .side(Side::Top)
                 .align(Align::End)
+                .max_w(DETAILS_MAX_WIDTH)
                 .trigger(|open| {
                     Button::new("pending-work-details-trigger")
                         .label(m::pending_details())
@@ -315,21 +322,24 @@ fn details(work: Vec<Work>, view: WeakEntity<TranscriptView>, colors: &Colors) -
                         .selected(open)
                 })
                 .menu(move |menu, _, _| {
+                    let now = now_millis();
                     let options = work.into_iter().enumerate().map(|(index, work)| {
                         let view = view.clone();
                         let opens = work.opens.clone();
+                        let status = match work.started_at {
+                            Some(since) => {
+                                format!("{} · {}", status_word(work.holds), elapsed(now - since))
+                            }
+                            None => status_word(work.holds),
+                        };
                         MenuOption::new(("pending-work-item", index), work.shown_label())
                             .icon(match work.kind {
                                 Kind::Task => IconName::GitFork,
                                 Kind::Subagent => IconName::Bot,
                                 Kind::Command => IconName::SquareTerminal,
                             })
-                            .trailing(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(status_word(work.holds)),
-                            )
+                            .when(work.kind == Kind::Command, MenuOption::mono)
+                            .shortcut(status)
                             .disabled(opens == Opens::Nothing)
                             .on_select(move |_, cx| match &opens {
                                 Opens::Thread(id) => {
