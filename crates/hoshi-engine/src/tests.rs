@@ -5934,6 +5934,8 @@ fn a_git_action_commits_on_a_new_branch_and_pushes_it() {
 /// Bitbucket as far as opening pull requests goes.
 #[derive(Default)]
 struct FakeBitbucket {
+    /// Merges wait in a queue instead of landing.
+    queues: std::sync::atomic::AtomicBool,
     opened: Mutex<Vec<hoshi_forge::NewPullRequest>>,
     opened_in: Mutex<Vec<RepositoryRef>>,
     /// The detail of every opened pull request, when they have one.
@@ -5989,6 +5991,18 @@ impl FakeBitbucket {
     }
 }
 
+impl FakeBitbucket {
+    fn merged(&self) -> bool {
+        !self.queues.load(Ordering::Relaxed)
+            && self
+                .acted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|action| matches!(action, PullRequestAction::Merge { .. }))
+    }
+}
+
 impl Forge for FakeBitbucket {
     fn kind(&self) -> ForgeKind {
         ForgeKind::Bitbucket
@@ -6019,6 +6033,11 @@ impl Forge for FakeBitbucket {
             .find(|pull_request| pull_request.number == number)
             .map(|pull_request| PullRequest {
                 head_sha: self.head.lock().unwrap().clone().or(pull_request.head_sha),
+                state: if self.merged() {
+                    hoshi_core::PullRequestState::Merged
+                } else {
+                    pull_request.state
+                },
                 ..pull_request
             })
             .ok_or(ForgeError::NotFound)
@@ -9419,7 +9438,15 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
             .unwrap_err()
             .contains("the head is now")
     );
-    act(merge).unwrap();
+    forge.queues.store(true, Ordering::Relaxed);
+    let queued = act(merge.clone()).unwrap();
+    assert_eq!(queued["done"], false);
+    assert!(queued["pending"].as_str().unwrap().contains("isn't merged"));
+    forge.queues.store(false, Ordering::Relaxed);
+    forge.acted.lock().unwrap().pop();
+    let merged = act(merge).unwrap();
+    assert_eq!(merged["done"], true);
+    assert!(merged.get("pending").is_none());
     assert_eq!(
         *forge.acted.lock().unwrap(),
         [

@@ -49,6 +49,9 @@ const COMMENTS_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const REVIEW_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long a workspace's members are kept while someone types a name.
 const MEMBERS_FRESH_FOR: Duration = Duration::from_secs(60);
+/// A merge Bitbucket hasn't finished when it answers is asked about this often, this many times.
+const MERGE_POLL_EVERY: Duration = Duration::from_secs(1);
+const MERGE_POLLS: usize = 15;
 /// Diffs past this size come without patches, like GitHub's.
 const MAX_DIFF_BYTES: u64 = 8 * 1024 * 1024;
 const ALL_STATES: &str = "state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED";
@@ -122,6 +125,7 @@ struct Reply {
     granted: Option<String>,
     /// `x-accepted-oauth-scopes`: what the endpoint asks for.
     accepted: Option<String>,
+    location: Option<String>,
 }
 
 impl Reply {
@@ -224,6 +228,7 @@ fn read_reply(mut answer: Answer) -> Result<Reply, ForgeError> {
     let retry_after = header("retry-after").and_then(|value| value.trim().parse().ok());
     let granted = header("x-oauth-scopes");
     let accepted = header("x-accepted-oauth-scopes");
+    let location = header("location");
     let status = answer.status().as_u16();
     let text = answer
         .body_mut()
@@ -237,6 +242,7 @@ fn read_reply(mut answer: Answer) -> Result<Reply, ForgeError> {
         retry_after,
         granted,
         accepted,
+        location,
     })
 }
 
@@ -490,12 +496,52 @@ impl Bitbucket {
         let path = pull_request_path(repository, number);
         let raw: RawPullRequest = self.get(&format!("{path}?{WITH_STRATEGIES}"))?;
         let strategy = model::merge_strategy(&raw.destination.branch, method);
-        self.request(
+        let reply = self.send(
             Method::Post,
             &format!("{path}/merge"),
             Some(&json!({ "merge_strategy": strategy })),
-        )
-        .map(drop)
+        )?;
+        if reply.status == 401 {
+            self.forget_credentials();
+        }
+        let unfinished = (reply.status == 202)
+            .then(|| reply.location.clone())
+            .flatten();
+        reply.into_result()?;
+        match unfinished {
+            Some(task) => self.follow_merge(&task),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits a while for a merge Bitbucket took but hadn't finished, to tell why it failed.
+    /// One in a merge queue, or still running after that, is left to show in the pull request.
+    fn follow_merge(&self, task: &str) -> Result<(), ForgeError> {
+        #[derive(Deserialize)]
+        struct MergeTask {
+            #[serde(default)]
+            task_status: String,
+            queued_pullrequest: Option<Value>,
+        }
+        for poll in 0..MERGE_POLLS {
+            if poll > 0 {
+                std::thread::sleep(MERGE_POLL_EVERY);
+            }
+            match self.get::<MergeTask>(task) {
+                Ok(task) if task.task_status == "SUCCESS" || task.queued_pullrequest.is_some() => {
+                    return Ok(());
+                }
+                Err(error @ (ForgeError::Rejected(_) | ForgeError::Conflict(_))) => {
+                    return Err(error);
+                }
+                Ok(_) | Err(ForgeError::Network(_)) => {}
+                Err(error) => {
+                    eprintln!("hoshi: following a Bitbucket merge failed: {error}");
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn diffstat(
@@ -1837,6 +1883,66 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_bitbucket_has_not_finished_is_followed() {
+        let path = "/repositories/acme/shop/pullrequests/3";
+        let read = format!("GET {path}?{WITH_STRATEGIES}");
+        let task = format!("{path}/merge/task-status/9");
+        let asked = format!("GET {task}");
+        let merge = |first: Option<&str>, status: u16, then: &str| {
+            let api = crate::fake::FakeApi::start([
+                (
+                    read.as_str(),
+                    200,
+                    r#"{"id":3,"title":"Fix","state":"OPEN","updated_on":"2026-11-07T10:00:00+00:00",
+                        "source":{"branch":{"name":"fix"}},"destination":{"branch":{"name":"main"}}}"#,
+                ),
+                (asked.as_str(), status, then),
+            ]);
+            api.answer(
+                &format!("POST {path}/merge"),
+                202,
+                &format!("{}{task}", api.url),
+            );
+            if let Some(first) = first {
+                api.answer_once(&asked, 200, first);
+            }
+            let action = PullRequestAction::Merge {
+                method: MergeMethod::Merge,
+            };
+            let done = api
+                .bitbucket()
+                .act(&crate::fake::repository(), 3, "3", &action);
+            let polls = api
+                .requests()
+                .iter()
+                .filter(|(request, _)| *request == asked)
+                .count();
+            (done, polls)
+        };
+        let pending = r#"{"task_status":"PENDING"}"#;
+        assert_eq!(
+            merge(Some(pending), 200, r#"{"task_status":"SUCCESS"}"#),
+            (Ok(()), 2)
+        );
+        assert_eq!(
+            merge(
+                None,
+                200,
+                r#"{"task_status":"PENDING","queued_pullrequest":{"id":3}}"#
+            ),
+            (Ok(()), 1)
+        );
+        assert_eq!(
+            merge(
+                Some(pending),
+                400,
+                r#"{"type":"error","error":{"message":"A build failed"}}"#
+            ),
+            (Err(ForgeError::Rejected("A build failed".into())), 2)
+        );
+    }
+
+    #[test]
     fn moving_in_and_out_of_draft_keeps_the_reviewers() {
         let path = "/repositories/acme/shop/pullrequests/3";
         let (get, put) = (format!("GET {path}"), format!("PUT {path}"));
@@ -1981,6 +2087,7 @@ mod tests {
             retry_after: None,
             granted: Some(granted.into()),
             accepted: Some("write:pullrequest:bitbucket".into()),
+            location: None,
         }
     }
 

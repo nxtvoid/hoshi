@@ -9,7 +9,7 @@ use crate::{State, confirm_thread_origin, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
-    PullRequestAction, PullRequestCheck, PullRequestDetail, ReviewThread,
+    PullRequestAction, PullRequestCheck, PullRequestDetail, PullRequestState, ReviewThread,
 };
 use hoshi_forge::{Forge, ForgeError, RepositoryRef};
 use serde_json::{Value, json};
@@ -531,10 +531,21 @@ fn act(
     ready()?;
     act(&action)?;
     let mut answer = json!({ "done": true, "number": target.number });
+    let after = decided.then(|| target.summary().ok()).flatten();
+    let merges = matches!(action, PullRequestAction::Merge { .. });
+    let merged = after
+        .as_ref()
+        .is_some_and(|summary| summary.state == PullRequestState::Merged);
+    if merges && !merged {
+        answer["done"] = json!(false);
+        answer["pending"] = json!(
+            "Bitbucket accepted the merge but doesn't show it as merged yet: it may be in a merge queue, and it can still fail. Tell the user it isn't merged yet, and don't merge again; pull_request_read shows its state."
+        );
+    }
     // Bitbucket takes no commit to decide on, so a push can come in between.
     if decided
         && let Some(read) = text(arguments, "head")
-        && let Ok(Some(head)) = target.summary().map(|summary| summary.head_sha)
+        && let Some(head) = after.and_then(|summary| summary.head_sha)
         && !same_commit(read, &head)
     {
         if action == (PullRequestAction::SetApproved { approved: true }) {
@@ -548,7 +559,12 @@ fn act(
             ));
         }
         answer["warning"] = json!(format!(
-            "a push moved the head to {head} meanwhile, and that is what was merged: tell the user"
+            "a push moved the head to {head} meanwhile, and that is what {}: tell the user",
+            if merged {
+                "was merged"
+            } else {
+                "would be merged"
+            }
         ));
     }
     Ok(answer)
