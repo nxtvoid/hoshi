@@ -6073,7 +6073,22 @@ impl Forge for FakeBitbucket {
         _: &RepositoryRef,
         _: &str,
     ) -> Result<Vec<hoshi_core::ReviewerCandidate>, ForgeError> {
-        Ok(Vec::new())
+        let people = [
+            ("{2}", "ana", "Ana Lee", false),
+            ("{3}", "dee", "Dee Park", false),
+            ("{4}", "bo", "Bo Chen", true),
+            ("{5}", "bo", "Bo Ruiz", true),
+        ];
+        Ok(people
+            .map(
+                |(id, login, name, shares_login)| hoshi_core::ReviewerCandidate {
+                    id: id.into(),
+                    login: login.into(),
+                    name: Some(name.into()),
+                    shares_login,
+                },
+            )
+            .into())
     }
     fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
         Ok(Vec::new())
@@ -9362,7 +9377,12 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
         can_edit: true,
         body: "Done.".into(),
         changed_files: 1,
-        reviewers: Vec::new(),
+        reviewers: ["dee", "bo"]
+            .map(|name| hoshi_core::Reviewer {
+                name: name.into(),
+                state: hoshi_core::ReviewState::Requested,
+            })
+            .into(),
         voters: Vec::new(),
         labels: Vec::new(),
         checks: Vec::new(),
@@ -9443,6 +9463,26 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
         [true, false].map(|approved| PullRequestAction::SetApproved { approved })
     );
     approve("feedfacefeed").unwrap();
+    let last = || forge.acted.lock().unwrap().last().cloned();
+    let review = |action: &str, reviewer: &str| {
+        act(serde_json::json!({ "action": action, "reviewer": reviewer }))
+    };
+    let added = review("add_reviewer", "Ana Lee").unwrap();
+    assert_eq!(added["reviewer"], "Ana Lee (ana)");
+    let asked = PullRequestAction::RequestReviewers {
+        ids: vec!["{2}".into()],
+    };
+    assert_eq!(last(), Some(asked));
+    review("remove_reviewer", "Dee Park").unwrap();
+    let removed = PullRequestAction::RemoveReviewers {
+        names: vec!["dee".into()],
+    };
+    assert_eq!(last(), Some(removed.clone()));
+    let stranger = review("remove_reviewer", "Ana Lee").unwrap_err();
+    assert!(stranger.contains("isn't a reviewer"));
+    let namesake = review("remove_reviewer", "Bo Ruiz").unwrap_err();
+    assert!(namesake.contains("can't tell"));
+    assert_eq!(last(), Some(removed));
     *forge.pushed.lock().unwrap() = Some("0123456789ab".into());
     let merged = act(serde_json::json!({ "action": "merge", "head": "feedfacefeed" })).unwrap();
     assert!(merged["warning"].as_str().unwrap().contains("0123456789ab"));

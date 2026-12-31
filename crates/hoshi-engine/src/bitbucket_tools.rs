@@ -9,7 +9,7 @@ use crate::{State, confirm_thread_origin, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
-    PullRequestAction, PullRequestCheck, PullRequestDetail, ReviewThread,
+    PullRequestAction, PullRequestCheck, PullRequestDetail, ReviewThread, ReviewerCandidate,
 };
 use hoshi_forge::{Forge, ForgeError, RepositoryRef};
 use serde_json::{Value, json};
@@ -25,6 +25,8 @@ const LISTED_THREADS: usize = 50;
 const COMMENT_CHARS: usize = 4_000;
 const DESCRIPTION_CHARS: usize = 8_000;
 const LOG_LINES: u64 = 200;
+/// People one refusal names.
+const LISTED_PEOPLE: usize = 10;
 const MAX_LOG_LINES: u64 = 1_000;
 /// Checks whose logs one call reads.
 const LOGGED_CHECKS: usize = 3;
@@ -47,10 +49,11 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": ACT,
-            "description": "Act on a Bitbucket pull request as the user: comment (body, and path with line for one on the diff); reply (id of a thread, body); resolve or reopen (id of a thread); complete_task (id); edit (title, body: the description). Only when the user asks for it: ready (out of draft), draft (back to it), approve, request_changes, decline, merge.",
+            "description": "Act on a Bitbucket pull request as the user: comment (body, and path with line for one on the diff); reply (id of a thread, body); resolve or reopen (id of a thread); complete_task (id); edit (title, body: the description). Only when the user asks for it: ready (out of draft), draft (back to it), add_reviewer, remove_reviewer (reviewer), approve, request_changes, decline, merge.",
             "inputSchema": { "type": "object", "properties": {
-                "action": { "type": "string", "enum": ["comment", "reply", "resolve", "reopen", "complete_task", "edit", "ready", "draft", "approve", "request_changes", "decline", "merge"] },
+                "action": { "type": "string", "enum": ["comment", "reply", "resolve", "reopen", "complete_task", "edit", "ready", "draft", "add_reviewer", "remove_reviewer", "approve", "request_changes", "decline", "merge"] },
                 "id": { "type": "string" },
+                "reviewer": { "type": "string", "description": "Name or login." },
                 "title": { "type": "string" },
                 "path": { "type": "string" },
                 "line": { "type": "integer", "description": "In the new file." },
@@ -109,6 +112,13 @@ impl Target {
     fn detail(&self) -> Result<PullRequestDetail, String> {
         self.forge
             .pull_request_detail(&self.repository, self.number)
+            .map_err(|error| self.error(&error))
+    }
+
+    /// Everyone who can review it.
+    fn people(&self) -> Result<Vec<ReviewerCandidate>, String> {
+        self.forge
+            .reviewer_candidates(&self.repository, "")
             .map_err(|error| self.error(&error))
     }
 
@@ -357,6 +367,8 @@ enum Asked {
         title: Option<String>,
         body: Option<String>,
     },
+    AddReviewer(String),
+    RemoveReviewer(String),
     Approve,
     Merge(Option<MergeMethod>),
 }
@@ -406,6 +418,17 @@ impl Asked {
             },
             Some("request_changes") => PullRequestAction::SetChangesRequested { requested: true },
             Some("decline") => PullRequestAction::SetOpen { open: false },
+            Some(action @ ("add_reviewer" | "remove_reviewer")) => {
+                let reviewer = text(arguments, "reviewer")
+                    .map(|name| name.trim_start_matches('@').to_owned())
+                    .filter(|name| !name.is_empty())
+                    .ok_or("`reviewer` is empty")?;
+                return Ok(if action == "add_reviewer" {
+                    Self::AddReviewer(reviewer)
+                } else {
+                    Self::RemoveReviewer(reviewer)
+                });
+            }
             Some("approve") => return Ok(Self::Approve),
             Some("edit") => {
                 let title = text(arguments, "title").map(str::to_owned);
@@ -433,7 +456,7 @@ impl Asked {
     fn decides(&self) -> bool {
         match self {
             Self::Approve | Self::Merge(_) => true,
-            Self::Edit { .. } => false,
+            Self::Edit { .. } | Self::AddReviewer(_) | Self::RemoveReviewer(_) => false,
             Self::Ready(action) => matches!(
                 action,
                 PullRequestAction::SetOpen { .. } | PullRequestAction::SetChangesRequested { .. }
@@ -495,6 +518,7 @@ fn act(
         }
     };
     let decided = matches!(asked, Asked::Approve | Asked::Merge(_));
+    let mut changed = None;
     let action = match asked {
         Asked::Ready(action) => action,
         Asked::Approve => {
@@ -512,6 +536,18 @@ fn act(
                 None => *methods.first().ok_or("the base branch allows no merge")?,
             };
             PullRequestAction::Merge { method }
+        }
+        Asked::AddReviewer(name) => {
+            let person = pick_person(target.people()?, &name)?;
+            changed = Some(person_label(&person));
+            PullRequestAction::RequestReviewers {
+                ids: vec![person.id],
+            }
+        }
+        Asked::RemoveReviewer(name) => {
+            let login = pick_reviewer(target, &name)?;
+            changed = Some(login.clone());
+            PullRequestAction::RemoveReviewers { names: vec![login] }
         }
         Asked::Edit { title, body } => PullRequestAction::Edit {
             title: match title {
@@ -531,6 +567,9 @@ fn act(
     ready()?;
     act(&action)?;
     let mut answer = json!({ "done": true, "number": target.number });
+    if let Some(changed) = changed {
+        answer["reviewer"] = json!(changed);
+    }
     // Bitbucket takes no commit to decide on, so a push can come in between.
     if decided
         && let Some(read) = text(arguments, "head")
@@ -552,6 +591,87 @@ fn act(
         ));
     }
     Ok(answer)
+}
+
+fn person_label(person: &ReviewerCandidate) -> String {
+    match &person.name {
+        Some(name) if *name != person.login => format!("{name} ({})", person.login),
+        _ => person.login.clone(),
+    }
+}
+
+/// The one person `asked` names: by id, by their whole login or name, or by part of either.
+/// Several are told apart by their ids, never guessed.
+fn pick_person(people: Vec<ReviewerCandidate>, asked: &str) -> Result<ReviewerCandidate, String> {
+    let wanted = asked.to_lowercase();
+    let texts = |person: &ReviewerCandidate| {
+        [
+            Some(person.login.to_lowercase()),
+            person.name.as_ref().map(|name| name.to_lowercase()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+    };
+    let is_id = |person: &&ReviewerCandidate| person.id == asked;
+    let whole = |person: &&ReviewerCandidate| texts(person).contains(&wanted);
+    let part =
+        |person: &&ReviewerCandidate| texts(person).iter().any(|text| text.contains(&wanted));
+    let tries: [&dyn Fn(&&ReviewerCandidate) -> bool; 3] = [&is_id, &whole, &part];
+    let found = tries
+        .into_iter()
+        .map(|matches| people.iter().filter(matches).collect::<Vec<_>>())
+        .find(|found| !found.is_empty())
+        .unwrap_or_default();
+    match found.as_slice() {
+        [] => Err(format!(
+            "nobody in the workspace is named {asked}: ask the user who they mean"
+        )),
+        [person] => Ok((*person).clone()),
+        several => Err(format!(
+            "several people match {asked}: ask the user which, then pass their id as `reviewer`: {}",
+            several
+                .iter()
+                .take(LISTED_PEOPLE)
+                .map(|person| format!("{} {}", person_label(person), person.id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The login a reviewer of the pull request is listed by. A name that isn't one is looked up
+/// among the workspace's people.
+fn pick_reviewer(target: &Target, asked: &str) -> Result<String, String> {
+    let reviewers: Vec<String> = target
+        .detail()?
+        .reviewers
+        .into_iter()
+        .map(|reviewer| reviewer.name)
+        .collect();
+    let listed = |login: &str| {
+        reviewers
+            .iter()
+            .find(|name| name.to_lowercase() == login.to_lowercase())
+            .cloned()
+    };
+    if let Some(login) = listed(asked) {
+        return Ok(login);
+    }
+    let person = pick_person(target.people()?, asked)?;
+    let login = listed(&person.login).ok_or_else(|| {
+        format!(
+            "{} isn't a reviewer of it; its reviewers are {}",
+            person_label(&person),
+            json!(reviewers)
+        )
+    })?;
+    if person.shares_login {
+        return Err(format!(
+            "someone else goes by {login} too, so hoshi can't tell which of them is the reviewer: tell the user to remove them on Bitbucket"
+        ));
+    }
+    Ok(login)
 }
 
 /// Whether `read`, as an agent gives it, names the commit `head`; either may be short.
@@ -749,8 +869,38 @@ mod tests {
             assert_eq!(asked, Asked::Ready(PullRequestAction::SetDraft { draft }));
             assert!(!asked.decides(), "{action}");
         }
+        let add = asked(json!({ "action": "add_reviewer", "reviewer": "@ana" })).unwrap();
+        assert_eq!(add, Asked::AddReviewer("ana".into()));
+        assert!(!add.decides());
+        assert!(asked(json!({ "action": "remove_reviewer", "reviewer": "@" })).is_err());
         let resolve = asked(json!({ "action": "resolve", "id": "9" })).unwrap();
         assert!(!resolve.decides());
+    }
+
+    #[test]
+    fn a_reviewer_is_picked_by_name_and_never_guessed() {
+        let person = |id: &str, login: &str, name: &str| ReviewerCandidate {
+            id: id.into(),
+            login: login.into(),
+            name: Some(name.into()),
+            shares_login: false,
+        };
+        let pick = |asked: &str| {
+            let people = vec![
+                person("{1}", "ana", "Ana Lee"),
+                person("{2}", "ana", "Ana Ruiz"),
+                person("{3}", "bo", "Bo Chen"),
+                person("{4}", "bob", "Bob Diaz"),
+            ];
+            pick_person(people, asked).map(|person| person.id)
+        };
+        assert_eq!(pick("ana lee").as_deref(), Ok("{1}"));
+        assert_eq!(pick("ruiz").as_deref(), Ok("{2}"));
+        assert_eq!(pick("bo").as_deref(), Ok("{3}"));
+        assert_eq!(pick("{2}").as_deref(), Ok("{2}"));
+        let several = pick("ana").unwrap_err();
+        assert!(several.contains("Ana Lee (ana) {1}") && several.contains("Ana Ruiz (ana) {2}"));
+        assert!(pick("zoe").unwrap_err().contains("nobody"));
     }
 
     #[test]
