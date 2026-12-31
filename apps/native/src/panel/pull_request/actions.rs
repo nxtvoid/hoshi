@@ -56,6 +56,7 @@ pub fn forge_error_message(error: &CommandError) -> String {
         CommandError::ForgeRateLimited => m::forge_error_rate_limited(),
         CommandError::ForgeRejected { detail } => detail.clone(),
         CommandError::ReviewersNamedAlike { name } => m::reviewers_named_alike(name),
+        CommandError::UnknownReviewers => m::reviewers_unknown(),
         CommandError::AuthorAsReviewer => m::author_as_reviewer(),
         CommandError::ForgeUnreachable { .. } => m::forge_error_unreachable(),
         _ => m::forge_error_unavailable(),

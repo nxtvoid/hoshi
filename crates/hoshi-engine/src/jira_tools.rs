@@ -236,6 +236,7 @@ pub(crate) fn said(error: &ForgeError, about: &str) -> String {
         | ForgeError::SameName(detail) => {
             format!("couldn't reach Jira: {detail}")
         }
+        ForgeError::UnknownReviewers => format!("Jira refused: {error}"),
         ForgeError::AuthorAsReviewer => format!("Jira refused: {error}"),
     }
 }

@@ -388,6 +388,7 @@
   "forge_error_unreachable": "No se pudo contactar con el servicio. Revisa tu conexión.",
   "reviewers_named_alike": "Hay varios revisores que se llaman {name}. Quita el correcto en la web del servicio.",
   "author_as_reviewer": "El autor de un pull request no puede revisarlo.",
+  "reviewers_unknown": "No se cambió nada: el servicio no identificó a todos los revisores y se podría haber quitado a alguno. Haz el cambio en su web.",
   "forge_error_unavailable": "Este pull request no está disponible ahora.",
   "merge": "Fusionar",
   "merge_method_merge": "Crear un commit de fusión",

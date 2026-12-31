@@ -224,6 +224,9 @@ pub(crate) fn agent_error(error: &ForgeError, repository: &RepositoryRef) -> Str
             format!("Bitbucket refused: {message}")
         }
         ForgeError::SameName(name) => format!("several reviewers are named {name}"),
+        ForgeError::UnknownReviewers => {
+            "hoshi changed nothing: Bitbucket didn't identify every reviewer, and this change could have removed the others. Tell the user to make it on Bitbucket.".into()
+        }
         ForgeError::AuthorAsReviewer => {
             "that is the pull request's author, who can't review it".into()
         }

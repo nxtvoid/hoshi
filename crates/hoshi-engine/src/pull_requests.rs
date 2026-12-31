@@ -144,6 +144,7 @@ impl PullRequestSync {
             | ForgeError::Unexpected(_)
             | ForgeError::Rejected(_)
             | ForgeError::SameName(_)
+            | ForgeError::UnknownReviewers
             | ForgeError::AuthorAsReviewer
             | ForgeError::Forbidden { .. }
             | ForgeError::Conflict(_) => {

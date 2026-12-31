@@ -388,6 +388,7 @@
   "forge_error_unreachable": "Couldn't reach the forge. Check your connection.",
   "reviewers_named_alike": "Several reviewers are named {name}. Remove the right one on the forge's site.",
   "author_as_reviewer": "The author of a pull request can't review it.",
+  "reviewers_unknown": "Nothing changed: the forge didn't identify every reviewer, and some could have been removed. Make the change on its site.",
   "forge_error_unavailable": "This pull request isn't available right now.",
   "merge": "Merge",
   "merge_method_merge": "Create a merge commit",
