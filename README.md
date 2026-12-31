@@ -21,9 +21,9 @@
 </p>
 
 hoshi puts Claude Code, Codex, GitHub Copilot and Google Antigravity to work in one native
-app. Every thread belongs to a project and works in its own folder or worktree, so agents
-don't step on each other. hoshi follows each branch from the first message to the merged
-pull request.
+app. Threads are organized by project, and each one can work in its own Git worktree, so
+agents don't step on each other. hoshi follows each branch from the first message to the
+merged pull request.
 
 ## Highlights
 
@@ -31,18 +31,19 @@ pull request.
 
 - **The agents you already use.** hoshi drives the CLIs you are signed in to, with your own
   plans. Pick a model per thread, or switch providers in the middle of one.
-- **One worktree per thread.** Start a thread on a new branch and its agent works there, not
-  in your checkout. A setup command per project gets each new worktree ready.
+- **A worktree for each thread, if you want.** Start a thread on a new branch and its
+  agent works there, not in your checkout. A setup command per project gets each new
+  worktree ready.
 - **Agents that work together.** An agent can hand a task to another thread, even on another
   provider, and gets the answer back when it is done.
 
 **Review**
 
 - **See what changed.** Every turn lists the files it touched, with the diff beside the chat.
-  Edit an earlier message to go back, and put the files back too if you want.
+  Edit an earlier message to go back, and put the files back too when hoshi kept a copy.
 - **Pull requests from start to merge.** Commit, push, open, review and merge on GitHub or
   Bitbucket Cloud. An agent can watch its pull request and wake when checks finish, someone
-  comments or the branch conflicts.
+  comments or the branch has merge conflicts.
 - **Jira next to the code.** Read an issue beside its thread, and let agents search, update
   and watch issues in Jira Cloud.
 

@@ -12,7 +12,7 @@
   Its types are the contract with the UI.
 - `crates/hoshi-engine` - Runtime that wires core, store and providers: persists events, runs effects.
 - `crates/hoshi-store` - SQLite persistence for events and projections, in `state.sqlite` under hoshi's home. Each append writes events and projection rows in one transaction.
-- `crates/hoshi-providers` - One adapter per agent CLI behind a common trait: Claude Code, Codex and Copilot.
+- `crates/hoshi-providers` - One adapter per agent CLI behind a common trait: Claude Code, Codex, Copilot and Antigravity.
 - `crates/hoshi-forge` - Forge adapters (GitHub, Bitbucket Cloud) for the pull requests of threads' branches, and the Jira Cloud adapter for their issues.
 - `vendor/gpui-base`, `vendor/markdown` - `gpui-base` and `markdown` with patches; see `vendor/README.md`.
 - `scripts` - Release helpers run with Bun (`bump.ts`, `release-notes.ts`).

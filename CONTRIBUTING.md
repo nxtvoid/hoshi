@@ -49,7 +49,7 @@ hoshi is Rust. You need:
     libfontconfig1-dev libfreetype6-dev libdbus-1-dev pkg-config
   ```
 
-- At least one agent CLI signed in (Claude Code, Codex or GitHub Copilot) to try threads end to end.
+- At least one agent CLI signed in (Claude Code, Codex, GitHub Copilot or Antigravity) to try threads end to end.
 
 Then:
 
