@@ -1,11 +1,11 @@
 use super::{CardTarget, Sidebar, prefs, shortcuts};
-use crate::sections::SectionId;
+use crate::sections::{SectionId, Signal};
 use crate::state::{self, Workspace};
 use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
-    MouseButton, ParentElement as _, Point, Render, Styled as _, TestAppContext, VisualTestContext,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    MouseButton, ParentElement as _, Point, Render, SharedString, Styled as _, TestAppContext,
+    VisualTestContext, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use hoshi_core::{AccessMode, Command, Event, ThreadWorkspace, TurnOutcome};
 use std::path::PathBuf;
@@ -1120,6 +1120,90 @@ fn shows(h: &mut Harness, selector: String) -> bool {
     h.cx.debug_bounds(selector).is_some()
 }
 
+fn rail_signals(h: &mut Harness, project_id: &str) -> Vec<Signal> {
+    let id = SharedString::from(format!("signal-{project_id}"));
+    h.sidebar.read_with(&h.cx, |sidebar, cx| {
+        sidebar
+            .borders
+            .get(&id)
+            .map(|border| border.read(cx).signals.clone())
+            .unwrap_or_default()
+    })
+}
+
+fn background_command(h: &mut Harness, thread_id: &str, waiting: bool) {
+    h.workspace.update(&mut h.cx, |workspace, cx| {
+        let task = hoshi_core::BackgroundTask {
+            task_id: "build".into(),
+            tool_call_id: None,
+            description: "Build the project".into(),
+            started_at: 0,
+        };
+        workspace.background_tasks.insert(thread_id.into(), 1);
+        workspace.background.insert(
+            thread_id.into(),
+            hoshi_core::ThreadBackgroundTasks {
+                thread_id: thread_id.into(),
+                tasks: vec![task],
+                waiting,
+            },
+        );
+        cx.notify();
+    });
+    redraw(&mut h.cx);
+}
+
+#[gpui_kit::test]
+fn a_snoozed_thread_keeps_its_tasks_off_the_rail(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "sidebar-rail-snoozed");
+    apply(
+        &mut h,
+        Event::ThreadDelegated {
+            thread_id: "b".into(),
+            parent_thread_id: "a".into(),
+            shares_worktree: false,
+        },
+    );
+    background_command(&mut h, "b", true);
+    assert_eq!(rail_signals(&mut h, "p"), [Signal::Resting]);
+
+    let now = chrono::Utc::now();
+    apply(
+        &mut h,
+        Event::ThreadSnoozed {
+            thread_id: "a".into(),
+            until: (now + chrono::Duration::hours(1)).to_rfc3339(),
+            at: now.to_rfc3339(),
+        },
+    );
+    assert_eq!(rail_signals(&mut h, "p"), []);
+}
+
+#[gpui_kit::test]
+fn a_thread_awaiting_its_background_commands_rests_on_the_rail(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "sidebar-rail-resting");
+    assert_eq!(rail_signals(&mut h, "p"), []);
+    background_command(&mut h, "a", true);
+    assert!(shows(&mut h, "thread-status-waiting-a".into()));
+    assert_eq!(rail_signals(&mut h, "p"), [Signal::Resting]);
+
+    apply(
+        &mut h,
+        Event::TurnStarted {
+            thread_id: "a".into(),
+            turn_id: "turn-a".into(),
+            at: chrono::Utc::now().to_rfc3339(),
+            model: None,
+        },
+    );
+    assert!(shows(&mut h, "thread-status-waiting-a".into()));
+    assert_eq!(rail_signals(&mut h, "p"), [Signal::Resting]);
+
+    background_command(&mut h, "a", false);
+    assert!(shows(&mut h, "thread-status-working-a".into()));
+    assert_eq!(rail_signals(&mut h, "p"), [Signal::Working]);
+}
+
 #[gpui_kit::test]
 fn a_resting_thread_whose_task_works_waits_quietly_among_the_working(cx: &mut TestAppContext) {
     let mut h = harness(cx, "sidebar-waiting-on-task");
@@ -1145,6 +1229,7 @@ fn a_resting_thread_whose_task_works_waits_quietly_among_the_working(cx: &mut Te
     assert_eq!(section_of(&mut h, "a"), Some(SectionId::Active));
     assert!(shows(&mut h, "thread-status-waiting-a".into()));
     assert!(!shows(&mut h, "thread-status-working-a".into()));
+    assert_eq!(rail_signals(&mut h, "p"), [Signal::Resting]);
     h.sidebar.update(&mut h.cx, |sidebar, cx| {
         sidebar.set_view(crate::sections::View::Inbox, cx)
     });
@@ -1158,6 +1243,8 @@ fn a_resting_thread_whose_task_works_waits_quietly_among_the_working(cx: &mut Te
             thread_id: "b".into(),
         },
     );
+    assert!(shows(&mut h, "thread-status-working-a".into()));
+    assert_eq!(rail_signals(&mut h, "p"), [Signal::Working]);
     apply(
         &mut h,
         Event::TurnCompleted {
@@ -1167,6 +1254,7 @@ fn a_resting_thread_whose_task_works_waits_quietly_among_the_working(cx: &mut Te
             at: chrono::Utc::now().to_rfc3339(),
         },
     );
+    assert_eq!(rail_signals(&mut h, "p"), []);
     assert!(!shows(&mut h, "thread-status-waiting-a".into()));
     assert!(!shows(&mut h, "thread-status-working-a".into()));
 }

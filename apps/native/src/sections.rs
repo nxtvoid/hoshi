@@ -533,6 +533,8 @@ pub fn inbox_count(sections: &[Section]) -> usize {
 /// What a thread has to tell on its project's rail button, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Signal {
+    /// It only awaits its background commands or the tasks it delegated.
+    Resting,
     Working,
     Done,
     Waiting,
@@ -541,26 +543,26 @@ pub enum Signal {
 
 /// Each project's threads with something to tell, by project (`None` for the chats), the
 /// strongest first: a failure, then a question, then a finished turn not seen, then work going
-/// on; the latest first within each. Only the threads in `working`, those at work themselves,
-/// show as working: one that only waits on its tasks stays quiet, as its row does.
+/// on, then a thread that only waits; the latest first within each. `threads` come as
+/// [`with_delegated_work`] lists them. Those in `waiting` rest instead of working, even after a
+/// turn not seen, as their rows show.
 pub fn signals_by_project(
-    threads: &[Thread],
-    working: &HashSet<String>,
+    threads: Vec<Thread>,
+    waiting: &HashSet<String>,
     unseen: &HashSet<String>,
 ) -> HashMap<Option<String>, Vec<(Signal, Thread)>> {
     let mut by_project: HashMap<Option<String>, Vec<(Signal, Thread)>> = HashMap::new();
-    let signalled = with_delegated_work(threads)
+    let signalled = threads
         .into_iter()
         .filter(|thread| !thread.archived)
         .filter_map(|thread| {
             let signal = match thread.status {
                 ThreadStatus::Error => Signal::Error,
                 ThreadStatus::WaitingForInput => Signal::Waiting,
-                ThreadStatus::Working if working.contains(thread.id.as_str()) => Signal::Working,
-                ThreadStatus::Working | ThreadStatus::Idle if unseen.contains(&thread.id) => {
-                    Signal::Done
-                }
-                ThreadStatus::Working | ThreadStatus::Idle => return None,
+                ThreadStatus::Working if waiting.contains(&thread.id) => Signal::Resting,
+                ThreadStatus::Working => Signal::Working,
+                ThreadStatus::Idle if unseen.contains(&thread.id) => Signal::Done,
+                ThreadStatus::Idle => return None,
             };
             Some((signal, thread))
         });

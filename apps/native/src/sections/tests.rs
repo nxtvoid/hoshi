@@ -472,24 +472,17 @@ fn the_inbox_holds_what_waits_and_what_finished_unseen() {
 fn project_signal(
     threads: &[Thread],
     project_id: Option<&str>,
+    waiting: &HashSet<String>,
     unseen: &HashSet<String>,
 ) -> Option<Signal> {
-    signals_by_project(threads, &at_work(threads), unseen)
+    signals_by_project(with_delegated_work(threads), waiting, unseen)
         .remove(&project_id.map(str::to_owned))?
         .first()
         .map(|(signal, _)| *signal)
 }
 
-fn at_work(threads: &[Thread]) -> HashSet<String> {
-    threads
-        .iter()
-        .filter(|thread| thread.status == ThreadStatus::Working)
-        .map(|thread| thread.id.clone())
-        .collect()
-}
-
 #[test]
-fn a_thread_listed_as_working_only_for_its_tasks_stays_out_of_the_working_arc() {
+fn a_thread_listed_as_working_only_for_its_tasks_rests_behind_the_other_news() {
     let parent = Thread {
         status: ThreadStatus::Working,
         ..thread("parent", Some("p"))
@@ -503,21 +496,26 @@ fn a_thread_listed_as_working_only_for_its_tasks_stays_out_of_the_working_arc() 
         status: ThreadStatus::Error,
         ..thread("failed", Some("p"))
     };
-    let resting = HashSet::from(["task".to_owned()]);
+    let waiting = HashSet::from(["parent".to_owned()]);
     let signals = signals_by_project(
-        &[parent.clone(), task.clone(), failed],
-        &resting,
+        with_delegated_work(&[parent.clone(), task.clone(), failed]),
+        &waiting,
         &HashSet::new(),
     );
     let listed: Vec<(Signal, &str)> = signals[&Some("p".to_owned())]
         .iter()
         .map(|(signal, thread)| (*signal, thread.id.as_str()))
         .collect();
-    assert_eq!(listed, vec![(Signal::Error, "failed")]);
+    assert_eq!(
+        listed,
+        vec![(Signal::Error, "failed"), (Signal::Resting, "parent")]
+    );
 
-    let busy = HashSet::from(["parent".to_owned(), "task".to_owned()]);
-    let signals = signals_by_project(&[parent, task], &busy, &HashSet::new());
-    assert_eq!(signals[&Some("p".to_owned())][0].0, Signal::Working);
+    let none = HashSet::new();
+    assert_eq!(
+        project_signal(&[parent, task], Some("p"), &none, &none),
+        Some(Signal::Working)
+    );
 }
 
 #[test]
@@ -529,6 +527,7 @@ fn a_project_lists_each_thread_with_news_strongest_then_latest_first() {
     };
     let older = working("older", "2026-05-10T09:00:00.000Z");
     let newer = working("newer", "2026-05-10T11:00:00.000Z");
+    let resting = working("resting", "2026-05-10T12:00:00.000Z");
     let finished = thread("finished", Some("p"));
     let asking = Thread {
         status: ThreadStatus::WaitingForInput,
@@ -550,9 +549,13 @@ fn a_project_lists_each_thread_with_news_strongest_then_latest_first() {
     };
     let unseen = HashSet::from(["finished".to_owned()]);
     let threads = [
-        older, finished, asking, quiet, newer, failed, elsewhere, chat,
+        resting, older, finished, asking, quiet, newer, failed, elsewhere, chat,
     ];
-    let mut by_project = signals_by_project(&threads, &at_work(&threads), &unseen);
+    let mut by_project = signals_by_project(
+        with_delegated_work(&threads),
+        &HashSet::from(["resting".to_owned()]),
+        &unseen,
+    );
     let ids = |signals: Vec<(Signal, Thread)>| -> Vec<(Signal, String)> {
         signals
             .into_iter()
@@ -567,6 +570,7 @@ fn a_project_lists_each_thread_with_news_strongest_then_latest_first() {
             (Signal::Done, "finished".to_owned()),
             (Signal::Working, "newer".to_owned()),
             (Signal::Working, "older".to_owned()),
+            (Signal::Resting, "resting".to_owned()),
         ]
     );
     assert_eq!(
@@ -586,28 +590,42 @@ fn a_project_signals_its_strongest_news() {
     let finished = thread("finished", Some("p"));
     let unseen = HashSet::from(["finished".to_owned()]);
     assert_eq!(
-        project_signal(&[working.clone(), finished], Some("p"), &unseen),
+        project_signal(
+            &[working.clone(), finished],
+            Some("p"),
+            &HashSet::new(),
+            &unseen
+        ),
         Some(Signal::Done)
     );
-    assert_eq!(project_signal(&[working], None, &unseen), None);
+    assert_eq!(
+        project_signal(&[working], None, &HashSet::new(), &unseen),
+        None
+    );
 }
 
 #[test]
-fn a_project_whose_thread_only_waits_on_its_tasks_stays_quiet_until_one_needs_the_user() {
+fn a_project_whose_thread_only_waits_on_its_tasks_rests_until_one_needs_the_user() {
     let parent = thread("parent", Some("p"));
     let mut task = thread("task", Some("p"));
     task.parent_thread_id = Some("parent".into());
     task.status = ThreadStatus::Working;
     let none = HashSet::new();
+    let waiting = HashSet::from(["parent".to_owned()]);
     assert_eq!(
-        project_signal(&[parent.clone(), task.clone()], Some("p"), &none),
-        None
+        project_signal(&[parent.clone(), task.clone()], Some("p"), &waiting, &none),
+        Some(Signal::Resting)
     );
 
     let unseen = HashSet::from(["parent".to_owned()]);
     assert_eq!(
-        project_signal(&[parent.clone(), task.clone()], Some("p"), &unseen),
-        Some(Signal::Done)
+        project_signal(
+            &[parent.clone(), task.clone()],
+            Some("p"),
+            &waiting,
+            &unseen
+        ),
+        Some(Signal::Resting)
     );
 
     let asking = Thread {
@@ -615,7 +633,7 @@ fn a_project_whose_thread_only_waits_on_its_tasks_stays_quiet_until_one_needs_th
         ..task.clone()
     };
     assert_eq!(
-        project_signal(&[parent.clone(), asking], Some("p"), &none),
+        project_signal(&[parent.clone(), asking], Some("p"), &waiting, &none),
         Some(Signal::Waiting)
     );
 
@@ -624,7 +642,7 @@ fn a_project_whose_thread_only_waits_on_its_tasks_stays_quiet_until_one_needs_th
         ..parent
     };
     assert_eq!(
-        project_signal(&[working, task], Some("p"), &none),
+        project_signal(&[working, task], Some("p"), &none, &none),
         Some(Signal::Working)
     );
 }
