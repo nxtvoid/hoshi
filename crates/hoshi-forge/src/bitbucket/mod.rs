@@ -557,7 +557,8 @@ impl Bitbucket {
                     return Ok(());
                 }
             }
-            std::thread::sleep(MERGE_POLL_EVERY);
+            let left = until.saturating_duration_since(Instant::now());
+            std::thread::sleep(MERGE_POLL_EVERY.min(left));
         }
     }
 
@@ -1031,7 +1032,7 @@ fn merge_progress(reply: Reply) -> MergeProgress {
     match reply.status {
         200..=299 => {
             let task: Value = serde_json::from_str(&reply.text).unwrap_or_default();
-            if task.get("error").is_some() {
+            if !task["error"].is_null() {
                 MergeProgress::Failed(ForgeError::Rejected(rejection_message(
                     &reply.text,
                     reply.status,
@@ -1971,7 +1972,12 @@ mod tests {
             (done, polls)
         };
         let pending = (200, r#"{"task_status":"PENDING"}"#);
-        for first in [pending, (408, ""), (503, "")] {
+        for first in [
+            pending,
+            (200, r#"{"task_status":"PENDING","error":null}"#),
+            (408, ""),
+            (503, ""),
+        ] {
             assert_eq!(
                 merge(Some(first), 200, r#"{"task_status":"SUCCESS"}"#),
                 (Ok(()), 2)

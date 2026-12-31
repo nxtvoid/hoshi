@@ -5936,6 +5936,10 @@ fn a_git_action_commits_on_a_new_branch_and_pushes_it() {
 struct FakeBitbucket {
     /// Merges wait in a queue instead of landing.
     queues: std::sync::atomic::AtomicBool,
+    /// The next read after a merge still shows the pull request open.
+    lags: std::sync::atomic::AtomicBool,
+    /// Pull requests turn out closed, and without a head, once something was done to them.
+    closed_after: std::sync::atomic::AtomicBool,
     /// Pull requests can't be read once something was done to them.
     unreadable_after: std::sync::atomic::AtomicBool,
     opened: Mutex<Vec<hoshi_forge::NewPullRequest>>,
@@ -6027,9 +6031,12 @@ impl Forge for FakeBitbucket {
             .map(Self::pull_request))
     }
     fn pull_request(&self, _: &RepositoryRef, number: u32) -> Result<PullRequest, ForgeError> {
-        if self.unreadable_after.load(Ordering::Relaxed) && !self.acted.lock().unwrap().is_empty() {
+        let acted = !self.acted.lock().unwrap().is_empty();
+        if self.unreadable_after.load(Ordering::Relaxed) && acted {
             return Err(ForgeError::Network("timed out".into()));
         }
+        let closed = self.closed_after.load(Ordering::Relaxed) && acted;
+        let lags = self.merged() && self.lags.swap(false, Ordering::Relaxed);
         self.opened
             .lock()
             .unwrap()
@@ -6037,8 +6044,12 @@ impl Forge for FakeBitbucket {
             .map(Self::pull_request)
             .find(|pull_request| pull_request.number == number)
             .map(|pull_request| PullRequest {
-                head_sha: self.head.lock().unwrap().clone().or(pull_request.head_sha),
-                state: if self.merged() {
+                head_sha: (self.head.lock().unwrap().clone())
+                    .or(pull_request.head_sha)
+                    .filter(|_| !closed),
+                state: if closed {
+                    hoshi_core::PullRequestState::Closed
+                } else if self.merged() && !lags {
                     hoshi_core::PullRequestState::Merged
                 } else {
                     pull_request.state
@@ -9449,6 +9460,7 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
     assert!(queued["pending"].as_str().unwrap().contains("isn't merged"));
     forge.queues.store(false, Ordering::Relaxed);
     forge.acted.lock().unwrap().pop();
+    forge.lags.store(true, Ordering::Relaxed);
     let merged = act(merge).unwrap();
     assert_eq!(merged["done"], true);
     assert!(merged.get("pending").is_none());
@@ -9480,19 +9492,26 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
     let warning = merged["warning"].as_str().unwrap();
     assert!(warning.contains("0123456789ab") && warning.contains("was merged"));
 
+    let unverified = |approved: serde_json::Value| {
+        let warning = approved["warning"].as_str().unwrap();
+        assert!(warning.contains("couldn't be read"), "{warning}");
+    };
+    forge.closed_after.store(true, Ordering::Relaxed);
+    forge.acted.lock().unwrap().clear();
+    let closed = act(serde_json::json!({ "action": "merge", "head": "0123456789ab" })).unwrap();
+    assert_eq!(closed["done"], false);
+    assert!(closed.get("closed").is_some() && closed.get("pending").is_none());
+    forge.acted.lock().unwrap().clear();
+    unverified(approve("0123456789ab").unwrap());
+    forge.closed_after.store(false, Ordering::Relaxed);
+
     forge.unreadable_after.store(true, Ordering::Relaxed);
     forge.acted.lock().unwrap().clear();
     let merged = act(serde_json::json!({ "action": "merge", "head": "0123456789ab" })).unwrap();
     assert!(merged.get("unconfirmed").is_some());
     assert!(merged.get("done").is_none() && merged.get("pending").is_none());
     forge.acted.lock().unwrap().clear();
-    let approved = approve("0123456789ab").unwrap();
-    assert!(
-        approved["warning"]
-            .as_str()
-            .unwrap()
-            .contains("couldn't be read")
-    );
+    unverified(approve("0123456789ab").unwrap());
 }
 
 #[test]

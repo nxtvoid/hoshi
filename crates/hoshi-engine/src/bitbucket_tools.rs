@@ -531,21 +531,33 @@ fn act(
     ready()?;
     act(&action)?;
     let mut answer = json!({ "done": true, "number": target.number });
-    let after = decided.then(|| target.summary());
+    let merges = matches!(action, PullRequestAction::Merge { .. });
+    let mut after = decided.then(|| target.summary());
+    // The merge can land while the pull request is being read.
+    if merges && matches!(&after, Some(Ok(summary)) if !summary.state.is_finished()) {
+        after = Some(target.summary());
+    }
     let unread = matches!(after, Some(Err(_)));
     let after = after.and_then(Result::ok);
-    let merges = matches!(action, PullRequestAction::Merge { .. });
-    let merged = after
+    let state = after.as_ref().map(|summary| summary.state);
+    let merged = state == Some(PullRequestState::Merged);
+    let closed = state == Some(PullRequestState::Closed);
+    let headless = after
         .as_ref()
-        .is_some_and(|summary| summary.state == PullRequestState::Merged);
+        .is_some_and(|summary| summary.head_sha.is_none());
     if merges && unread {
         answer = json!({
             "number": target.number,
             "unconfirmed": "Bitbucket accepted the merge, but the pull request couldn't be read afterwards, so it isn't known whether it merged. Check with pull_request_read before telling the user, and don't merge again until then.",
         });
-    } else if unread {
+    } else if !merges && (unread || headless) {
         answer["warning"] = json!(
-            "the pull request couldn't be read after approving it, so a push may have come in between: check its head with pull_request_read, and tell the user if it isn't the commit you read"
+            "the pull request's head couldn't be read after approving it, so a push may have come in between: check its head with pull_request_read, and tell the user if it isn't the commit you read"
+        );
+    } else if merges && closed {
+        answer["done"] = json!(false);
+        answer["closed"] = json!(
+            "the pull request was closed without merging, after Bitbucket accepted the merge: tell the user"
         );
     } else if merges && !merged {
         answer["done"] = json!(false);
@@ -555,6 +567,7 @@ fn act(
     }
     // Bitbucket takes no commit to decide on, so a push can come in between.
     if decided
+        && !(merges && closed)
         && let Some(read) = text(arguments, "head")
         && let Some(head) = after.and_then(|summary| summary.head_sha)
         && !same_commit(read, &head)
