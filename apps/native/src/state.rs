@@ -1407,24 +1407,28 @@ impl Workspace {
         false
     }
 
-    /// Whether the thread's turn ended but its agent awaits commands it left running.
-    pub fn awaits_background(&self, thread_id: &str) -> bool {
-        self.background
-            .get(thread_id)
-            .is_some_and(|background| background.waiting)
+    /// The threads whose agent only awaits its background commands, or rests until the tasks it
+    /// delegated answer.
+    pub fn waiting_threads(&self) -> HashSet<String> {
+        let mut waiting = crate::delegations::waiting_on_tasks(self);
+        waiting.extend(
+            self.background
+                .values()
+                .filter(|background| background.waiting)
+                .map(|background| background.thread_id.clone()),
+        );
+        waiting
     }
 
     /// The threads as the sidebar sorts them: one whose agent awaits its background commands,
     /// or the tasks it delegated, still works.
     pub fn listed_threads(&self) -> Vec<hoshi_core::Thread> {
-        let waiting = crate::delegations::waiting_on_tasks(self);
+        let waiting = self.waiting_threads();
         self.model
             .threads()
             .map(|thread| {
                 let mut thread = thread.clone();
-                if thread.status == ThreadStatus::Idle
-                    && (self.awaits_background(&thread.id) || waiting.contains(&thread.id))
-                {
+                if thread.status == ThreadStatus::Idle && waiting.contains(&thread.id) {
                     thread.status = ThreadStatus::Working;
                 }
                 thread

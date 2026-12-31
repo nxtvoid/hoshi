@@ -383,7 +383,7 @@ struct RowContext {
     linked_threads: HashSet<String>,
     pull_requests: HashMap<String, PullRequest>,
     unseen: std::rc::Rc<HashSet<String>>,
-    /// Threads whose turn only waits for commands left running in the background.
+    /// Threads that only wait for their background commands or the tasks they delegated.
     waiting: HashSet<String>,
     /// The branch each project's root is on.
     root_branches: HashMap<String, Option<String>>,
@@ -1004,6 +1004,7 @@ fn signal_icon(signal: Signal, colors: &Colors) -> AnyElement {
         Signal::Waiting => IconName::MessageCircleQuestionMark,
         Signal::Done => IconName::CircleCheck,
         Signal::Working => IconName::LoaderCircle,
+        Signal::Resting => IconName::Clock,
     };
     let icon = Icon::new(name)
         .size_3()
@@ -1048,6 +1049,7 @@ fn signal_color(signal: Signal, colors: &Colors) -> Hsla {
         Signal::Waiting => colors.status_waiting,
         Signal::Done => colors.status_done,
         Signal::Working => colors.status_working,
+        Signal::Resting => colors.muted_foreground,
     }
 }
 

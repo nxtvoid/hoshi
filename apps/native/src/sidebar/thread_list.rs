@@ -73,13 +73,7 @@ impl Sidebar {
             linked_threads: workspace.engine.linked_thread_ids(),
             pull_requests: workspace.pull_requests.clone(),
             unseen: workspace.unseen(),
-            waiting: workspace
-                .background
-                .values()
-                .filter(|background| background.waiting)
-                .map(|background| background.thread_id.clone())
-                .chain(crate::delegations::waiting_on_tasks(workspace))
-                .collect(),
+            waiting: workspace.waiting_threads(),
             root_branches: workspace.project_branches.clone(),
             drafts: workspace.drafts.keys().cloned().collect(),
         };
