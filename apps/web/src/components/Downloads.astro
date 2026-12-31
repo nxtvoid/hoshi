@@ -1,6 +1,6 @@
 ---
 import type { Platform, Release } from '../lib/release'
-import { repositoryUrl } from '../lib/release'
+import { latestReleaseUrl, repositoryUrl } from '../lib/release'
 import ButtonLink from './ButtonLink.astro'
 
 type Props = {
@@ -11,8 +11,12 @@ const { release } = Astro.props
 
 const platforms: { id: Platform; button: string; link: string }[] = [
   { id: 'windows', button: 'Download for Windows', link: 'Windows' },
-  { id: 'macos', button: 'Download for macOS', link: 'macOS (beta)' },
-  { id: 'linux', button: 'Download for Linux', link: 'Debian and Ubuntu' }
+  { id: 'macos', button: 'Download for macOS (beta)', link: 'macOS (beta)' },
+  {
+    id: 'linux',
+    button: 'Download for Debian and Ubuntu',
+    link: 'Debian and Ubuntu'
+  }
 ]
 ---
 
@@ -30,11 +34,20 @@ const platforms: { id: Platform; button: string; link: string }[] = [
       </ButtonLink>
     ))
   }
+  <ButtonLink
+    href={latestReleaseUrl}
+    data-for-platform="other"
+    variant="primary"
+    hidden>See the downloads</ButtonLink
+  >
   <ButtonLink href={repositoryUrl}>GitHub</ButtonLink>
 </div>
 <p class="mt-4 text-sm text-muted-foreground">
   <span data-clear>
-    Free and open source. Also for{' '}
+    Free and open source. <span data-also>Also for</span><span
+      data-for-platform="other"
+      hidden>For</span
+    >{' '}
     {
       platforms.map(({ id, link }) => (
         <a
@@ -50,9 +63,20 @@ const platforms: { id: Platform; button: string; link: string }[] = [
     }
   </span>
 </p>
+<p
+  data-for-platform="macos"
+  hidden
+  class="mx-auto mt-2 max-w-[30rem] text-sm text-balance text-muted-foreground"
+>
+  <span data-clear>
+    For Macs with Apple silicon. Not signed by Apple yet: the first time, allow it
+    in System Settings → Privacy & Security.
+  </span>
+</p>
 
 <style>
   .download-other:not([hidden]) ~ .download-other:not([hidden])::before {
+    content: ', ';
     content: ', ' / '';
     display: inline-block;
     white-space: pre;

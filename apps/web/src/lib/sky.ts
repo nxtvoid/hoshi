@@ -143,8 +143,8 @@ function startNight(shades: Rgb[], star: Rgb) {
 
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
   let visible = true
-  new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting
+  new IntersectionObserver((entries) => {
+    visible = entries[entries.length - 1].isIntersecting
   }).observe(sky.parentElement!)
   setInterval(() => {
     if (visible && !document.hidden) drawStars(above, stars, star, ++frame)

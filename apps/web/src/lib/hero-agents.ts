@@ -24,7 +24,13 @@ function showNext(chip: HTMLElement) {
 }
 
 if (chip && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-  setInterval(() => showNext(chip), EVERY_MS)
+  let visible = true
+  new IntersectionObserver((entries) => {
+    visible = entries[entries.length - 1].isIntersecting
+  }).observe(chip)
+  setInterval(() => {
+    if (visible && !document.hidden) showNext(chip)
+  }, EVERY_MS)
 }
 
 export {}

@@ -72,7 +72,9 @@ function start(scene: HTMLElement, canvas: HTMLCanvasElement) {
     }
   }
 
+  let shown = still ? AWAKE_MS : 0
   const draw = (now: number) => {
+    shown = now
     context.clearRect(0, 0, canvas.width, canvas.height)
     FINISHED_MS.forEach((_, i) => {
       drawCheck(i, now)
@@ -87,7 +89,7 @@ function start(scene: HTMLElement, canvas: HTMLCanvasElement) {
     canvas.height = HEIGHT
     canvas.style.width = `${canvas.width * CELL}px`
     canvas.style.height = `${HEIGHT * CELL}px`
-    if (still) draw(AWAKE_MS)
+    draw(shown)
   }).observe(room)
   if (!still)
     whileVisible(scene, (elapsed) => draw(elapsed % LOOP_MS), '-12% 0px')

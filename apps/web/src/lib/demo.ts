@@ -1,8 +1,11 @@
 const EVERY_MS = 3800
+/** How much of the demo has to be on screen for it to play. */
+const IN_VIEW = 0.4
 
 const demo = document.querySelector<HTMLElement>('[data-demo]')
 const steps = document.querySelector<HTMLElement>('[data-steps]')
 const buttons = [...document.querySelectorAll<HTMLButtonElement>('[data-step]')]
+const status = document.querySelector<HTMLElement>('[data-step-status]')
 const shots = [...document.querySelectorAll<HTMLImageElement>('[data-shot]')]
 
 let current = 0
@@ -25,11 +28,14 @@ function stop() {
   timer = undefined
 }
 
-function playOnce() {
+function play() {
   for (const shot of shots) shot.loading = 'eager'
   timer = setInterval(() => {
+    if (document.hidden) return
     show(current + 1)
-    if (current === shots.length - 1) stop()
+    if (current < shots.length - 1) return
+    stop()
+    seen.disconnect()
   }, EVERY_MS)
 }
 
@@ -38,16 +44,16 @@ buttons.forEach((button, i) => {
     seen.disconnect()
     stop()
     show(i)
+    if (status) status.textContent = shots[i].alt
   })
 })
 
 const seen = new IntersectionObserver(
   (entries) => {
-    if (!entries.some((entry) => entry.isIntersecting)) return
-    seen.disconnect()
-    playOnce()
+    stop()
+    if (entries[entries.length - 1].intersectionRatio >= IN_VIEW) play()
   },
-  { threshold: 0.4 }
+  { threshold: [IN_VIEW, IN_VIEW + 0.01] }
 )
 
 if (demo && !matchMedia('(prefers-reduced-motion: reduce)').matches) {

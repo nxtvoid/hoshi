@@ -11,12 +11,14 @@ const { release } = Astro.props
 ---
 
 <section
+  aria-labelledby="dawn-title"
   class="dawn relative overflow-hidden px-6 pt-[340px] pb-[420px] text-center text-foreground"
 >
   <canvas data-sky="dawn" aria-hidden="true" class="absolute top-0 left-0"
   ></canvas>
   <div class="relative">
     <h2
+      id="dawn-title"
       class="text-[clamp(2.75rem,7vw,5.5rem)] leading-[1.04] font-medium tracking-[-0.045em] text-balance"
     >
       Good morning.<br />It’s ready to merge.

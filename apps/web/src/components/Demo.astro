@@ -71,7 +71,7 @@ const steps = [
     role="group"
     aria-label="Steps of a task"
     data-steps
-    class="relative mx-auto mt-6 grid w-max grid-cols-4 rounded-xl bg-card p-1 shadow-[inset_0_0_0_1px_var(--input)]"
+    class="steps relative mx-auto mt-6 grid w-full max-w-[340px] grid-cols-4 sm:w-max sm:max-w-none rounded-xl bg-card p-1 shadow-[inset_0_0_0_1px_var(--input)]"
   >
     <span aria-hidden="true" class="pill"></span>
     {
@@ -80,16 +80,23 @@ const steps = [
           type="button"
           data-step={name}
           aria-pressed={i === 0 ? 'true' : 'false'}
-          class="relative h-10 cursor-pointer rounded-lg px-4 text-[15px] font-medium text-muted-foreground transition-colors duration-300 ease-out hover:text-foreground aria-pressed:text-primary-foreground sm:px-5"
+          class="relative h-10 cursor-pointer rounded-lg px-1 text-[15px] font-medium text-muted-foreground transition-colors duration-300 ease-out hover:text-foreground aria-pressed:text-primary-foreground sm:px-5"
         >
           {name}
         </button>
       ))
     }
   </div>
+  <p class="sr-only" aria-live="polite" data-step-status></p>
 </div>
 
 <style>
+  @media (scripting: none) {
+    .steps {
+      display: none;
+    }
+  }
+
   .shot {
     position: absolute;
     top: 0;

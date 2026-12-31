@@ -8,8 +8,10 @@ const CORNER = 3
 const GROW_MS = 1800
 const PULSE_TAIL = 9
 const PULSE_CELLS_PER_SECOND = 26
-/** Cells between two pulses of one line. */
+/** Cells between two pulses of one line, at least. */
 const PULSE_EVERY = 110
+/** With less room than this, in cells, the branches would be a smudge. */
+const MIN_WIDTH = 12
 
 type Cell = { x: number; y: number }
 
@@ -54,6 +56,7 @@ function start(canvas: HTMLCanvasElement) {
 
   const draw = (elapsed: number) => {
     context.clearRect(0, 0, canvas.width, canvas.height)
+    if (lines.length === 0) return
     const grown = 1 - (1 - Math.min(1, elapsed / GROW_MS)) ** 3
     lines.forEach((cells, line) => {
       const own = line === lines.length - 1
@@ -66,7 +69,8 @@ function start(canvas: HTMLCanvasElement) {
       if (still) return
       const travelled =
         ((elapsed - GROW_MS) / 1000) * PULSE_CELLS_PER_SECOND - line * 31
-      const head = Math.floor(travelled) % PULSE_EVERY
+      const head =
+        Math.floor(travelled) % Math.max(PULSE_EVERY, cells.length + PULSE_TAIL)
       if (travelled < 0) return
       for (let i = 0; i < PULSE_TAIL; i++) {
         const cell = cells[head - i]
@@ -85,7 +89,7 @@ function start(canvas: HTMLCanvasElement) {
     canvas.style.width = `${canvas.width * CELL}px`
     canvas.style.height = `${canvas.height * CELL}px`
     context.fillStyle = color
-    lines = linesTo(canvas.width)
+    lines = canvas.width < MIN_WIDTH ? [] : linesTo(canvas.width)
     if (still) draw(GROW_MS)
   }).observe(room)
   if (!still) whileVisible(room, draw, '-12% 0px')

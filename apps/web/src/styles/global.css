@@ -6,7 +6,6 @@
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
   --primary: oklch(1 0 0);
   --primary-foreground: oklch(0.145 0 0);
   --secondary-foreground: oklch(0.83 0 0);
@@ -47,7 +46,15 @@
   --accent: oklch(0.95 0 0);
   --accent-foreground: oklch(0.145 0 0);
   --border: oklch(0.8 0 0);
-  background: var(--sky-11);
+  --ring: oklch(0.45 0 0);
+  /* What the canvas draws, roughly, until it does. */
+  background:
+    radial-gradient(
+      circle at 50% calc(100% - 184px),
+      var(--sky-0) 200px,
+      transparent 201px
+    ),
+    linear-gradient(var(--sky-4), var(--sky-11) 320px);
 }
 
 @theme {
@@ -62,7 +69,6 @@
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
-  --color-card-foreground: var(--card-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary-foreground: var(--secondary-foreground);
@@ -76,7 +82,6 @@
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) * 1.4);
-  --radius-2xl: calc(var(--radius) * 1.8);
 }
 
 @layer base {
