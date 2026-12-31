@@ -138,10 +138,11 @@ pub struct RawPullRequest {
 }
 
 impl RawPullRequest {
-    pub fn reviewer_uuids(&self) -> Vec<String> {
+    /// `None` when Bitbucket left one out: a list sent back without them would remove them.
+    pub fn reviewer_uuids(&self) -> Option<Vec<String>> {
         self.reviewers
             .iter()
-            .filter_map(|user| user.uuid.clone())
+            .map(|user| user.uuid.clone())
             .collect()
     }
 
