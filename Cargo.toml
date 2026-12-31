@@ -42,6 +42,7 @@ pdfium-render = { version = "0.9.6", default-features = false, features = ["pdfi
 flate2 = "1"
 sha2 = "0.10"
 tar = "0.4"
+unicode-normalization = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

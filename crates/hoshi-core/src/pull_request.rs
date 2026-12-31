@@ -540,6 +540,7 @@ pub enum PullRequestAction {
     RequestReviewers {
         ids: Vec<String>,
     },
+    /// By name, or by [`ReviewerCandidate::id`] on Bitbucket.
     RemoveReviewers {
         names: Vec<String>,
     },
