@@ -1,0 +1,60 @@
+---
+import type { Platform, Release } from '../lib/release'
+import { repositoryUrl } from '../lib/release'
+import ButtonLink from './ButtonLink.astro'
+
+type Props = {
+  release: Release
+}
+
+const { release } = Astro.props
+
+const platforms: { id: Platform; button: string; link: string }[] = [
+  { id: 'windows', button: 'Download for Windows', link: 'Windows' },
+  { id: 'macos', button: 'Download for macOS', link: 'macOS (beta)' },
+  { id: 'linux', button: 'Download for Linux', link: 'Debian and Ubuntu' }
+]
+---
+
+<div class="flex flex-wrap justify-center gap-2.5">
+  {
+    platforms.map(({ id, button }) => (
+      <ButtonLink
+        href={release.downloads[id]}
+        data-download={id}
+        data-for-platform={id}
+        variant="primary"
+        hidden={id !== 'windows'}
+      >
+        {button}
+      </ButtonLink>
+    ))
+  }
+  <ButtonLink href={repositoryUrl}>GitHub</ButtonLink>
+</div>
+<p class="mt-4 text-sm text-muted-foreground">
+  <span data-clear>
+    Free and open source. Also for{' '}
+    {
+      platforms.map(({ id, link }) => (
+        <a
+          href={release.downloads[id]}
+          data-download={id}
+          data-other-platform={id}
+          hidden={id === 'windows'}
+          class="download-other rounded-sm underline decoration-border underline-offset-4 transition-colors duration-150 ease-out hover:text-foreground"
+        >
+          {link}
+        </a>
+      ))
+    }
+  </span>
+</p>
+
+<style>
+  .download-other:not([hidden]) ~ .download-other:not([hidden])::before {
+    content: ', ' / '';
+    display: inline-block;
+    white-space: pre;
+  }
+</style>

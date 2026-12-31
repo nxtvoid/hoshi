@@ -2,47 +2,52 @@
 @import "@fontsource-variable/geist";
 
 :root {
-  color-scheme: light dark;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --border: oklch(0.922 0 0);
+  color-scheme: dark;
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --primary: oklch(1 0 0);
+  --primary-foreground: oklch(0.145 0 0);
+  --secondary-foreground: oklch(0.83 0 0);
+  --muted-foreground: oklch(0.73 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --border: oklch(1 0 0 / 22%);
+  --input: oklch(0.36 0 0);
   --ring: oklch(0.708 0 0);
-  --link: oklch(0.55 0.17 252);
   --radius: 0.625rem;
-  --shadow: oklch(0 0 0 / 0.16);
-  --header: oklch(0.975 0 0);
+  --claude: oklch(0.672 0.131 38.8);
+
+  /* The sky, from night to day. */
+  --sky-0: oklch(0.145 0 0);
+  --sky-1: oklch(0.17 0 0);
+  --sky-2: oklch(0.195 0 0);
+  --sky-3: oklch(0.22 0 0);
+  --sky-4: oklch(0.25 0 0);
+  --sky-5: oklch(0.35 0 0);
+  --sky-6: oklch(0.48 0 0);
+  --sky-7: oklch(0.63 0 0);
+  --sky-8: oklch(0.77 0 0);
+  --sky-9: oklch(0.88 0 0);
+  --sky-10: oklch(0.95 0 0);
+  --sky-11: oklch(1 0 0);
+  --hill: oklch(0.73 0 0);
+  --hill-edge: oklch(0.88 0 0);
+  --star: oklch(1 0 0);
+  --star-face: oklch(0.145 0 0);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: oklch(0.145 0 0);
-    --foreground: oklch(0.985 0 0);
-    --card: oklch(0.205 0 0);
-    --card-foreground: oklch(0.985 0 0);
-    --primary: oklch(0.922 0 0);
-    --primary-foreground: oklch(0.205 0 0);
-    --secondary: oklch(0.269 0 0);
-    --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.269 0 0);
-    --muted-foreground: oklch(0.708 0 0);
-    --accent: oklch(0.269 0 0);
-    --accent-foreground: oklch(0.985 0 0);
-    --border: oklch(1 0 0 / 10%);
-    --ring: oklch(0.556 0 0);
-    --link: oklch(0.74 0.13 245);
-    --shadow: transparent;
-    --header: oklch(0.19 0 0);
-  }
+.dawn {
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --primary: oklch(0.145 0 0);
+  --primary-foreground: oklch(1 0 0);
+  --muted-foreground: oklch(0.45 0 0);
+  --accent: oklch(0.95 0 0);
+  --accent-foreground: oklch(0.145 0 0);
+  --border: oklch(0.8 0 0);
+  background: var(--sky-11);
 }
 
 @theme {
@@ -60,16 +65,13 @@
   --color-card-foreground: var(--card-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
-  --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
-  --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-border: var(--border);
   --color-ring: var(--ring);
-  --color-link: var(--link);
-  --color-header: var(--header);
+  --color-claude: var(--claude);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -86,5 +88,18 @@
   }
   :focus-visible {
     @apply outline-2 outline-offset-2;
+  }
+}
+
+@layer components {
+  .headline {
+    font-size: clamp(2.5rem, 5vw, 4rem);
+    line-height: 1.04;
+    font-weight: 500;
+    letter-spacing: -0.04em;
+    text-wrap: balance;
+  }
+  [data-sky] {
+    image-rendering: pixelated;
   }
 }

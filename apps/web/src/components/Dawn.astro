@@ -1,0 +1,28 @@
+---
+import type { Release } from '../lib/release'
+import Downloads from './Downloads.astro'
+import Mascot from './Mascot.astro'
+
+type Props = {
+  release: Release
+}
+
+const { release } = Astro.props
+---
+
+<section
+  class="dawn relative overflow-hidden px-6 pt-[340px] pb-[420px] text-center text-foreground"
+>
+  <canvas data-sky="dawn" aria-hidden="true" class="absolute top-0 left-0"
+  ></canvas>
+  <div class="relative">
+    <h2
+      class="text-[clamp(2.75rem,7vw,5.5rem)] leading-[1.04] font-medium tracking-[-0.045em] text-balance"
+    >
+      Good morning.<br />It’s ready to merge.
+    </h2>
+    <p class="mt-5 mb-7 text-lg sm:text-xl">Give your agents a home.</p>
+    <Downloads release={release} />
+  </div>
+  <Mascot class="absolute bottom-[88px] left-1/2 w-[228px] -translate-x-1/2" />
+</section>

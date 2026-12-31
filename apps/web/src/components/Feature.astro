@@ -1,0 +1,26 @@
+---
+type Props = {
+  title: string
+  /** Puts the art before the text on wide screens. */
+  flipped?: boolean
+}
+
+const { title, flipped = false } = Astro.props
+---
+
+<section
+  class:list={[
+    'mx-auto grid max-w-[1160px] items-center gap-12 px-6 pt-32 sm:px-10 sm:pt-44 lg:gap-16',
+    flipped ? 'lg:grid-cols-[440px_1fr]' : 'lg:grid-cols-[1fr_440px]'
+  ]}
+>
+  <div class:list={[flipped && 'lg:order-last lg:pl-10']}>
+    <h2 class="headline"><span data-clear>{title}</span></h2>
+    <p
+      class="mt-5 max-w-[27rem] text-lg leading-7 text-pretty text-secondary-foreground"
+    >
+      <span data-clear><slot /></span>
+    </p>
+  </div>
+  <slot name="art" />
+</section>

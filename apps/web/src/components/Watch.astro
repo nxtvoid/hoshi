@@ -1,0 +1,57 @@
+---
+import { Image } from 'astro:assets'
+import pullRequest from '../assets/pull-request.png'
+import Mascot from './Mascot.astro'
+---
+
+<div class="mx-auto w-full max-w-[439px]" data-watch data-awake>
+  <div aria-hidden="true" class="relative h-[120px] overflow-hidden">
+    <canvas
+      data-checks
+      class="absolute bottom-0 left-0 max-w-none [image-rendering:pixelated]"
+    ></canvas>
+    <Mascot class="mascot absolute right-6 bottom-0 w-[76px]" />
+  </div>
+  <Image
+    src={pullRequest}
+    alt="A pull request in hoshi: approved, all checks passed and a Merge button"
+    quality={92}
+    class="card relative h-auto w-full rounded-xl shadow-[0_0_0_1px_var(--input)]"
+  />
+</div>
+
+<style>
+  .card {
+    filter: brightness(0.5);
+    transition: filter 700ms var(--ease-out);
+  }
+
+  .mascot {
+    transform: translateY(32px);
+    transition: transform 320ms steps(8);
+  }
+
+  [data-awake] .card {
+    filter: none;
+  }
+
+  [data-awake] .mascot {
+    transform: none;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    [data-awake] .mascot {
+      animation: hop 480ms steps(2) 320ms 3;
+    }
+  }
+
+  @keyframes hop {
+    50% {
+      transform: translateY(-8px);
+    }
+  }
+</style>
+
+<script>
+  import '../lib/watch'
+</script>

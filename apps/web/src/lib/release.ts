@@ -6,7 +6,7 @@ export const discussionsUrl = `${repositoryUrl}/discussions`
 
 const latestReleaseApi = `https://api.github.com/repos/${repository}/releases/latest`
 
-export type Platform = 'windows' | 'linux'
+export type Platform = 'windows' | 'macos' | 'linux'
 
 export type Release = {
   version: string | null
@@ -22,13 +22,18 @@ type ApiRelease = {
 
 const assetSuffix: Record<Platform, string> = {
   windows: '_x64-setup.exe',
+  macos: '_aarch64.dmg',
   linux: '_amd64.deb'
 }
 
 export const fallbackRelease: Release = {
   version: null,
   notesUrl: latestReleaseUrl,
-  downloads: { windows: latestReleaseUrl, linux: latestReleaseUrl }
+  downloads: {
+    windows: latestReleaseUrl,
+    macos: latestReleaseUrl,
+    linux: latestReleaseUrl
+  }
 }
 
 function assetUrl(release: ApiRelease, platform: Platform): string {
@@ -44,6 +49,7 @@ export function toRelease(release: ApiRelease): Release {
     notesUrl: release.html_url,
     downloads: {
       windows: assetUrl(release, 'windows'),
+      macos: assetUrl(release, 'macos'),
       linux: assetUrl(release, 'linux')
     }
   }

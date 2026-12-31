@@ -2,6 +2,7 @@ import { fetchLatestRelease, type Platform } from './release'
 
 function visitorPlatform(): Platform {
   const ua = navigator.userAgent
+  if (/Macintosh/.test(ua)) return 'macos'
   return /Linux/.test(ua) && !/Android/.test(ua) ? 'linux' : 'windows'
 }
 
@@ -10,6 +11,11 @@ function showPlatform(platform: Platform) {
     '[data-for-platform]'
   )) {
     el.hidden = el.dataset.forPlatform !== platform
+  }
+  for (const el of document.querySelectorAll<HTMLElement>(
+    '[data-other-platform]'
+  )) {
+    el.hidden = el.dataset.otherPlatform === platform
   }
 }
 
@@ -21,6 +27,11 @@ async function refreshLinks() {
   )) {
     const platform = el.dataset.download as Platform
     el.href = release.downloads[platform]
+  }
+  for (const el of document.querySelectorAll<HTMLAnchorElement>(
+    '[data-download-visitor]'
+  )) {
+    el.href = release.downloads[visitorPlatform()]
   }
   for (const el of document.querySelectorAll<HTMLElement>(
     '[data-release-version]'

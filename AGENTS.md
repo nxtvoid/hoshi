@@ -5,7 +5,7 @@
 - `apps/native` - The app, drawn natively with GPUI (`gpui-kit`). Renders state; holds no business logic. Its binary is `hoshi`; its installers are configured under `[package.metadata.packager]` in its `Cargo.toml`.
   - `messages/en.json`, `messages/es.json` - UI text, turned by `build.rs` into one `m::<key>()` function per message that picks the locale shown (`src/locale.rs`).
   - `icons`, `linux` - App icons (release and `dev`) and the Linux desktop entry and metainfo the `.deb` installs.
-- `apps/web` - The marketing site: Astro and Tailwind CSS v4, static, English only. Its colors are tokens copied from `crates/hoshi-ui/assets/globals.css`; its download links point at the latest GitHub release of `nxtvoid/hoshi`. Separate Bun project with its own lockfile.
+- `apps/web` - The marketing site: Astro and Tailwind CSS v4, static, English only. One look for every visitor, black and white, from night to dawn: its colors are the dark tokens of `crates/hoshi-ui/assets/globals.css` plus the sky's own, in `src/styles/global.css`. Only the agents' logos have color: they come from `crates/hoshi-ui/assets/brand`; its download links point at the latest GitHub release of `nxtvoid/hoshi`. Separate Bun project with its own lockfile.
 - `crates/hoshi-ui` - Reusable native components and the theme (`assets/globals.css`, read by `theme.rs`). Components here know nothing about the app: no engine, no `hoshi-core` types, no stores; text and state come in from the caller.
 - `crates/hoshi-app` - The home folder, settings and engine start.
 - `crates/hoshi-core` - Domain model and orchestrator. Pure: commands in, events out. No I/O.
