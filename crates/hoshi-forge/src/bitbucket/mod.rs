@@ -1015,11 +1015,11 @@ impl Bitbucket {
         let changing = self.changing_reviewers(repository, number);
         let _changing = lock(&changing);
         let current: CurrentReviewers = self.get(&path)?;
-        let known = current.uuids().ok_or(ForgeError::UnknownReviewers)?;
         let author = current.author.as_ref().and_then(|user| user.uuid.as_ref());
         if author.is_some_and(|author| add.contains(author)) {
             return Err(ForgeError::AuthorAsReviewer);
         }
+        let known = current.uuids().ok_or(ForgeError::UnknownReviewers)?;
         let mut removed = Vec::new();
         for name in remove {
             if known.contains(name) {
@@ -1435,8 +1435,10 @@ impl Forge for Bitbucket {
         repository: &RepositoryRef,
         number: u32,
     ) -> Result<Vec<ReviewerCandidate>, ForgeError> {
-        let raw: RawPullRequest = self.get(&pull_request_path(repository, number))?;
-        Ok(raw.reviewers.iter().filter_map(User::candidate).collect())
+        let current: CurrentReviewers = self.get(&pull_request_path(repository, number))?;
+        current.uuids().ok_or(ForgeError::UnknownReviewers)?;
+        let reviewers = current.reviewers.iter().flatten();
+        Ok(reviewers.filter_map(User::candidate).collect())
     }
 
     fn check_logs(
@@ -2198,6 +2200,10 @@ mod tests {
             r#"{"id":3}"#,
         ] {
             api.answer(&format!("GET {path}"), 200, unknown);
+            assert_eq!(
+                api.bitbucket().reviewers(&crate::fake::repository(), 3),
+                Err(ForgeError::UnknownReviewers)
+            );
             for action in [&add, &remove] {
                 let done = api
                     .bitbucket()
@@ -2206,7 +2212,7 @@ mod tests {
             }
         }
         let requests = api.requests();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 6);
         assert!(
             requests
                 .iter()
@@ -2250,29 +2256,41 @@ mod tests {
 
     #[test]
     fn a_reviewer_change_does_not_wait_for_another_pull_requests() {
-        let path = "/repositories/acme/shop/pullrequests/4";
-        let api = crate::fake::FakeApi::start([
-            (
-                format!("GET {path}").as_str(),
-                200,
-                r#"{"id":4,"reviewers":[]}"#,
-            ),
-            (format!("PUT {path}").as_str(), 200, "{}"),
-        ]);
-        let bitbucket = api.bitbucket();
-        let repository = crate::fake::repository();
-        let other = bitbucket.changing_reviewers(&repository, 3);
-        let _held = lock(&other);
+        let api = crate::fake::FakeApi::start([]);
+        for number in [3, 4] {
+            let path = format!("/repositories/acme/shop/pullrequests/{number}");
+            api.answer(&format!("GET {path}"), 200, r#"{"reviewers":[]}"#);
+            api.answer(&format!("PUT {path}"), 200, "{}");
+        }
+        let bitbucket = Arc::new(api.bitbucket());
         let (answered, answer) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let ask = PullRequestAction::RequestReviewers {
-                ids: vec!["{2}".into()],
-            };
-            answered
-                .send(bitbucket.act(&repository, 4, "4", &ask))
-                .unwrap();
-        });
-        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(Ok(())));
+        let ask = |number: u32| {
+            let (bitbucket, answered) = (bitbucket.clone(), answered.clone());
+            std::thread::spawn(move || {
+                let action = PullRequestAction::RequestReviewers {
+                    ids: vec!["{2}".into()],
+                };
+                let done = bitbucket.act(
+                    &crate::fake::repository(),
+                    number,
+                    &number.to_string(),
+                    &action,
+                );
+                answered.send((number, done)).unwrap();
+            });
+        };
+        let turn = bitbucket.changing_reviewers(&crate::fake::repository(), 3);
+        let held = lock(&turn);
+        ask(3);
+        // The map's, this one, and the one of the change that waits.
+        while Arc::strong_count(&turn) < 3 {
+            std::thread::yield_now();
+        }
+        ask(4);
+        let next = || answer.recv_timeout(Duration::from_secs(10));
+        assert_eq!(next(), Ok((4, Ok(()))));
+        drop(held);
+        assert_eq!(next(), Ok((3, Ok(()))));
     }
 
     #[test]
