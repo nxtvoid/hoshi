@@ -259,7 +259,6 @@ pub fn changes(dir: &str, from: &str, to: &str) -> Result<Changes, String> {
 /// The unified diff of one file listed by [`changes`], from the base it was listed with.
 pub fn file_diff(dir: &str, base: &str, to: &str, file: &DiffFile) -> Result<FileDiff, String> {
     let mut args = vec![
-        "--literal-pathspecs",
         "diff-tree",
         "-r",
         "--patch",
@@ -270,10 +269,8 @@ pub fn file_diff(dir: &str, base: &str, to: &str, file: &DiffFile) -> Result<Fil
         to,
         "--",
     ];
-    if let Some(old_path) = &file.old_path {
-        args.push(old_path);
-    }
-    args.push(&file.path);
+    let paths = diff::tracked_paths(file);
+    args.extend(paths.iter().map(String::as_str));
     git::stdout(dir, &args).map(|text| diff::truncate(&text))
 }
 

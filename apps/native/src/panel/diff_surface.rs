@@ -68,8 +68,11 @@ fn checkout_of(workspace: &Workspace, thread_id: &str) -> (Option<String>, Strin
         .map(|thread| {
             (
                 Some(format!(
-                    "{:?}|{:?}|{:?}",
-                    thread.branch, thread.worktree_path, thread.status
+                    "{:?}|{:?}|{:?}|{:?}",
+                    thread.branch,
+                    thread.worktree_path,
+                    thread.status,
+                    workspace.root_branch(thread)
                 )),
                 thread.updated_at.clone(),
             )

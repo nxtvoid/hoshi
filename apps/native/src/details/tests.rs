@@ -1716,3 +1716,48 @@ fn the_branch_row_keeps_what_was_committed_apart_from_local_changes(cx: &mut Tes
         }]
     );
 }
+
+#[gpui_kit::test]
+fn the_branch_total_follows_the_project_root_and_never_another_checkout(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "details-root-switch", 1200.);
+    let workspace = h
+        .details
+        .read_with(&h.cx, |details, _| details.workspace.clone());
+    let project = PathBuf::from(workspace.read_with(&h.cx, |workspace, _| {
+        workspace.model.project("p").unwrap().workspace_root.clone()
+    }));
+    let switch = |h: &mut Harness, args: &[&str], root: Option<&str>| {
+        git(&project, args);
+        workspace.update(&mut h.cx, |workspace, cx| {
+            workspace.model.apply(&hoshi_core::Event::ThreadBranchSet {
+                thread_id: "t".into(),
+                branch: Some("feature".into()),
+            });
+            workspace
+                .project_branches
+                .insert("p".into(), root.map(str::to_owned));
+            cx.notify();
+        });
+    };
+    let read = |details: &ThreadDetails| {
+        let changes = details.branch_changes.get("t")?.as_ref()?;
+        Some(changes.branch.clone())
+    };
+
+    switch(&mut h, &["checkout", "-q", "--detach"], None);
+    wait_for(&mut h, "the detached checkout", |details| {
+        read(details) == Some(None)
+            && details
+                .statuses
+                .get("t")
+                .is_some_and(|status| status.branch.is_none())
+    });
+    assert!(h.cx.debug_bounds("details-branch-row").is_some());
+    assert!(h.cx.debug_bounds("details-branch-total").is_none());
+
+    switch(&mut h, &["checkout", "-q", "feature"], Some("feature"));
+    wait_for(&mut h, "the thread's branch again", |details| {
+        read(details) == Some(Some("feature".into()))
+    });
+    assert!(h.cx.debug_bounds("details-branch-total").is_some());
+}

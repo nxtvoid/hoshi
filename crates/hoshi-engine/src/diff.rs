@@ -213,7 +213,6 @@ pub fn file(dir: &str, base: &str, tip: Option<&str>, file: &DiffFile) -> Result
         )?
     } else {
         let mut args = vec![
-            "--literal-pathspecs",
             "diff-index",
             "--patch",
             "--no-color",
@@ -222,13 +221,21 @@ pub fn file(dir: &str, base: &str, tip: Option<&str>, file: &DiffFile) -> Result
             base,
             "--",
         ];
-        if let Some(old_path) = &file.old_path {
-            args.push(old_path);
-        }
-        args.push(&file.path);
+        let paths = tracked_paths(file);
+        args.extend(paths.iter().map(String::as_str));
         git::stdout(dir, &args)?
     };
     Ok(truncate(&text))
+}
+
+/// The paths of a listed file as git takes them: from the repository's root, as they are listed,
+/// even when `dir` is a folder in it, and with no character standing for others.
+pub(crate) fn tracked_paths(file: &DiffFile) -> Vec<String> {
+    file.old_path
+        .iter()
+        .chain([&file.path])
+        .map(|path| format!(":(top,literal){path}"))
+        .collect()
 }
 
 /// What is checked out at `dir`; `None` before the first commit.
@@ -240,10 +247,12 @@ fn checkout(dir: &str) -> Result<Option<Checkout>, String> {
     };
     let mut lines = printed.lines().map(str::trim);
     let head = lines.next().unwrap_or_default().to_owned();
-    let branch = lines
-        .next()
-        .and_then(|name| name.strip_prefix("refs/heads/"))
-        .map(str::to_owned);
+    let name = match lines.next() {
+        Some(name) => name.to_owned(),
+        // Left out when a tag is named HEAD too.
+        None => git::stdout(dir, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_default(),
+    };
+    let branch = name.trim().strip_prefix("refs/heads/").map(str::to_owned);
     Ok(Some(Checkout { head, branch }))
 }
 
@@ -275,16 +284,16 @@ fn branch_base(dir: &str, checkout: &Checkout) -> Result<Option<Base>, String> {
     {
         return Ok(Some(base));
     }
-    let Ok(name) = default_branch(dir) else {
+    let Some(name) = find_default_branch(dir)? else {
         return Ok(None);
     };
     if let Some(base) = find_branch(dir, &[default_reference(name)])? {
         return Ok(Some(base));
     }
     forget_default_branch(dir);
-    match default_branch(dir) {
-        Ok(name) => find_branch(dir, &[default_reference(name)]),
-        Err(_) => Ok(None),
+    match find_default_branch(dir)? {
+        Some(name) => find_branch(dir, &[default_reference(name)]),
+        None => Ok(None),
     }
 }
 
@@ -327,6 +336,10 @@ fn forget_default_branch(dir: &str) {
 /// The branch a feature branch is compared with: origin's default, else the first that
 /// exists of the usual names. Remembered for a while, since it almost never changes.
 pub(crate) fn default_branch(dir: &str) -> Result<String, String> {
+    find_default_branch(dir)?.ok_or_else(|| "no default branch to compare with".to_owned())
+}
+
+fn find_default_branch(dir: &str) -> Result<Option<String>, String> {
     let seen = || {
         DEFAULT_BRANCHES_SEEN
             .lock()
@@ -335,20 +348,26 @@ pub(crate) fn default_branch(dir: &str) -> Result<String, String> {
     if let Some((branch, at)) = seen().get_or_insert_with(HashMap::new).get(dir)
         && at.elapsed() < DEFAULT_BRANCH_TTL
     {
-        return Ok(branch.clone());
+        return Ok(Some(branch.clone()));
     }
-    let remote_default = git::stdout(dir, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
-        .ok()
-        .map(|name| name.trim().to_owned());
-    let branch = remote_default
+    let remote_default = git::stdout(
+        dir,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    )
+    .ok()
+    .and_then(|name| name.trim().strip_prefix("refs/remotes/").map(str::to_owned));
+    let candidates: Vec<_> = remote_default
         .into_iter()
         .chain(DEFAULT_BRANCHES.map(str::to_owned))
-        .find(|name| git::stdout(dir, &["rev-parse", "--verify", "--quiet", name]).is_ok())
-        .ok_or_else(|| "no default branch to compare with".to_owned())?;
+        .map(default_reference)
+        .collect();
+    let Some(found) = find_branch(dir, &candidates)? else {
+        return Ok(None);
+    };
     seen()
         .get_or_insert_with(HashMap::new)
-        .insert(dir.to_owned(), (branch.clone(), Instant::now()));
-    Ok(branch)
+        .insert(dir.to_owned(), (found.name.clone(), Instant::now()));
+    Ok(Some(found.name))
 }
 
 /// One `diff-index --raw` entry: its status letter, paths, and whether the mode changed.
@@ -767,6 +786,80 @@ mod tests {
         let changes = branch_changes(&dir).unwrap().unwrap();
 
         assert_eq!((changes.base.as_str(), changes.summary.files), ("main", 0));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_tag_named_as_a_usual_default_does_not_hide_the_real_one() {
+        let (repo, dir) = repository("diff-tagged-default");
+        commit(&repo, "notes.txt", "one\n");
+        git::stdout(&dir, &["branch", "-m", "master"]).unwrap();
+        git::stdout(&dir, &["tag", "main"]).unwrap();
+        assert_eq!(branch_changes(&dir).unwrap().unwrap().base, "master");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn origins_default_is_found_beside_a_tag_and_a_branch_of_its_name() {
+        let (repo, dir) = repository("diff-ambiguous-default");
+        commit(&repo, "notes.txt", "one\n");
+        let set = |args: &[&str]| git::stdout(&dir, args).unwrap();
+        set(&["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        set(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ]);
+        set(&["tag", "origin/trunk"]);
+        set(&["branch", "origin/trunk"]);
+        set(&["switch", "-c", "feature"]);
+        commit(&repo, "notes.txt", "two\n");
+
+        let changes = branch_changes(&dir).unwrap().unwrap();
+
+        assert_eq!(
+            (changes.base.as_str(), changes.summary.files),
+            ("origin/trunk", 1)
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_tag_named_head_does_not_detach_the_branch() {
+        let (repo, dir) = repository("diff-tagged-head");
+        commit(&repo, "notes.txt", "one\n");
+        git::stdout(&dir, &["update-ref", "refs/tags/HEAD", "HEAD"]).unwrap();
+        let changes = branch_changes(&dir).unwrap().unwrap();
+        assert_eq!(changes.branch.as_deref(), Some("main"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_folder_of_a_repository_shows_each_file_its_own_changes() {
+        let (repo, dir) = repository("diff-subfolder");
+        let folder = repo.join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        commit(&repo, "app/notes.txt", "one\n");
+        commit(&repo, "notes.txt", "one\n");
+        git::stdout(&dir, &["switch", "-c", "feature"]).unwrap();
+        commit(&repo, "app/notes.txt", "inner\n");
+        commit(&repo, "notes.txt", "outer\n");
+        std::fs::write(repo.join("app/notes.txt"), "inner again\n").unwrap();
+        std::fs::write(repo.join("notes.txt"), "outer again\n").unwrap();
+        let folder = folder.to_string_lossy();
+        for (scope, inner, outer) in [
+            (DiffScope::Branch, "+inner\n", "+outer\n"),
+            (DiffScope::Uncommitted, "+inner again\n", "+outer again\n"),
+        ] {
+            let listed = files(&folder, scope).unwrap();
+            let paths: Vec<_> = listed.files.iter().map(|file| file.path.as_str()).collect();
+            assert_eq!(paths, ["app/notes.txt", "notes.txt"]);
+            for (at, added) in [(0, inner), (1, outer)] {
+                let tip = listed.tip.as_deref();
+                let diff = file(&folder, &listed.base, tip, &listed.files[at]).unwrap();
+                assert!(diff.text.ends_with(added), "{scope:?} {:?}", diff.text);
+            }
+        }
         let _ = std::fs::remove_dir_all(&repo);
     }
 

@@ -83,13 +83,19 @@ pub struct BranchChanges {
     pub summary: ChangesSummary,
 }
 
+/// Shorter than any hash a forge shortens to, so an empty or odd one matches nothing.
+const MIN_SHORT_HASH: usize = 7;
+
 impl BranchChanges {
     /// What the branch still has to give: nothing once a pull request merged the commit it is
-    /// at, even squashed, which git alone can't tell.
+    /// at, even squashed, which git alone can't tell. Bitbucket names that commit by a short hash.
     pub fn still_to_merge(&self, pull_request: Option<&PullRequest>) -> Self {
         let merged = pull_request.is_some_and(|pull_request| {
             pull_request.state == PullRequestState::Merged
-                && pull_request.head_sha.as_deref() == Some(self.head.as_str())
+                && pull_request
+                    .head_sha
+                    .as_deref()
+                    .is_some_and(|head| head.len() >= MIN_SHORT_HASH && self.head.starts_with(head))
         });
         let mut changes = self.clone();
         if merged {
@@ -113,7 +119,7 @@ mod tests {
         let changes = BranchChanges {
             branch: Some("fix/cache-key".into()),
             base: "origin/main".into(),
-            head: "abc".into(),
+            head: "3f9a1c20b7d4e6f8a1b2c3d4e5f60718293a4b5c".into(),
             summary: ChangesSummary {
                 files: 2,
                 additions: 5,
@@ -146,8 +152,15 @@ mod tests {
                 .summary
                 .files
         };
-        assert_eq!(files(PullRequestState::Merged, "abc"), 0);
-        assert_eq!(files(PullRequestState::Merged, "older"), 2);
-        assert_eq!(files(PullRequestState::Open, "abc"), 2);
+        let head = changes.head.as_str();
+        assert_eq!(files(PullRequestState::Merged, head), 0);
+        assert_eq!(
+            files(PullRequestState::Merged, &head[..12]),
+            0,
+            "Bitbucket's"
+        );
+        assert_eq!(files(PullRequestState::Merged, ""), 2);
+        assert_eq!(files(PullRequestState::Merged, "0123456789ab"), 2);
+        assert_eq!(files(PullRequestState::Open, head), 2);
     }
 }

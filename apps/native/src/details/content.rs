@@ -287,14 +287,14 @@ impl ThreadDetails {
             .as_ref()
             .is_some_and(|status| status.branch.is_none());
         let branch = if root_detached && thread.branch.is_none() {
-            detached.then(|| (m::git_detached_head(), false))
+            detached.then(|| (m::git_detached_head(), false, false))
         } else {
             shown_branch
-                .map(|branch| (branch.name.to_owned(), branch.removed))
-                .or_else(|| detached.then(|| (m::git_detached_head(), false)))
+                .map(|branch| (branch.name.to_owned(), branch.removed, true))
+                .or_else(|| detached.then(|| (m::git_detached_head(), false, false)))
         };
         let mut has_menu = false;
-        if let Some((branch, removed)) = branch {
+        if let Some((branch, removed, named)) = branch {
             let clean = !removed
                 && status
                     .as_ref()
@@ -311,7 +311,7 @@ impl ThreadDetails {
                 )
             });
             has_menu = menu.is_some();
-            let shown = (!detached).then_some(branch.as_str());
+            let shown = named.then_some(branch.as_str());
             let total = match self.branch_changes.get(thread_id) {
                 _ if removed => None,
                 Some(Some(changes)) if changes.branch.as_deref() != shown => None,
