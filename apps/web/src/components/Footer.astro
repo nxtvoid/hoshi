@@ -1,0 +1,30 @@
+---
+import type { Release } from '../lib/release'
+import { discussionsUrl, releasesUrl, repositoryUrl } from '../lib/release'
+
+type Props = {
+  release: Release
+}
+
+const { release } = Astro.props
+
+const link =
+  'rounded-sm transition-colors duration-150 ease-out hover:text-foreground'
+---
+
+<footer
+  class="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 px-6 pt-4 pb-10 text-sm text-muted-foreground"
+>
+  <a
+    href={release.notesUrl}
+    data-release-notes
+    data-release-meta
+    hidden={!release.version}
+    class:list={[link, 'font-mono text-[13px] tabular-nums']}
+    ><span data-release-version>v{release.version}</span></a
+  >
+  <a href={releasesUrl} class={link}>All releases</a>
+  <a href={discussionsUrl} class={link}>Discussions</a>
+  <a href={repositoryUrl} class={link}>GitHub</a>
+  <a href={`${repositoryUrl}/blob/main/LICENSE`} class={link}>MIT license</a>
+</footer>

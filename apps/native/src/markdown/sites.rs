@@ -87,6 +87,15 @@ fn hex(color: Hsla) -> String {
     )
 }
 
+/// The icon in `color`. One that names no color of its own, like GitHub's, would be black.
+fn painted(svg: &str, color: &str) -> String {
+    if svg.contains("currentColor") {
+        svg.replace("currentColor", color)
+    } else {
+        svg.replacen("<svg", &format!("<svg fill=\"{color}\""), 1)
+    }
+}
+
 fn mark(icon: IconName, name: &'static str, color: Hsla) -> Option<Arc<Image>> {
     let color = hex(color);
     let key = (name, color.clone());
@@ -94,7 +103,7 @@ fn mark(icon: IconName, name: &'static str, color: Hsla) -> Option<Arc<Image>> {
         return Some(image.clone());
     }
     let svg = Assets.load(&icon.path()).ok()??;
-    let svg = String::from_utf8_lossy(&svg).replace("currentColor", &color);
+    let svg = painted(&String::from_utf8_lossy(&svg), &color);
     let image = Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()));
     tinted().lock().ok()?.insert(key, image.clone());
     Some(image)
@@ -172,7 +181,23 @@ fn fetch_favicon(host: &str) -> Option<Image> {
 
 #[cfg(test)]
 mod tests {
-    use super::web_host;
+    use super::{painted, web_host};
+    use gpui_kit::AssetSource as _;
+    use hoshi_ui::assets::{Assets, IconName};
+
+    #[test]
+    fn site_marks_take_the_color() {
+        for (icon, attribute) in [
+            (IconName::Github, "fill=\"#4da3ff\""),
+            (IconName::Globe, "stroke=\"#4da3ff\""),
+        ] {
+            let svg = Assets.load(&icon.path()).unwrap().unwrap();
+            let svg = painted(&String::from_utf8_lossy(&svg), "#4da3ff");
+            let root = &svg[..svg.find('>').unwrap()];
+            assert!(root.contains(attribute), "{root}");
+            assert_eq!(root.matches("fill=").count(), 1, "{root}");
+        }
+    }
 
     #[test]
     fn hosts_of_web_links_only() {

@@ -136,8 +136,11 @@ pub mod brand {
     pub const COPILOT: &str = "brand/copilot.svg";
     /// Tabler's OpenAI mark (MIT), for Codex.
     pub const CODEX: &str = "brand/codex.svg";
-    /// An arch, for Antigravity.
+    /// Antigravity's mark in one color.
     pub const ANTIGRAVITY: &str = "brand/antigravity.svg";
+    /// Antigravity's mark in its own colors, for `img`. Images are drawn at twice the size the
+    /// file states, so it states a small one to stay sharp as an icon.
+    pub const ANTIGRAVITY_COLOR: &str = "brand/antigravity-color.svg";
     pub const BITBUCKET: &str = "brand/bitbucket.svg";
     /// Lucide's star, filled: a favorite.
     pub const STAR_FILLED: &str = "brand/star-filled.svg";
@@ -175,7 +178,7 @@ const EDITOR_MARKS: [(&str, &[u8]); 14] = [
     editor_mark!("rustrover"),
 ];
 
-const BRAND: [(&str, &[u8]); 8] = [
+const BRAND: [(&str, &[u8]); 9] = [
     (
         brand::WORDMARK,
         include_bytes!("../assets/brand/wordmark.svg"),
@@ -190,6 +193,10 @@ const BRAND: [(&str, &[u8]); 8] = [
     (
         brand::ANTIGRAVITY,
         include_bytes!("../assets/brand/antigravity.svg"),
+    ),
+    (
+        brand::ANTIGRAVITY_COLOR,
+        include_bytes!("../assets/brand/antigravity-color.svg"),
     ),
     (
         brand::BITBUCKET,
@@ -289,7 +296,13 @@ mod tests {
             let path = icon.path();
             assert!(Assets.load(&path).unwrap().is_some(), "{path}");
         }
-        assert!(Assets.load(super::brand::WORDMARK).unwrap().is_some());
+        for path in [
+            super::brand::WORDMARK,
+            super::brand::ANTIGRAVITY,
+            super::brand::ANTIGRAVITY_COLOR,
+        ] {
+            assert!(Assets.load(path).unwrap().is_some(), "{path}");
+        }
         assert!(Assets.load(&super::file_icon("rust")).unwrap().is_some());
         assert!(
             Assets

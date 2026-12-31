@@ -785,11 +785,8 @@ pub(super) fn model_chip(
         .text_size(font_size)
         .whitespace_nowrap()
         .child(
-            svg()
-                .path(provider_mark(provider))
-                .size(font_size * 0.85)
-                .flex_none()
-                .text_color(tint),
+            crate::providers::ProviderLogo::new(provider_mark(provider), tint)
+                .size(font_size * 0.85),
         )
         .child(name)
 }

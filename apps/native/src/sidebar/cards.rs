@@ -356,14 +356,12 @@ impl Sidebar {
                     })
                     .when_some(model, |this, model| {
                         this.child(fact(
-                            svg()
-                                .path(crate::composer::provider_mark(&thread.provider))
-                                .size(px(14.))
-                                .text_color(crate::composer::provider_tint(
-                                    &thread.provider,
-                                    colors,
-                                ))
-                                .into_any_element(),
+                            crate::providers::ProviderLogo::new(
+                                crate::composer::provider_mark(&thread.provider),
+                                crate::composer::provider_tint(&thread.provider, colors),
+                            )
+                            .size(px(14.))
+                            .into_any_element(),
                             model.into_any_element(),
                         ))
                     }),

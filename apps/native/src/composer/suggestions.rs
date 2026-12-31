@@ -635,10 +635,7 @@ fn model_choice(index: usize, mention: &ModelMention, colors: &Colors) -> Choice
         .rounded_md()
         .bg(tint.opacity(0.15))
         .child(
-            svg()
-                .path(provider_mark(&mention.provider))
-                .size_3()
-                .text_color(tint),
+            crate::providers::ProviderLogo::new(provider_mark(&mention.provider), tint).size_3(),
         );
     Choice::new(("suggestion", index), mention.model.name.clone())
         .icon(tile)

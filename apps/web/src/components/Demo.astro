@@ -1,0 +1,161 @@
+---
+import { Image } from 'astro:assets'
+import ask from '../assets/demo-ask.png'
+import merge from '../assets/demo-merge.png'
+import review from '../assets/demo-review.png'
+import work from '../assets/demo-work.png'
+import Mascot from './Mascot.astro'
+
+/** `focus` is what a phone centers on, across the capture, from 0 to 1. */
+const steps = [
+  {
+    name: 'Ask',
+    src: ask,
+    focus: 0.57,
+    alt: 'A new thread in hoshi: the message asks for coupon codes and a review by Codex, on a new worktree with Opus 5.6'
+  },
+  {
+    name: 'Work',
+    src: work,
+    focus: 0.57,
+    alt: 'Claude Code changed two files and ran the tests; Codex reviews the change in a thread of its own'
+  },
+  {
+    name: 'Review',
+    src: review,
+    focus: 0.38,
+    alt: 'The finished answer, with the files each turn changed and their diff beside the chat'
+  },
+  {
+    name: 'Merge',
+    src: merge,
+    focus: 0.9,
+    alt: 'Pull request 48 beside the thread, approved and with its checks passed, ready to merge'
+  }
+]
+---
+
+<div class="mx-auto mt-32 max-w-[1280px] sm:mt-36" data-demo>
+  <div class="relative">
+    <canvas
+      data-comet
+      aria-hidden="true"
+      class="pointer-events-none absolute -top-5 -left-5 max-w-none [image-rendering:pixelated]"
+    ></canvas>
+    <Mascot
+      class="mascot absolute right-[9%] bottom-full -mb-px w-20 sm:w-28"
+    />
+    <div
+      class="relative h-[440px] overflow-hidden rounded-xl bg-background shadow-[0_0_0_1px_var(--input)] sm:aspect-[1920/1032] sm:h-auto"
+    >
+      {
+        steps.map(({ name, src, alt, focus }, i) => (
+          <Image
+            src={src}
+            alt={alt}
+            widths={[880, 1440, 1920]}
+            sizes="(min-width: 1360px) 1280px, (min-width: 640px) 94vw, 880px"
+            loading={i === 0 ? 'eager' : 'lazy'}
+            fetchpriority={i === 0 ? 'high' : 'auto'}
+            class="shot"
+            style={`--focus: ${focus}`}
+            data-shot={name}
+            data-on={i === 0 ? '' : undefined}
+            aria-hidden={i === 0 ? undefined : 'true'}
+          />
+        ))
+      }
+    </div>
+  </div>
+  <div
+    role="group"
+    aria-label="Steps of a task"
+    data-steps
+    class="steps relative mx-auto mt-6 grid w-full max-w-[340px] grid-cols-4 sm:w-max sm:max-w-none rounded-xl bg-card p-1 shadow-[inset_0_0_0_1px_var(--input)]"
+  >
+    <span aria-hidden="true" class="pill"></span>
+    {
+      steps.map(({ name }, i) => (
+        <button
+          type="button"
+          data-step={name}
+          aria-pressed={i === 0 ? 'true' : 'false'}
+          class="relative h-10 cursor-pointer rounded-lg px-1 text-[15px] font-medium text-muted-foreground transition-colors duration-300 ease-out hover:text-foreground aria-pressed:text-primary-foreground sm:px-5"
+        >
+          {name}
+        </button>
+      ))
+    }
+  </div>
+  <p class="sr-only" aria-live="polite" data-step-status></p>
+</div>
+
+<style>
+  @media (scripting: none) {
+    .steps {
+      display: none;
+    }
+  }
+
+  .shot {
+    position: absolute;
+    top: 0;
+    left: clamp(100% - 880px, 50% - var(--focus) * 880px, 0px);
+    width: 880px;
+    max-width: none;
+    height: auto;
+    mask: linear-gradient(90deg, #000 47%, transparent 53%) 100% 0 / 300% 100%;
+    transition: mask-position 0s 900ms;
+  }
+
+  /* The next shot sweeps in over the last one, which stays whole until it is covered. */
+  .shot[data-on] {
+    z-index: 1;
+    mask-position: 0 0;
+    transition: mask-position 900ms cubic-bezier(0.65, 0, 0.35, 1);
+  }
+
+  .pill {
+    position: absolute;
+    top: 0.25rem;
+    bottom: 0.25rem;
+    left: 0.25rem;
+    width: calc((100% - 0.5rem) / 4);
+    border-radius: var(--radius-lg);
+    background: var(--primary);
+    transform: translateX(calc(var(--step, 0) * 100%));
+    transition: transform 600ms var(--ease-out);
+  }
+
+  @media (min-width: 40rem) {
+    .shot {
+      left: 0;
+      width: 100%;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .mascot {
+      animation: hop 2.4s steps(2) 6;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .shot,
+    .shot[data-on],
+    .pill {
+      transition: none;
+    }
+  }
+
+  @keyframes hop {
+    50% {
+      transform: translateY(-6px);
+    }
+  }
+</style>
+
+<script>
+  import '../lib/comet'
+  import '../lib/demo'
+</script>

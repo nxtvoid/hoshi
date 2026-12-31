@@ -138,10 +138,11 @@ pub fn avatar(state: Option<AgentState>, provider: &str, colors: &Colors) -> Div
         .border_color(colors.border.opacity(0.7))
         .bg(colors.muted)
         .child(
-            svg()
-                .path(crate::composer::provider_mark(provider))
-                .size_3p5()
-                .text_color(crate::composer::provider_tint(provider, colors)),
+            crate::providers::ProviderLogo::new(
+                crate::composer::provider_mark(provider),
+                crate::composer::provider_tint(provider, colors),
+            )
+            .size_3p5(),
         )
         .children(dot.map(|dot| {
             div()

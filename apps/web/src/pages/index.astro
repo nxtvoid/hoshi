@@ -1,38 +1,88 @@
 ---
+import Agents from '../components/Agents.astro'
+import Branches from '../components/Branches.astro'
+import ButtonLink from '../components/ButtonLink.astro'
+import Dawn from '../components/Dawn.astro'
+import Feature from '../components/Feature.astro'
+import Footer from '../components/Footer.astro'
 import Hero from '../components/Hero.astro'
-import MetaBar from '../components/MetaBar.astro'
-import ProductShot from '../components/ProductShot.astro'
+import Mascot from '../components/Mascot.astro'
+import Watch from '../components/Watch.astro'
 import Base from '../layouts/Base.astro'
-import { fetchLatestRelease } from '../lib/release'
+import {
+  discussionsUrl,
+  fetchLatestRelease,
+  latestReleaseUrl,
+  repositoryUrl
+} from '../lib/release'
 
 const release = await fetchLatestRelease(import.meta.env.GITHUB_TOKEN)
 ---
 
 <Base
-  title="hoshi · Run coding agents side by side"
-  description="Claude Code, Codex and GitHub Copilot in one native app. One thread per task, each in its own folder or worktree, from the first message to the merged pull request."
+  title="hoshi · Get real work done with your coding agents"
+  description="Claude Code, Codex, GitHub Copilot and Antigravity in one native app. Each task can have its own worktree, from the first message to the merged pull request."
 >
-  <div
-    class="flex min-h-dvh flex-col lg:grid lg:grid-cols-[minmax(0,30rem)_minmax(0,1fr)] lg:grid-rows-[auto_1fr_auto] xl:grid-cols-[minmax(0,34rem)_minmax(0,1fr)]"
-  >
-    <header class="flex h-16 items-center px-6 sm:px-12 lg:col-start-1 lg:row-start-1">
-      <a href="/" class="flex items-center gap-2 rounded-md text-base font-medium">
-        <img
-          src="/icon.svg"
-          alt=""
-          width="24"
-          height="24"
-          class="size-6 rounded-[5px]"
-        />
-        hoshi
-      </a>
-    </header>
-    <Hero release={release} />
-    <ProductShot />
-    <MetaBar release={release} />
+  <div class="relative overflow-hidden pb-24">
+    <canvas data-sky="night" aria-hidden="true" class="absolute top-0 left-0"
+    ></canvas>
+    <canvas data-sky="stars" aria-hidden="true" class="absolute top-0 left-0"
+    ></canvas>
+    <div class="relative">
+      <header
+        class="flex h-20 items-center gap-6 px-5 text-[15px] sm:gap-7 sm:px-10"
+      >
+        <a
+          href="/"
+          class="mr-auto flex items-center gap-2.5 rounded-md text-lg font-medium"
+        >
+          <Mascot class="w-7" />
+          <span data-clear>hoshi</span>
+        </a>
+        <a
+          href={repositoryUrl}
+          class="hidden rounded-sm transition-colors duration-150 ease-out hover:text-muted-foreground sm:block"
+          ><span data-clear>GitHub</span></a
+        >
+        <a
+          href={discussionsUrl}
+          class="hidden rounded-sm transition-colors duration-150 ease-out hover:text-muted-foreground sm:block"
+          ><span data-clear>Discussions</span></a
+        >
+        <ButtonLink
+          href={latestReleaseUrl}
+          data-download-visitor
+          variant="primary"
+          size="sm">Download</ButtonLink
+        >
+      </header>
+      <main id="main">
+        <Hero release={release} />
+        <Agents />
+        <Feature
+          title="Nobody steps on your checkout."
+        >
+          <Branches slot="art" />
+          Every thread can have its own branch and folder. Start four, keep
+          coding in yours.
+        </Feature>
+        <Feature
+          title="It waits for the checks. You don’t."
+          flipped
+        >
+          <Watch slot="art" />
+          Let the agent watch its pull request on GitHub or Bitbucket. It wakes
+          when checks finish, someone comments or the branch has merge
+          conflicts.
+        </Feature>
+      </main>
+    </div>
   </div>
+  <Dawn release={release} />
+  <Footer release={release} />
 </Base>
 
 <script>
   import '../lib/download-links'
+  import '../lib/sky'
 </script>

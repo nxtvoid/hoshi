@@ -1,0 +1,48 @@
+---
+import type { Agent } from '../lib/agents'
+import AgentLogo from './AgentLogo.astro'
+
+const agents: { agent: Agent; name: string; how: string }[] = [
+  {
+    agent: 'claude',
+    name: 'Claude Code',
+    how: 'Uses your own CLI'
+  },
+  {
+    agent: 'codex',
+    name: 'Codex',
+    how: 'Sign in with ChatGPT'
+  },
+  {
+    agent: 'copilot',
+    name: 'GitHub Copilot',
+    how: 'Uses your own CLI'
+  },
+  {
+    agent: 'antigravity',
+    name: 'Antigravity',
+    how: 'Sign in with Google'
+  }
+]
+---
+
+<section class="mx-auto max-w-[1160px] px-6 pt-32 sm:px-10 sm:pt-44">
+  <h2 class="headline">
+    <span data-clear>Bring the plans<br />you already pay for.</span>
+  </h2>
+  <ul class="mt-12 grid grid-cols-2 gap-x-4 gap-y-12 sm:gap-x-6 lg:grid-cols-4">
+    {
+      agents.map(({ agent, name, how }) => (
+        <li>
+          <AgentLogo agent={agent} class="size-12" />
+          <h3 class="mt-4 text-lg font-medium">
+            <span data-clear>{name}</span>
+          </h3>
+          <p class="text-[15px] leading-6 text-pretty text-muted-foreground">
+            <span data-clear>{how}</span>
+          </p>
+        </li>
+      ))
+    }
+  </ul>
+</section>

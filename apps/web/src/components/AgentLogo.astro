@@ -1,0 +1,28 @@
+---
+import antigravity from '../../../../crates/hoshi-ui/assets/brand/antigravity-color.svg?url'
+import { type Agent, markOf } from '../lib/agents'
+
+type Props = {
+  agent: Agent
+  class?: string
+}
+
+const { agent, class: className } = Astro.props
+---
+
+<span
+  aria-hidden="true"
+  class:list={[
+    'inline-block shrink-0 [&>*]:size-full',
+    agent === 'claude' && 'text-claude',
+    className
+  ]}
+>
+  {
+    agent === 'antigravity' ? (
+      <img src={antigravity} alt="" width="207" height="207" />
+    ) : (
+      <Fragment set:html={markOf(agent)} />
+    )
+  }
+</span>

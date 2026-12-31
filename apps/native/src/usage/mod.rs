@@ -1203,7 +1203,7 @@ fn tile(provider: &KnownProvider, tint: Hsla, size: Pixels, mark: Pixels) -> Div
         .size(size)
         .rounded_lg()
         .bg(tint.opacity(0.15))
-        .child(svg().path(provider.mark).size(mark).text_color(tint))
+        .child(crate::providers::ProviderLogo::new(provider.mark, tint).size(mark))
 }
 
 /// Why a provider shows no rows, in place of them.

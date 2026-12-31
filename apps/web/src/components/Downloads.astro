@@ -1,0 +1,83 @@
+---
+import type { Platform, Release } from '../lib/release'
+import { latestReleaseUrl, repositoryUrl } from '../lib/release'
+import ButtonLink from './ButtonLink.astro'
+
+type Props = {
+  release: Release
+}
+
+const { release } = Astro.props
+
+const platforms: { id: Platform; button: string; link: string }[] = [
+  { id: 'windows', button: 'Download for Windows', link: 'Windows' },
+  { id: 'macos', button: 'Download for macOS (beta)', link: 'macOS (beta)' },
+  {
+    id: 'linux',
+    button: 'Download for Debian and Ubuntu',
+    link: 'Debian and Ubuntu'
+  }
+]
+
+const macNote =
+  'For Macs with Apple silicon. Not signed by Apple yet: the first time, allow it in System Settings → Privacy & Security.'
+const note =
+  'mx-auto mt-2 max-w-[30rem] text-sm text-balance text-muted-foreground'
+---
+
+<div class="flex flex-wrap justify-center gap-2.5">
+  {
+    platforms.map(({ id, button }) => (
+      <ButtonLink
+        href={release.downloads[id]}
+        data-download={id}
+        data-for-platform={id}
+        variant="primary"
+        hidden={id !== 'windows'}
+      >
+        {button}
+      </ButtonLink>
+    ))
+  }
+  <ButtonLink
+    href={latestReleaseUrl}
+    data-for-platform="other"
+    variant="primary"
+    hidden>See the downloads</ButtonLink
+  >
+  <ButtonLink href={repositoryUrl}>GitHub</ButtonLink>
+</div>
+<p class="mt-4 text-sm text-muted-foreground">
+  <span data-clear>
+    Free and open source. <span data-also>Also for</span><span
+      data-for-platform="other"
+      hidden>For</span
+    >{' '}
+    {
+      platforms.map(({ id, link }) => (
+        <a
+          href={release.downloads[id]}
+          data-download={id}
+          data-other-platform={id}
+          hidden={id === 'windows'}
+          class="download-other rounded-sm underline decoration-border underline-offset-4 transition-colors duration-150 ease-out hover:text-foreground"
+        >
+          {link}
+        </a>
+      ))
+    }
+  </span>
+</p>
+<p data-for-platform="macos" hidden class={note}>
+  <span data-clear>{macNote}</span>
+</p>
+<noscript><p class={note}>{macNote}</p></noscript>
+
+<style>
+  .download-other:not([hidden]) ~ .download-other:not([hidden])::before {
+    content: ', ';
+    content: ', ' / '';
+    display: inline-block;
+    white-space: pre;
+  }
+</style>

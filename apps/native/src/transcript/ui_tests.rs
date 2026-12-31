@@ -969,6 +969,11 @@ fn the_cached_transcript_follows_the_lanes_room_and_a_limits_reset_passing(
     });
     redraw(&mut cx);
     assert!(left(&mut cx) > before + px(100.), "the lane moves right");
+    assert_eq!(
+        left(&mut cx),
+        px(24. + 200.),
+        "only the lane's own padding sets it apart, as in the composer"
+    );
 
     let wait = (resets_at - chrono::Utc::now())
         .to_std()

@@ -334,12 +334,12 @@ pub fn row(
             worktree,
             pull_request,
         } => vec![
-            svg()
-                .path(crate::composer::provider_mark(provider))
-                .size(px(14.))
-                .flex_none()
-                .text_color(crate::composer::provider_tint(provider, colors))
-                .into_any_element(),
+            crate::providers::ProviderLogo::new(
+                crate::composer::provider_mark(provider),
+                crate::composer::provider_tint(provider, colors),
+            )
+            .size(px(14.))
+            .into_any_element(),
             div()
                 .min_w_0()
                 .truncate()
