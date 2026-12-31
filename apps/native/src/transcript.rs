@@ -1098,7 +1098,6 @@ impl Render for TranscriptView {
                         div()
                             .w_full()
                             .min_w_0()
-                            .px_3()
                             .pb(ROW_GAP)
                             .child(
                                 div()
