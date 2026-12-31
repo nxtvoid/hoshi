@@ -282,7 +282,7 @@ pub(crate) fn call(
             done
         }
         IMAGES => {
-            let open = image_requests::join_open_cards(&mut lock(&shared), caller, |_| true);
+            let open = image_requests::cards_open_now(&mut lock(&shared), caller);
             let target = target(&shared, caller, arguments, reads())?;
             let (summary, detail) = (target.summary()?, target.detail()?);
             drop(shared);

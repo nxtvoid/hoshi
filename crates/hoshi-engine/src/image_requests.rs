@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The most images one card asks for.
 const MAX_IMAGES: usize = 12;
@@ -201,10 +201,18 @@ pub(crate) struct SharedCard {
     asks_for: HashSet<String>,
 }
 
-/// Waits for the cards open in the caller's thread that ask for an image `wanted`.
-pub(crate) fn join_open_cards(
+/// The cards for images open in the caller's thread, to learn how they end. They stay open no
+/// longer for it.
+pub(crate) fn cards_open_now(state: &mut State, caller: &str) -> Vec<SharedCard> {
+    join_open_cards(state, caller, Duration::ZERO, |_| true)
+}
+
+/// Waits for the cards open in the caller's thread that ask for an image `wanted`, which stay
+/// open for `wait` from now at least.
+fn join_open_cards(
     state: &mut State,
     caller: &str,
+    wait: Duration,
     wanted: impl Fn(&str) -> bool,
 ) -> Vec<SharedCard> {
     let State {
@@ -225,7 +233,7 @@ pub(crate) fn join_open_cards(
             if !asks_for.iter().any(|url| wanted(url)) {
                 return None;
             }
-            let card = join(image_waits, &item.id, DEFAULT_WAIT)?;
+            let card = join(image_waits, &item.id, wait)?;
             Some(SharedCard { card, asks_for })
         })
         .collect()
@@ -308,11 +316,11 @@ pub(crate) fn request_images(
             .copied()
             .filter(|id| file_of(&folder, urls[id]).is_none() && seen.insert(urls[id]))
             .collect();
-        let mut cards = covering(earlier, &urls, &mut missing);
-        let open_now = join_open_cards(&mut state, caller, |url| {
+        let still_open = join_open_cards(&mut state, caller, DEFAULT_WAIT, |url| {
             missing.iter().any(|id| urls[id] == url)
         });
-        cards.extend(covering(open_now, &urls, &mut missing));
+        let mut cards = covering(still_open, &urls, &mut missing);
+        cards.extend(covering(earlier, &urls, &mut missing));
         let comments = comments_with(&found, &missing);
         if !comments.is_empty() {
             let content = ItemContent::ImageRequest {

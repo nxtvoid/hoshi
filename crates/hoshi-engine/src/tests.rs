@@ -5831,7 +5831,7 @@ fn an_image_skipped_while_the_pull_request_was_read_is_not_asked_for_again() {
     let (card, _) = opened_image_card(&harness);
     let (asked, earlier) = {
         let mut state = lock(&harness.engine.state);
-        let earlier = image_requests::join_open_cards(&mut state, "t", |_| true);
+        let earlier = image_requests::cards_open_now(&mut state, "t");
         (state.agent_moment("t"), earlier)
     };
     harness
@@ -6072,6 +6072,32 @@ fn a_card_stays_open_for_the_last_call_that_joined_it() {
         assert!(matches!(endings[..], [Asked::TimedOut]));
     }
     assert_eq!(harness.thread("t").status, ThreadStatus::Working);
+}
+
+#[test]
+fn only_a_call_for_its_images_keeps_a_card_open_longer() {
+    use secret_requests::{DEFAULT_WAIT, join};
+    for (name, asks_again) in [("card-unrelated", false), ("card-related", true)] {
+        let harness = Harness::in_memory(name, Vec::new());
+        harness.send("t", "m1", "address the comments");
+        ask_for_images(&harness, "t", &["41-74286b"]);
+        let (id, _) = opened_image_card(&harness);
+        assert_eq!(image_cards_once_waiting(&harness, 1), 1);
+        let opened = Instant::now();
+        thread::sleep(Duration::from_millis(20));
+
+        image_requests::cards_open_now(&mut lock(&harness.engine.state), "t");
+        if asks_again {
+            ask_for_images(&harness, "t", &["41-74286b"]);
+            assert_eq!(image_cards_once_waiting(&harness, 3), 1);
+        }
+
+        let mut state = lock(&harness.engine.state);
+        let card = join(&mut state.image_waits, &id, Duration::ZERO).unwrap();
+        let waits = image_requests::image_waits;
+        card.check(&mut state, "t", waits, opened + DEFAULT_WAIT);
+        assert_eq!(state.model.pending_request(&id).is_some(), asks_again);
+    }
 }
 
 #[test]
