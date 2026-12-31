@@ -501,7 +501,7 @@ mod tests {
         let bitbucket = PullRequestDetail {
             supports: PullRequestSupport {
                 labels: false,
-                draft: false,
+                draft: true,
                 reopen: false,
                 tasks: true,
                 edit_comments: true,
@@ -514,6 +514,9 @@ mod tests {
             state_actions(&closed, Some(&bitbucket)),
             StateActions::default()
         );
+        for state in [PullRequestState::Open, PullRequestState::Draft] {
+            assert!(state_actions(&pull_request(state), Some(&bitbucket)).toggle_draft);
+        }
         assert!(state_actions(&closed, Some(&detail())).close_or_reopen);
         let merged = pull_request(PullRequestState::Merged);
         assert_eq!(

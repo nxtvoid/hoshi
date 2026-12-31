@@ -138,6 +138,13 @@ pub struct RawPullRequest {
 }
 
 impl RawPullRequest {
+    pub fn reviewer_uuids(&self) -> Vec<String> {
+        self.reviewers
+            .iter()
+            .filter_map(|user| user.uuid.clone())
+            .collect()
+    }
+
     pub fn state(&self) -> PullRequestState {
         match self.state.trim().to_ascii_uppercase().as_str() {
             "MERGED" => PullRequestState::Merged,

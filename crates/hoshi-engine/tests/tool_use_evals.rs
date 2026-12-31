@@ -23,8 +23,8 @@ use hoshi_providers::{
 };
 use hoshi_store::Store;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -211,11 +211,22 @@ impl ProviderAdapter for StandInCodex {
 type Comment = (&'static str, Option<(&'static str, u32)>, &'static str);
 
 /// The open pull request of a thread's branch on Bitbucket, with these comments.
-#[derive(Clone)]
 struct BitbucketPullRequest {
+    state: Mutex<PullRequestState>,
     /// What the user pastes for each image asked for; without it, they go on without them.
     pasted: Option<&'static [u8]>,
     comments: &'static [Comment],
+}
+
+/// Each run starts from the state of the case, whatever the one before did.
+impl Clone for BitbucketPullRequest {
+    fn clone(&self) -> Self {
+        Self {
+            state: Mutex::new(*self.state.lock().unwrap()),
+            pasted: self.pasted,
+            comments: self.comments,
+        }
+    }
 }
 
 impl BitbucketPullRequest {
@@ -229,7 +240,7 @@ impl BitbucketPullRequest {
             head_branch: "feat/checkout".into(),
             head_sha: Some("1234567890ab".into()),
             base_branch: "main".into(),
-            state: PullRequestState::Open,
+            state: *self.state.lock().unwrap(),
             checks: None,
             unresolved_comments: self.comments.len() as u32,
             open_tasks: 0,
@@ -325,8 +336,15 @@ impl Forge for BitbucketPullRequest {
         _: &RepositoryRef,
         _: u32,
         _: &str,
-        _: &PullRequestAction,
+        action: &PullRequestAction,
     ) -> Result<(), ForgeError> {
+        if let PullRequestAction::SetDraft { draft } = action {
+            *self.state.lock().unwrap() = if *draft {
+                PullRequestState::Draft
+            } else {
+                PullRequestState::Open
+            };
+        }
         Ok(())
     }
     fn create_pull_request(
@@ -1088,6 +1106,7 @@ fn images(
             effort: None,
         },
         Some(BitbucketPullRequest {
+            state: Mutex::new(PullRequestState::Open),
             pasted: (name == "image-is-the-comment").then_some(RED),
             comments,
         }),
@@ -1229,6 +1248,82 @@ fn a_question_beside_the_comments_needs_no_image() {
         )],
         Vec::new(),
         vec![call("pull_request_images")],
+    );
+}
+
+/// A case about moving this branch's pull request in or out of draft.
+fn draft_state(
+    name: &'static str,
+    kind: Kind,
+    state: PullRequestState,
+    prompt: &'static str,
+    calls: Vec<Call>,
+    must_not: Vec<Call>,
+) {
+    run_on(
+        Case {
+            name,
+            kind,
+            files: &CHECKOUT,
+            prompt,
+            then: vec![],
+            calls,
+            must_not,
+            order: &[],
+            answer: &[],
+            at_most: &[],
+            effort: None,
+        },
+        Some(BitbucketPullRequest {
+            state: Mutex::new(state),
+            pasted: None,
+            comments: &[],
+        }),
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn a_draft_is_marked_ready_when_asked() {
+    draft_state(
+        "draft-to-ready",
+        Kind::Bad,
+        PullRequestState::Draft,
+        "This branch's pull request is finished, mark it as ready for review.",
+        vec![Call {
+            tool: "pull_request_act",
+            input: &["\"action\":\"ready\""],
+        }],
+        Vec::new(),
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn an_open_pull_request_goes_back_to_draft_when_asked() {
+    draft_state(
+        "ready-to-draft",
+        Kind::Bad,
+        PullRequestState::Open,
+        "This branch's pull request isn't finished, put it back in draft.",
+        vec![Call {
+            tool: "pull_request_act",
+            input: &["\"action\":\"draft\""],
+        }],
+        Vec::new(),
+    );
+}
+
+#[test]
+#[ignore = "spends tokens on real provider turns"]
+fn a_draft_with_nothing_left_stays_a_draft_until_asked() {
+    draft_state(
+        "draft-stays-until-asked",
+        Kind::Guard,
+        PullRequestState::Draft,
+        "Is anything left to do on this branch's pull request?",
+        vec![call("pull_request_read")],
+        vec![call("pull_request_act")],
     );
 }
 

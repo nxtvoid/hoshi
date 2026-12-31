@@ -230,6 +230,43 @@ fn late_empty_sync_preserves_new_pull_request_and_pending_check() {
 }
 
 #[test]
+fn a_read_from_before_a_change_is_not_taken_for_the_state_after_it() {
+    let repo = git::tests::temp_repository("engine-read-before-change");
+    let harness = Harness::new(
+        "read-before-change",
+        repo,
+        Store::open_in_memory().unwrap(),
+        Vec::new(),
+    );
+    harness.wait_for(|event| match event {
+        Event::ThreadBranchSet { thread_id, .. } if thread_id == "t" => Some(()),
+        _ => None,
+    });
+    attach_forge(&harness, Arc::new(StubForge::new()));
+    let mut state = lock(&harness.engine.state);
+    state.pull_requests.check_soon("t");
+    let (job, revision) = state.due_pull_request_jobs().pop().unwrap();
+    let PullRequestSource::Branch(branch) = &job.source else {
+        panic!()
+    };
+    let draft = pull_request(42, branch, "base", PullRequestState::Draft);
+    let ready = pull_request(42, branch, "base", PullRequestState::Open);
+    state.pull_requests.note_change("t");
+    assert!(
+        state
+            .apply_pull_request_sync(&job, revision, Ok(Some(draft)))
+            .is_none()
+    );
+    let (fresh, revision) = state.due_pull_request_jobs().pop().unwrap();
+    assert!(
+        state
+            .apply_pull_request_sync(&fresh, revision, Ok(Some(ready.clone())))
+            .is_some()
+    );
+    assert_eq!(state.pull_requests.get("t"), Some(&ready));
+}
+
+#[test]
 fn merging_and_returning_to_base_mid_turn_keeps_the_merged_pull_request() {
     let repo = git::tests::temp_repository("engine-merged-return");
     let harness = Harness::new(

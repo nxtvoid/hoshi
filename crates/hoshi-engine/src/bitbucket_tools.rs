@@ -47,9 +47,9 @@ pub(crate) fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": ACT,
-            "description": "Act on a Bitbucket pull request as the user: comment (body, and path with line for one on the diff); reply (id of a thread, body); resolve or reopen (id of a thread); complete_task (id); edit (title, body: the description). Only when the user asks for it: approve, request_changes, decline, merge.",
+            "description": "Act on a Bitbucket pull request as the user: comment (body, and path with line for one on the diff); reply (id of a thread, body); resolve or reopen (id of a thread); complete_task (id); edit (title, body: the description). Only when the user asks for it: ready (out of draft), draft (back to it), approve, request_changes, decline, merge.",
             "inputSchema": { "type": "object", "properties": {
-                "action": { "type": "string", "enum": ["comment", "reply", "resolve", "reopen", "complete_task", "edit", "approve", "request_changes", "decline", "merge"] },
+                "action": { "type": "string", "enum": ["comment", "reply", "resolve", "reopen", "complete_task", "edit", "ready", "draft", "approve", "request_changes", "decline", "merge"] },
                 "id": { "type": "string" },
                 "title": { "type": "string" },
                 "path": { "type": "string" },
@@ -284,7 +284,7 @@ fn show_changes(shared: &Mutex<State>, caller: &str, number: u32) {
     }
     state.pull_request_cache.outdate(caller);
     let _ = state.pull_request_detail(caller);
-    state.pull_requests.check_soon(caller);
+    state.pull_requests.note_change(caller);
     state.wake_sync();
 }
 
@@ -400,6 +400,9 @@ impl Asked {
             Some("complete_task") => PullRequestAction::SetTaskResolved {
                 task_id: id()?,
                 resolved: true,
+            },
+            Some(action @ ("ready" | "draft")) => PullRequestAction::SetDraft {
+                draft: action == "draft",
             },
             Some("request_changes") => PullRequestAction::SetChangesRequested { requested: true },
             Some("decline") => PullRequestAction::SetOpen { open: false },
@@ -740,6 +743,11 @@ mod tests {
         ] {
             let asked = asked(json!({ "action": action })).unwrap();
             assert_eq!(asked.decides(), decides, "{action}");
+        }
+        for (action, draft) in [("ready", false), ("draft", true)] {
+            let asked = asked(json!({ "action": action })).unwrap();
+            assert_eq!(asked, Asked::Ready(PullRequestAction::SetDraft { draft }));
+            assert!(!asked.decides(), "{action}");
         }
         let resolve = asked(json!({ "action": "resolve", "id": "9" })).unwrap();
         assert!(!resolve.decides());
