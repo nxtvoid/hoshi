@@ -51,6 +51,10 @@ const COMMENTS_FRESH_FOR: Duration = Duration::from_secs(10 * 60);
 const REVIEW_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long a workspace's members are kept while someone types a name.
 const MEMBERS_FRESH_FOR: Duration = Duration::from_secs(60);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A merge Bitbucket hasn't finished when it answers is asked about this often, for this long.
+const MERGE_POLL_EVERY: Duration = Duration::from_secs(1);
+const MERGE_FOLLOWED_FOR: Duration = Duration::from_secs(15);
 /// Diffs past this size come without patches, like GitHub's.
 const MAX_DIFF_BYTES: u64 = 8 * 1024 * 1024;
 const ALL_STATES: &str = "state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED";
@@ -124,6 +128,7 @@ struct Reply {
     granted: Option<String>,
     /// `x-accepted-oauth-scopes`: what the endpoint asks for.
     accepted: Option<String>,
+    location: Option<String>,
 }
 
 impl Reply {
@@ -227,6 +232,7 @@ fn read_reply(mut answer: Answer) -> Result<Reply, ForgeError> {
     let retry_after = header("retry-after").and_then(|value| value.trim().parse().ok());
     let granted = header("x-oauth-scopes");
     let accepted = header("x-accepted-oauth-scopes");
+    let location = header("location");
     let status = answer.status().as_u16();
     let text = answer
         .body_mut()
@@ -240,6 +246,7 @@ fn read_reply(mut answer: Answer) -> Result<Reply, ForgeError> {
         retry_after,
         granted,
         accepted,
+        location,
     })
 }
 
@@ -247,7 +254,7 @@ impl Bitbucket {
     pub fn new(source: impl Fn() -> Option<BitbucketCredentials> + Send + Sync + 'static) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .max_idle_age(Duration::from_secs(90))
             // Diffs redirect within the API; private repositories need the header there too.
             .redirect_auth_headers(RedirectAuthHeaders::SameHost)
@@ -296,6 +303,17 @@ impl Bitbucket {
     }
 
     fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Answer, ForgeError> {
+        self.call_within(REQUEST_TIMEOUT, method, path, body)
+    }
+
+    fn call_within(
+        &self,
+        timeout: Duration,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Answer, ForgeError> {
+        let timeout = Some(timeout);
         let url = if path.starts_with('/') {
             format!("{}{path}", self.api)
         } else if path.starts_with(&format!("{}/", self.api)) {
@@ -312,11 +330,17 @@ impl Bitbucket {
             Method::Get => self
                 .agent
                 .get(&url)
+                .config()
+                .timeout_global(timeout)
+                .build()
                 .header("Authorization", &authorization)
                 .call(),
             Method::Delete => self
                 .agent
                 .delete(&url)
+                .config()
+                .timeout_global(timeout)
+                .build()
                 .header("Authorization", &authorization)
                 .call(),
             // Bitbucket refuses JSON that is empty, so a request without a body says nothing
@@ -326,6 +350,9 @@ impl Bitbucket {
                     Method::Post => self.agent.post(&url),
                     _ => self.agent.put(&url),
                 }
+                .config()
+                .timeout_global(timeout)
+                .build()
                 .header("Authorization", &authorization);
                 match &payload {
                     Some(payload) => request
@@ -493,12 +520,49 @@ impl Bitbucket {
         let path = pull_request_path(repository, number);
         let raw: RawPullRequest = self.get(&format!("{path}?{WITH_STRATEGIES}"))?;
         let strategy = model::merge_strategy(&raw.destination.branch, method);
-        self.request(
+        let reply = self.send(
             Method::Post,
             &format!("{path}/merge"),
             Some(&json!({ "merge_strategy": strategy })),
-        )
-        .map(drop)
+        )?;
+        if reply.status == 401 {
+            self.forget_credentials();
+        }
+        let unfinished = (reply.status == 202)
+            .then(|| reply.location.clone())
+            .flatten();
+        reply.into_result()?;
+        match unfinished {
+            Some(task) => self.follow_merge(&task),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits a while for a merge Bitbucket took but hadn't finished, to tell why it failed.
+    /// One in a merge queue, still running after that, or whose state can't be read, is left
+    /// to show in the pull request.
+    fn follow_merge(&self, task: &str) -> Result<(), ForgeError> {
+        let until = Instant::now() + MERGE_FOLLOWED_FOR;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            let reply = self
+                .call_within(left, Method::Get, task, None)
+                .and_then(read_reply);
+            match reply.map(merge_progress) {
+                Ok(MergeProgress::Failed(error)) => return Err(error),
+                Ok(MergeProgress::Left) => return Ok(()),
+                Ok(MergeProgress::Running) | Err(ForgeError::Network(_)) => {}
+                Err(error) => {
+                    eprintln!("hoshi: following a Bitbucket merge failed: {error}");
+                    return Ok(());
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            std::thread::sleep(MERGE_POLL_EVERY.min(left));
+        }
     }
 
     fn diffstat(
@@ -968,6 +1032,40 @@ impl Bitbucket {
         let mut body = actions::reviewer_list(&current.reviewer_uuids(), &[], &[]);
         body["draft"] = json!(draft);
         self.request(Method::Put, &path, Some(&body)).map(drop)
+    }
+}
+
+enum MergeProgress {
+    Running,
+    Failed(ForgeError),
+    /// Done, queued, or not told.
+    Left,
+}
+
+/// What Bitbucket says of a merge it took. A failed one answers with an error, which is not
+/// to be taken for a failure to read it.
+fn merge_progress(reply: Reply) -> MergeProgress {
+    match reply.status {
+        200..=299 => {
+            let task: Value = serde_json::from_str(&reply.text).unwrap_or_default();
+            if !task["error"].is_null() {
+                MergeProgress::Failed(ForgeError::Rejected(rejection_message(
+                    &reply.text,
+                    reply.status,
+                )))
+            } else if task["task_status"] == "PENDING" && task["queued_pullrequest"].is_null() {
+                MergeProgress::Running
+            } else {
+                MergeProgress::Left
+            }
+        }
+        400 | 403 | 409 | 422 => match reply.into_result() {
+            Err(ForgeError::Forbidden { scopes, .. }) if !scopes.is_empty() => MergeProgress::Left,
+            Err(error) => MergeProgress::Failed(error),
+            Ok(_) => MergeProgress::Left,
+        },
+        408 | 500..=599 => MergeProgress::Running,
+        _ => MergeProgress::Left,
     }
 }
 
@@ -1869,6 +1967,86 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_bitbucket_has_not_finished_is_followed() {
+        let path = "/repositories/acme/shop/pullrequests/3";
+        let read = format!("GET {path}?{WITH_STRATEGIES}");
+        let task = format!("{path}/merge/task-status/9");
+        let asked = format!("GET {task}");
+        let merge = |first: Option<(u16, &str)>, status: u16, then: &str| {
+            let api = crate::fake::FakeApi::start([
+                (
+                    read.as_str(),
+                    200,
+                    r#"{"id":3,"title":"Fix","state":"OPEN","updated_on":"2026-11-07T10:00:00+00:00",
+                        "source":{"branch":{"name":"fix"}},"destination":{"branch":{"name":"main"}}}"#,
+                ),
+                (asked.as_str(), status, then),
+            ]);
+            api.answer(
+                &format!("POST {path}/merge"),
+                202,
+                &format!("{}{task}", api.url),
+            );
+            if let Some((status, first)) = first {
+                api.answer_once(&asked, status, first);
+            }
+            let action = PullRequestAction::Merge {
+                method: MergeMethod::Merge,
+            };
+            let done = api
+                .bitbucket()
+                .act(&crate::fake::repository(), 3, "3", &action);
+            let polls = api
+                .requests()
+                .iter()
+                .filter(|(request, _)| *request == asked)
+                .count();
+            (done, polls)
+        };
+        let pending = (200, r#"{"task_status":"PENDING"}"#);
+        for first in [
+            pending,
+            (200, r#"{"task_status":"PENDING","error":null}"#),
+            (408, ""),
+            (503, ""),
+        ] {
+            assert_eq!(
+                merge(Some(first), 200, r#"{"task_status":"SUCCESS"}"#),
+                (Ok(()), 2)
+            );
+        }
+        for (status, unknown) in [(404, "{}"), (429, "{}"), (200, "{}")] {
+            assert_eq!(merge(None, status, unknown), (Ok(()), 1));
+        }
+        assert_eq!(
+            merge(None, 403, r#"{"error":{"message":"Branch restricted"}}"#),
+            (
+                Err(ForgeError::Forbidden {
+                    message: "Branch restricted".into(),
+                    scopes: Vec::new(),
+                }),
+                1
+            )
+        );
+        assert_eq!(
+            merge(
+                None,
+                200,
+                r#"{"task_status":"PENDING","queued_pullrequest":{"id":3}}"#
+            ),
+            (Ok(()), 1)
+        );
+        assert_eq!(
+            merge(
+                Some(pending),
+                400,
+                r#"{"type":"error","error":{"message":"A build failed"}}"#
+            ),
+            (Err(ForgeError::Rejected("A build failed".into())), 2)
+        );
+    }
+
+    #[test]
     fn members_past_the_first_pages_are_read_once_for_all_who_ask() {
         let api = crate::fake::FakeApi::start([]);
         for page in 1..=12 {
@@ -2124,6 +2302,7 @@ mod tests {
             retry_after: None,
             granted: Some(granted.into()),
             accepted: Some("write:pullrequest:bitbucket".into()),
+            location: None,
         }
     }
 

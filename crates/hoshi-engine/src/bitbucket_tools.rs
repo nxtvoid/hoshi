@@ -9,7 +9,8 @@ use crate::{State, confirm_thread_origin, git, lock, refresh_thread_origin};
 use crate::{comment_images, image_requests};
 use hoshi_core::{
     AccessMode, ChecksState, DiffPlace, DiffSide, ForgeKind, MergeMethod, PullRequest,
-    PullRequestAction, PullRequestCheck, PullRequestDetail, ReviewThread, ReviewerCandidate,
+    PullRequestAction, PullRequestCheck, PullRequestDetail, PullRequestState, ReviewThread,
+    ReviewerCandidate,
 };
 use hoshi_forge::{Forge, ForgeError, RepositoryRef};
 use serde_json::{Value, json};
@@ -587,13 +588,48 @@ fn act(
     ready()?;
     act(&action)?;
     let mut answer = json!({ "done": true, "number": target.number });
+    let merges = matches!(action, PullRequestAction::Merge { .. });
+    let mut after = decided.then(|| target.summary());
+    // The merge can land while the pull request is being read.
+    if merges && matches!(&after, Some(Ok(summary)) if !summary.state.is_finished()) {
+        after = Some(target.summary());
+    }
+    let unread = matches!(after, Some(Err(_)));
+    let after = after.and_then(Result::ok);
+    let state = after.as_ref().map(|summary| summary.state);
+    let merged = state == Some(PullRequestState::Merged);
+    let closed = state == Some(PullRequestState::Closed);
+    let headless = after
+        .as_ref()
+        .is_some_and(|summary| summary.head_sha.is_none());
+    if merges && unread {
+        answer = json!({
+            "number": target.number,
+            "unconfirmed": "Bitbucket accepted the merge, but the pull request couldn't be read afterwards, so it isn't known whether it merged. Check with pull_request_read before telling the user, and don't merge again until then.",
+        });
+    } else if !merges && (unread || headless) {
+        answer["warning"] = json!(
+            "the pull request's head couldn't be read after approving it, so a push may have come in between: check its head with pull_request_read, and tell the user if it isn't the commit you read"
+        );
+    } else if merges && closed {
+        answer["done"] = json!(false);
+        answer["closed"] = json!(
+            "the pull request was closed without merging, after Bitbucket accepted the merge: tell the user"
+        );
+    } else if merges && !merged {
+        answer["done"] = json!(false);
+        answer["pending"] = json!(
+            "Bitbucket accepted the merge but doesn't show it as merged yet: it may be in a merge queue, and it can still fail. Tell the user it isn't merged yet, and don't merge again; pull_request_read shows its state."
+        );
+    }
     if let Some(changed) = changed {
         answer["reviewer"] = json!(changed);
     }
     // Bitbucket takes no commit to decide on, so a push can come in between.
     if decided
+        && !(merges && closed)
         && let Some(read) = text(arguments, "head")
-        && let Ok(Some(head)) = target.summary().map(|summary| summary.head_sha)
+        && let Some(head) = after.and_then(|summary| summary.head_sha)
         && !same_commit(read, &head)
     {
         if action == (PullRequestAction::SetApproved { approved: true }) {
@@ -607,7 +643,12 @@ fn act(
             ));
         }
         answer["warning"] = json!(format!(
-            "a push moved the head to {head} meanwhile, and that is what was merged: tell the user"
+            "a push moved the head to {head} meanwhile, and that is what {}: tell the user",
+            if merged {
+                "was merged"
+            } else {
+                "would be merged"
+            }
         ));
     }
     Ok(answer)

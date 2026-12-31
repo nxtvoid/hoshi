@@ -1,7 +1,7 @@
 //! A local stand-in for a forge's API: answers each `METHOD /path` it knows, 404 to the
 //! rest, and keeps what was asked. GraphQL requests all share a path, so an answer can also
-//! name a word of the body: `POST /graphql mergePullRequest`. The text of a 3xx answer is where
-//! it redirects.
+//! name a word of the body: `POST /graphql mergePullRequest`. The text of a 202 or 3xx answer is
+//! its `Location`.
 
 use crate::RepositoryRef;
 use crate::bitbucket::{Bitbucket, BitbucketCredentials};
@@ -148,7 +148,7 @@ fn serve(mut stream: TcpStream, first: &Answers, answers: &Answers, requests: &R
     };
     requests.lock().unwrap().push((request, body));
     let (location, text) = match status {
-        300..=399 => (format!("Location: {text}\r\n"), String::new()),
+        202 | 300..=399 => (format!("Location: {text}\r\n"), String::new()),
         _ => (String::new(), text),
     };
     let _ = write!(
