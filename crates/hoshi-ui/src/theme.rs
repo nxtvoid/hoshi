@@ -4,6 +4,7 @@ use gpui_kit::component::theme::Theme;
 pub use gpui_kit::component::theme::ThemeMode;
 use gpui_kit::*;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 const GLOBALS_CSS: &str = include_str!("../assets/globals.css");
@@ -35,6 +36,11 @@ pub fn load_fonts(cx: &mut App) {
     if let Err(error) = cx.text_system().add_fonts(fonts) {
         eprintln!("hoshi-ui: could not load the bundled fonts: {error}");
     }
+}
+
+/// Digits of equal width, so that a running time keeps its width as it changes.
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
 macro_rules! tokens {

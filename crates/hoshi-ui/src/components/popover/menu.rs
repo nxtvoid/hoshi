@@ -767,6 +767,7 @@ fn item_row_inner(
                     .ml_auto()
                     .pl_2()
                     .text_xs()
+                    .font_features(crate::theme::tabular_figures())
                     .text_color(if highlighted {
                         colors.accent_foreground
                     } else {

@@ -1,5 +1,6 @@
 use super::*;
 use hoshi_ui::prelude::code_language_icon;
+use hoshi_ui::theme::tabular_figures;
 
 impl ThreadDetails {
     /// The box of the servers the thread started and the commands it left running; `None`
@@ -126,6 +127,7 @@ impl ThreadDetails {
                     .text_xs()
                     .font_weight(FontWeight::NORMAL)
                     .text_color(colors.muted_foreground)
+                    .font_features(tabular_figures())
                     .when(stoppable && !stopping, |this| {
                         this.group_hover(group.clone(), |style| style.invisible())
                     })
@@ -196,6 +198,7 @@ impl ThreadDetails {
                         .flex()
                         .flex_col()
                         .gap_0p5()
+                        .font_features(tabular_figures())
                         .children(lines.iter().cloned().map(|line| div().child(line)))
                 })
                 .side(Side::Left)

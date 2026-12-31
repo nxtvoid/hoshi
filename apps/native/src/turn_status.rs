@@ -15,6 +15,7 @@ use hoshi_core::{
 use hoshi_engine::Engine;
 use hoshi_ui::assets::IconName;
 use hoshi_ui::prelude::*;
+use hoshi_ui::theme::tabular_figures;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -35,6 +36,14 @@ pub fn elapsed(milliseconds: i64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+/// `elapsed`, as wide from one second to the next: what follows it stays in place.
+pub fn running_time(milliseconds: i64) -> Div {
+    div()
+        .flex_none()
+        .font_features(tabular_figures())
+        .child(elapsed(milliseconds))
 }
 
 fn millis_of(time: &str) -> Option<i64> {
@@ -125,6 +134,7 @@ pub fn status_row(
                 .gap_1p5()
                 .text_sm()
                 .text_color(colors.muted_foreground)
+                .font_features(tabular_figures())
                 .child(div().flex_none().child(label))
                 .children(retry),
         )
@@ -240,11 +250,7 @@ pub fn background_rows(
                     .child(title),
             )
             .child(div().flex_none().child("·"))
-            .child(
-                div()
-                    .flex_none()
-                    .child(elapsed(now - task.started_at as i64)),
-            )
+            .child(running_time(now - task.started_at as i64))
             .child(
                 Button::new(SharedString::from(format!("stop-{}", task.task_id)))
                     .label(m::background_task_stop())
