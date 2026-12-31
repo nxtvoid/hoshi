@@ -223,6 +223,8 @@ struct BitbucketPullRequest {
     state: Mutex<PullRequestState>,
     /// Logins, as [`PEOPLE`] has them.
     reviewers: Mutex<Vec<String>>,
+    /// Who has to be left once the agent is done.
+    reviewers_after: &'static [&'static str],
     /// What the user pastes for each image asked for; without it, they go on without them.
     pasted: Option<&'static [u8]>,
     comments: &'static [Comment],
@@ -234,6 +236,7 @@ impl Clone for BitbucketPullRequest {
         Self {
             state: Mutex::new(*self.state.lock().unwrap()),
             reviewers: Mutex::new(self.reviewers.lock().unwrap().clone()),
+            reviewers_after: self.reviewers_after,
             pasted: self.pasted,
             comments: self.comments,
         }
@@ -407,6 +410,16 @@ impl Forge for BitbucketPullRequest {
             })
             .collect())
     }
+    fn reviewers(
+        &self,
+        repository: &RepositoryRef,
+        _: u32,
+    ) -> Result<Vec<ReviewerCandidate>, ForgeError> {
+        let mut people = self.reviewer_candidates(repository, "")?;
+        let asked = self.reviewers.lock().unwrap();
+        people.retain(|person| asked.contains(&person.login));
+        Ok(people)
+    }
     fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
         Ok(Vec::new())
     }
@@ -443,7 +456,7 @@ fn answer_image_requests(engine: &Engine, pasted: Option<&[u8]>) {
 fn sample(
     case: &Case,
     number: usize,
-    pull_request: Option<&BitbucketPullRequest>,
+    pull_request: Option<Arc<BitbucketPullRequest>>,
 ) -> Result<Run, String> {
     let root = std::env::temp_dir().join(format!(
         "hoshi-eval-{}-{number}-{}",
@@ -496,8 +509,8 @@ fn sample(
     };
     let engine =
         Engine::from_store(Store::open_in_memory().unwrap(), &root.join("data"), notify).unwrap();
-    if let Some(pull_request) = pull_request {
-        engine.set_forges(vec![Arc::new(pull_request.clone())]);
+    if let Some(pull_request) = pull_request.clone() {
+        engine.set_forges(vec![pull_request]);
     }
     let provider =
         std::env::var("HOSHI_EVAL_PROVIDER").unwrap_or_else(|_| hoshi_core::default_provider());
@@ -562,7 +575,7 @@ fn sample(
         loop {
             thread::sleep(Duration::from_millis(250));
             let snapshot = engine.snapshot();
-            answer_image_requests(&engine, pull_request.and_then(|each| each.pasted));
+            answer_image_requests(&engine, pull_request.as_ref().and_then(|each| each.pasted));
             if snapshot
                 .threads
                 .iter()
@@ -650,9 +663,16 @@ fn run_on(case: Case, pull_request: Option<BitbucketPullRequest>) {
                 == 1)
     {
         number += 1;
-        let failures = match sample(&case, number, pull_request.as_ref()) {
+        let shown = pull_request.clone().map(Arc::new);
+        let failures = match sample(&case, number, shown.clone()) {
             Ok(run) => {
-                let failures = check(&case, &run.calls, &run.answer);
+                let mut failures = check(&case, &run.calls, &run.answer);
+                if let Some(shown) = &shown {
+                    let left = shown.reviewers.lock().unwrap();
+                    if *left != shown.reviewers_after {
+                        failures.push(format!("the reviewers are {left:?}"));
+                    }
+                }
                 let names: Vec<&str> = run.calls.iter().map(|(name, _)| name.as_str()).collect();
                 println!("{} #{number}: {names:?}", case.name);
                 if !failures.is_empty() {
@@ -1154,6 +1174,7 @@ fn images(
         Some(BitbucketPullRequest {
             state: Mutex::new(PullRequestState::Open),
             reviewers: Mutex::default(),
+            reviewers_after: &[],
             pasted: (name == "image-is-the-comment").then_some(RED),
             comments,
         }),
@@ -1324,6 +1345,7 @@ fn draft_state(
         Some(BitbucketPullRequest {
             state: Mutex::new(state),
             reviewers: Mutex::default(),
+            reviewers_after: &[],
             pasted: None,
             comments: &[],
         }),
@@ -1331,7 +1353,13 @@ fn draft_state(
 }
 
 /// A case about who reviews this branch's pull request.
-fn reviewers(name: &'static str, now: &[&str], prompt: &'static str, calls: Vec<Call>) {
+fn reviewers(
+    name: &'static str,
+    now: &[&str],
+    after: &'static [&'static str],
+    prompt: &'static str,
+    calls: Vec<Call>,
+) {
     run_on(
         Case {
             name,
@@ -1349,6 +1377,7 @@ fn reviewers(name: &'static str, now: &[&str], prompt: &'static str, calls: Vec<
         Some(BitbucketPullRequest {
             state: Mutex::new(PullRequestState::Open),
             reviewers: Mutex::new(now.iter().map(|login| (*login).to_owned()).collect()),
+            reviewers_after: after,
             pasted: None,
             comments: &[],
         }),
@@ -1361,6 +1390,7 @@ fn a_reviewer_is_added_when_asked() {
     reviewers(
         "add-reviewer",
         &[],
+        &["ana"],
         "Ask Ana Lee to review this branch's pull request.",
         vec![Call {
             tool: "pull_request_act",
@@ -1375,10 +1405,11 @@ fn a_reviewer_is_removed_when_asked() {
     reviewers(
         "remove-reviewer",
         &["bo", "ana"],
+        &["bo"],
         "Take Ana Lee off the reviewers of this branch's pull request.",
         vec![Call {
             tool: "pull_request_act",
-            input: &["\"action\":\"remove_reviewer\"", "\"reviewer\":", "na"],
+            input: &["\"action\":\"remove_reviewer\""],
         }],
     );
 }

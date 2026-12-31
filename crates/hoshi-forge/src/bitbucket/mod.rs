@@ -624,7 +624,9 @@ impl Bitbucket {
             user: User,
         }
         let workspace = repository.owner.to_lowercase();
-        if let Some((read_at, members)) = lock(&self.members).get(&workspace)
+        // Held while reading, so whoever asks meanwhile waits for the same list.
+        let mut cached = lock(&self.members);
+        if let Some((read_at, members)) = cached.get(&workspace)
             && read_at.elapsed() < MEMBERS_FRESH_FOR
         {
             return Ok(members.clone());
@@ -637,7 +639,7 @@ impl Bitbucket {
             MAX_MEMBER_PAGES,
         )?;
         let members: Vec<User> = members.into_iter().map(|member| member.user).collect();
-        lock(&self.members).insert(workspace, (Instant::now(), members.clone()));
+        cached.insert(workspace, (Instant::now(), members.clone()));
         Ok(members)
     }
 
@@ -931,19 +933,8 @@ impl Bitbucket {
         let path = pull_request_path(repository, number);
         let current: RawPullRequest = self.get(&path)?;
         let mut removed = Vec::new();
-        let author = current.author.as_ref().and_then(|user| user.uuid.as_ref());
-        if author.is_some_and(|author| add.contains(author)) {
-            return Err(ForgeError::Rejected(
-                "a pull request's author can't review it".into(),
-            ));
-        }
         for name in remove {
-            if name.starts_with('{') {
-                if !current.reviewer_uuids().contains(name) {
-                    return Err(ForgeError::Rejected(
-                        "they aren't a reviewer of this pull request".into(),
-                    ));
-                }
+            if current.reviewer_uuids().contains(name) {
                 removed.push(name.clone());
                 continue;
             }
@@ -1312,15 +1303,31 @@ impl Forge for Bitbucket {
             .filter_map(User::candidate)
             .filter(|each| named(&each.login) || each.name.as_deref().is_some_and(named))
             .collect();
+        let mut accounts: HashMap<String, HashSet<Option<&String>>> = HashMap::new();
+        for member in &members {
+            if let Some(login) = member.login() {
+                accounts
+                    .entry(login)
+                    .or_default()
+                    .insert(member.uuid.as_ref());
+            }
+        }
         for candidate in &mut candidates {
-            let same = |other: &User| {
-                other.login().as_ref() == Some(&candidate.login)
-                    && other.uuid.as_ref() != Some(&candidate.id)
-            };
-            candidate.shares_login = members.iter().any(same);
+            candidate.shares_login = accounts
+                .get(&candidate.login)
+                .is_some_and(|same| same.len() > 1);
         }
         candidates.sort_by_key(|each| each.login.to_lowercase());
         Ok(candidates)
+    }
+
+    fn reviewers(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+    ) -> Result<Vec<ReviewerCandidate>, ForgeError> {
+        let raw: RawPullRequest = self.get(&pull_request_path(repository, number))?;
+        Ok(raw.reviewers.iter().filter_map(User::candidate).collect())
     }
 
     fn check_logs(
@@ -1857,6 +1864,40 @@ mod tests {
     }
 
     #[test]
+    fn members_past_the_first_pages_are_read_once_for_all_who_ask() {
+        let api = crate::fake::FakeApi::start([]);
+        for page in 1..=12 {
+            let path = match page {
+                1 => "/workspaces/acme/members?pagelen=50".to_owned(),
+                _ => format!("/workspaces/acme/members?page={page}"),
+            };
+            let mut body = json!({ "values": [
+                { "user": { "uuid": format!("{{{page}}}"), "nickname": format!("dev{page}") } },
+            ] });
+            if page < 12 {
+                body["next"] = json!(format!(
+                    "{}/workspaces/acme/members?page={}",
+                    api.url,
+                    page + 1
+                ));
+            }
+            api.answer(&format!("GET {path}"), 200, &body.to_string());
+        }
+        let bitbucket = api.bitbucket();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let found = bitbucket
+                        .reviewer_candidates(&crate::fake::repository(), "")
+                        .unwrap();
+                    assert_eq!(found.len(), 12);
+                });
+            }
+        });
+        assert_eq!(api.requests().len(), 12);
+    }
+
+    #[test]
     fn a_reviewer_is_removed_by_id_whoever_shares_their_login() {
         let api = crate::fake::FakeApi::start([
             (
@@ -1864,7 +1905,6 @@ mod tests {
                 200,
                 r#"{"id":3,"title":"Fix","state":"OPEN","updated_on":"2026-11-07T10:00:00+00:00",
                     "source":{"branch":{"name":"fix"}},"destination":{"branch":{"name":"main"}},
-                    "author":{"uuid":"{9}","nickname":"cleo"},
                     "reviewers":[{"uuid":"{1}","nickname":"ana"},{"uuid":"{3}","nickname":"ana"}]}"#,
             ),
             ("PUT /repositories/acme/shop/pullrequests/3", 200, "{}"),
@@ -1874,11 +1914,14 @@ mod tests {
         let remove = |id: &str| PullRequestAction::RemoveReviewers {
             names: vec![id.into()],
         };
-        assert!(matches!(act(remove("{2}")), Err(ForgeError::Rejected(_))));
-        let author = PullRequestAction::RequestReviewers {
-            ids: vec!["{9}".into()],
-        };
-        assert!(matches!(act(author), Err(ForgeError::Rejected(_))));
+        let ids: Vec<String> = bitbucket
+            .reviewers(&crate::fake::repository(), 3)
+            .unwrap()
+            .into_iter()
+            .map(|reviewer| reviewer.id)
+            .collect();
+        assert_eq!(ids, ["{1}", "{3}"]);
+        assert!(matches!(act(remove("ana")), Err(ForgeError::SameName(_))));
         act(remove("{3}")).unwrap();
         assert_eq!(
             sent(&api, "PUT /repositories/acme/shop/pullrequests/3"),

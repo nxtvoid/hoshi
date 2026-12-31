@@ -165,6 +165,17 @@ pub trait Forge: Send + Sync {
         query: &str,
     ) -> Result<Vec<ReviewerCandidate>, ForgeError>;
 
+    /// Who is asked to review a pull request, told apart by id.
+    fn reviewers(
+        &self,
+        _repository: &RepositoryRef,
+        _number: u32,
+    ) -> Result<Vec<ReviewerCandidate>, ForgeError> {
+        Err(ForgeError::Rejected(
+            "hoshi can't tell reviewers apart here".into(),
+        ))
+    }
+
     /// The end of the logs behind `check`, `lines` in all.
     fn check_logs(
         &self,

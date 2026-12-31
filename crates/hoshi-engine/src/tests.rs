@@ -5989,6 +5989,17 @@ impl FakeBitbucket {
     }
 }
 
+fn people(all: &[(&str, &str, &str)]) -> Vec<hoshi_core::ReviewerCandidate> {
+    all.iter()
+        .map(|(id, login, name)| hoshi_core::ReviewerCandidate {
+            id: (*id).into(),
+            login: (*login).into(),
+            name: Some((*name).into()),
+            shares_login: all.iter().filter(|(_, other, _)| other == login).count() > 1,
+        })
+        .collect()
+}
+
 impl Forge for FakeBitbucket {
     fn kind(&self) -> ForgeKind {
         ForgeKind::Bitbucket
@@ -6073,22 +6084,24 @@ impl Forge for FakeBitbucket {
         _: &RepositoryRef,
         _: &str,
     ) -> Result<Vec<hoshi_core::ReviewerCandidate>, ForgeError> {
-        let people = [
-            ("{2}", "ana", "Ana Lee", false),
-            ("{3}", "dee", "Dee Park", false),
-            ("{4}", "bo", "Bo Chen", true),
-            ("{5}", "bo", "Bo Ruiz", true),
-        ];
-        Ok(people
-            .map(
-                |(id, login, name, shares_login)| hoshi_core::ReviewerCandidate {
-                    id: id.into(),
-                    login: login.into(),
-                    name: Some(name.into()),
-                    shares_login,
-                },
-            )
-            .into())
+        Ok(people(&[
+            ("{2}", "ana", "Ana Lee"),
+            ("{3}", "dee", "Dee Park"),
+            ("{4}", "bo", "Bo Chen"),
+            ("{5}", "bo", "Bo Ruiz"),
+            ("{7}", "cleo", "Cleo Park"),
+        ]))
+    }
+    fn reviewers(
+        &self,
+        _: &RepositoryRef,
+        _: u32,
+    ) -> Result<Vec<hoshi_core::ReviewerCandidate>, ForgeError> {
+        Ok(people(&[
+            ("{3}", "dee", "Dee Park"),
+            ("{5}", "bo", "Bo Ruiz"),
+            ("{6}", "gus", "Gus Old"),
+        ]))
     }
     fn labels(&self, _: &RepositoryRef) -> Result<Vec<PullRequestLabel>, ForgeError> {
         Ok(Vec::new())
@@ -9377,12 +9390,7 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
         can_edit: true,
         body: "Done.".into(),
         changed_files: 1,
-        reviewers: ["dee", "bo", "gone"]
-            .map(|name| hoshi_core::Reviewer {
-                name: name.into(),
-                state: hoshi_core::ReviewState::Requested,
-            })
-            .into(),
+        reviewers: Vec::new(),
         voters: Vec::new(),
         labels: Vec::new(),
         checks: Vec::new(),
@@ -9467,24 +9475,34 @@ fn an_agent_on_bitbucket_reads_and_answers_its_pull_request_within_its_permissio
     let review = |action: &str, reviewer: &str| {
         act(serde_json::json!({ "action": action, "reviewer": reviewer }))
     };
-    let added = review("add_reviewer", "Ana Lee").unwrap();
-    assert_eq!(added["reviewer"], "Ana Lee (ana)");
+    let added = review("add_reviewer", "Cleo Park").unwrap();
+    assert_eq!(added["reviewer"], "Cleo Park (cleo)");
     let asked = PullRequestAction::RequestReviewers {
-        ids: vec!["{2}".into()],
+        ids: vec!["{7}".into()],
     };
     assert_eq!(last(), Some(asked));
-    let removed = |name: &str| PullRequestAction::RemoveReviewers {
-        names: vec![name.into()],
+    let removed = |id: &str| PullRequestAction::RemoveReviewers {
+        names: vec![id.into()],
     };
     review("remove_reviewer", "Dee Park").unwrap();
     assert_eq!(last(), Some(removed("{3}")));
-    review("remove_reviewer", "Bo Ruiz").unwrap();
-    assert_eq!(last(), Some(removed("{5}")));
-    review("remove_reviewer", "gone").unwrap();
-    assert_eq!(last(), Some(removed("gone")), "they left the workspace");
+    review("remove_reviewer", "@bo").unwrap();
+    assert_eq!(
+        last(),
+        Some(removed("{5}")),
+        "the other bo isn't a reviewer"
+    );
+    review("remove_reviewer", "Gus Old").unwrap();
+    assert_eq!(last(), Some(removed("{6}")), "they left the workspace");
     let done = forge.acted.lock().unwrap().len();
-    for unclear in ["bo", "zoe"] {
-        assert!(review("remove_reviewer", unclear).is_err(), "{unclear}");
+    for (action, unclear, why) in [
+        ("remove_reviewer", "Ana Lee", "among its reviewers"),
+        ("add_reviewer", "bo", "2 people"),
+        ("add_reviewer", "zoe", "in the workspace"),
+        ("add_reviewer", "Ana Lee", "author"),
+    ] {
+        let refused = review(action, unclear).unwrap_err();
+        assert!(refused.contains(why), "{unclear}: {refused}");
     }
     assert_eq!(forge.acted.lock().unwrap().len(), done);
     *forge.pushed.lock().unwrap() = Some("0123456789ab".into());
