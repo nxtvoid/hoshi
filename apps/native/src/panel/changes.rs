@@ -38,6 +38,7 @@ impl Source {
                 .pull_request_files(thread_id)
                 .map(|files| Changes {
                     base: String::new(),
+                    tip: None,
                     files,
                 })
                 .ok_or(None),
@@ -50,11 +51,12 @@ impl Source {
         engine: &Engine,
         thread_id: &str,
         base: &str,
+        tip: Option<&str>,
         file: &DiffFile,
     ) -> Result<Option<FileDiff>, ()> {
         match self {
             Self::Thread(_) => engine
-                .thread_file_diff(thread_id, base, file)
+                .thread_file_diff(thread_id, base, tip, file)
                 .map(Some)
                 .map_err(drop),
             Self::Turn(turn_id) => engine
@@ -353,6 +355,7 @@ pub struct ChangedFiles {
     files: Files,
     /// What the files were compared with.
     base: String,
+    tip: Option<String>,
     positions: HashMap<String, usize>,
     open: HashSet<String>,
     /// The diffs read, also of files closed since, which show them again while they are read.
@@ -456,6 +459,7 @@ impl ChangedFiles {
             source,
             files: Files::Loading,
             base: String::new(),
+            tip: None,
             positions: HashMap::new(),
             open: HashSet::new(),
             diffs: HashMap::new(),
@@ -630,7 +634,7 @@ impl ChangedFiles {
         cx: &mut Context<Self>,
     ) {
         self.slow_list_wait = None;
-        let Changes { base, files } = match changes {
+        let Changes { base, tip, files } = match changes {
             Ok(changes) => changes,
             Err(_) if self.listing.is_some() && matches!(self.files, Files::Ready(_)) => return,
             Err(error) => {
@@ -640,6 +644,7 @@ impl ChangedFiles {
             }
         };
         self.base = base;
+        self.tip = tip;
         self.positions = files
             .iter()
             .enumerate()
@@ -691,11 +696,12 @@ impl ChangedFiles {
         let Some(file) = self.file(&path).cloned() else {
             return;
         };
-        let (engine, thread_id, source, base) = (
+        let (engine, thread_id, source, base, tip) = (
             self.engine.clone(),
             self.thread_id.clone(),
             self.source.clone(),
             self.base.clone(),
+            self.tip.clone(),
         );
         let shown = self.texts.get(&path).cloned();
         let first = shown.is_none();
@@ -709,7 +715,8 @@ impl ChangedFiles {
             cx.background_executor().timer(delay).await;
             let (mut read, plain) = cx
                 .background_spawn(async move {
-                    let read = match source.diff(&engine, &thread_id, &base, &file) {
+                    let read = match source.diff(&engine, &thread_id, &base, tip.as_deref(), &file)
+                    {
                         Ok(Some(diff)) if shown.as_deref() == Some(&diff) => DiffRead::Same,
                         Ok(Some(diff)) => {
                             let lines = parse_unified_diff(&diff.text);

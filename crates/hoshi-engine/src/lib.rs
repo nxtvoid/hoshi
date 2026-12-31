@@ -80,12 +80,8 @@ use hoshi_core::{
     ThreadHeldMessage, ThreadStartup,
 };
 use hoshi_core::{
-    BrowserFrame, BrowserInput, BrowserPage, BrowserSettings, GitActionProgress, ProviderUpdate,
-    ProviderUpdateFailure, ProviderVersion, ProviderVersionUpdate, TranscriptPage,
-};
-use hoshi_core::{
-    ChangesSummary, Command, CommandError, ContextUsage, DiffFile, DiffScope, Editor, Event,
-    EventEnvelope, FileDiff, FolderListing, ForgeAccount, ForgeKind, ItemContent,
+    BranchChanges, ChangesSummary, Command, CommandError, ContextUsage, DiffFile, DiffScope,
+    Editor, Event, EventEnvelope, FileDiff, FolderListing, ForgeAccount, ForgeKind, ItemContent,
     MessageAttachment, MessageAuthor, ProcessMisfit, ProviderModels, ProviderOutput, PullRequest,
     PullRequestAction, PullRequestDetail, PullRequestLabel, ReadModel, RemoteRepository,
     SlashCommand, Snapshot, StreamDelta, StreamKind, SubagentEffort, TerminalAttach,
@@ -95,6 +91,10 @@ use hoshi_core::{
     close_stale_turn, decide, record_branch, record_conversation_cursor, record_output,
     record_title, record_turn_changes, record_worktree, record_worktree_left, retry_settled,
     start_queued_turn, turn_failed,
+};
+use hoshi_core::{
+    BrowserFrame, BrowserInput, BrowserPage, BrowserSettings, GitActionProgress, ProviderUpdate,
+    ProviderUpdateFailure, ProviderVersion, ProviderVersionUpdate, TranscriptPage,
 };
 use hoshi_core::{
     CodexAccount, DEFAULT_PROVIDER, ProviderAccountStatus, ProviderSignIn, ProviderSignInFailure,

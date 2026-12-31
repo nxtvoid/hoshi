@@ -303,6 +303,9 @@ impl ThreadDetails {
             this.update_in(cx, |this, window, cx| {
                 this.running.remove(&thread_id);
                 this.load_checkout(thread_id.clone(), true, cx);
+                cx.emit(DetailsEvent::CheckoutChanged {
+                    thread_id: thread_id.clone(),
+                });
                 match result {
                     Ok(result) => this.finished(thread_id, result, cx),
                     Err(error) => DialogLayer::confirm(

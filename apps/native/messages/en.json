@@ -543,6 +543,22 @@
       }
     }
   ],
+  "changed_files_written": [
+    {
+      "declarations": [
+        "input count",
+        "input written",
+        "local countPlural = count: plural"
+      ],
+      "selectors": ["countPlural"],
+      "match": {
+        "countPlural=one": "{written} changed file",
+        "countPlural=*": "{written} changed files"
+      }
+    }
+  ],
+  "changed_files_against": "{files} vs {base}",
+  "thousands_separator": ",",
   "open_diff": "Open diff",
   "open_full_diff": "Open the full diff",
   "expand_all_folders": "Expand all folders",

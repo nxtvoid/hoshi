@@ -236,6 +236,24 @@ impl ThreadSurfaces {
         }
     }
 
+    /// Opens the diff surface on `scope`.
+    pub fn show_scope_diff(&mut self, scope: DiffScope, make_id: impl FnOnce() -> String) {
+        self.open(SurfaceKind::Diff, make_id);
+        let Some(id) = self.active_id.clone() else {
+            return;
+        };
+        if let Some(Surface {
+            state: SurfaceState::Diff {
+                shown, focus_path, ..
+            },
+            ..
+        }) = self.get_mut(&id)
+        {
+            *shown = DiffShown::Scope(scope);
+            *focus_path = None;
+        }
+    }
+
     pub fn activate(&mut self, id: &str) {
         if self.surfaces.iter().any(|surface| surface.id == id) {
             self.active_id = Some(id.to_owned());
@@ -378,6 +396,25 @@ mod tests {
                 shown: DiffShown::Turn,
                 turn_id: Some("m1".into()),
                 focus_path: Some("src/a.ts".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_scope_diff_takes_over_the_diff_surface_and_keeps_its_turn() {
+        let mut make_id = ids();
+        let mut panel = ThreadSurfaces::default();
+        panel.show_turn_diff("m1", Some("src/a.ts".into()), &mut make_id);
+
+        panel.show_scope_diff(DiffScope::Branch, &mut make_id);
+
+        assert_eq!(kinds(&panel), [SurfaceKind::Diff]);
+        assert_eq!(
+            panel.active().map(|surface| surface.state.clone()),
+            Some(SurfaceState::Diff {
+                shown: DiffShown::Scope(DiffScope::Branch),
+                turn_id: Some("m1".into()),
+                focus_path: None,
             })
         );
     }

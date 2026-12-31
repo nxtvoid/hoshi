@@ -17,6 +17,15 @@ struct Triggers {
     first: bool,
     focus: FocusHandle,
     clicked: bool,
+    narrow: bool,
+}
+
+fn name(id: &'static str, text: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .truncate()
+        .child(text)
+        .with_tooltip(Tooltip::when_truncated(text))
 }
 
 impl Render for Triggers {
@@ -71,6 +80,12 @@ impl Render for Triggers {
                         .side_offset(px(12.)),
                 )),
             )
+            .child(at(100., 200.).w(px(60.)).child(name("cut", LONG)))
+            .child(
+                at(300., 200.)
+                    .w(px(if self.narrow { 20. } else { 200. }))
+                    .child(name("whole", "main")),
+            )
     }
 }
 
@@ -79,6 +94,8 @@ const SECOND: Point<Pixels> = point(px(310.), px(110.));
 const LONG_TRIGGER: Point<Pixels> = point(px(510.), px(110.));
 const OFF: Point<Pixels> = point(px(110.), px(310.));
 const CUSTOM: Point<Pixels> = point(px(510.), px(310.));
+const CUT: Point<Pixels> = point(px(110.), px(208.));
+const WHOLE: Point<Pixels> = point(px(310.), px(208.));
 const NOWHERE: Point<Pixels> = point(px(700.), px(380.));
 
 fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Triggers>) {
@@ -99,6 +116,7 @@ fn open(cx: &mut TestAppContext) -> (VisualTestContext, Entity<Triggers>) {
                 first: true,
                 focus: cx.focus_handle(),
                 clicked: false,
+                narrow: false,
             })
         })
         .expect("test window")
@@ -134,6 +152,32 @@ fn shown_after_delay(cx: &mut VisualTestContext, position: Point<Pixels>) -> Bou
     assert_eq!(tooltip(cx), None, "opens only after the delay");
     wait(cx, 600);
     tooltip(cx).expect("open after the delay")
+}
+
+#[gpui_kit::test]
+fn a_name_shows_whole_in_its_tooltip_only_while_it_is_cut_short(cx: &mut TestAppContext) {
+    let (mut cx, _) = open(cx);
+    hover(&mut cx, WHOLE);
+    wait(&mut cx, 600);
+    assert_eq!(tooltip(&mut cx), None);
+
+    shown_after_delay(&mut cx, CUT);
+}
+
+#[gpui_kit::test]
+fn a_name_cut_short_under_the_pointer_shows_whole_once_it_moves(cx: &mut TestAppContext) {
+    let (mut cx, view) = open(cx);
+    hover(&mut cx, WHOLE);
+    wait(&mut cx, 600);
+    assert_eq!(tooltip(&mut cx), None);
+
+    view.update(&mut cx, |view, cx| {
+        view.narrow = true;
+        cx.notify();
+    });
+    redraw(&mut cx);
+
+    shown_after_delay(&mut cx, WHOLE + point(px(1.), px(0.)));
 }
 
 #[gpui_kit::test]

@@ -209,6 +209,15 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// The branch checked out in the project's folder, for a thread that works there; `Some(None)`
+    /// on a detached HEAD.
+    pub fn root_branch(&self, thread: &hoshi_core::Thread) -> Option<&Option<String>> {
+        if thread.worktree_path.is_some() {
+            return None;
+        }
+        self.project_branches.get(thread.project_id.as_deref()?)
+    }
+
     /// The models `provider` offers, once read.
     pub fn catalog(&self, provider: &str) -> Option<&ProviderModels> {
         self.models

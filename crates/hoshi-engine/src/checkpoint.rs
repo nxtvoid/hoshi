@@ -212,8 +212,9 @@ fn moved_to(dir: &str, from: &str, to: &str) -> Option<String> {
     (arrived != before).then_some(arrived)
 }
 
-fn diff_tree(dir: &str, from: &str, to: &str) -> Result<Vec<DiffFile>, String> {
-    let output = git::stdout(
+/// What changed between two commits. A huge change takes seconds, so it holds back no quick read.
+pub(crate) fn diff_tree(dir: &str, from: &str, to: &str) -> Result<Vec<DiffFile>, String> {
+    let output = git::slow_stdout(
         dir,
         &[
             "diff-tree",
@@ -238,6 +239,7 @@ pub fn changes(dir: &str, from: &str, to: &str) -> Result<Changes, String> {
     let Some(arrived) = moved_to(dir, from, to) else {
         return Ok(Changes {
             base: from.to_owned(),
+            tip: Some(to.to_owned()),
             files: since,
         });
     };
@@ -249,6 +251,7 @@ pub fn changes(dir: &str, from: &str, to: &str) -> Result<Changes, String> {
         .collect();
     Ok(Changes {
         base: arrived,
+        tip: Some(to.to_owned()),
         files,
     })
 }
@@ -266,10 +269,8 @@ pub fn file_diff(dir: &str, base: &str, to: &str, file: &DiffFile) -> Result<Fil
         to,
         "--",
     ];
-    if let Some(old_path) = &file.old_path {
-        args.push(old_path);
-    }
-    args.push(&file.path);
+    let paths = diff::tracked_paths(file);
+    args.extend(paths.iter().map(String::as_str));
     git::stdout(dir, &args).map(|text| diff::truncate(&text))
 }
 
@@ -506,7 +507,7 @@ agent
         git::stdout(&dir, &["commit", "-m", "by the agent"]).unwrap();
         capture(&dir, &after).unwrap();
 
-        let Changes { base, files } = changes(&dir, &before, &after).unwrap();
+        let Changes { base, files, .. } = changes(&dir, &before, &after).unwrap();
         let listed: Vec<_> = files
             .iter()
             .map(|file| (file.path.as_str(), file.additions))
