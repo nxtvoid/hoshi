@@ -2329,8 +2329,7 @@ fn start_turn(
     let (workspace, checkpointed) = state.turn_workspace(thread_id, turn_id, &cwd);
     state.close_lingering_if_idle(thread_id, SystemTime::now());
     if let Some(lingering) = state.lingering.remove(thread_id) {
-        let outdated = state.outdated_processes.contains(thread_id);
-        let continued = if outdated {
+        let continued = if state.outdated_processes.contains(thread_id) {
             Err(ProcessMisfit::Environment)
         } else {
             lingering.running.continue_with(&request)
@@ -2370,7 +2369,7 @@ fn start_turn(
         eprintln!("hoshi: the kept {provider} process can't take the next turn: {misfit:?}");
         // Refused over its instructions, its commands ended and only word of it is to arrive.
         if misfit != ProcessMisfit::Instructions
-            && (lingering.runs_background_work() || (outdated && lingering.running.awaits_work()))
+            && lingering.runs_background_work()
             && lingering.running.lingers()
         {
             state.lingering.insert(thread_id.to_owned(), lingering);

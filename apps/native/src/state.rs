@@ -432,17 +432,17 @@ impl Workspace {
         });
         if !unread {
             self.models_retries = 0;
+            self.models_retry_at = None;
+        } else if self.models_retry_at.is_none() && self.models_retries < MODELS_RETRIES {
+            self.models_retry_at = Some(now + MODELS_RETRY);
         }
-        self.models_retry_at = (unread && self.models_retries < MODELS_RETRIES).then(|| {
-            self.models_retries += 1;
-            now + MODELS_RETRY
-        });
     }
 
     fn retry_models(&mut self, now: std::time::Instant, cx: &mut Context<Self>) -> bool {
         let due = self.models_retry_at.is_some_and(|at| at <= now);
         if due {
             self.models_retry_at = None;
+            self.models_retries += 1;
             self.reload_models(cx);
         }
         due
@@ -1030,11 +1030,16 @@ impl Workspace {
         let changed = status.accounts.iter().any(|(provider, account)| {
             match (self.providers.accounts.get(provider), account) {
                 (_, hoshi_core::ProviderAccountStatus::Unknown) => false,
-                (None, account) => *account != hoshi_core::ProviderAccountStatus::Ready,
+                (None, hoshi_core::ProviderAccountStatus::Ready) => self
+                    .models
+                    .iter()
+                    .any(|catalog| catalog.provider == *provider && catalog.models.is_empty()),
+                (None, _) => true,
                 (Some(before), account) => before != account,
             }
         });
         if self.set_providers(status) && changed {
+            self.models_retries = 0;
             self.reload_models(cx);
         }
         cx.notify();
@@ -1570,7 +1575,9 @@ mod providers_tests {
             let soon = std::time::Instant::now();
             let later = soon + super::MODELS_RETRY * 2;
             for _ in 0..super::MODELS_RETRIES {
-                workspace.set_models(none(), cx);
+                for _ in 0..=super::MODELS_RETRIES {
+                    workspace.set_models(none(), cx);
+                }
                 assert!(!workspace.retry_models(soon, cx));
                 assert!(workspace.retry_models(later, cx));
                 assert!(!workspace.retry_models(later, cx));

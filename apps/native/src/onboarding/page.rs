@@ -201,8 +201,8 @@ impl Onboarding {
                 .await;
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| {
-                    workspace.set_models(models, cx);
                     workspace.set_providers(status);
+                    workspace.set_models(models, cx);
                     cx.notify();
                 });
                 this.rechecking.remove(provider);

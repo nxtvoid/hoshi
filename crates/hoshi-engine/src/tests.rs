@@ -12225,7 +12225,7 @@ fn a_turn_after_the_account_changed_under_the_last_one_runs_in_another_process()
 }
 
 #[test]
-fn a_changed_account_doesnt_end_a_process_with_a_run_its_agent_scheduled() {
+fn a_message_after_the_account_changed_replaces_a_process_that_only_awaits_a_scheduled_run() {
     let (harness, process) = leave_dev_server_running("outdated-scheduled");
     *process.awaits_work.lock().unwrap() = true;
     process.report(ProviderOutput::BackgroundTasks {
@@ -12233,25 +12233,26 @@ fn a_changed_account_doesnt_end_a_process_with_a_run_its_agent_scheduled() {
         waiting: false,
     });
     harness.engine.forget_models(DEFAULT_PROVIDER);
+    assert!(!*process.closed.lock().unwrap());
 
     harness.send("t", "m2", "meanwhile, say hi");
-    let outcome = harness.wait_for_turn_end();
+    harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
 
-    assert!(
-        matches!(
-            outcome,
-            TurnOutcome::Failed {
-                reason: TurnFailure::BackgroundWorkRunning { .. }
-            }
-        ),
-        "{outcome:?}"
-    );
-    assert!(!*process.closed.lock().unwrap());
+    assert!(*process.closed.lock().unwrap());
+    assert!(process.continued.lock().unwrap().is_empty());
+    assert_eq!(*process.spawned.lock().unwrap(), 2);
+    assert!(lock(&harness.engine.state).outdated_processes.is_empty());
+}
+
+#[test]
+fn a_process_that_ended_is_no_longer_outdated() {
+    let (harness, _process) = leave_dev_server_running("outdated-ended");
+    harness.engine.forget_models(DEFAULT_PROVIDER);
+    assert!(lock(&harness.engine.state).outdated_processes.contains("t"));
+
     lock(&harness.engine.state).close_lingering("t");
-    assert!(
-        lock(&harness.engine.state).outdated_processes.is_empty(),
-        "a process that ended is no longer outdated"
-    );
+
+    assert!(lock(&harness.engine.state).outdated_processes.is_empty());
 }
 
 /// Thread `t` on `database` left the dev server running and hoshi quit, `awaited` when
