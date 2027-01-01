@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45 * 60);
@@ -48,11 +48,7 @@ pub(crate) fn write_failed(_: io::Error) -> UpdateFailure {
 }
 
 pub(crate) fn unique() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|since| since.as_nanos())
-        .unwrap_or_default();
-    format!("{}-{nanos}", std::process::id())
+    uuid::Uuid::new_v4().to_string()
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

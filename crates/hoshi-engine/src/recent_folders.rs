@@ -184,11 +184,8 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     fn scratch() -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("hoshi-recent-{}-{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hoshi-recent-{}", crate::delegation::new_id()));
         fs::create_dir_all(&dir).unwrap();
         dunce::canonicalize(dir).unwrap()
     }

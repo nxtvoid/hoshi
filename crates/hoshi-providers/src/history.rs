@@ -196,14 +196,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "hoshi-history-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = std::env::temp_dir().join(format!("hoshi-history-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
