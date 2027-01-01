@@ -958,3 +958,35 @@ fn a_health_check_doesnt_undo_one_started_after_it() {
 
     assert_eq!(account_of(&engine), Some(ProviderAccountStatus::Ready));
 }
+
+#[cfg(windows)]
+#[test]
+fn models_let_go_stay_so_when_their_file_cant_be_removed() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_AND_WRITE: u32 = 3;
+
+    let dir = scratch_dir("models-not-removed");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    engine.set_adapters(vec![Arc::new(GatedModels {
+        gate: Mutex::new(None),
+        asked: AtomicUsize::new(0),
+    })]);
+    assert_eq!(engine.provider_models()[0].models.len(), 1);
+    let file = lock(&engine.state)
+        .provider_cache_dir
+        .join(format!("{OTHER_PROVIDER}.json"));
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_AND_WRITE)
+        .open(&file)
+        .unwrap();
+
+    engine.forget_models(OTHER_PROVIDER);
+
+    assert!(file.exists());
+    assert!(engine.known_provider_models().is_empty());
+    drop(held);
+    engine.provider_models();
+    assert_eq!(engine.known_provider_models().len(), 1);
+}

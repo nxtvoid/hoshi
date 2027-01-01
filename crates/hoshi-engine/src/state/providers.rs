@@ -107,10 +107,17 @@ impl State {
     /// The models `provider` offers as last listed, without asking its CLI.
     pub(crate) fn known_models(&self, provider: &str) -> Option<ProviderModels> {
         let adapter = self.adapter_for(provider)?;
-        let kept = provider_cache::read(&self.provider_cache_dir, provider);
+        let kept = self.kept_models(provider);
         adapter
             .live_catalog()
             .or_else(|| provider_cache::hydrate(adapter.offline_models(), kept))
+    }
+
+    /// What was kept of `provider`'s models, unless they were let go.
+    pub(crate) fn kept_models(&self, provider: &str) -> Option<ProviderModels> {
+        (!self.stale_kept_models.contains(provider))
+            .then(|| provider_cache::read(&self.provider_cache_dir, provider))
+            .flatten()
     }
 
     /// [`State::known_models`] for a list that couldn't be read now; `None` when the provider
@@ -130,7 +137,9 @@ impl State {
             .model_generations
             .entry(provider.to_owned())
             .or_default() += 1;
-        provider_cache::remove(&self.provider_cache_dir, provider);
+        if !provider_cache::remove(&self.provider_cache_dir, provider) {
+            self.stale_kept_models.insert(provider.to_owned());
+        }
         let running: Vec<String> = self
             .turns
             .keys()

@@ -38,13 +38,14 @@ pub(crate) fn write(dir: &Path, catalog: &ProviderModels) -> io::Result<()> {
     })
 }
 
-/// Lets go of what was kept of `provider`, as when its account changes.
-pub(crate) fn remove(dir: &Path, provider: &str) {
+/// Lets go of what was kept of `provider`, as when its account changes; whether it is gone.
+pub(crate) fn remove(dir: &Path, provider: &str) -> bool {
     match fs::remove_file(path(dir, provider)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             eprintln!("hoshi: failed to forget the models of {provider}: {error}");
+            false
         }
-        _ => {}
+        _ => true,
     }
 }
 

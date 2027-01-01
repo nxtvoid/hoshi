@@ -395,6 +395,8 @@ struct State {
     account_checks: HashMap<String, u64>,
     /// Counts the times each provider's models were let go, so a list read before isn't kept.
     model_generations: HashMap<String, u64>,
+    /// The providers whose kept models were let go but couldn't be removed from disk.
+    stale_kept_models: HashSet<String>,
     /// The threads whose process started with an account or setup that changed since, so their
     /// next turn runs in another.
     outdated_processes: HashSet<String>,
@@ -897,6 +899,7 @@ impl Engine {
             sign_in_generations: HashMap::new(),
             account_checks: HashMap::new(),
             model_generations: HashMap::new(),
+            stale_kept_models: HashSet::new(),
             outdated_processes: HashSet::new(),
             held_account_checks: HashMap::new(),
             session_moves: HashMap::new(),

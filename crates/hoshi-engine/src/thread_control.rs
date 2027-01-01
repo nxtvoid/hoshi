@@ -414,6 +414,13 @@ impl State {
         if let Some(read) = read {
             self.refuse_above_limit(caller, &thread)?;
             let target = self.settle_target(read);
+            if text_argument(arguments, "provider").is_none() && target.provider != thread.provider
+            {
+                return Err(format!(
+                    "thread {} changed provider meanwhile: try again",
+                    thread.id
+                ));
+            }
             let picked = delegation::child_model(&thread, &target, arguments)?;
             let choice = ModelChoice {
                 provider: target.provider,

@@ -64,6 +64,8 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an `agy` that didn't answer isn't asked again.
 const VERSION_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a failed read of the models isn't tried again.
+const MODELS_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How long the models last read stand.
 const MODELS_FRESH_FOR: Duration = Duration::from_secs(30 * 60);
 /// `agy usage` unpacks the whole CLI each time it runs, so its limits are read sparingly.
@@ -111,6 +113,8 @@ struct KeptModels {
     /// Counts the times they were let go, so a read from before one isn't kept.
     generation: u64,
     read: Option<ReadModels>,
+    /// The executable that failed to list them, and when.
+    failed: Option<(Option<Executable>, Instant)>,
 }
 
 /// The models a session offered, and the executable that ran it.
@@ -187,6 +191,13 @@ fn file_id(path: &Path, _: &std::fs::Metadata) -> Option<(u64, u64)> {
     let file = std::fs::File::open(path).ok()?;
     let information = winapi_util::file::information(&file).ok()?;
     Some((information.volume_serial_number(), information.file_index()))
+}
+
+fn no_models() -> ProviderModels {
+    ProviderModels {
+        provider: PROVIDER.into(),
+        ..ProviderModels::default()
+    }
 }
 
 impl AntigravityAdapter {
@@ -396,10 +407,17 @@ impl AntigravityAdapter {
         }
     }
 
-    /// The models last read, while they stand for `executable`.
+    /// The models last read, while they stand for `executable` or it just failed to list them.
     fn fresh_models(&self, executable: Option<&Executable>) -> Option<ProviderModels> {
-        lock(&self.models)
-            .read
+        let kept = lock(&self.models);
+        let failed = kept.failed.as_ref().is_some_and(|(failed, at)| {
+            failed.as_ref() == executable && at.elapsed() < MODELS_RETRY_AFTER
+        });
+        if failed {
+            let last = kept.read.as_ref().map(|read| read.models.clone());
+            return Some(last.unwrap_or_else(no_models));
+        }
+        kept.read
             .as_ref()
             .filter(|read| {
                 read.executable.as_ref() == executable && read.at.elapsed() < MODELS_FRESH_FOR
@@ -414,13 +432,9 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn models(&self) -> ProviderModels {
-        let none = || ProviderModels {
-            provider: PROVIDER.into(),
-            ..ProviderModels::default()
-        };
         if !self.offers_models() {
             self.invalidate_models();
-            return none();
+            return no_models();
         }
         let executable = || self.binary().as_deref().and_then(Executable::of);
         if let Some(models) = self.fresh_models(executable().as_ref()) {
@@ -430,7 +444,7 @@ impl ProviderAdapter for AntigravityAdapter {
         let generation = lock(&self.models).generation;
         if !self.offers_models() {
             self.invalidate_models();
-            return none();
+            return no_models();
         }
         let executable = executable();
         if let Some(models) = self.fresh_models(executable.as_ref()) {
@@ -441,25 +455,30 @@ impl ProviderAdapter for AntigravityAdapter {
             .is_err_and(|reason| !matches!(reason, Unrunnable::Silent))
         {
             self.invalidate_models();
-            return none();
+            return no_models();
         }
         let read = self
             .probe()
             .map(|(session, levels)| catalog::catalog(&session, &levels))
             .filter(|models| !models.models.is_empty());
         let mut kept = lock(&self.models);
-        if kept.generation == generation
-            && let Some(models) = read
-        {
-            kept.read = Some(ReadModels {
-                models,
-                executable,
-                at: Instant::now(),
-            });
+        if kept.generation == generation {
+            let at = Instant::now();
+            match read {
+                Some(models) => {
+                    kept.failed = None;
+                    kept.read = Some(ReadModels {
+                        models,
+                        executable,
+                        at,
+                    });
+                }
+                None => kept.failed = Some((executable, at)),
+            }
         }
         kept.read
             .as_ref()
-            .map_or_else(none, |read| read.models.clone())
+            .map_or_else(no_models, |read| read.models.clone())
     }
 
     fn offers_models(&self) -> bool {
@@ -470,6 +489,7 @@ impl ProviderAdapter for AntigravityAdapter {
         let mut kept = lock(&self.models);
         kept.generation = kept.generation.wrapping_add(1);
         kept.read = None;
+        kept.failed = None;
     }
 
     fn installation(&self) -> Option<Installation> {

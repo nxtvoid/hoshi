@@ -2292,6 +2292,7 @@ impl Flaky {
         #[cfg(not(windows))]
         {
             use std::os::unix::fs::PermissionsExt;
+            let program = program.to_string().replace('\'', r"'\''");
             std::fs::write(
                 &self.script,
                 format!(
@@ -2391,6 +2392,12 @@ fn models_that_cant_be_read_again_stay_until_signing_out() {
     assert_eq!(flaky.models(), ["gemini-test"]);
 
     std::fs::remove_file(&mute).unwrap();
+    assert_eq!(flaky.models(), ["gemini-test"]);
+    assert_eq!(
+        flaky.sessions(),
+        1,
+        "a read that just failed isn't repeated"
+    );
     flaky.adapter.sign_out().unwrap();
     assert!(flaky.models().is_empty());
 }

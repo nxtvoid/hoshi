@@ -544,7 +544,7 @@ impl Engine {
             .iter()
             .filter(|adapter| adapter.offers_models())
             .collect();
-        let state = lock(&self.state);
+        let mut state = lock(&self.state);
         for catalog in &mut catalogs {
             let provider = catalog.provider.clone();
             let current = offering
@@ -569,11 +569,13 @@ impl Engine {
                 }
                 continue;
             }
-            if let Err(error) = provider_cache::write(&state.provider_cache_dir, catalog) {
-                eprintln!(
-                    "hoshi: failed to keep the models of {}: {error}",
-                    catalog.provider
-                );
+            match provider_cache::write(&state.provider_cache_dir, catalog) {
+                Ok(()) => {
+                    state.stale_kept_models.remove(&provider);
+                }
+                Err(error) => {
+                    eprintln!("hoshi: failed to keep the models of {provider}: {error}");
+                }
             }
         }
         catalogs.extend(
@@ -590,14 +592,17 @@ impl Engine {
     /// first: its offline catalog, then what [`Engine::provider_models`] last kept. Providers
     /// with neither are left out.
     pub fn known_provider_models(&self) -> Vec<ProviderModels> {
-        let (adapters, cache_dir) = {
+        let adapters: Vec<_> = {
             let state = lock(&self.state);
-            (state.adapters.clone(), state.provider_cache_dir.clone())
+            state
+                .adapters
+                .iter()
+                .map(|adapter| (adapter.clone(), state.kept_models(adapter.provider())))
+                .collect()
         };
         let mut catalogs: Vec<ProviderModels> = adapters
-            .iter()
-            .filter_map(|adapter| {
-                let kept = provider_cache::read(&cache_dir, adapter.provider());
+            .into_iter()
+            .filter_map(|(adapter, kept)| {
                 let catalog = adapter
                     .live_catalog()
                     .or_else(|| provider_cache::hydrate(adapter.offline_models(), kept))?;
