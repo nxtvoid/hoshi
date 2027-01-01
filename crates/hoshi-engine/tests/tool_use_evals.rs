@@ -18,7 +18,9 @@ use hoshi_core::{
     ThreadWorkspace, TurnFailure,
 };
 use hoshi_engine::{Engine, Notification, Notify, PastedImage};
-use hoshi_forge::{Forge, ForgeError, NewPullRequest, PullRequestFile, RepositoryRef};
+use hoshi_forge::{
+    Forge, ForgeError, NewPullRequest, PullRequestConversation, PullRequestFile, RepositoryRef,
+};
 use hoshi_providers::{
     ClaudeCodeAdapter, CodexAdapter, OutputSink, ProviderAdapter, RunningTurn, TurnRequest,
 };
@@ -345,6 +347,26 @@ impl Forge for BitbucketPullRequest {
             timeline: Vec::new(),
             tasks: Vec::new(),
             merge_blockers: Vec::new(),
+        })
+    }
+    fn pull_request_conversation(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+        comments: bool,
+    ) -> Result<PullRequestConversation, ForgeError> {
+        let summary = self.summary();
+        let detail = self.pull_request_detail(repository, number)?;
+        Ok(PullRequestConversation {
+            number: summary.number,
+            url: summary.url,
+            author: summary.author,
+            body: detail.body,
+            review_threads: if comments {
+                detail.review_threads
+            } else {
+                Vec::new()
+            },
         })
     }
     fn pull_request_files(

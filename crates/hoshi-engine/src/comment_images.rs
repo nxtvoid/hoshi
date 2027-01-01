@@ -9,6 +9,9 @@ const MAX_ALT_BYTES: usize = 500;
 const MAX_URL_BYTES: usize = 2_000;
 const ID_CHARS: usize = 6;
 
+/// The owner of the images in a pull request's description.
+pub(crate) const DESCRIPTION: &str = "description";
+
 /// `body` with each image only a browser can load replaced by its id, and those images, each
 /// once. An id is `owner`, the comment it is in, and part of its address's hash, so it stays
 /// the same when the comment is edited.

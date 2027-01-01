@@ -8,7 +8,10 @@ mod patch;
 mod pipelines;
 mod scopes;
 
-use crate::{CheckLogs, Forge, ForgeError, NewPullRequest, PullRequestFile, RepositoryRef};
+use crate::{
+    CheckLogs, Forge, ForgeError, NewPullRequest, PullRequestConversation, PullRequestFile,
+    RepositoryRef,
+};
 use actions::Plan;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -1326,6 +1329,33 @@ impl Forge for Bitbucket {
         })
     }
 
+    fn pull_request_conversation(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+        comments: bool,
+    ) -> Result<PullRequestConversation, ForgeError> {
+        let (raw, comments) = std::thread::scope(|scope| {
+            let comments = comments.then(|| scope.spawn(|| self.comments(repository, number)));
+            let raw = self.get::<RawPullRequest>(&pull_request_path(repository, number));
+            let comments = comments.map_or(Ok(Vec::new()), |comments| {
+                comments.join().unwrap_or_else(|_| {
+                    Err(ForgeError::Unexpected("comments read panicked".into()))
+                })
+            });
+            (raw, comments)
+        });
+        let (raw, comments) = (raw?, comments?);
+        let url = raw.url();
+        Ok(PullRequestConversation {
+            number: raw.id,
+            author: raw.author.as_ref().and_then(User::login),
+            body: raw.body(),
+            review_threads: model::review_threads(&comments, &url),
+            url,
+        })
+    }
+
     fn pull_request_files(
         &self,
         repository: &RepositoryRef,
@@ -1564,6 +1594,86 @@ mod tests {
         assert_eq!(reads(&api), 2);
         assert_eq!(additions(), 4);
         assert_eq!(reads(&api), 2, "counted once per head");
+    }
+
+    #[test]
+    fn a_conversation_reads_only_the_pull_request_and_its_comments() {
+        let page = "https://bitbucket.org/acme/shop/pull-requests/3";
+        let pull_request = json!({
+            "id": 3, "title": "Fix", "state": "OPEN", "updated_on": "2026-11-07T10:00:00+00:00",
+            "author": { "nickname": "ana" },
+            "description": "Before ![](https://bitbucket.org/acme/shop/images/1.png){: data-layout='center' }",
+            "summary": { "raw": "Before ![](https://bitbucket.org/acme/shop/images/1.png){: data-layout='center' }" },
+            "links": { "html": { "href": page } },
+            "source": { "branch": { "name": "fix" }, "commit": { "hash": "1234567890ab" } },
+            "destination": { "branch": { "name": "main" } },
+        })
+        .to_string();
+        let read = format!("GET {PULL_REQUEST}");
+        let comments = format!("{read}/comments?pagelen=50");
+        let more = format!("{comments}&page=2");
+        let api = crate::fake::FakeApi::start([(read.as_str(), 200, pull_request.as_str())]);
+        let first = json!({
+            "values": [{
+                "id": 7, "content": { "raw": "Cut off" }, "user": { "nickname": "bo" },
+                "created_on": "2026-11-07T10:01:00+00:00",
+                "inline": { "path": "a.rs", "from": null, "to": 4 },
+                "links": { "html": { "href": format!("{page}#comment-7") } },
+            }],
+            "next": format!("{}{PULL_REQUEST}/comments?pagelen=50&page=2", api.url),
+        });
+        let second = json!({
+            "values": [
+                { "id": 8, "content": { "raw": "Same here" },
+                  "created_on": "2026-11-07T10:02:00+00:00" },
+                { "id": 9, "content": { "raw": "Gone" }, "deleted": true,
+                  "created_on": "2026-11-07T10:03:00+00:00" },
+            ],
+        });
+        api.answer(&comments, 200, &first.to_string());
+        api.answer(&more, 200, &second.to_string());
+        let (bitbucket, repository) = (api.bitbucket(), crate::fake::repository());
+        let conversation = |comments| bitbucket.pull_request_conversation(&repository, 3, comments);
+        let asked =
+            || -> Vec<String> { api.requests().into_iter().map(|(asked, _)| asked).collect() };
+
+        let described = conversation(false).unwrap();
+        assert_eq!(asked(), [read.as_str()]);
+        assert_eq!(described.review_threads, []);
+
+        let whole = conversation(true).unwrap();
+        let mut requests = asked().split_off(1);
+        requests.sort();
+        assert_eq!(requests, [read.as_str(), &comments, &more]);
+        assert_eq!(whole.body, described.body);
+        assert_eq!(whole.url, page);
+        let urls: Vec<&str> = whole
+            .review_threads
+            .iter()
+            .map(|thread| thread.comments[0].url.as_str())
+            .collect();
+        assert_eq!(urls, [format!("{page}#comment-7").as_str(), page]);
+
+        api.answer(&format!("{read}?{WITH_STRATEGIES}"), 200, &pull_request);
+        let detail = bitbucket.pull_request_detail(&repository, 3).unwrap();
+        let summary = bitbucket.pull_request(&repository, 3).unwrap();
+        let from_detail = PullRequestConversation {
+            number: summary.number,
+            url: summary.url,
+            author: summary.author,
+            body: detail.body,
+            review_threads: detail.review_threads,
+        };
+        assert_eq!(whole, from_detail);
+
+        api.answer(&comments, 403, "{}");
+        assert!(matches!(
+            conversation(true),
+            Err(ForgeError::Forbidden { .. })
+        ));
+        assert_eq!(conversation(false), Ok(described));
+        api.answer(&read, 404, "{}");
+        assert_eq!(conversation(false), Err(ForgeError::NotFound));
     }
 
     #[test]
