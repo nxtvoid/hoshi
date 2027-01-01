@@ -25,8 +25,30 @@ pub(crate) fn configure_thread(
 ) -> Result<Value, String> {
     let shared = state.upgrade().ok_or("hoshi is closing")?;
     let asked = lock(&shared).configure_target(caller, arguments)?;
-    let read = asked.map(delegation::AskedTarget::read);
+    let read = asked.map(AskedSetting::read);
     lock(&shared).configure(caller, arguments, read)
+}
+
+/// What a `thread_configure` call sets a thread to run on, before its models are read.
+struct AskedSetting {
+    target: delegation::AskedTarget,
+    /// What the thread ran on when it was asked.
+    shown: Option<ModelChoice>,
+}
+
+struct ReadSetting {
+    target: delegation::ReadTarget,
+    shown: Option<ModelChoice>,
+}
+
+impl AskedSetting {
+    /// Can run the provider's CLI.
+    fn read(self) -> ReadSetting {
+        ReadSetting {
+            target: self.target.read(),
+            shown: self.shown,
+        }
+    }
 }
 
 fn text_argument<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
@@ -380,7 +402,7 @@ impl State {
         arguments: &Value,
     ) -> Result<Value, String> {
         let asked = self.configure_target(caller, arguments)?;
-        let read = asked.map(delegation::AskedTarget::read);
+        let read = asked.map(AskedSetting::read);
         self.configure(caller, arguments, read)
     }
 
@@ -389,7 +411,7 @@ impl State {
         &self,
         caller: &str,
         arguments: &Value,
-    ) -> Result<Option<delegation::AskedTarget>, String> {
+    ) -> Result<Option<AskedSetting>, String> {
         let thread = self.target_thread(caller, arguments)?;
         let sets = ["provider", "model", "effort"]
             .iter()
@@ -398,7 +420,15 @@ impl State {
             return Ok(None);
         }
         self.refuse_above_limit(caller, &thread)?;
-        self.delegation_target(&thread.id, arguments).map(Some)
+        let shown = self.shown_choice(&thread.id);
+        let mut arguments = arguments.clone();
+        if text_argument(&arguments, "provider").is_none()
+            && let Some(shown) = &shown
+        {
+            arguments["provider"] = json!(shown.provider);
+        }
+        let target = self.delegation_target(&thread.id, &arguments)?;
+        Ok(Some(AskedSetting { target, shown }))
     }
 
     /// `thread_configure`: what a thread's next turn runs on; or sets its provider, model or
@@ -407,19 +437,29 @@ impl State {
         &mut self,
         caller: &str,
         arguments: &Value,
-        read: Option<delegation::ReadTarget>,
+        read: Option<ReadSetting>,
     ) -> Result<Value, String> {
-        let thread = self.target_thread(caller, arguments)?;
+        let mut thread = self.target_thread(caller, arguments)?;
         let sets = read.is_some();
         if let Some(read) = read {
             self.refuse_above_limit(caller, &thread)?;
-            let target = self.settle_target(read);
-            if text_argument(arguments, "provider").is_none() && target.provider != thread.provider
-            {
+            let shown = self.shown_choice(&thread.id);
+            if text_argument(arguments, "provider").is_none() && shown != read.shown {
                 return Err(format!(
-                    "thread {} changed provider meanwhile: try again",
+                    "what thread {} runs on changed meanwhile: try again",
                     thread.id
                 ));
+            }
+            if let Some(shown) = shown {
+                thread.provider = shown.provider;
+                thread.model = shown.model;
+                thread.effort = shown.effort;
+                thread.fast_mode = shown.fast_mode;
+                thread.ultracode = shown.ultracode;
+            }
+            let target = self.settle_target(read.target);
+            if target.provider != thread.provider && self.adapter_for(&target.provider).is_none() {
+                return Err(format!("{} was turned off meanwhile", target.provider));
             }
             let picked = delegation::child_model(&thread, &target, arguments)?;
             let choice = ModelChoice {

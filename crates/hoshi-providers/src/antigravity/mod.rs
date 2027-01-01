@@ -450,12 +450,17 @@ impl ProviderAdapter for AntigravityAdapter {
         if let Some(models) = self.fresh_models(executable.as_ref()) {
             return models;
         }
-        if self
-            .runnable()
-            .is_err_and(|reason| !matches!(reason, Unrunnable::Silent))
-        {
-            self.invalidate_models();
-            return no_models();
+        match self.runnable() {
+            Ok(_) => {}
+            Err(Unrunnable::Silent) => {
+                let kept = lock(&self.models);
+                let last = kept.read.as_ref().map(|read| read.models.clone());
+                return last.unwrap_or_else(no_models);
+            }
+            Err(_) => {
+                self.invalidate_models();
+                return no_models();
+            }
         }
         let read = self
             .probe()

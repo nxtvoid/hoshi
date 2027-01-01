@@ -2347,9 +2347,11 @@ fn an_agy_that_doesnt_answer_couldnt_be_checked_and_is_asked_again() {
         flaky.adapter.start_sign_in().err(),
         Some(ProviderSignInFailure::SpawnFailed)
     ));
+    assert!(flaky.models().is_empty());
 
     flaky.set_broken(false);
     std::thread::sleep(Duration::from_millis(5_100));
+    assert_eq!(flaky.models(), ["gemini-test"]);
     assert_eq!(flaky.adapter.account_status(), ProviderAccountStatus::Ready);
 
     std::fs::remove_file(&flaky.script).unwrap();
@@ -2386,7 +2388,7 @@ fn models_that_cant_be_read_again_stay_until_signing_out() {
     flaky.set_broken(false);
     let mute = flaky.run.profile.join("mute");
     std::fs::write(&mute, "").unwrap();
-    flaky.install("a third build");
+    flaky.install("one more, longer build");
     flaky.adapter.forget_version();
     assert_eq!(flaky.adapter.account_status(), ProviderAccountStatus::Ready);
     assert_eq!(flaky.models(), ["gemini-test"]);

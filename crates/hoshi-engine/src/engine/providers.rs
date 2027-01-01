@@ -168,6 +168,7 @@ impl Engine {
         for (adapter, account, login) in accounts {
             let provider = adapter.provider();
             if !state.is_current_adapter(adapter)
+                || state.updating.contains(provider)
                 || state.account_checks.get(provider) != checks.get(provider)
             {
                 continue;

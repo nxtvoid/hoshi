@@ -12224,6 +12224,36 @@ fn a_turn_after_the_account_changed_under_the_last_one_runs_in_another_process()
     assert_eq!(*process.continued.lock().unwrap(), ["once more"]);
 }
 
+#[test]
+fn a_changed_account_doesnt_end_a_process_with_a_run_its_agent_scheduled() {
+    let (harness, process) = leave_dev_server_running("outdated-scheduled");
+    *process.awaits_work.lock().unwrap() = true;
+    process.report(ProviderOutput::BackgroundTasks {
+        tasks: Vec::new(),
+        waiting: false,
+    });
+    harness.engine.forget_models(DEFAULT_PROVIDER);
+
+    harness.send("t", "m2", "meanwhile, say hi");
+    let outcome = harness.wait_for_turn_end();
+
+    assert!(
+        matches!(
+            outcome,
+            TurnOutcome::Failed {
+                reason: TurnFailure::BackgroundWorkRunning { .. }
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(!*process.closed.lock().unwrap());
+    lock(&harness.engine.state).close_lingering("t");
+    assert!(
+        lock(&harness.engine.state).outdated_processes.is_empty(),
+        "a process that ended is no longer outdated"
+    );
+}
+
 /// Thread `t` on `database` left the dev server running and hoshi quit, `awaited` when
 /// its agent waited for it.
 fn quit_with_dev_server_running(name: &str, database: &Path, awaited: bool) {
