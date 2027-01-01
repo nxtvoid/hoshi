@@ -5659,14 +5659,7 @@ fn a_secret_the_user_saves_reaches_the_agent_as_a_file_only() {
 
 /// A pull request with a comment that has two images, `41-74286b` and `41-c4a0ad`, and
 /// another that repeats the first one, `42-74286b`.
-fn pull_request_with_images() -> (PullRequest, PullRequestDetail) {
-    let pull_request = FakeBitbucket::pull_request(&hoshi_forge::NewPullRequest {
-        head: "fix/login".into(),
-        base: "main".into(),
-        title: "Fix the login".into(),
-        body: String::new(),
-        draft: false,
-    });
+fn pull_request_with_images() -> hoshi_forge::PullRequestConversation {
     let image =
         |name: &str| format!("![](https://bitbucket.org/%7B%7D/%7Bshop%7D/images/{name}.png)");
     let comment = |id: &str, body: String| hoshi_core::ReviewComment {
@@ -5679,19 +5672,11 @@ fn pull_request_with_images() -> (PullRequest, PullRequestDetail) {
         mentions: Vec::new(),
     };
     let cut_off = format!("Cut off,\nbefore {} and after {}", image("1"), image("2"));
-    let detail = PullRequestDetail {
-        supports: hoshi_core::PullRequestSupport::github(),
-        forge_id: "12".into(),
-        repository: "acme/shop".into(),
-        mergeability: hoshi_core::Mergeability::Mergeable,
-        merge_methods: Vec::new(),
-        can_edit: true,
+    hoshi_forge::PullRequestConversation {
+        number: 12,
+        url: "https://bitbucket.org/acme/shop/pull-requests/12".into(),
+        author: Some("ana".into()),
         body: String::new(),
-        changed_files: 1,
-        reviewers: Vec::new(),
-        voters: Vec::new(),
-        labels: Vec::new(),
-        checks: Vec::new(),
         review_threads: vec![hoshi_core::ReviewThread {
             id: "41".into(),
             path: Some("src/login.css".into()),
@@ -5700,12 +5685,7 @@ fn pull_request_with_images() -> (PullRequest, PullRequestDetail) {
             resolved: false,
             comments: vec![comment("41", cut_off), comment("42", image("1"))],
         }],
-        pending_comments: Vec::new(),
-        timeline: Vec::new(),
-        tasks: Vec::new(),
-        merge_blockers: Vec::new(),
-    };
-    (pull_request, detail)
+    }
 }
 
 fn ask_for_images(
@@ -5715,7 +5695,7 @@ fn ask_for_images(
 ) -> thread::JoinHandle<Result<serde_json::Value, String>> {
     let state = Arc::downgrade(&harness.engine.state);
     let asked = lock(&harness.engine.state).agent_moment(thread_id);
-    let (pull_request, detail) = pull_request_with_images();
+    let conversation = pull_request_with_images();
     thread::spawn(move || {
         let arguments = serde_json::json!({ "images": images });
         image_requests::request_images(
@@ -5723,8 +5703,7 @@ fn ask_for_images(
             thread_id,
             &asked,
             Vec::new(),
-            &pull_request,
-            &detail,
+            &conversation,
             &arguments,
         )
     })
@@ -5841,18 +5820,10 @@ fn an_image_skipped_while_the_pull_request_was_read_is_not_asked_for_again() {
     first.join().unwrap().unwrap();
 
     let state = Arc::downgrade(&harness.engine.state);
-    let (pull_request, detail) = pull_request_with_images();
+    let conversation = pull_request_with_images();
     let arguments = serde_json::json!({ "images": ["41-74286b", "41-c4a0ad"] });
     let again = thread::spawn(move || {
-        image_requests::request_images(
-            &state,
-            "t",
-            &asked,
-            earlier,
-            &pull_request,
-            &detail,
-            &arguments,
-        )
+        image_requests::request_images(&state, "t", &asked, earlier, &conversation, &arguments)
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     while !again.is_finished() {
@@ -5993,6 +5964,68 @@ fn an_image_the_user_pastes_reaches_the_agent_and_is_not_asked_for_again() {
         })
         .collect();
     assert_eq!(given, [Some(1), Some(0), Some(1)]);
+}
+
+#[test]
+fn an_agent_gets_the_images_it_read_of_even_when_the_comments_fail() {
+    let (harness, forge) = bitbucket_harness("comment-images-tool");
+    harness.send("t", "m1", "address the comments");
+    let shot = |name: &str| format!("https://bitbucket.org/acme/shop/images/{name}.png");
+    let id = |owner: &str, name: &str| {
+        let (_, images) = comment_images::mark(owner, &format!("![]({})", shot(name)));
+        images[0].id.clone()
+    };
+    let (described, commented) = (id("description", "1"), id("41", "2"));
+    *forge.detail.lock().unwrap() = Some(PullRequestDetail {
+        body: format!("Before ![]({})", shot("1")),
+        review_threads: pull_request_with_images().review_threads,
+        ..bitbucket_detail()
+    });
+    if let Some(detail) = forge.detail.lock().unwrap().as_mut() {
+        detail.review_threads[0].comments[0].body = format!("After ![]({})", shot("2"));
+    }
+    let call = |tool: &'static str, arguments: serde_json::Value| {
+        let state = Arc::downgrade(&harness.engine.state);
+        thread::spawn(move || bitbucket_tools::call(&state, "t", tool, &arguments))
+    };
+    let ask = |images: &[&String]| {
+        call(
+            "pull_request_images",
+            serde_json::json!({ "number": 12, "images": images }),
+        )
+    };
+    let read = call("pull_request_read", serde_json::json!({ "number": 12 }));
+    let read = read.join().unwrap().unwrap().to_string();
+    for id in [&described, &commented] {
+        assert!(read.contains(&format!("[image {id}]")), "{read}");
+    }
+
+    let both = ask(&[&described, &commented]);
+    let (card, comments) = opened_image_card(&harness);
+    let asked: Vec<&str> = comments
+        .iter()
+        .flat_map(|comment| &comment.images)
+        .map(|image| image.id.as_str())
+        .collect();
+    assert_eq!(asked, [&described, &commented]);
+    let answer = |card: &str, images: &[PastedImage]| {
+        harness
+            .engine
+            .answer_image_request("t", card, images)
+            .unwrap();
+    };
+    answer(&card, &[pasted(&commented, b"after")]);
+    let both = both.join().unwrap().unwrap();
+    assert_eq!(both["images"][0]["id"], serde_json::json!(commented));
+
+    forge.comments_fail.store(true, Ordering::Relaxed);
+    let unread = ask(&[&described, &commented]).join().unwrap().unwrap_err();
+    assert!(unread.contains("timed out"), "{unread}");
+    let alone = ask(&[&described]);
+    let (card, _) = opened_image_card(&harness);
+    answer(&card, &[pasted(&described, b"before")]);
+    let alone = alone.join().unwrap().unwrap();
+    assert_eq!(alone["images"][0]["id"], serde_json::json!(described));
 }
 
 #[test]
@@ -6161,15 +6194,14 @@ fn late_call(
     let (state, asked) = (Arc::downgrade(&harness.engine.state), asked.clone());
     let (ended, answer) = mpsc::channel();
     thread::spawn(move || {
-        let (pull_request, detail) = pull_request_with_images();
+        let conversation = pull_request_with_images();
         let arguments = serde_json::json!({ "images": ["41-74286b"] });
         let _ = ended.send(image_requests::request_images(
             &state,
             "t",
             &asked,
             Vec::new(),
-            &pull_request,
-            &detail,
+            &conversation,
             &arguments,
         ));
     });
@@ -6303,6 +6335,8 @@ struct FakeBitbucket {
     unreadable_after: std::sync::atomic::AtomicBool,
     opened: Mutex<Vec<hoshi_forge::NewPullRequest>>,
     opened_in: Mutex<Vec<RepositoryRef>>,
+    /// The comments of pull requests can't be read alone.
+    comments_fail: std::sync::atomic::AtomicBool,
     /// The detail of every opened pull request, when they have one.
     detail: Mutex<Option<PullRequestDetail>>,
     acted: Mutex<Vec<PullRequestAction>>,
@@ -6443,6 +6477,29 @@ impl Forge for FakeBitbucket {
         self.looked_up();
         let detail = self.detail.lock().unwrap().clone();
         detail.ok_or(ForgeError::NotFound)
+    }
+    fn pull_request_conversation(
+        &self,
+        repository: &RepositoryRef,
+        number: u32,
+        comments: bool,
+    ) -> Result<hoshi_forge::PullRequestConversation, ForgeError> {
+        if comments && self.comments_fail.load(Ordering::Relaxed) {
+            return Err(ForgeError::Network("timed out".into()));
+        }
+        let summary = self.pull_request(repository, number)?;
+        let detail = self.pull_request_detail(repository, number)?;
+        Ok(hoshi_forge::PullRequestConversation {
+            number: summary.number,
+            url: summary.url,
+            author: summary.author,
+            body: detail.body,
+            review_threads: if comments {
+                detail.review_threads
+            } else {
+                Vec::new()
+            },
+        })
     }
     fn pull_request_files(
         &self,

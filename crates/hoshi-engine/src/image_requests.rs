@@ -3,13 +3,13 @@
 
 use crate::agent_repository::Moment;
 use crate::attachments::MAX_BYTES;
-use crate::comment_images::{self, address_hash};
+use crate::comment_images::{self, DESCRIPTION, address_hash};
 use crate::secret_requests::{Asked, Card, DEFAULT_WAIT, Waits, join, open, settle, wait_all};
 use crate::{Engine, State, delegation, lock};
 use hoshi_core::{
-    Command, CommandError, CommentImage, ImageComment, ItemContent, PullRequest, PullRequestDetail,
-    RequestResponse, RequestStatus,
+    Command, CommandError, CommentImage, ImageComment, ItemContent, RequestResponse, RequestStatus,
 };
+use hoshi_forge::PullRequestConversation;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,25 +31,36 @@ pub struct PastedImage {
     pub bytes: Vec<u8>,
 }
 
+/// Whether any image a call asks for is in a comment, not in the description.
+pub(crate) fn asks_for_comments(arguments: &Value) -> bool {
+    let in_description = |id: &str| {
+        id.strip_prefix(DESCRIPTION)
+            .is_some_and(|rest| rest.starts_with('-'))
+    };
+    arguments["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|id| !in_description(id))
+}
+
 /// The images of a pull request's description and comments, with the comment each is in.
-fn images_of(
-    pull_request: &PullRequest,
-    detail: &PullRequestDetail,
-) -> Vec<(ImageComment, Vec<CommentImage>)> {
+fn images_of(conversation: &PullRequestConversation) -> Vec<(ImageComment, Vec<CommentImage>)> {
     let described = std::iter::once((
         ImageComment {
-            author: pull_request.author.clone(),
+            author: conversation.author.clone(),
             at: None,
             path: None,
             line: None,
             text: String::new(),
-            url: pull_request.url.clone(),
+            url: conversation.url.clone(),
             images: Vec::new(),
         },
-        "description",
-        detail.body.as_str(),
+        DESCRIPTION,
+        conversation.body.as_str(),
     ));
-    let commented = detail.review_threads.iter().flat_map(|thread| {
+    let commented = conversation.review_threads.iter().flat_map(|thread| {
         thread.comments.iter().map(|comment| {
             (
                 ImageComment {
@@ -264,8 +275,7 @@ pub(crate) fn request_images(
     caller: &str,
     asked: &Moment,
     earlier: Vec<SharedCard>,
-    pull_request: &PullRequest,
-    detail: &PullRequestDetail,
+    conversation: &PullRequestConversation,
     arguments: &Value,
 ) -> Result<Value, String> {
     let mut seen = HashSet::new();
@@ -284,7 +294,7 @@ pub(crate) fn request_images(
             "ask for at most {MAX_IMAGES} images: only the ones you can't do without"
         ));
     }
-    let found = images_of(pull_request, detail);
+    let found = images_of(conversation);
     let urls: HashMap<&str, &str> = found
         .iter()
         .flat_map(|(_, images)| images)
@@ -293,7 +303,7 @@ pub(crate) fn request_images(
     if let Some(unknown) = wanted.iter().find(|id| !urls.contains_key(*id)) {
         return Err(format!(
             "there is no image {unknown} in #{}: pull_request_read shows the ids",
-            pull_request.number
+            conversation.number
         ));
     }
     let closing = "hoshi is closing";
@@ -324,7 +334,7 @@ pub(crate) fn request_images(
         let comments = comments_with(&found, &missing);
         if !comments.is_empty() {
             let content = ItemContent::ImageRequest {
-                number: pull_request.number,
+                number: conversation.number,
                 comments,
                 status: RequestStatus::Pending,
                 given: None,

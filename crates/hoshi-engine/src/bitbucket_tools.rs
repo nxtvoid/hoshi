@@ -12,7 +12,7 @@ use hoshi_core::{
     PullRequestAction, PullRequestCheck, PullRequestDetail, PullRequestState, ReviewThread,
     ReviewerCandidate,
 };
-use hoshi_forge::{Forge, ForgeError, RepositoryRef};
+use hoshi_forge::{Forge, ForgeError, PullRequestConversation, RepositoryRef};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, Weak};
 use unicode_normalization::UnicodeNormalization;
@@ -115,6 +115,12 @@ impl Target {
     fn detail(&self) -> Result<PullRequestDetail, String> {
         self.forge
             .pull_request_detail(&self.repository, self.number)
+            .map_err(|error| self.error(&error))
+    }
+
+    fn conversation(&self, comments: bool) -> Result<PullRequestConversation, String> {
+        self.forge
+            .pull_request_conversation(&self.repository, self.number, comments)
             .map_err(|error| self.error(&error))
     }
 
@@ -284,9 +290,9 @@ pub(crate) fn call(
         IMAGES => {
             let open = image_requests::cards_open_now(&mut lock(&shared), caller);
             let target = target(&shared, caller, arguments, reads())?;
-            let (summary, detail) = (target.summary()?, target.detail()?);
+            let conversation = target.conversation(image_requests::asks_for_comments(arguments))?;
             drop(shared);
-            image_requests::request_images(weak, caller, &asked, open, &summary, &detail, arguments)
+            image_requests::request_images(weak, caller, &asked, open, &conversation, arguments)
         }
         LOGS => logs(&target(&shared, caller, arguments, reads())?, arguments),
         RERUN => {
@@ -353,7 +359,7 @@ fn read(target: &Target, arguments: &Value) -> Result<Value, String> {
         "author": summary.author,
         "head": { "branch": summary.head_branch, "commit": summary.head_sha },
         "base": summary.base_branch,
-        "description": comment_images::mark_and_cut("description", &detail.body, DESCRIPTION_CHARS),
+        "description": comment_images::mark_and_cut(comment_images::DESCRIPTION, &detail.body, DESCRIPTION_CHARS),
         "mergeability": detail.mergeability,
         "mergeBlockers": detail.merge_blockers,
         "reviewers": detail.reviewers,

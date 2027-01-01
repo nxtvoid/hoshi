@@ -16,7 +16,7 @@ pub use bitbucket::{
 pub use github::GitHub;
 use hoshi_core::{
     DiffFile, ForgeKind, PullRequest, PullRequestAction, PullRequestCheck, PullRequestDetail,
-    PullRequestLabel, RemoteRepository, ReviewerCandidate,
+    PullRequestLabel, RemoteRepository, ReviewThread, ReviewerCandidate,
 };
 pub use jira::{
     IssueTracker, JIRA_ORDER_SCOPES, JIRA_SCOPES, Jira, JiraCredentials, is_key as is_issue_key,
@@ -33,6 +33,18 @@ pub struct PullRequestFile {
     pub file: DiffFile,
     /// Hunks only, without file headers. `None` for binaries and very large diffs.
     pub patch: Option<String>,
+}
+
+/// What a pull request says, without the rest of its detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestConversation {
+    pub number: u32,
+    pub url: String,
+    pub author: Option<String>,
+    /// Markdown.
+    pub body: String,
+    /// The comments on its files and the general ones.
+    pub review_threads: Vec<ReviewThread>,
 }
 
 /// What ran behind a check: the steps that failed, or the last one when none did.
@@ -139,6 +151,19 @@ pub trait Forge: Send + Sync {
         repository: &RepositoryRef,
         number: u32,
     ) -> Result<PullRequestDetail, ForgeError>;
+
+    /// The description of a pull request and, with `comments`, all of them: it fails when
+    /// they can't be read.
+    fn pull_request_conversation(
+        &self,
+        _repository: &RepositoryRef,
+        _number: u32,
+        _comments: bool,
+    ) -> Result<PullRequestConversation, ForgeError> {
+        Err(ForgeError::Rejected(
+            "hoshi reads no conversation alone here".into(),
+        ))
+    }
 
     /// The files a pull request changes, with their patches.
     fn pull_request_files(
