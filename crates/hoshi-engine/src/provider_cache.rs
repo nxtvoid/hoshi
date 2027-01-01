@@ -16,12 +16,16 @@ fn path(dir: &Path, provider: &str) -> PathBuf {
     dir.join(format!("{provider}.json"))
 }
 
-/// Replaces the file whole, so a reader never finds half of it.
+/// Replaces the file whole, so a reader never finds half of it. One that says the same
+/// already is left alone.
 pub(crate) fn write(dir: &Path, catalog: &ProviderModels) -> io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     fs::create_dir_all(dir)?;
     let json = serde_json::to_string_pretty(catalog).map_err(io::Error::other)?;
     let target = path(dir, &catalog.provider);
+    if fs::read_to_string(&target).is_ok_and(|kept| kept == json) {
+        return Ok(());
+    }
     let temp = dir.join(format!(
         "{}.{}-{}.tmp",
         catalog.provider,
@@ -32,6 +36,16 @@ pub(crate) fn write(dir: &Path, catalog: &ProviderModels) -> io::Result<()> {
     fs::rename(&temp, &target).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
     })
+}
+
+/// Lets go of what was kept of `provider`, as when its account changes.
+pub(crate) fn remove(dir: &Path, provider: &str) {
+    match fs::remove_file(path(dir, provider)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            eprintln!("hoshi: failed to forget the models of {provider}: {error}");
+        }
+        _ => {}
+    }
 }
 
 /// `None` when nothing was kept, or what was kept can't be read or is another provider's.

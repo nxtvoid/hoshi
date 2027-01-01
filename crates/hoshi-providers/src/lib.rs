@@ -266,6 +266,12 @@ pub trait ProviderAdapter: Send + Sync {
 
     fn invalidate_models(&self) {}
 
+    /// `false` when it has no models to list for now, as when it is signed out, rather than
+    /// failing to read them. Runs no CLI.
+    fn offers_models(&self) -> bool {
+        true
+    }
+
     /// A complete in-memory catalog that supersedes the last list saved on disk.
     fn live_catalog(&self) -> Option<ProviderModels> {
         None

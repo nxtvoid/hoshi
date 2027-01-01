@@ -382,7 +382,10 @@ impl ProviderAdapter for CopyAdapter {
     }
 
     fn models(&self) -> hoshi_core::ProviderModels {
-        hoshi_core::ProviderModels::default()
+        hoshi_core::ProviderModels {
+            provider: self.provider.into(),
+            ..hoshi_core::ProviderModels::default()
+        }
     }
 
     fn account_status(&self) -> ProviderAccountStatus {
@@ -4037,8 +4040,8 @@ fn an_agent_sends_no_work_to_a_thread_that_may_do_more_than_it() {
 fn plan_a_task(harness: &Harness, caller: &str) -> crate::delegation::Delegating {
     let mut state = lock(&harness.engine.state);
     let arguments = serde_json::json!({ "task": "count the files" });
-    let target =
-        crate::delegation::Target::read(state.delegation_target(caller, &arguments).unwrap());
+    let asked = state.delegation_target(caller, &arguments).unwrap();
+    let target = state.settle_target(asked.read());
     state.plan_delegation(caller, &arguments, &target).unwrap()
 }
 
@@ -12185,6 +12188,40 @@ fn a_message_to_a_thread_awaiting_its_commands_runs_in_its_process_no_longer_wai
     let background = state.turns["t"].background.as_ref().unwrap();
     assert!(!background.waiting);
     assert_eq!(background.tasks, [dev_server()]);
+}
+
+#[test]
+fn a_turn_after_the_account_changed_under_the_last_one_runs_in_another_process() {
+    let harness = Harness::in_memory("outdated-process", Vec::new());
+    let process = Arc::new(KeptProcess {
+        takes_turns: Mutex::new(true),
+        lingers: Mutex::new(true),
+        ..KeptProcess::default()
+    });
+    harness
+        .engine
+        .set_adapter(Some(Arc::new(KeptAdapter(process.clone()))));
+    let turn = |id: &str, prompt: &str| {
+        harness.send("t", id, prompt);
+        harness.wait_for(|event| matches!(event, Event::TurnStarted { .. }).then_some(()));
+    };
+    let end = || {
+        process.report(ProviderOutput::TurnCompleted {
+            outcome: TurnOutcome::Completed,
+        });
+        assert_eq!(harness.wait_for_turn_end(), TurnOutcome::Completed);
+    };
+    turn("m1", "hi");
+    harness.engine.forget_models(DEFAULT_PROVIDER);
+    end();
+
+    turn("m2", "again");
+    assert!(process.continued.lock().unwrap().is_empty());
+    assert_eq!(*process.spawned.lock().unwrap(), 2);
+    end();
+
+    turn("m3", "once more");
+    assert_eq!(*process.continued.lock().unwrap(), ["once more"]);
 }
 
 /// Thread `t` on `database` left the dev server running and hoshi quit, `awaited` when

@@ -393,6 +393,11 @@ struct State {
     sign_in_generations: HashMap<String, u64>,
     /// Counts each provider's account checks, so only the latest one is kept.
     account_checks: HashMap<String, u64>,
+    /// Counts the times each provider's models were let go, so a list read before isn't kept.
+    model_generations: HashMap<String, u64>,
+    /// The threads whose process started with an account or setup that changed since, so their
+    /// next turn runs in another.
+    outdated_processes: HashSet<String>,
     /// The account check of each provider an update held back, run once it ends unless a later
     /// one took its place.
     held_account_checks: HashMap<String, u64>,
@@ -891,6 +896,8 @@ impl Engine {
             waiting_sign_ins: HashMap::new(),
             sign_in_generations: HashMap::new(),
             account_checks: HashMap::new(),
+            model_generations: HashMap::new(),
+            outdated_processes: HashSet::new(),
             held_account_checks: HashMap::new(),
             session_moves: HashMap::new(),
             worktree_retries: HashSet::new(),
@@ -1026,6 +1033,9 @@ impl Engine {
                 }
                 "thread_wait" => return thread_tools::wait_for_thread(&weak, caller, arguments),
                 "delegate_task" => return delegation::delegate_task(&weak, caller, arguments),
+                "thread_configure" => {
+                    return thread_control::configure_thread(&weak, caller, arguments);
+                }
                 thread_launch::TOOL => {
                     return thread_launch::launch_threads(&weak, caller, arguments);
                 }
@@ -2316,7 +2326,12 @@ fn start_turn(
     let (workspace, checkpointed) = state.turn_workspace(thread_id, turn_id, &cwd);
     state.close_lingering_if_idle(thread_id, SystemTime::now());
     if let Some(lingering) = state.lingering.remove(thread_id) {
-        let Err(misfit) = lingering.running.continue_with(&request) else {
+        let continued = if state.outdated_processes.contains(thread_id) {
+            Err(ProcessMisfit::Environment)
+        } else {
+            lingering.running.continue_with(&request)
+        };
+        let Err(misfit) = continued else {
             let background = if lingering.ended {
                 state.clear_background(thread_id, lingering.background.as_ref());
                 None
@@ -2364,6 +2379,7 @@ fn start_turn(
         }
         state.end_lingering(thread_id, lingering);
     }
+    state.outdated_processes.remove(thread_id);
     state.processes += 1;
     let process = state.processes;
     let weak: Weak<Mutex<State>> = state.this.clone();
@@ -2451,8 +2467,8 @@ struct UpdateEnd {
     /// `None` when it never got to look at the CLI.
     installation: Option<Installation>,
     update: ProviderUpdate,
-    /// Read again for a CLI that was missing.
-    account: Option<ProviderAccountStatus>,
+    /// Read again once the CLI was touched, with the account check that was the latest then.
+    account: Option<(Option<u64>, ProviderAccountStatus)>,
 }
 
 /// What is done to a provider's CLI.
@@ -2523,7 +2539,9 @@ fn end_upkeep(state: &Mutex<State>, provider: &str, end: Option<UpdateEnd>) -> A
                 }
                 None => state.set_provider_update(provider, end.update),
             }
-            if let Some(account) = end.account {
+            if let Some((check, account)) = end.account
+                && state.account_checks.get(provider).copied() == check
+            {
                 // A held check was asked for after every check that started before.
                 if held.is_none() {
                     state.next_account_check(provider);
@@ -2687,18 +2705,14 @@ fn run_provider_update(
     adapter.forget_version();
     if upkeep == Upkeep::Remove {
         adapter.invalidate_models();
+        lock(state).forget_models(provider);
     } else {
         adapter.cli_changed();
     }
     let before = before.map(|(before, _)| before);
-    let after = adapter.installation().or_else(|| before.clone());
-    let moved = before
-        .as_ref()
-        .zip(after.as_ref())
-        .is_some_and(|(before, after)| {
-            before.installed.is_some() != after.installed.is_some() || before.copy != after.copy
-        });
-    let account = (moved || upkeep == Upkeep::Remove).then(|| adapter.account_status());
+    let after = adapter.installation().or(before);
+    let check = lock(state).account_checks.get(provider).copied();
+    let account = Some((check, adapter.account_status()));
     let update = match result {
         Err(failure) => ProviderUpdate::Failed {
             reason: failure.reason,

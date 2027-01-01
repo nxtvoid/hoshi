@@ -589,3 +589,372 @@ fn a_sign_out_during_an_update_lets_the_account_check_it_held_go() {
     assert_eq!(adapter.checks.load(Ordering::SeqCst), 0);
     assert_eq!(account_of(&engine), Some(ProviderAccountStatus::SignedOut));
 }
+
+#[test]
+fn a_reinstall_checks_an_account_left_as_not_installed_again() {
+    let dir = scratch_dir("reinstall-account");
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    engine.set_adapter(Some(Arc::new(CopyAdapter::new(&dir, DEFAULT_PROVIDER))));
+    lock(&engine.state).provider_accounts.insert(
+        DEFAULT_PROVIDER.to_owned(),
+        ProviderAccountStatus::NotInstalled,
+    );
+
+    keep_provider(
+        &engine.state,
+        &engine.maintenance,
+        DEFAULT_PROVIDER,
+        Upkeep::Reinstall,
+    );
+
+    assert!(dir.join("reinstalled").is_file());
+    assert_eq!(account_of(&engine), Some(ProviderAccountStatus::Ready));
+}
+
+fn kept_model() -> hoshi_core::ModelInfo {
+    hoshi_core::ModelInfo {
+        slug: "kept-model".into(),
+        name: "Kept".into(),
+        short_name: "Kept".into(),
+        legacy: false,
+        secondary: false,
+        is_new: false,
+        update_required: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        fast_mode: false,
+        ultracode: false,
+    }
+}
+
+#[test]
+fn models_that_couldnt_be_listed_are_the_last_kept_while_the_account_isnt_signed_out() {
+    let dir = scratch_dir("models-unlisted");
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    engine.set_adapters(vec![Arc::new(CopyAdapter::new(&dir, OTHER_PROVIDER))]);
+    let kept = hoshi_core::ProviderModels {
+        provider: OTHER_PROVIDER.into(),
+        default_model: Some("kept-model".into()),
+        models: vec![kept_model()],
+        ..hoshi_core::ProviderModels::default()
+    };
+    let cache_dir = lock(&engine.state).provider_cache_dir.clone();
+    provider_cache::write(&cache_dir, &kept).unwrap();
+    let listed = |account| {
+        lock(&engine.state)
+            .provider_accounts
+            .insert(OTHER_PROVIDER.to_owned(), account);
+        engine.provider_models()[0].models.len()
+    };
+
+    assert_eq!(engine.provider_models()[0].models.len(), 1);
+    assert_eq!(listed(ProviderAccountStatus::Ready), 1);
+    assert_eq!(listed(ProviderAccountStatus::Unknown), 1);
+    assert_eq!(listed(ProviderAccountStatus::SignedOut), 0);
+    assert_eq!(listed(ProviderAccountStatus::NotInstalled), 0);
+}
+
+/// Has no models to list, as when it was signed out outside hoshi.
+struct NothingToList;
+
+impl ProviderAdapter for NothingToList {
+    fn provider(&self) -> &'static str {
+        OTHER_PROVIDER
+    }
+
+    fn models(&self) -> hoshi_core::ProviderModels {
+        hoshi_core::ProviderModels {
+            provider: OTHER_PROVIDER.into(),
+            ..hoshi_core::ProviderModels::default()
+        }
+    }
+
+    fn offers_models(&self) -> bool {
+        false
+    }
+
+    fn start_turn(
+        &self,
+        _request: TurnRequest,
+        _sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        Err(TurnFailure::ProviderDisabled)
+    }
+}
+
+#[test]
+fn a_provider_with_nothing_to_list_doesnt_answer_with_what_was_kept() {
+    let dir = scratch_dir("models-nothing-to-list");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    engine.set_adapters(vec![Arc::new(NothingToList)]);
+    let kept = hoshi_core::ProviderModels {
+        provider: OTHER_PROVIDER.into(),
+        models: vec![kept_model()],
+        ..hoshi_core::ProviderModels::default()
+    };
+    let cache_dir = lock(&engine.state).provider_cache_dir.clone();
+    provider_cache::write(&cache_dir, &kept).unwrap();
+
+    assert!(engine.provider_models()[0].models.is_empty());
+}
+
+/// Lists one model, once `gate` lets its first list go; signs out at once.
+struct GatedModels {
+    gate: Mutex<Option<Receiver<()>>>,
+    asked: AtomicUsize,
+}
+
+impl ProviderAdapter for GatedModels {
+    fn provider(&self) -> &'static str {
+        OTHER_PROVIDER
+    }
+
+    fn models(&self) -> hoshi_core::ProviderModels {
+        let gate = self.gate.lock().unwrap().take();
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = gate {
+            let _ = gate.recv_timeout(Duration::from_secs(10));
+        }
+        hoshi_core::ProviderModels {
+            provider: OTHER_PROVIDER.into(),
+            models: vec![kept_model()],
+            ..hoshi_core::ProviderModels::default()
+        }
+    }
+
+    fn sign_out(&self) -> Result<(), hoshi_core::ProviderSignInFailure> {
+        Ok(())
+    }
+
+    fn start_turn(
+        &self,
+        _request: TurnRequest,
+        _sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        Err(TurnFailure::ProviderDisabled)
+    }
+}
+
+#[test]
+fn models_of_the_account_signed_out_are_forgotten_even_while_they_are_read() {
+    let dir = scratch_dir("models-signed-out");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let adapter = Arc::new(GatedModels {
+        gate: Mutex::new(None),
+        asked: AtomicUsize::new(0),
+    });
+    engine.set_adapters(vec![adapter.clone()]);
+    assert_eq!(engine.provider_models()[0].models.len(), 1);
+    assert_eq!(engine.known_provider_models().len(), 1);
+    *adapter.gate.lock().unwrap() = Some(gate);
+
+    thread::scope(|scope| {
+        let reading = scope.spawn(|| engine.provider_models());
+        wait_until(|| adapter.asked.load(Ordering::SeqCst) == 2);
+        engine.sign_out(OTHER_PROVIDER).unwrap();
+        release.send(()).unwrap();
+        assert!(reading.join().unwrap()[0].models.is_empty());
+    });
+
+    assert!(engine.known_provider_models().is_empty());
+}
+
+#[test]
+fn a_health_check_from_before_a_sign_out_doesnt_sign_back_in() {
+    let dir = scratch_dir("health-check-sign-out");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let adapter = Arc::new(HeldAccount {
+        check_gate: Mutex::new(Some(gate)),
+        ..HeldAccount::default()
+    });
+    engine.set_adapter(Some(adapter.clone()));
+
+    thread::scope(|scope| {
+        let checking = scope.spawn(|| engine.check_providers());
+        wait_until(|| adapter.checks.load(Ordering::SeqCst) == 1);
+        engine.sign_out(DEFAULT_PROVIDER).unwrap();
+        release.send(()).unwrap();
+        checking.join().unwrap();
+    });
+
+    assert_eq!(account_of(&engine), Some(ProviderAccountStatus::SignedOut));
+}
+
+#[test]
+fn a_task_names_a_model_last_listed_while_the_models_cant_be_read() {
+    let harness = Harness::in_memory("delegate-unread-models", Vec::new());
+    let dir = scratch_dir("delegate-unread-models-copy");
+    harness.engine.set_adapters(vec![
+        harness.adapter.clone(),
+        Arc::new(CopyAdapter::new(&dir, OTHER_PROVIDER)),
+    ]);
+    harness.send("t", "m1", "hi");
+    let arguments = serde_json::json!({
+        "task": "count the files",
+        "provider": OTHER_PROVIDER,
+        "model": "kept-model",
+    });
+    let plan = || {
+        let mut state = lock(&harness.engine.state);
+        let asked = state.delegation_target("t", &arguments).unwrap();
+        let target = state.settle_target(asked.read());
+        state.plan_delegation("t", &arguments, &target).err()
+    };
+    assert!(plan().unwrap().contains("can't be read now"));
+
+    let cache_dir = lock(&harness.engine.state).provider_cache_dir.clone();
+    let kept = hoshi_core::ProviderModels {
+        provider: OTHER_PROVIDER.into(),
+        models: vec![kept_model()],
+        ..hoshi_core::ProviderModels::default()
+    };
+    provider_cache::write(&cache_dir, &kept).unwrap();
+
+    assert_eq!(plan(), None);
+}
+
+#[test]
+fn a_task_doesnt_name_a_model_of_the_account_signed_out_while_the_models_were_read() {
+    let harness = Harness::in_memory("delegate-signed-out-models", Vec::new());
+    harness.engine.set_adapters(vec![
+        harness.adapter.clone(),
+        Arc::new(GatedModels {
+            gate: Mutex::new(None),
+            asked: AtomicUsize::new(0),
+        }),
+    ]);
+    harness.send("t", "m1", "hi");
+    let cache_dir = lock(&harness.engine.state).provider_cache_dir.clone();
+    let kept = hoshi_core::ProviderModels {
+        provider: OTHER_PROVIDER.into(),
+        models: vec![kept_model()],
+        ..hoshi_core::ProviderModels::default()
+    };
+    provider_cache::write(&cache_dir, &kept).unwrap();
+    let arguments = serde_json::json!({
+        "task": "count the files",
+        "provider": OTHER_PROVIDER,
+        "model": "kept-model",
+    });
+
+    let asked = lock(&harness.engine.state)
+        .delegation_target("t", &arguments)
+        .unwrap();
+    let read = asked.read();
+    harness.engine.forget_models(OTHER_PROVIDER);
+    let mut state = lock(&harness.engine.state);
+    let target = state.settle_target(read);
+    let refused = state.plan_delegation("t", &arguments, &target).err();
+
+    assert!(refused.unwrap().contains("can't be read now"));
+}
+
+#[test]
+fn models_of_a_copy_removed_while_others_were_read_dont_come_back() {
+    let dir = scratch_dir("models-removed-meanwhile");
+    std::fs::create_dir_all(&dir).unwrap();
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let slow = Arc::new(GatedModels {
+        gate: Mutex::new(Some(gate)),
+        asked: AtomicUsize::new(0),
+    });
+    engine.set_adapters(vec![
+        Arc::new(CopyAdapter::new(&dir, DEFAULT_PROVIDER)),
+        slow.clone(),
+    ]);
+    let kept = hoshi_core::ProviderModels {
+        provider: DEFAULT_PROVIDER.into(),
+        models: vec![kept_model()],
+        ..hoshi_core::ProviderModels::default()
+    };
+    let cache_dir = lock(&engine.state).provider_cache_dir.clone();
+    provider_cache::write(&cache_dir, &kept).unwrap();
+    assert!(lock(&engine.state).begin_update(DEFAULT_PROVIDER));
+
+    thread::scope(|scope| {
+        let reading = scope.spawn(|| engine.provider_models());
+        wait_until(|| slow.asked.load(Ordering::SeqCst) == 1);
+        keep_provider(
+            &engine.state,
+            &engine.maintenance,
+            DEFAULT_PROVIDER,
+            Upkeep::Remove,
+        );
+        release.send(()).unwrap();
+        let listed = reading.join().unwrap();
+        assert!(
+            !listed
+                .iter()
+                .any(|catalog| catalog.provider == DEFAULT_PROVIDER && !catalog.models.is_empty())
+        );
+    });
+}
+
+/// Answers its first account check as signed out, once `gate` lets it; the later ones as
+/// signed in, at once.
+struct LateAccount {
+    gate: Mutex<Option<Receiver<()>>>,
+    checks: AtomicUsize,
+}
+
+impl ProviderAdapter for LateAccount {
+    fn provider(&self) -> &'static str {
+        DEFAULT_PROVIDER
+    }
+
+    fn models(&self) -> hoshi_core::ProviderModels {
+        hoshi_core::ProviderModels::default()
+    }
+
+    fn account_status(&self) -> ProviderAccountStatus {
+        let gate = self.gate.lock().unwrap().take();
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        let Some(gate) = gate else {
+            return ProviderAccountStatus::Ready;
+        };
+        let _ = gate.recv_timeout(Duration::from_secs(10));
+        ProviderAccountStatus::SignedOut
+    }
+
+    fn start_turn(
+        &self,
+        _request: TurnRequest,
+        _sink: OutputSink,
+    ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
+        Err(TurnFailure::ProviderDisabled)
+    }
+}
+
+#[test]
+fn a_health_check_doesnt_undo_one_started_after_it() {
+    let dir = scratch_dir("health-checks-crossed");
+    let engine =
+        Engine::from_store(Store::open_in_memory().unwrap(), &dir, Arc::new(|_| {})).unwrap();
+    let (release, gate) = mpsc::channel();
+    let adapter = Arc::new(LateAccount {
+        gate: Mutex::new(Some(gate)),
+        checks: AtomicUsize::new(0),
+    });
+    engine.set_adapter(Some(adapter.clone()));
+
+    thread::scope(|scope| {
+        let first = scope.spawn(|| engine.check_providers());
+        wait_until(|| adapter.checks.load(Ordering::SeqCst) == 1);
+        engine.check_providers();
+        release.send(()).unwrap();
+        first.join().unwrap();
+    });
+
+    assert_eq!(account_of(&engine), Some(ProviderAccountStatus::Ready));
+}

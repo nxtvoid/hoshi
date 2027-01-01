@@ -1,7 +1,7 @@
 //! `thread_launch`: an agent starts threads of the user's own in its project, as the user
 //! would from the sidebar. Nothing comes back to the agent that started them.
 
-use crate::delegation::{ChildModel, Target, child_model, new_id};
+use crate::delegation::{ChildModel, Target, child_model, new_id, read_target};
 use crate::{State, WorkspaceOp, WorktreePlan, lock};
 use hoshi_core::{Command, CommandError, ThreadWorkspace};
 use serde_json::{Value, json};
@@ -39,8 +39,7 @@ pub(crate) fn launch_threads(
     let mut launched = Vec::new();
     for spec in specs {
         let result = (|| {
-            let target = lock(&shared).delegation_target(caller, spec)?;
-            let target = Target::read(target);
+            let target = read_target(&shared, caller, spec)?;
             let mut launching = lock(&shared).plan_launch(caller, spec, &target)?;
             let created = launching.worktree.as_ref().map(|(plan, _)| plan.create());
             lock(&shared).finish_launch(caller, &mut launching, created)

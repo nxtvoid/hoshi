@@ -628,17 +628,7 @@ impl Workspace {
             }
             Notification::ProviderVersion(_) | Notification::UsageLimits(_) => {}
             Notification::Providers(status) => {
-                let installed = status.accounts.iter().any(|(provider, account)| {
-                    let before = self.providers.accounts.get(provider);
-                    (*account != hoshi_core::ProviderAccountStatus::NotInstalled
-                        && before == Some(&hoshi_core::ProviderAccountStatus::NotInstalled))
-                        || (*account == hoshi_core::ProviderAccountStatus::Ready
-                            && before == Some(&hoshi_core::ProviderAccountStatus::SignedOut))
-                });
-                if self.set_providers(status) && installed {
-                    self.reload_models(cx);
-                }
-                cx.notify();
+                self.receive_providers(status, cx);
             }
             Notification::PullRequestDetail(update) => {
                 let kept = self
@@ -992,6 +982,21 @@ impl Workspace {
             None => favorites.push(favorite),
         }
         self.save_settings(cx);
+    }
+
+    /// Takes a providers status, reading the models again when an account changed.
+    pub fn receive_providers(&mut self, status: ProvidersStatus, cx: &mut Context<Self>) {
+        let changed = status.accounts.iter().any(|(provider, account)| {
+            match (self.providers.accounts.get(provider), account) {
+                (_, hoshi_core::ProviderAccountStatus::Unknown) => false,
+                (None, account) => *account != hoshi_core::ProviderAccountStatus::Ready,
+                (Some(before), account) => before != account,
+            }
+        });
+        if self.set_providers(status) && changed {
+            self.reload_models(cx);
+        }
+        cx.notify();
     }
 
     /// Takes a providers status unless a newer one already arrived; whether it was newer.

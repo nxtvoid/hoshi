@@ -113,6 +113,46 @@ impl State {
             .or_else(|| provider_cache::hydrate(adapter.offline_models(), kept))
     }
 
+    /// [`State::known_models`] for a list that couldn't be read now; `None` when the provider
+    /// offers none because it is signed out or missing.
+    pub(crate) fn models_unread(&self, provider: &str) -> Option<ProviderModels> {
+        let gone = matches!(
+            self.provider_accounts.get(provider),
+            Some(ProviderAccountStatus::SignedOut | ProviderAccountStatus::NotInstalled)
+        );
+        (!gone).then(|| self.known_models(provider)).flatten()
+    }
+
+    /// Lets go of the models kept of `provider`, of those being read and of the processes its
+    /// threads run: its account or setup changed.
+    pub(crate) fn forget_models(&mut self, provider: &str) {
+        *self
+            .model_generations
+            .entry(provider.to_owned())
+            .or_default() += 1;
+        provider_cache::remove(&self.provider_cache_dir, provider);
+        let running: Vec<String> = self
+            .turns
+            .keys()
+            .chain(self.lingering.keys())
+            .filter(|thread_id| {
+                self.model
+                    .thread(thread_id)
+                    .is_some_and(|thread| thread.provider == provider)
+            })
+            .cloned()
+            .collect();
+        self.outdated_processes.extend(running);
+    }
+
+    /// How many times `provider`'s models were let go.
+    pub(crate) fn model_generation(&self, provider: &str) -> u64 {
+        self.model_generations
+            .get(provider)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Keeps what `adapter` found of its CLI, unless another adapter took its place.
     pub(crate) fn keep_provider_version(
         &mut self,

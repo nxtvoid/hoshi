@@ -59,6 +59,20 @@ pub fn apply_settings(
                     .flatten()
             };
             engine.set_adapters(adapters_with(settings, home, &kept));
+            if before.codex.home != after.codex.home {
+                engine.forget_models(CODEX);
+            }
+            let account = |settings: &ProviderSettings| {
+                let agy = &settings.antigravity;
+                (
+                    agy.sign_in,
+                    agy.gcp_project.clone(),
+                    agy.gcp_location.clone(),
+                )
+            };
+            if account(before) != account(after) {
+                engine.forget_models(ANTIGRAVITY);
+            }
         }
         if before.claude_code.custom_models != after.claude_code.custom_models
             && let Some(adapter) = engine.adapter_of(DEFAULT_PROVIDER)

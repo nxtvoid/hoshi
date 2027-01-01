@@ -1048,10 +1048,7 @@ impl SettingsView {
                 .background_spawn(async move { engine.check_providers() })
                 .await;
             workspace
-                .update(cx, |workspace, cx| {
-                    workspace.set_providers(status);
-                    cx.notify();
-                })
+                .update(cx, |workspace, cx| workspace.receive_providers(status, cx))
                 .ok();
             this.update(cx, |this, cx| {
                 this.checking_providers = false;

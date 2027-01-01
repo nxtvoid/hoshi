@@ -583,11 +583,17 @@ impl SettingsView {
         self.antigravity.key_op += 1;
         cx.notify();
         let engine = self.workspace.read(cx).engine.clone();
+        let workspace = self.workspace.downgrade();
         let saving = key.clone();
         cx.spawn(async move |this, cx| {
             let stored = cx
                 .background_spawn(async move { engine.set_antigravity_api_key(key.as_deref()) })
                 .await;
+            if stored.is_ok() {
+                workspace
+                    .update(cx, |workspace, cx| workspace.reload_models(cx))
+                    .ok();
+            }
             this.update_in(cx, |this, window, cx| {
                 this.antigravity.saving_key = false;
                 match stored {
