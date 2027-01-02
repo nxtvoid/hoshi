@@ -2,12 +2,14 @@
 //! and files attached to the draft, as the web composer shows them.
 
 use super::attachments::{AttachmentKind, Source, format_size};
+use super::model_mentions::{model_label, written_models};
 use super::model_picker::{provider_mark, provider_tint};
 use crate::drafts::{Chip, Draft};
+use crate::providers::ProviderLogo;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::InlineTokenContext;
 use gpui_kit::*;
-use hoshi_core::MessageAttachment;
+use hoshi_core::{MessageAttachment, ProviderModels};
 use hoshi_ui::prelude::*;
 use std::collections::{HashMap, HashSet};
 
@@ -168,6 +170,35 @@ pub fn chip_attachment_labels(mut draft: Draft) -> Draft {
     draft
 }
 
+/// Turns each `model:<provider>/<model>` the draft's text names into the chip picking it places.
+pub fn chip_written_models(mut draft: Draft, catalogs: &[ProviderModels]) -> Draft {
+    for block in &mut draft.blocks {
+        if block.kind.starts_with("code") {
+            continue;
+        }
+        let placed = block.chips.len();
+        for written in written_models(&block.text) {
+            let range = written.range;
+            if block.chips[..placed]
+                .iter()
+                .any(|chip| chip.start < range.end && range.start < chip.end)
+            {
+                continue;
+            }
+            let source = block.text[range.clone()].to_owned();
+            block.chips.push(Chip {
+                start: range.start,
+                end: range.end,
+                id: source.clone(),
+                text: source,
+                label: model_label(catalogs, &written.provider, &written.model),
+            });
+        }
+        block.chips.sort_by_key(|chip| chip.start);
+    }
+    draft
+}
+
 /// An attachment put back after a send failed: the text comes back without its chips, so it
 /// shows as a tile and goes with the next message.
 pub fn unchipped(
@@ -175,6 +206,27 @@ pub fn unchipped(
 ) -> super::attachments::DraftAttachment {
     attachment.chipped = false;
     attachment
+}
+
+fn model_mark(provider: &str, tint: Hsla) -> ProviderLogo {
+    ProviderLogo::new(provider_mark(provider), tint).size_3()
+}
+
+/// A model's chip in a message only offered, dimmer than in written text.
+pub fn offered_model_chip(provider: &str, label: String, colors: &Colors) -> Div {
+    let tint = provider_tint(provider, colors);
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_0p5()
+        .min_w_0()
+        .rounded_sm()
+        .bg(tint.opacity(0.12))
+        .text_color(tint)
+        .opacity(0.65)
+        .child(model_mark(provider, tint))
+        .child(div().min_w_0().truncate().child(label))
 }
 
 /// A chip in the composer's text.
@@ -199,11 +251,7 @@ pub fn render_chip(
         colors.link
     };
     let attachment = attachment_key(id).and_then(|key| attachments.get(&key));
-    let mark = provider.map(|provider| {
-        crate::providers::ProviderLogo::new(provider_mark(provider), tint)
-            .size_3()
-            .into_any_element()
-    });
+    let mark = provider.map(|provider| model_mark(provider, tint).into_any_element());
     let leading: Option<AnyElement> = mark.or_else(|| {
         attachment.map(|info| match info.kind {
             AttachmentKind::Image => img(info.source.preview())
@@ -248,10 +296,34 @@ pub fn render_chip(
 #[cfg(test)]
 mod tests {
     use super::{
-        AttachmentKind, attachment_labels, chip_attachment_labels, number_attachment_chips,
+        AttachmentKind, attachment_labels, chip_attachment_labels, chip_written_models,
+        number_attachment_chips,
     };
     use crate::rewind::message_draft;
     use hoshi_core::MessageAttachment;
+
+    #[test]
+    fn a_sent_message_gets_its_models_back_beside_its_attachments() {
+        let image = MessageAttachment::Image {
+            id: "a".into(),
+            name: "a.png".into(),
+            mime_type: "image/png".into(),
+            size: 1,
+        };
+        let text = "ñ model:codex/a sees [Image #1] with model:codex/b\n```\nmodel:codex/c\n```";
+        let draft = chip_written_models(chip_attachment_labels(message_draft(text, &[image])), &[]);
+        let chips: Vec<&str> = draft
+            .blocks
+            .iter()
+            .flat_map(|block| {
+                block.chips.iter().map(|chip| {
+                    assert_eq!(&block.text[chip.start..chip.end], chip.text);
+                    chip.text.as_str()
+                })
+            })
+            .collect();
+        assert_eq!(chips, ["model:codex/a", "[image:1]", "model:codex/b"]);
+    }
 
     #[test]
     fn a_sent_message_gets_its_attachment_chips_back() {

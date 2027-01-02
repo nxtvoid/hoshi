@@ -2986,3 +2986,106 @@ fn an_offered_prompt_goes_as_soon_as_the_setting_is_off(cx: &mut TestAppContext)
     h.cx.simulate_keystrokes("tab");
     assert_eq!(value(&mut h), "");
 }
+
+fn chip_labels(h: &Harness) -> Vec<String> {
+    let editor = h
+        .composer
+        .read_with(&h.cx, |composer, _| composer.editor().clone());
+    editor.read_with(&h.cx, |editor, cx| {
+        editor
+            .tokens(cx)
+            .iter()
+            .map(|span| span.token().label().to_string())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn models_an_offered_prompt_names_show_and_are_written_as_chips(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-models");
+    h.workspace.update(&mut h.cx, |workspace, _| {
+        workspace.models = vec![catalog("codex", &[("maia-1", "Maia 1")])];
+    });
+    let text = "ask model:codex/maia-1 high, then (model:antigravity/unlisted).";
+    offer(&mut h, text);
+    redraw(&mut h);
+    assert!(shows(&mut h, "offered-model:codex/maia-1"));
+    assert!(shows(&mut h, "offered-model:antigravity/unlisted"));
+
+    h.cx.simulate_keystrokes("tab");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), text, "the agent still reads the whole id");
+    assert_eq!(chip_labels(&h), ["Maia 1", "unlisted"]);
+    h.cx.simulate_input("!");
+    assert_eq!(value(&mut h), format!("{text}!"));
+}
+
+#[gpui_kit::test]
+fn the_offered_prompts_key_never_wraps_alone(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-key");
+    let mut wrapped = false;
+    for length in 1..120 {
+        let text = format!("{} model:codex/maia-1", "a ".repeat(length).trim());
+        offer(&mut h, &text);
+        redraw(&mut h);
+        let word = h.cx.debug_bounds("offered-model:codex/maia-1").unwrap();
+        let key = h.cx.debug_bounds("offered-prompt-accept").unwrap();
+        assert!(key.left() >= word.right(), "{length}");
+        assert!(
+            (key.center().y - word.center().y).abs() < px(4.),
+            "{length}"
+        );
+        let first = h.cx.debug_bounds("offered-prompt").unwrap();
+        wrapped |= word.top() > first.top() + px(20.);
+    }
+    assert!(wrapped, "some length takes the word to a second line");
+}
+
+#[gpui_kit::test]
+fn an_offered_prompt_draws_nested_models_once_and_leaves_inline_code_alone(
+    cx: &mut TestAppContext,
+) {
+    let mut h = harness(cx, "offered-nested");
+    let text = "ask model:codex/a(model:codex/b) about `use model:codex/c`";
+    offer(&mut h, text);
+    redraw(&mut h);
+    assert!(shows(&mut h, "offered-model:codex/a(model:codex/b)"));
+    assert!(!shows(&mut h, "offered-model:codex/c"));
+
+    h.cx.simulate_keystrokes("tab");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), text);
+    assert_eq!(chip_labels(&h), ["a(model:codex/b)"]);
+}
+
+#[gpui_kit::test]
+fn a_sent_prompt_keeps_its_models_whole_and_up_recalls_their_chips(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "recall-models");
+    let text = "ask model:codex/maia-1 high";
+    offer(&mut h, text);
+    h.cx.simulate_keystrokes("tab");
+    h.cx.simulate_keystrokes("enter");
+    h.cx.run_until_parked();
+    assert_eq!(user_messages(&mut h), [text]);
+    assert_eq!(value(&mut h), "");
+
+    h.cx.simulate_keystrokes("up");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), text);
+    assert_eq!(chip_labels(&h), ["maia-1"]);
+    h.cx.simulate_keystrokes("down");
+    h.cx.run_until_parked();
+    assert_eq!(value(&mut h), "");
+}
+
+#[gpui_kit::test]
+fn a_long_word_before_an_offered_model_wraps_inside_the_composer(cx: &mut TestAppContext) {
+    let mut h = harness(cx, "offered-long-word");
+    offer(&mut h, &format!("{},model:codex/maia-1", "a".repeat(240)));
+    redraw(&mut h);
+    let line = h.cx.debug_bounds("offered-prompt").unwrap();
+    let model = h.cx.debug_bounds("offered-model:codex/maia-1").unwrap();
+    let key = h.cx.debug_bounds("offered-prompt-accept").unwrap();
+    assert!(model.right() <= key.left());
+    assert!(key.right() <= line.right());
+}
