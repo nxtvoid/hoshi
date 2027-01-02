@@ -414,8 +414,8 @@ fn read_output(
             let _ = writer.write_all(b"\x1b[1;1R").and_then(|()| writer.flush());
         }
         push_history(&mut shared.history, &data);
-        shared.last_output = Instant::now();
         shared.send(TerminalEvent::Output { data });
+        shared.last_output = Instant::now();
     }
     let mut shared = guard(shared);
     shared.reader_done = true;
@@ -624,11 +624,13 @@ mod tests {
         output: Receiver<&'static str>,
         exited: Receiver<()>,
         quiet: Duration,
+        deliver: impl Fn(&TerminalEvent) + Send + Sync + 'static,
     ) -> Receiver<TerminalEvent> {
         let (sender, events) = channel();
         let shared = Arc::new(Mutex::new(Shared {
             history: String::new(),
             sink: Some(Box::new(move |event| {
+                deliver(&event);
                 let _ = sender.send(event);
             })),
             observer: None,
@@ -657,7 +659,7 @@ mod tests {
         let (output, held) = channel();
         let (running, exited) = channel();
         output.send("done").unwrap();
-        let events = follow_shell(held, exited, Duration::from_millis(100));
+        let events = follow_shell(held, exited, Duration::from_millis(100), |_| {});
         let next = || events.recv_timeout(Duration::from_secs(10));
 
         assert!(matches!(next(), Ok(TerminalEvent::Output { data }) if data == "done"));
@@ -671,7 +673,7 @@ mod tests {
     fn an_exit_waits_for_output_that_keeps_coming() {
         let (output, slow) = channel();
         let (running, exited) = channel();
-        let events = follow_shell(slow, exited, Duration::from_secs(2));
+        let events = follow_shell(slow, exited, Duration::from_secs(2), |_| {});
         drop(running);
         for _ in 0..25 {
             thread::sleep(Duration::from_millis(100));
@@ -682,6 +684,28 @@ mod tests {
         let all: Vec<_> = events.iter().collect();
         assert_eq!(all.len(), 26);
         assert!(matches!(all.last(), Some(TerminalEvent::Exited { .. })));
+    }
+
+    #[test]
+    fn an_exit_waits_for_the_output_behind_a_slow_delivery() {
+        let (output, held) = channel();
+        let (running, exited) = channel();
+        let quiet = Duration::from_secs(2);
+        let events = follow_shell(held, exited, quiet, move |event| {
+            if matches!(event, TerminalEvent::Output { data } if data == "slow") {
+                thread::sleep(quiet + Duration::from_millis(500));
+            }
+        });
+        let next = || events.recv_timeout(Duration::from_secs(10));
+        drop(running);
+        thread::sleep(Duration::from_millis(200));
+        output.send("slow").unwrap();
+        assert!(matches!(next(), Ok(TerminalEvent::Output { data }) if data == "slow"));
+        thread::sleep(Duration::from_millis(200));
+        output.send("last").unwrap();
+
+        assert!(matches!(next(), Ok(TerminalEvent::Output { data }) if data == "last"));
+        assert!(matches!(next(), Ok(TerminalEvent::Exited { .. })));
     }
 
     #[test]
