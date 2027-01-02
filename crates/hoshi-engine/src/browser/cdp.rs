@@ -63,7 +63,7 @@ pub struct CdpEvent {
 }
 
 /// Tells the socket thread that a call was queued or, once dropped, that none will be.
-struct Wake(Waker);
+struct Wake(Arc<Waker>);
 
 impl Drop for Wake {
     fn drop(&mut self) {
@@ -103,7 +103,8 @@ impl Connection {
         poll.registry()
             .register(&mut stream, SOCKET, Interest::READABLE | Interest::WRITABLE)
             .map_err(failed)?;
-        let wake = Wake(Waker::new(poll.registry(), QUEUE).map_err(failed)?);
+        let waker = Arc::new(Waker::new(poll.registry(), QUEUE).map_err(failed)?);
+        let wake = Wake(waker.clone());
         let mut shaking = tungstenite::client::client_with_config(url, stream, Some(limits));
         let socket = loop {
             shaking = match shaking {
@@ -127,6 +128,8 @@ impl Connection {
             open.clone(),
         );
         thread::spawn(move || {
+            // On Linux a wake-up still pending is lost with the last waker.
+            let _waker = waker;
             if let Err(error) = run(socket, poll, &queued, &waiting, &listening, &seq) {
                 eprintln!("hoshi: browser connection ended: {error}");
             }
