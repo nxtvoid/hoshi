@@ -17,7 +17,7 @@ mod held;
 mod history;
 mod image_request;
 mod model_mentions;
-pub(crate) use model_mentions::written_model_at;
+pub(crate) use model_mentions::{model_label, written_model_at};
 mod model_picker;
 mod next_prompt;
 mod notices;
@@ -388,7 +388,10 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         if let Some(key) = self.draft_key.take() {
-            let draft = chips::chip_attachment_labels(draft);
+            let draft = chips::chip_written_models(
+                chips::chip_attachment_labels(draft),
+                &self.workspace.read(cx).models,
+            );
             self.workspace
                 .update(cx, |workspace, cx| workspace.set_draft(&key, draft, cx));
         }
@@ -558,8 +561,13 @@ impl Composer {
     }
 
     fn set_text(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |editor, cx| editor.set_markdown(text, window, cx));
+        let draft = chips::chip_written_models(
+            crate::drafts::Draft::from_text(text),
+            &self.workspace.read(cx).models,
+        );
+        self.editor.update(cx, |editor, cx| {
+            editor.restore(draft.snapshot(), window, cx)
+        });
     }
 
     #[cfg(test)]

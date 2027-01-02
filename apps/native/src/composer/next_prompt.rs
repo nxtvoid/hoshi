@@ -2,8 +2,12 @@
 //! key writes it, Escape drops it.
 
 use super::Composer;
+use super::chips::offered_model_chip;
+use super::model_mentions::{WrittenModel, model_label, written_models};
 use gpui_kit::*;
+use hoshi_core::ProviderModels;
 use hoshi_ui::prelude::*;
+use std::ops::Range;
 
 /// The editor's line, as its text area draws it whatever the composer's own font.
 const LINE: Rems = Rems(1.25);
@@ -63,7 +67,9 @@ impl Composer {
     ) -> AnyElement {
         let colors = cx.hoshi();
         let (family, size) = hoshi_ui::theme::fonts(cx).composer.unzip();
-        let mut words = text.split_whitespace().peekable();
+        let models = &self.workspace.read(cx).models;
+        let written = written_models(text);
+        let mut words = word_ranges(text).into_iter().peekable();
         let mut line = div()
             .debug_selector(|| "offered-prompt".into())
             .flex()
@@ -76,26 +82,78 @@ impl Composer {
             .text_color(colors.muted_foreground)
             .when_some(family, |this, family| this.font_family(family))
             .when_some(size, |this, size| this.text_size(size));
+        let accept = div()
+            .id("offered-prompt-accept")
+            .debug_selector(|| "offered-prompt-accept".into())
+            .flex_none()
+            .ml_1p5()
+            .occlude()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.accept_offered_prompt(window, cx);
+                cx.stop_propagation();
+            }))
+            .child(Kbd::new("Tab"));
         while let Some(word) = words.next() {
-            let word = match words.peek() {
-                Some(_) => format!("{word} "),
-                None => word.to_owned(),
-            };
-            line = line.child(div().max_w_full().child(word));
+            if words.peek().is_some() {
+                line = line.child(
+                    offered_word(text, word, &written, models, colors)
+                        .max_w_full()
+                        .child(" "),
+                );
+            } else {
+                // The key wraps along with the last word, never alone.
+                return line
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .max_w_full()
+                            .child(offered_word(text, word, &written, models, colors))
+                            .child(accept),
+                    )
+                    .into_any_element();
+            }
         }
-        line.child(
-            div()
-                .id("offered-prompt-accept")
-                .debug_selector(|| "offered-prompt-accept".into())
-                .ml_1p5()
-                .occlude()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.accept_offered_prompt(window, cx);
-                    cx.stop_propagation();
-                }))
-                .child(Kbd::new("Tab")),
-        )
-        .into_any_element()
+        line.child(accept).into_any_element()
     }
+}
+
+fn word_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut at = 0;
+    text.split_whitespace()
+        .map(|word| {
+            let rest = &text[at..];
+            let start = at + rest.len() - rest.trim_start().len();
+            at = start + word.len();
+            start..at
+        })
+        .collect()
+}
+
+/// A word of the offered message, the models it names drawn as their chips.
+fn offered_word(
+    text: &str,
+    word: Range<usize>,
+    written: &[WrittenModel],
+    models: &[ProviderModels],
+    colors: &Colors,
+) -> Div {
+    let plain = |range: Range<usize>| {
+        (!range.is_empty()).then(|| div().min_w_0().child(text[range].to_owned()))
+    };
+    let mut drawn = div().flex().items_center().min_w_0();
+    let mut from = word.start;
+    for model in written
+        .iter()
+        .filter(|model| word.contains(&model.range.start))
+    {
+        let selector = format!("offered-{}", &text[model.range.clone()]);
+        let label = model_label(models, &model.provider, &model.model);
+        drawn = drawn.children(plain(from..model.range.start)).child(
+            offered_model_chip(&model.provider, label, colors).debug_selector(move || selector),
+        );
+        from = model.range.end;
+    }
+    drawn.children(plain(from..word.end))
 }

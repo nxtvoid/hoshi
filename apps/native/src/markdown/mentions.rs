@@ -4,7 +4,7 @@
 //! node of its own that a chip draws whole.
 
 use super::{images, open_local};
-use crate::composer::{provider_mark, provider_tint, written_model_at};
+use crate::composer::{model_label, provider_mark, provider_tint, written_model_at};
 use gpui_kit::component::text::{InlineElement, InlineRenderContext, MarkdownNode};
 use gpui_kit::component::text::{MarkdownParseContext, MarkdownPlugin, markdown_ast};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -760,17 +760,7 @@ pub(super) fn model_chip(
     let selector = format!("model-chip-{provider}/{slug}");
     let tint = provider_tint(provider, colors);
     let name = super::workspace(cx)
-        .and_then(|workspace| {
-            workspace
-                .read(cx)
-                .models
-                .iter()
-                .find(|catalog| catalog.provider == provider)?
-                .models
-                .iter()
-                .find(|model| model.slug == slug)
-                .map(|model| model.short_name.clone())
-        })
+        .map(|workspace| model_label(&workspace.read(cx).models, provider, slug))
         .unwrap_or_else(|| slug.to_owned());
     div()
         .id(("mention", at))

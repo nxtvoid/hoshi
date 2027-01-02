@@ -148,6 +148,16 @@ pub fn model_mention_source(provider: &str, slug: &str) -> String {
     format!("model:{provider}/{slug}")
 }
 
+/// The short name a catalog gives a model, or its slug when none lists it.
+pub fn model_label(catalogs: &[ProviderModels], provider: &str, slug: &str) -> String {
+    catalogs
+        .iter()
+        .filter(|catalog| catalog.provider == provider)
+        .flat_map(|catalog| &catalog.models)
+        .find(|model| model.slug == slug)
+        .map_or_else(|| slug.to_owned(), |model| model.short_name.clone())
+}
+
 const PREFIX: &str = "model:";
 
 /// A `model:<provider>/<model>` written in text.
@@ -209,9 +219,59 @@ pub fn written_model_at(text: &str, at: usize) -> Option<WrittenModel> {
     })
 }
 
+/// Where `text` writes inline code as Markdown reads it, its backticks included: a run of
+/// backticks closes at the next run as long, and a backslash before one keeps it from opening.
+fn inline_code(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for (at, _) in text.match_indices('`') {
+        match runs.last_mut() {
+            Some(run) if run.end == at => run.end += 1,
+            _ => runs.push(at..at + 1),
+        }
+    }
+    let mut code = Vec::new();
+    let mut next = 0;
+    while let Some(run) = runs.get(next) {
+        let backslashes = bytes[..run.start]
+            .iter()
+            .rev()
+            .take_while(|byte| **byte == b'\\')
+            .count();
+        let open = run.start + backslashes % 2..run.end;
+        let close = runs[next + 1..]
+            .iter()
+            .position(|close| !open.is_empty() && close.len() == open.len());
+        next += 1;
+        if let Some(offset) = close {
+            code.push(open.start..runs[next + offset].end);
+            next += offset + 1;
+        }
+    }
+    code
+}
+
+/// Every model `text` names outside inline code, in order and never overlapping.
+pub fn written_models(text: &str) -> Vec<WrittenModel> {
+    if !text.contains(PREFIX) {
+        return Vec::new();
+    }
+    let code = inline_code(text);
+    let mut found: Vec<WrittenModel> = Vec::new();
+    for (at, _) in text.match_indices(PREFIX) {
+        if found.last().is_some_and(|last| at < last.range.end)
+            || code.iter().any(|code| code.contains(&at))
+        {
+            continue;
+        }
+        found.extend(written_model_at(text, at));
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{model_mention_source, rank_model_mentions, written_model_at};
+    use super::{model_mention_source, rank_model_mentions, written_model_at, written_models};
     use hoshi_core::{FavoriteModel, ModelInfo, ProviderModels};
 
     fn model(slug: &str, name: &str, short_name: &str, legacy: bool) -> ModelInfo {
@@ -366,6 +426,41 @@ mod tests {
         };
         assert_eq!(first("opus 5.5"), "claude-opus-5-5");
         assert_eq!(first("opus"), "claude-opus-5-5-fast");
+    }
+
+    #[test]
+    fn written_models_never_overlap_nor_come_from_inline_code() {
+        let found = |text: &str| -> Vec<String> {
+            written_models(text)
+                .into_iter()
+                .map(|found| text[found.range].to_owned())
+                .collect()
+        };
+        assert_eq!(
+            found("ñ model:codex/a(model:codex/b) model:codex/c"),
+            ["model:codex/a(model:codex/b)", "model:codex/c"]
+        );
+        assert_eq!(
+            found("run `use model:codex/a now` with model:codex/b"),
+            ["model:codex/b"]
+        );
+        for code in [
+            "``use model:codex/a``",
+            "` model:codex/a `",
+            "`` a ` model:codex/a ``",
+            r"\\`use model:codex/a`",
+            r"`a\` ` model:codex/a `",
+        ] {
+            assert!(found(code).is_empty(), "{code}");
+        }
+        for outside in [
+            "`a ` model:codex/a `c`",
+            r"\`use model:codex/a \`",
+            "`use model:codex/a ``",
+            "it's a lone ` model:codex/a",
+        ] {
+            assert_eq!(found(outside), ["model:codex/a"], "{outside}");
+        }
     }
 
     #[test]
