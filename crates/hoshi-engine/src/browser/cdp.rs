@@ -1,6 +1,7 @@
 //! A Chrome DevTools Protocol connection over the browser's WebSocket: calls that wait for
 //! their answer, and events for whoever listens.
 
+use mio::{Events, Interest, Poll, Token, Waker};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -10,11 +11,11 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
-use tungstenite::{Message, WebSocket};
+use tungstenite::{HandshakeError, Message, WebSocket};
 
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the socket thread waits for the browser before sending what is queued.
-const POLL: Duration = Duration::from_millis(4);
+const SOCKET: Token = Token(0);
+const QUEUE: Token = Token(1);
 /// How often a call that waits looks at whether to give up.
 const STOP_POLL: Duration = Duration::from_millis(25);
 
@@ -61,8 +62,19 @@ pub struct CdpEvent {
     pub session_id: Option<String>,
 }
 
+/// Tells the socket thread that a call was queued or, once dropped, that none will be.
+struct Wake(Waker);
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        let _ = self.0.wake();
+    }
+}
+
 pub struct Connection {
     outgoing: mpsc::Sender<Outgoing>,
+    /// After `outgoing`, so the queue is already closed when dropping it wakes the thread.
+    wake: Option<Wake>,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     listeners: Arc<Mutex<Vec<Listener>>>,
     next_id: AtomicU64,
@@ -82,12 +94,27 @@ impl Connection {
         let limits = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
-        let (socket, _) = tungstenite::client::client_with_config(url, stream, Some(limits))
-            .map_err(|error| error.to_string())?;
-        socket
-            .get_ref()
-            .set_read_timeout(Some(POLL))
-            .map_err(|error| error.to_string())?;
+        // No read timeout: on Windows one that ends as data comes can fail the read and leave the
+        // socket unusable.
+        let failed = |error: std::io::Error| error.to_string();
+        stream.set_nonblocking(true).map_err(failed)?;
+        let mut stream = mio::net::TcpStream::from_std(stream);
+        let mut poll = Poll::new().map_err(failed)?;
+        poll.registry()
+            .register(&mut stream, SOCKET, Interest::READABLE | Interest::WRITABLE)
+            .map_err(failed)?;
+        let wake = Wake(Waker::new(poll.registry(), QUEUE).map_err(failed)?);
+        let mut shaking = tungstenite::client::client_with_config(url, stream, Some(limits));
+        let socket = loop {
+            shaking = match shaking {
+                Ok((socket, _)) => break socket,
+                Err(HandshakeError::Interrupted(handshake)) => {
+                    wait(&mut poll).map_err(failed)?;
+                    handshake.handshake()
+                }
+                Err(HandshakeError::Failure(error)) => return Err(error.to_string()),
+            };
+        };
         let (outgoing, queued) = mpsc::channel::<Outgoing>();
         let pending = Arc::<Mutex<HashMap<u64, Pending>>>::default();
         let listeners = Arc::<Mutex<Vec<Listener>>>::default();
@@ -100,7 +127,9 @@ impl Connection {
             open.clone(),
         );
         thread::spawn(move || {
-            run(socket, &queued, &waiting, &listening, &seq);
+            if let Err(error) = run(socket, poll, &queued, &waiting, &listening, &seq) {
+                eprintln!("hoshi: browser connection ended: {error}");
+            }
             drop(queued);
             running.store(false, Ordering::Release);
             for (_, entry) in lock(&waiting).drain() {
@@ -115,6 +144,7 @@ impl Connection {
         });
         Ok(Self {
             outgoing,
+            wake: Some(wake),
             pending,
             listeners,
             next_id: AtomicU64::new(1),
@@ -148,13 +178,22 @@ impl Connection {
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
-        let _ = self.outgoing.send(Outgoing {
+        self.queue(Outgoing {
             id,
             text: message.to_string(),
             cancel: None,
             dispatch: Arc::new(AtomicU8::new(QUEUED)),
             send_seq: Arc::new(AtomicU64::new(0)),
         });
+    }
+
+    /// `false` once the connection ended.
+    fn queue(&self, outgoing: Outgoing) -> bool {
+        let queued = self.outgoing.send(outgoing).is_ok();
+        if queued && let Some(wake) = &self.wake {
+            let _ = wake.0.wake();
+        }
+        queued
     }
 
     pub fn call_within(
@@ -214,7 +253,7 @@ impl Connection {
             dispatch: dispatch.clone(),
             send_seq: send_seq.clone(),
         };
-        if self.outgoing.send(outgoing).is_err() {
+        if !self.queue(outgoing) {
             lock(&self.pending).remove(&id);
             return CallOutcome {
                 result: Err("the browser closed".into()),
@@ -287,6 +326,7 @@ impl Connection {
         let (outgoing, _) = mpsc::channel();
         Self {
             outgoing,
+            wake: None,
             pending: Arc::default(),
             listeners: Arc::default(),
             next_id: AtomicU64::new(1),
@@ -300,6 +340,7 @@ impl Connection {
         let (outgoing, sent) = mpsc::channel();
         let connection = Self {
             outgoing,
+            wake: None,
             pending: Arc::default(),
             listeners: Arc::default(),
             next_id: AtomicU64::new(1),
@@ -323,14 +364,23 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Owns the socket: sends what is queued, reads what the browser says, until either closes.
+/// Until the socket can be read or written again, or a call is queued.
+fn wait(poll: &mut Poll) -> std::io::Result<()> {
+    match poll.poll(&mut Events::with_capacity(4), None) {
+        Err(error) if error.kind() == ErrorKind::Interrupted => Ok(()),
+        outcome => outcome,
+    }
+}
+
 fn run(
-    mut socket: WebSocket<TcpStream>,
+    mut socket: WebSocket<mio::net::TcpStream>,
+    mut poll: Poll,
     queued: &mpsc::Receiver<Outgoing>,
     pending: &Mutex<HashMap<u64, Pending>>,
     listeners: &Mutex<Vec<Listener>>,
     wire_seq: &AtomicU64,
-) {
-    'serve: loop {
+) -> Result<(), String> {
+    loop {
         loop {
             match queued.try_recv() {
                 Ok(outgoing) => {
@@ -373,32 +423,40 @@ fn run(
                     if let Err(error) = socket.send(Message::text(outgoing.text))
                         && !transient(&error)
                     {
-                        break 'serve;
+                        return Err(error.to_string());
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => break 'serve,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
+        }
+        if let Err(error) = socket.flush()
+            && !transient(&error)
+        {
+            return Err(error.to_string());
         }
         match socket.read() {
             Ok(Message::Text(text)) => dispatch(text.as_str(), pending, listeners, wire_seq),
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(_)) => return Ok(()),
             Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                wait(&mut poll).map_err(|error| error.to_string())?;
+            }
             Err(error) if transient(&error) => {}
-            Err(_) => break,
+            Err(error) => return Err(error.to_string()),
         }
     }
 }
 
-/// The read timeout ran out, or a signal cut the call short, as a child process ending does
-/// on Linux: the socket is still open, and a frame half sent or read stays buffered.
+/// The socket isn't ready, or a signal cut the call short, as a child process ending does on
+/// Linux: it is still open, and a frame half sent or read stays buffered.
 fn transient(error: &tungstenite::Error) -> bool {
     matches!(
         error,
         tungstenite::Error::Io(error)
             if matches!(
                 error.kind(),
-                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ErrorKind::WouldBlock | ErrorKind::Interrupted
             )
     )
 }
@@ -453,11 +511,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn a_signal_or_a_timeout_keeps_the_socket_open() {
+    fn a_signal_or_a_socket_not_ready_keeps_it_open() {
         let io = |kind: ErrorKind| tungstenite::Error::Io(Error::from(kind));
         assert!(transient(&io(ErrorKind::Interrupted)));
         assert!(transient(&io(ErrorKind::WouldBlock)));
-        assert!(transient(&io(ErrorKind::TimedOut)));
+        assert!(!transient(&io(ErrorKind::TimedOut)));
         assert!(!transient(&io(ErrorKind::ConnectionReset)));
         assert!(!transient(&tungstenite::Error::ConnectionClosed));
     }
@@ -481,6 +539,55 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(sent.try_recv().unwrap().text.contains("Page.navigate"));
         assert!(connection.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn messages_in_pieces_and_larger_than_the_socket_holds_get_through() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut raw = stream.try_clone().unwrap();
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(None)
+                .max_frame_size(None);
+            let mut socket = tungstenite::accept_with_config(stream, Some(config)).unwrap();
+            for n in 0..40u8 {
+                let text = json!({ "method": "Test.piece", "params": n }).to_string();
+                let frame = [&[0x81, text.len() as u8], text.as_bytes()].concat();
+                for piece in frame.chunks(9) {
+                    raw.write_all(piece).unwrap();
+                    std::thread::sleep(Duration::from_millis(u64::from(n % 5)));
+                }
+            }
+            let mut sizes = Vec::new();
+            while let Ok(Message::Text(text)) = socket.read() {
+                let call: serde_json::Value = serde_json::from_str(&text).unwrap();
+                sizes.push(call["params"]["data"].as_str().unwrap().len());
+                let reply = json!({ "id": call["id"], "result": {} }).to_string();
+                socket.send(Message::text(reply)).unwrap();
+            }
+            sizes
+        });
+        let connection = Connection::connect(&format!("ws://{address}")).unwrap();
+        let pieces = connection.subscribe_with(|_, _| {});
+        let large = 24 << 20;
+        for size in [large, 1] {
+            let params = json!({ "data": "x".repeat(size) });
+            assert_eq!(connection.call("Test.send", params, None), Ok(json!({})));
+        }
+        let pieces: Vec<_> = pieces.try_iter().map(|event| event.params).collect();
+        assert_eq!(pieces.last(), Some(&json!(39)));
+        let first = 40 - pieces.len();
+        assert_eq!(pieces, (first..40).map(|n| json!(n)).collect::<Vec<_>>());
+
+        // Dropping it ends the socket, though nothing arrives to wake its thread.
+        drop(connection);
+        assert_eq!(server.join().unwrap(), [large, 1]);
     }
 
     #[test]
