@@ -443,7 +443,7 @@ impl Workspace {
         if due {
             self.models_retry_at = None;
             self.models_retries += 1;
-            self.reload_models(cx);
+            self.read_models(cx);
         }
         due
     }
@@ -510,6 +510,11 @@ impl Workspace {
 
     /// Reads the providers' models again, as when a CLI was just installed.
     pub fn reload_models(&mut self, cx: &mut Context<Self>) {
+        self.models_retries = 0;
+        self.read_models(cx);
+    }
+
+    fn read_models(&self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             let models = cx
@@ -1039,7 +1044,6 @@ impl Workspace {
             }
         });
         if self.set_providers(status) && changed {
-            self.models_retries = 0;
             self.reload_models(cx);
         }
         cx.notify();
@@ -1584,6 +1588,10 @@ mod providers_tests {
             }
             workspace.set_models(none(), cx);
             assert!(!workspace.retry_models(later, cx));
+
+            workspace.reload_models(cx);
+            workspace.set_models(none(), cx);
+            assert!(workspace.retry_models(later, cx));
 
             workspace.set_models(Vec::new(), cx);
             workspace.providers.accounts.insert(
