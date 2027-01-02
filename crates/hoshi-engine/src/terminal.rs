@@ -7,10 +7,14 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// Enough to redraw a screen and some scrollback, small enough to send at once.
 const HISTORY_BYTES: usize = 256 * 1024;
 const READ_BUFFER: usize = 16 * 1024;
+/// How long an exited shell's output stays quiet before it counts as drained without its end.
+const DRAINED_AFTER: Duration = Duration::from_millis(500);
+const DRAIN_POLL: Duration = Duration::from_millis(20);
 
 pub type TerminalSink = Box<dyn Fn(TerminalEvent) + Send + Sync>;
 
@@ -80,6 +84,7 @@ struct Shared {
     /// Dropped once the shell exits, which ends the reader on every platform.
     master: Option<Box<dyn MasterPty + Send>>,
     exit: Option<TerminalExit>,
+    last_output: Instant,
     reader_done: bool,
     exit_sent: bool,
 }
@@ -316,26 +321,15 @@ fn spawn(
         observer,
         master: Some(pair.master),
         exit: None,
+        last_output: Instant::now(),
         reader_done: false,
         exit_sent: false,
     }));
 
-    let output = shared.clone();
-    let answers = writer.clone();
-    thread::spawn(move || read_output(reader, &output, &answers));
-    let waited = shared.clone();
-    thread::spawn(move || {
+    follow(&shared, reader, writer.clone(), DRAINED_AFTER, move || {
         let code = child.wait().ok().map(|status| status.exit_code());
         drop(running);
-        let master = {
-            let mut shared = guard(&waited);
-            shared.exit = Some(TerminalExit { code });
-            shared.report_exit();
-            shared.master.take()
-        };
-        // Closing a Windows pseudo console waits for its output to be read, so the
-        // reader must be free to take the lock meanwhile.
-        drop(master);
+        code
     });
 
     Ok(Session {
@@ -346,6 +340,52 @@ fn spawn(
         killer,
         shared,
     })
+}
+
+/// Reads the shell's output and reports its exit, once `wait` gives its code.
+fn follow(
+    shared: &Arc<Mutex<Shared>>,
+    reader: Box<dyn Read + Send>,
+    answers: Arc<Mutex<Box<dyn Write + Send>>>,
+    drained_after: Duration,
+    wait: impl FnOnce() -> Option<u32> + Send + 'static,
+) {
+    let output = shared.clone();
+    thread::spawn(move || read_output(reader, &output, &answers));
+    let waited = shared.clone();
+    thread::spawn(move || {
+        let code = wait();
+        let master = {
+            let mut shared = guard(&waited);
+            shared.exit = Some(TerminalExit { code });
+            shared.report_exit();
+            shared.master.take()
+        };
+        // Closing a Windows pseudo console waits for its output to be read, so the
+        // reader must be free to take the lock meanwhile.
+        drop(master);
+        settle_output(&waited, drained_after);
+    });
+}
+
+/// Ends the wait for an exited shell's output once it stays quiet. Windows makes a new pseudo
+/// console's output inheritable for a moment, so a process started just then keeps it open, and
+/// its end may not come until that process exits.
+fn settle_output(shared: &Mutex<Shared>, drained_after: Duration) {
+    let closed = Instant::now();
+    loop {
+        {
+            let mut shared = guard(shared);
+            if shared.last_output.max(closed).elapsed() >= drained_after {
+                shared.reader_done = true;
+                shared.report_exit();
+            }
+            if shared.reader_done {
+                return;
+            }
+        }
+        thread::sleep(DRAIN_POLL);
+    }
 }
 
 /// Asked by Windows' pseudo console before a shell starts; a view answers it, and with
@@ -375,6 +415,7 @@ fn read_output(
         }
         push_history(&mut shared.history, &data);
         shared.send(TerminalEvent::Output { data });
+        shared.last_output = Instant::now();
     }
     let mut shared = guard(shared);
     shared.reader_done = true;
@@ -513,7 +554,7 @@ impl Utf8Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc::{Receiver, channel};
 
     #[test]
     fn transfer_waits_for_removed_shells_until_the_last_waiter_finishes() {
@@ -563,6 +604,108 @@ mod tests {
 
         assert!(history.len() <= HISTORY_BYTES);
         assert_eq!(history, "last line\n");
+    }
+
+    /// A shell's output that ends only once its sender is dropped.
+    struct Output(Receiver<&'static str>);
+
+    impl Read for Output {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(data) = self.0.recv() else {
+                return Ok(0);
+            };
+            buffer[..data.len()].copy_from_slice(data.as_bytes());
+            Ok(data.len())
+        }
+    }
+
+    /// Follows a shell that runs until the sender of `exited` is dropped.
+    fn follow_shell(
+        output: Receiver<&'static str>,
+        exited: Receiver<()>,
+        quiet: Duration,
+        deliver: impl Fn(&TerminalEvent) + Send + Sync + 'static,
+    ) -> Receiver<TerminalEvent> {
+        let (sender, events) = channel();
+        let shared = Arc::new(Mutex::new(Shared {
+            history: String::new(),
+            sink: Some(Box::new(move |event| {
+                deliver(&event);
+                let _ = sender.send(event);
+            })),
+            observer: None,
+            master: None,
+            exit: None,
+            last_output: Instant::now(),
+            reader_done: false,
+            exit_sent: false,
+        }));
+        let answers: Box<dyn Write + Send> = Box::new(std::io::sink());
+        follow(
+            &shared,
+            Box::new(Output(output)),
+            Arc::new(Mutex::new(answers)),
+            quiet,
+            move || {
+                let _ = exited.recv();
+                Some(0)
+            },
+        );
+        events
+    }
+
+    #[test]
+    fn an_exit_is_reported_once_while_another_process_holds_the_output_open() {
+        let (output, held) = channel();
+        let (running, exited) = channel();
+        output.send("done").unwrap();
+        let events = follow_shell(held, exited, Duration::from_millis(100), |_| {});
+        let next = || events.recv_timeout(Duration::from_secs(10));
+
+        assert!(matches!(next(), Ok(TerminalEvent::Output { data }) if data == "done"));
+        drop(running);
+        assert!(matches!(next(), Ok(TerminalEvent::Exited { exit }) if exit.code == Some(0)));
+        drop(output);
+        assert!(next().is_err(), "the exit was reported twice");
+    }
+
+    #[test]
+    fn an_exit_waits_for_output_that_keeps_coming() {
+        let (output, slow) = channel();
+        let (running, exited) = channel();
+        let events = follow_shell(slow, exited, Duration::from_secs(2), |_| {});
+        drop(running);
+        for _ in 0..25 {
+            thread::sleep(Duration::from_millis(100));
+            output.send("line\n").unwrap();
+        }
+        drop(output);
+
+        let all: Vec<_> = events.iter().collect();
+        assert_eq!(all.len(), 26);
+        assert!(matches!(all.last(), Some(TerminalEvent::Exited { .. })));
+    }
+
+    #[test]
+    fn an_exit_waits_for_the_output_behind_a_slow_delivery() {
+        let (output, held) = channel();
+        let (running, exited) = channel();
+        let quiet = Duration::from_secs(2);
+        let events = follow_shell(held, exited, quiet, move |event| {
+            if matches!(event, TerminalEvent::Output { data } if data == "slow") {
+                thread::sleep(quiet + Duration::from_millis(500));
+            }
+        });
+        let next = || events.recv_timeout(Duration::from_secs(10));
+        drop(running);
+        thread::sleep(Duration::from_millis(200));
+        output.send("slow").unwrap();
+        assert!(matches!(next(), Ok(TerminalEvent::Output { data }) if data == "slow"));
+        thread::sleep(Duration::from_millis(200));
+        output.send("last").unwrap();
+
+        assert!(matches!(next(), Ok(TerminalEvent::Output { data }) if data == "last"));
+        assert!(matches!(next(), Ok(TerminalEvent::Exited { .. })));
     }
 
     #[test]
