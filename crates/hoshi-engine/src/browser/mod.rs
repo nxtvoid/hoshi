@@ -50,7 +50,9 @@ const MAX_DROPPED_BACKOFF: u32 = 3;
 const DROPPED_BACKOFF_RESET: Duration = Duration::from_secs(8);
 const SCREENCAST_SETTLE_FRAME_TTL: Duration = Duration::from_secs(2);
 const SETTLE_WAKE_SLICE: Duration = Duration::from_millis(50);
-const MAX_SETTLE_RETRIES: usize = 4;
+/// A restart that fails is tried again until the page closes: until then, nothing is streamed.
+const SETTLE_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_SETTLE_DOUBLINGS: u32 = 5;
 const SETTLE_CANCELLED: &str = "cancelled";
 const MAX_SCALE: f64 = 3.0;
 const METRICS_RECOVERY_COOLDOWN: Duration = Duration::from_millis(250);
@@ -1247,7 +1249,6 @@ struct SettleContext<'a> {
     session: &'a str,
     screencast_lock: &'a Weak<TimedLock>,
     metrics_lock: &'a Weak<TimedLock>,
-    screen: &'a Weak<Screen>,
     viewport: &'a Arc<Mutex<Viewport>>,
     dialog: &'a Weak<Mutex<Option<Dialog>>>,
 }
@@ -1282,7 +1283,6 @@ fn schedule_screencast_settle_stages(
     let session = ctx.session.to_owned();
     let screencast_lock = ctx.screencast_lock.clone();
     let metrics_lock = ctx.metrics_lock.clone();
-    let screen = ctx.screen.clone();
     let viewport = Arc::downgrade(ctx.viewport);
     let dialog = ctx.dialog.clone();
     let epoch = plan.epoch;
@@ -1305,7 +1305,12 @@ fn schedule_screencast_settle_stages(
         let mut wait = delays[0];
         let mut stop_confirmed = false;
         let mut stop_may_have_sent = false;
-        let mut retries = 0usize;
+        let mut retries = 0u32;
+        let retry_after = |retries: &mut u32| {
+            let wait = SETTLE_RETRY_DELAY * (1 << *retries);
+            *retries = (*retries + 1).min(MAX_SETTLE_DOUBLINGS);
+            wait
+        };
         let reset_for_nav = |state: &mut Viewport,
                              observed_nav_gen: &mut u64,
                              delays: &mut &'static [Duration],
@@ -1328,22 +1333,6 @@ fn schedule_screencast_settle_stages(
                     .and_then(|at| delays[0].checked_sub(at.elapsed()))
                     .unwrap_or(Duration::ZERO),
             )
-        };
-        let rollback_stream = |connection: &Arc<Connection>, viewport_arc: &Mutex<Viewport>| {
-            let target_id = {
-                let mut state = lock(viewport_arc);
-                if state.streaming && state.stream_epoch == epoch {
-                    state.stop_stream();
-                    Some(state.target_id.clone())
-                } else {
-                    None
-                }
-            };
-            if let Some(target_id) = target_id.filter(|id| !id.is_empty())
-                && let Some(screen_arc) = screen.upgrade()
-            {
-                screen_arc.set_streaming(connection, &target_id, false);
-            }
         };
         loop {
             let retry_poll = delays[0].clamp(Duration::from_millis(1), SETTLE_WAKE_SLICE);
@@ -1532,19 +1521,9 @@ fn schedule_screencast_settle_stages(
                         wait = retry_poll;
                         continue;
                     }
-                    if error.contains("didn't answer") {
-                        retries += 1;
-                        if retries <= MAX_SETTLE_RETRIES {
-                            drop(_screencast_guard);
-                            wait = Duration::from_millis(100 << (retries - 1))
-                                .min(Duration::from_millis(800));
-                            continue;
-                        }
-                    }
-                    if stop_may_have_sent {
-                        rollback_stream(&connection, &viewport_arc);
-                    }
-                    return;
+                    drop(_screencast_guard);
+                    wait = retry_after(&mut retries);
+                    continue;
                 }
                 stop_confirmed = true;
                 stop_may_have_sent = true;
@@ -1678,18 +1657,9 @@ fn schedule_screencast_settle_stages(
                 wait = retry_poll;
                 continue;
             }
-            // During a renderer swap the old page can be inactive before frameNavigated arrives.
-            if error.contains("didn't answer") || error == "Not attached to an active page" {
-                retries += 1;
-                if retries <= MAX_SETTLE_RETRIES {
-                    drop(_screencast_guard);
-                    wait =
-                        Duration::from_millis(100 << (retries - 1)).min(Duration::from_millis(800));
-                    continue;
-                }
-            }
-            rollback_stream(&connection, &viewport_arc);
-            return;
+            // As when the old page is inactive before frameNavigated arrives.
+            drop(_screencast_guard);
+            wait = retry_after(&mut retries);
         }
     });
 }
@@ -1788,7 +1758,6 @@ fn listen(
                     session: &session,
                     screencast_lock: &screencast_lock,
                     metrics_lock: &metrics_lock,
-                    screen: &screen,
                     viewport,
                     dialog: &dialog,
                 },
@@ -2512,7 +2481,6 @@ impl Page {
         if let Some(plan) = rearm {
             let screencast_weak = Arc::downgrade(&self.screencast_lock);
             let metrics_weak = Arc::downgrade(&self.metrics_lock);
-            let screen_weak = Arc::downgrade(&self.screen);
             let dialog_weak = Arc::downgrade(&self.dialog);
             schedule_screencast_settle(
                 SettleContext {
@@ -2520,7 +2488,6 @@ impl Page {
                     session: &self.session_id,
                     screencast_lock: &screencast_weak,
                     metrics_lock: &metrics_weak,
-                    screen: &screen_weak,
                     viewport: &self.viewport,
                     dialog: &dialog_weak,
                 },
@@ -3612,12 +3579,10 @@ mod tests {
             Some("s"),
         );
         let viewport = Arc::new(Mutex::new(Viewport::new(DEFAULT_SIZE)));
-        let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
         let screencast_lock = Arc::new(TimedLock::new());
         let metrics_weak = Arc::downgrade(&metrics_lock);
         let screencast_weak = Arc::downgrade(&screencast_lock);
-        let screen_weak = Arc::downgrade(&screen);
         let dialog_weak = Arc::downgrade(&dialog);
 
         let ctx = || SettleContext {
@@ -3625,7 +3590,6 @@ mod tests {
             session: "s",
             screencast_lock: &screencast_weak,
             metrics_lock: &metrics_weak,
-            screen: &screen_weak,
             viewport: &viewport,
             dialog: &dialog_weak,
         };
@@ -3850,7 +3814,6 @@ mod tests {
                 session: "s",
                 screencast_lock: &Arc::downgrade(&screencast_lock),
                 metrics_lock: &Arc::downgrade(&metrics_lock),
-                screen: &Weak::new(),
                 viewport: &viewport,
                 dialog: &Weak::new(),
             },
@@ -4082,6 +4045,27 @@ mod tests {
                 assert_eq!(lock(&fake.viewport).dropped.restarts, 1);
             },
         );
+    }
+
+    #[test]
+    fn a_restart_the_browser_keeps_refusing_is_tried_until_it_works() {
+        let refusals = ["Not attached to an active page", "Internal error"];
+        for refusal in refusals {
+            let mut restarts = vec![Err(refusal); 5];
+            restarts.push(Ok(vec![frame_event(1280, 1280, 3)]));
+            with_fake_screencast(
+                vec![frame_event(1280, 1256, 2)],
+                restarts,
+                |_| {},
+                |fake| {
+                    let shown = fake.frames.recv_timeout(Duration::from_secs(30));
+                    assert_eq!(shown, Ok(Some(3)));
+                    fake.wait_for_settle(false);
+                    assert_eq!(fake.starts.try_iter().count(), 6);
+                    assert!(lock(&fake.viewport).streaming);
+                },
+            );
+        }
     }
 
     #[test]
@@ -4322,20 +4306,17 @@ mod tests {
         });
 
         let connection = Arc::new(Connection::connect(&format!("ws://{address}")).unwrap());
-        let screen = Arc::new(Screen::default());
         let metrics_lock = Arc::new(TimedLock::new());
         let screencast_lock = Arc::new(TimedLock::new());
         let dialog: Arc<Mutex<Option<Dialog>>> = Arc::default();
         let metrics_weak = Arc::downgrade(&metrics_lock);
         let screencast_weak = Arc::downgrade(&screencast_lock);
-        let screen_weak = Arc::downgrade(&screen);
         let dialog_weak = Arc::downgrade(&dialog);
         let ctx = || SettleContext {
             connection: &connection,
             session: "s",
             screencast_lock: &screencast_weak,
             metrics_lock: &metrics_weak,
-            screen: &screen_weak,
             viewport: &viewport,
             dialog: &dialog_weak,
         };

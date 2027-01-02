@@ -86,7 +86,7 @@ pub struct Connection {
 impl Connection {
     /// Connects to `url`, the `ws://` address the browser printed when it started.
     pub fn connect(url: &str) -> Result<Self, String> {
-        let (wire, waker) = Wire::connect(url)?;
+        let (wire, waker) = Wire::connect(url, CALL_TIMEOUT)?;
         let wake = Wake(waker.clone());
         let (outgoing, queued) = mpsc::channel::<Outgoing>();
         let pending = Arc::<Mutex<HashMap<u64, Pending>>>::default();
@@ -350,7 +350,7 @@ struct Wire {
 }
 
 impl Wire {
-    fn connect(url: &str) -> Result<(Self, Arc<Waker>), String> {
+    fn connect(url: &str, timeout: Duration) -> Result<(Self, Arc<Waker>), String> {
         let address = url
             .strip_prefix("ws://")
             .and_then(|rest| rest.split('/').next())
@@ -369,11 +369,16 @@ impl Wire {
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
         let mut shaking = tungstenite::client::client_with_config(url, stream, Some(limits));
+        let deadline = Instant::now() + timeout;
         let socket = loop {
             shaking = match shaking {
                 Ok((socket, _)) => break socket,
                 Err(HandshakeError::Interrupted(handshake)) => {
-                    wait(&mut poll, &mut events).map_err(failed)?;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err("the browser didn't answer in time".into());
+                    }
+                    wait(&mut poll, &mut events, Some(left)).map_err(failed)?;
                     handshake.handshake()
                 }
                 Err(HandshakeError::Failure(error)) => return Err(error.to_string()),
@@ -434,12 +439,12 @@ impl Wire {
 
     /// Until there may be more to read or room to write, or the waker is used.
     fn wait(&mut self) -> Result<(), String> {
-        wait(&mut self.poll, &mut self.events).map_err(|error| error.to_string())
+        wait(&mut self.poll, &mut self.events, None).map_err(|error| error.to_string())
     }
 }
 
-fn wait(poll: &mut Poll, events: &mut Events) -> std::io::Result<()> {
-    match poll.poll(events, None) {
+fn wait(poll: &mut Poll, events: &mut Events, timeout: Option<Duration>) -> std::io::Result<()> {
+    match poll.poll(events, timeout) {
         Err(error) if error.kind() == ErrorKind::Interrupted => Ok(()),
         outcome => outcome,
     }
@@ -496,7 +501,7 @@ fn run(
                     wire.write(outgoing.text)?;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Disconnected) => return wire.flush(),
             }
         }
         wire.flush()?;
@@ -633,7 +638,7 @@ mod tests {
             }
             let _ = socket.read();
         });
-        let (mut wire, waker) = Wire::connect(&url).unwrap();
+        let (mut wire, waker) = Wire::connect(&url, Duration::from_secs(20)).unwrap();
 
         // Idle from the start, and again once all of what didn't fit in the socket was sent.
         for fill in [false, true] {
@@ -669,6 +674,31 @@ mod tests {
         }
         drop(wire);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_given_up_on() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let error = Wire::connect(&url, Duration::from_millis(200)).err();
+        assert_eq!(error, Some("the browser didn't answer in time".into()));
+    }
+
+    #[test]
+    fn what_was_queued_still_goes_out_when_the_connection_is_dropped() {
+        let (url, server) = serve(|mut socket| {
+            let mut count = 0;
+            while let Ok(tungstenite::Message::Text(_)) = socket.read() {
+                count += 1;
+            }
+            count
+        });
+        let connection = Connection::connect(&url).unwrap();
+        for _ in 0..3 {
+            connection.notify("Test.send", json!({}), None);
+        }
+        drop(connection);
+        assert_eq!(server.join().unwrap(), 3);
     }
 
     #[test]
