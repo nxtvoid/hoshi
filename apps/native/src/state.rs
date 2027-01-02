@@ -117,6 +117,11 @@ fn health_pass(
     }
 }
 
+/// How long an empty list of models waits to be read again.
+const MODELS_RETRY: std::time::Duration = std::time::Duration::from_secs(35);
+/// How many times in a row it is.
+const MODELS_RETRIES: u8 = 3;
+
 fn limits_retry(failed: bool, retry: bool, now: std::time::Instant) -> Option<std::time::Instant> {
     (failed && !retry).then(|| now + LIMITS_RETRY)
 }
@@ -125,6 +130,9 @@ pub struct Workspace {
     pub engine: Arc<Engine>,
     /// When a failed read of the usage limits is tried once more.
     limits_retry_at: Option<std::time::Instant>,
+    /// When the models are read again, as a provider that may offer some listed none.
+    models_retry_at: Option<std::time::Instant>,
+    models_retries: u8,
     /// A read of the usage limits is running.
     reading_limits: bool,
     pub model: ReadModel,
@@ -295,7 +303,8 @@ impl Workspace {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(5))
                     .await;
-                let Ok((interval, retry_due)) = this.update(cx, |this, _| {
+                let Ok((interval, retry_due)) = this.update(cx, |this, cx| {
+                    this.retry_models(std::time::Instant::now(), cx);
                     (
                         this.settings.providers.health_check_interval_secs,
                         this.limits_retry_at
@@ -354,6 +363,8 @@ impl Workspace {
         let merged_cleanup = engine.merged_cleanup();
         Self {
             limits_retry_at: None,
+            models_retry_at: None,
+            models_retries: 0,
             reading_limits: false,
             engine,
             model,
@@ -404,7 +415,37 @@ impl Workspace {
     pub fn set_models(&mut self, models: Vec<ProviderModels>, cx: &mut Context<Self>) {
         self.models = models;
         self.apply_live_catalog();
+        self.plan_models_retry(std::time::Instant::now());
         self.refresh_catalog(false, cx);
+    }
+
+    fn plan_models_retry(&mut self, now: std::time::Instant) {
+        let unread = self.models.iter().any(|catalog| {
+            catalog.models.is_empty()
+                && !matches!(
+                    self.providers.accounts.get(&catalog.provider),
+                    Some(
+                        hoshi_core::ProviderAccountStatus::SignedOut
+                            | hoshi_core::ProviderAccountStatus::NotInstalled
+                    )
+                )
+        });
+        if !unread {
+            self.models_retries = 0;
+            self.models_retry_at = None;
+        } else if self.models_retry_at.is_none() && self.models_retries < MODELS_RETRIES {
+            self.models_retry_at = Some(now + MODELS_RETRY);
+        }
+    }
+
+    fn retry_models(&mut self, now: std::time::Instant, cx: &mut Context<Self>) -> bool {
+        let due = self.models_retry_at.is_some_and(|at| at <= now);
+        if due {
+            self.models_retry_at = None;
+            self.models_retries += 1;
+            self.read_models(cx);
+        }
+        due
     }
 
     fn apply_live_catalog(&mut self) {
@@ -469,6 +510,11 @@ impl Workspace {
 
     /// Reads the providers' models again, as when a CLI was just installed.
     pub fn reload_models(&mut self, cx: &mut Context<Self>) {
+        self.models_retries = 0;
+        self.read_models(cx);
+    }
+
+    fn read_models(&self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             let models = cx
@@ -628,17 +674,7 @@ impl Workspace {
             }
             Notification::ProviderVersion(_) | Notification::UsageLimits(_) => {}
             Notification::Providers(status) => {
-                let installed = status.accounts.iter().any(|(provider, account)| {
-                    let before = self.providers.accounts.get(provider);
-                    (*account != hoshi_core::ProviderAccountStatus::NotInstalled
-                        && before == Some(&hoshi_core::ProviderAccountStatus::NotInstalled))
-                        || (*account == hoshi_core::ProviderAccountStatus::Ready
-                            && before == Some(&hoshi_core::ProviderAccountStatus::SignedOut))
-                });
-                if self.set_providers(status) && installed {
-                    self.reload_models(cx);
-                }
-                cx.notify();
+                self.receive_providers(status, cx);
             }
             Notification::PullRequestDetail(update) => {
                 let kept = self
@@ -992,6 +1028,25 @@ impl Workspace {
             None => favorites.push(favorite),
         }
         self.save_settings(cx);
+    }
+
+    /// Takes a providers status, reading the models again when an account changed.
+    pub fn receive_providers(&mut self, status: ProvidersStatus, cx: &mut Context<Self>) {
+        let changed = status.accounts.iter().any(|(provider, account)| {
+            match (self.providers.accounts.get(provider), account) {
+                (_, hoshi_core::ProviderAccountStatus::Unknown) => false,
+                (None, hoshi_core::ProviderAccountStatus::Ready) => self
+                    .models
+                    .iter()
+                    .any(|catalog| catalog.provider == *provider && catalog.models.is_empty()),
+                (None, _) => true,
+                (Some(before), account) => before != account,
+            }
+        });
+        if self.set_providers(status) && changed {
+            self.reload_models(cx);
+        }
+        cx.notify();
     }
 
     /// Takes a providers status unless a newer one already arrived; whether it was newer.
@@ -1501,6 +1556,50 @@ mod providers_tests {
             assert!(workspace.set_providers(newer.clone()));
             assert!(!workspace.set_providers(older));
             assert_eq!(workspace.providers, newer);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn models_a_provider_couldnt_list_are_read_again_a_few_times(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let home =
+            std::env::temp_dir().join(format!("hoshi-native-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (notify, notifications) = channel();
+        let engine = Arc::new(hoshi_engine::Engine::open(&home, notify).unwrap());
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::new(engine, notifications, cx)));
+        workspace.update(cx, |workspace, cx| {
+            let none = || {
+                vec![hoshi_core::ProviderModels {
+                    provider: "antigravity".into(),
+                    ..hoshi_core::ProviderModels::default()
+                }]
+            };
+            let soon = std::time::Instant::now();
+            let later = soon + super::MODELS_RETRY * 2;
+            for _ in 0..super::MODELS_RETRIES {
+                for _ in 0..=super::MODELS_RETRIES {
+                    workspace.set_models(none(), cx);
+                }
+                assert!(!workspace.retry_models(soon, cx));
+                assert!(workspace.retry_models(later, cx));
+                assert!(!workspace.retry_models(later, cx));
+            }
+            workspace.set_models(none(), cx);
+            assert!(!workspace.retry_models(later, cx));
+
+            workspace.reload_models(cx);
+            workspace.set_models(none(), cx);
+            assert!(workspace.retry_models(later, cx));
+
+            workspace.set_models(Vec::new(), cx);
+            workspace.providers.accounts.insert(
+                "antigravity".into(),
+                hoshi_core::ProviderAccountStatus::SignedOut,
+            );
+            workspace.set_models(none(), cx);
+            assert!(!workspace.retry_models(later, cx));
         });
     }
 }

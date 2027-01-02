@@ -160,7 +160,7 @@ impl Onboarding {
                 .await;
             this.update(cx, |this, cx| {
                 this.workspace
-                    .update(cx, |workspace, cx| receive_providers(workspace, status, cx));
+                    .update(cx, |workspace, cx| workspace.receive_providers(status, cx));
                 this.installed = installed_agents(this.workspace.read(cx));
                 this.checking = false;
                 this.checked = true;
@@ -201,8 +201,8 @@ impl Onboarding {
                 .await;
             this.update(cx, |this, cx| {
                 this.workspace.update(cx, |workspace, cx| {
-                    workspace.set_models(models, cx);
                     workspace.set_providers(status);
+                    workspace.set_models(models, cx);
                     cx.notify();
                 });
                 this.rechecking.remove(provider);
@@ -610,21 +610,4 @@ fn installed_agents(workspace: &Workspace) -> HashSet<String> {
                 .map(|(provider, _)| provider.clone()),
         )
         .collect()
-}
-
-/// Takes a fresh check of the providers, reading their models again when one was installed.
-fn receive_providers(
-    workspace: &mut Workspace,
-    status: hoshi_engine::ProvidersStatus,
-    cx: &mut Context<Workspace>,
-) {
-    let installed = status.accounts.iter().any(|(provider, account)| {
-        *account != ProviderAccountStatus::NotInstalled
-            && workspace.providers.accounts.get(provider)
-                == Some(&ProviderAccountStatus::NotInstalled)
-    });
-    if workspace.set_providers(status) && installed {
-        workspace.reload_models(cx);
-    }
-    cx.notify();
 }

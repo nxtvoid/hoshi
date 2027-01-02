@@ -4,6 +4,7 @@
 
 use crate::release::{download, failure, get_json, hex, rename_with_retries, unique, write_failed};
 use crate::updater::{UpdateFailure, UpdateOptions};
+use crate::version::{Version, parse_version};
 use flate2::read::GzDecoder;
 use hoshi_core::{ProviderUpdateFailure, UpdateStep};
 use serde_json::{Value, json};
@@ -239,6 +240,15 @@ impl AntigravityInstall {
     /// The executable of the release in use; `None` until one was installed.
     pub fn binary(&self) -> Option<PathBuf> {
         whole(&self.dir.join(self.active()?))
+    }
+
+    /// The version of the release in use, when `binary` is its executable. It ran and said so
+    /// before it was put in use.
+    pub(super) fn version_of(&self, binary: &Path) -> Option<Version> {
+        let version = self.active()?;
+        (whole(&self.dir.join(&version))? == binary)
+            .then(|| parse_version(&version))
+            .flatten()
     }
 
     fn active(&self) -> Option<String> {

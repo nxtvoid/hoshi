@@ -493,6 +493,33 @@ fn a_thread_s_model_is_read_and_set_but_never_its_permissions() {
 }
 
 #[test]
+fn a_thread_moved_to_another_provider_while_its_models_were_read_stays_there() {
+    let (engine, turns) = engine("configure-moved");
+    send(&engine, "hi", "auto");
+    wait_until("ran", || turns.stops.lock().unwrap().len() == 1);
+    let arguments = json!({ "threadId": "o", "effort": "high" });
+    let asked = lock(&engine.state)
+        .configure_target("t", &arguments)
+        .unwrap();
+    let read = asked.map(super::AskedSetting::read);
+    let mut state = lock(&engine.state);
+    let moved = hoshi_core::ModelChoice {
+        provider: "other".into(),
+        model: None,
+        effort: None,
+        fast_mode: false,
+        ultracode: false,
+    };
+    state.choose("o", moved.clone()).unwrap();
+    assert!(state.model.thread("o").unwrap().pending_model.is_some());
+
+    let refused = state.configure("t", &arguments, read).unwrap_err();
+
+    assert!(refused.contains("changed meanwhile"), "{refused}");
+    assert_eq!(state.shown_choice("o"), Some(moved));
+}
+
+#[test]
 fn threads_are_renamed_pinned_archived_marked_unread_and_interrupted() {
     let (engine, turns) = engine("update");
     let update = |action: &str, extra: Value| {

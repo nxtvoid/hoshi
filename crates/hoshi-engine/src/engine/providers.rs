@@ -126,43 +126,59 @@ impl Engine {
     /// Checks every enabled provider's CLI against its latest release, and whether it is
     /// installed and signed in. Runs each CLI, so it can take a few seconds.
     pub fn check_providers(&self) -> ProvidersStatus {
-        let adapters = lock(&self.state).settled_adapters();
-        let accounts: Vec<(String, ProviderAccountStatus, Option<String>)> =
-            thread::scope(|scope| {
-                let accounts: Vec<_> = adapters
-                    .iter()
-                    .map(|adapter| {
-                        scope.spawn(|| {
-                            let status = adapter.account_status();
-                            (
-                                adapter.provider().to_owned(),
-                                status,
-                                adapter.signed_in_as(),
-                            )
-                        })
+        let (adapters, checks) = {
+            let mut state = lock(&self.state);
+            let adapters = state.settled_adapters();
+            let checks: HashMap<&str, u64> = adapters
+                .iter()
+                .map(|adapter| adapter.provider())
+                .map(|provider| (provider, state.next_account_check(provider)))
+                .collect();
+            (adapters, checks)
+        };
+        let accounts: Vec<(
+            &Arc<dyn ProviderAdapter>,
+            ProviderAccountStatus,
+            Option<String>,
+        )> = thread::scope(|scope| {
+            let accounts: Vec<_> = adapters
+                .iter()
+                .map(|adapter| {
+                    scope.spawn(move || {
+                        let status = adapter.account_status();
+                        (adapter, status, adapter.signed_in_as())
                     })
-                    .collect();
-                check_provider_versions(&self.state, &self.maintenance, None);
-                accounts
-                    .into_iter()
-                    .filter_map(|account| account.join().ok())
-                    .collect()
-            });
+                })
+                .collect();
+            check_provider_versions(&self.state, &self.maintenance, None);
+            accounts
+                .into_iter()
+                .filter_map(|account| account.join().ok())
+                .collect()
+        });
         let codex = lock(&self.state).codex.clone();
+        let codex_home = codex.as_ref().map(|codex| codex.home.clone());
         let codex_account = codex.and_then(|codex| codex_account(codex.home.as_deref()));
         let mut state = lock(&self.state);
-        for (provider, _, _) in &accounts {
-            state.provider_logins.remove(provider);
+        if state.account_checks.get(CODEX) == checks.get(CODEX)
+            && state.codex.as_ref().map(|codex| codex.home.clone()) == codex_home
+        {
+            state.codex_account = codex_account;
         }
-        for (provider, account, login) in accounts {
-            if state.adapter_for(&provider).is_some() {
-                if let Some(login) = login {
-                    state.provider_logins.insert(provider.clone(), login);
-                }
-                state.provider_accounts.insert(provider, account);
+        for (adapter, account, login) in accounts {
+            let provider = adapter.provider();
+            if !state.is_current_adapter(adapter)
+                || state.updating.contains(provider)
+                || state.account_checks.get(provider) != checks.get(provider)
+            {
+                continue;
             }
+            match login {
+                Some(login) => state.provider_logins.insert(provider.to_owned(), login),
+                None => state.provider_logins.remove(provider),
+            };
+            state.provider_accounts.insert(provider.to_owned(), account);
         }
-        state.codex_account = codex_account.filter(|_| state.codex.is_some());
         state.providers_checked_at = Some(now());
         state.providers_status()
     }
@@ -245,14 +261,15 @@ impl Engine {
         let provider = provider.to_owned();
         thread::spawn(move || {
             let result = sign_in.wait(&cancel);
-            if result.is_ok() {
-                adapter.forget_version();
-                adapter.invalidate_models();
-            }
-            let account = codex.map(|codex| codex_account(codex.home.as_deref()));
             let Some(state) = state.upgrade() else {
                 return;
             };
+            if result.is_ok() {
+                adapter.forget_version();
+                adapter.invalidate_models();
+                lock(&state).forget_models(&provider);
+            }
+            let account = codex.map(|codex| codex_account(codex.home.as_deref()));
             let mut state = lock(&state);
             let current = state
                 .waiting_sign_ins
@@ -327,6 +344,7 @@ impl Engine {
         adapter.forget_version();
         adapter.invalidate_models();
         let mut state = lock(&self.state);
+        state.forget_models(provider);
         let current = state
             .adapter_for(provider)
             .is_some_and(|current| Arc::ptr_eq(&current, &adapter));
@@ -347,6 +365,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Lets go of the models last listed for `provider`, as when its settings name another
+    /// account.
+    pub fn forget_models(&self, provider: &str) {
+        lock(&self.state).forget_models(provider);
+    }
+
     /// Keeps `key` as the API key Antigravity signs in with, or forgets the saved one for
     /// `None`, and checks the account again.
     pub fn set_antigravity_api_key(&self, key: Option<&str>) -> Result<(), String> {
@@ -354,6 +378,10 @@ impl Engine {
             Some(key) => secrets::write(SecretKey::AntigravityApiKey, key)?,
             None => secrets::delete(SecretKey::AntigravityApiKey)?,
         }
+        if let Some(adapter) = self.adapter_of(ANTIGRAVITY) {
+            adapter.invalidate_models();
+        }
+        self.forget_models(ANTIGRAVITY);
         {
             let mut state = lock(&self.state);
             state.usage_failed_at.remove(ANTIGRAVITY);
@@ -486,17 +514,17 @@ impl Engine {
     }
 
     /// Every enabled provider's models, the default provider first. Runs the providers' CLIs
-    /// side by side, and keeps what they list for [`Engine::known_provider_models`].
+    /// side by side, and keeps what they list for [`Engine::known_provider_models`]. One that
+    /// lists none though it isn't signed out, or whose account changed meanwhile, answers with
+    /// what was last kept.
     pub fn provider_models(&self) -> Vec<ProviderModels> {
-        let (adapters, updating, cache_dir) = {
+        let (adapters, updating, generations) = {
             let state = lock(&self.state);
-            let updating: Vec<ProviderModels> = state
-                .updating
-                .iter()
-                .filter_map(|provider| state.known_models(provider))
-                .collect();
-            let adapters = state.settled_adapters();
-            (adapters, updating, state.provider_cache_dir.clone())
+            (
+                state.settled_adapters(),
+                state.updating.clone(),
+                state.model_generations.clone(),
+            )
         };
         let mut catalogs: Vec<ProviderModels> = thread::scope(|scope| {
             let reads: Vec<_> = adapters
@@ -513,15 +541,50 @@ impl Engine {
                 .filter_map(|read| read.join().ok())
                 .collect()
         });
-        for catalog in catalogs.iter().filter(|catalog| !catalog.models.is_empty()) {
-            if let Err(error) = provider_cache::write(&cache_dir, catalog) {
-                eprintln!(
-                    "hoshi: failed to keep the models of {}: {error}",
-                    catalog.provider
-                );
+        let offering: Vec<_> = adapters
+            .iter()
+            .filter(|adapter| adapter.offers_models())
+            .collect();
+        let mut state = lock(&self.state);
+        for catalog in &mut catalogs {
+            let provider = catalog.provider.clone();
+            let current = offering
+                .iter()
+                .find(|adapter| adapter.provider() == provider)
+                .is_some_and(|adapter| state.is_current_adapter(adapter))
+                && state.model_generation(&provider)
+                    == generations.get(&provider).copied().unwrap_or_default();
+            if !current {
+                catalog.models.clear();
+                catalog.default_model = None;
+            }
+            if catalog.models.is_empty() {
+                let offers = offering
+                    .iter()
+                    .any(|adapter| adapter.provider() == provider);
+                if let Some(kept) = offers.then(|| state.models_unread(&provider)).flatten() {
+                    *catalog = ProviderModels {
+                        compacts_idle_threads: catalog.compacts_idle_threads,
+                        ..kept
+                    };
+                }
+                continue;
+            }
+            match provider_cache::write(&state.provider_cache_dir, catalog) {
+                Ok(()) => {
+                    state.stale_kept_models.remove(&provider);
+                }
+                Err(error) => {
+                    eprintln!("hoshi: failed to keep the models of {provider}: {error}");
+                }
             }
         }
-        catalogs.extend(updating);
+        catalogs.extend(
+            updating
+                .iter()
+                .filter_map(|provider| state.models_unread(provider)),
+        );
+        drop(state);
         catalogs.sort_by_key(|catalog| catalog.provider != DEFAULT_PROVIDER);
         catalogs
     }
@@ -530,14 +593,17 @@ impl Engine {
     /// first: its offline catalog, then what [`Engine::provider_models`] last kept. Providers
     /// with neither are left out.
     pub fn known_provider_models(&self) -> Vec<ProviderModels> {
-        let (adapters, cache_dir) = {
+        let adapters: Vec<_> = {
             let state = lock(&self.state);
-            (state.adapters.clone(), state.provider_cache_dir.clone())
+            state
+                .adapters
+                .iter()
+                .map(|adapter| (adapter.clone(), state.kept_models(adapter.provider())))
+                .collect()
         };
         let mut catalogs: Vec<ProviderModels> = adapters
-            .iter()
-            .filter_map(|adapter| {
-                let kept = provider_cache::read(&cache_dir, adapter.provider());
+            .into_iter()
+            .filter_map(|(adapter, kept)| {
                 let catalog = adapter
                     .live_catalog()
                     .or_else(|| provider_cache::hydrate(adapter.offline_models(), kept))?;

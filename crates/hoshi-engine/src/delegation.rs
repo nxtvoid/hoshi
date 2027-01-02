@@ -46,27 +46,53 @@ pub(crate) fn delegate_task(
     arguments: &Value,
 ) -> Result<Value, String> {
     let shared = state.upgrade().ok_or("hoshi is closing")?;
-    let target = lock(&shared).delegation_target(caller, arguments)?;
-    let target = Target::read(target);
+    let target = read_target(&shared, caller, arguments)?;
     let mut delegating = lock(&shared).plan_delegation(caller, arguments, &target)?;
     let created = delegating.worktree.as_ref().map(|(plan, _)| plan.create());
     lock(&shared).finish_delegation(caller, &mut delegating, created)
+}
+
+/// The provider a call names, before its models are read.
+pub(crate) struct AskedTarget {
+    provider: String,
+    adapter: Option<Arc<dyn ProviderAdapter>>,
+    model_generation: u64,
+}
+
+/// What the provider a call names listed, for [`State::settle_target`].
+pub(crate) struct ReadTarget {
+    asked: AskedTarget,
+    listed: Option<ProviderModels>,
+    offers_models: bool,
+}
+
+impl AskedTarget {
+    /// Can run the provider's CLI.
+    pub(crate) fn read(self) -> ReadTarget {
+        let adapter = self.adapter.as_ref();
+        ReadTarget {
+            listed: adapter.map(|adapter| adapter.models()),
+            offers_models: adapter.is_some_and(|adapter| adapter.offers_models()),
+            asked: self,
+        }
+    }
+}
+
+/// The provider a call names and its models, read outside the lock.
+pub(crate) fn read_target(
+    state: &Mutex<State>,
+    caller: &str,
+    arguments: &Value,
+) -> Result<Target, String> {
+    let asked = lock(state).delegation_target(caller, arguments)?;
+    let read = asked.read();
+    Ok(lock(state).settle_target(read))
 }
 
 /// The provider a task runs on, and its models when its adapter is on.
 pub(crate) struct Target {
     pub(crate) provider: String,
     catalog: Option<ProviderModels>,
-}
-
-impl Target {
-    /// Can run the provider's CLI.
-    pub(crate) fn read((provider, adapter): (String, Option<Arc<dyn ProviderAdapter>>)) -> Self {
-        Self {
-            provider,
-            catalog: adapter.map(|adapter| adapter.models()),
-        }
-    }
 }
 
 /// What a task's thread runs on.
@@ -344,7 +370,7 @@ impl State {
         &self,
         caller: &str,
         arguments: &Value,
-    ) -> Result<(String, Option<Arc<dyn ProviderAdapter>>), String> {
+    ) -> Result<AskedTarget, String> {
         let parent = self
             .model
             .thread(caller)
@@ -366,7 +392,36 @@ impl State {
                 enabled.join(", ")
             ));
         }
-        Ok((provider.to_owned(), adapter))
+        Ok(AskedTarget {
+            provider: provider.to_owned(),
+            adapter,
+            model_generation: self.model_generation(provider),
+        })
+    }
+
+    /// The target once its models were read: the last kept stand in for those it couldn't
+    /// list, or that were let go meanwhile.
+    pub(crate) fn settle_target(&self, read: ReadTarget) -> Target {
+        let ReadTarget {
+            asked,
+            listed,
+            offers_models,
+        } = read;
+        let current = self.model_generation(&asked.provider) == asked.model_generation
+            && asked
+                .adapter
+                .as_ref()
+                .is_some_and(|adapter| self.is_current_adapter(adapter));
+        let listed = listed.filter(|catalog| current && !catalog.models.is_empty());
+        let catalog = listed.or_else(|| {
+            offers_models
+                .then(|| self.models_unread(&asked.provider))
+                .flatten()
+        });
+        Target {
+            provider: asked.provider,
+            catalog,
+        }
     }
 
     /// Whether the agent of thread `caller` is offered a tool only some threads have.
@@ -434,7 +489,8 @@ impl State {
     /// `delegate_task` under the lock throughout; [`delegate_task`] creates a task's own
     /// worktree outside it.
     fn delegate_task(&mut self, caller: &str, arguments: &Value) -> Result<Value, String> {
-        let target = Target::read(self.delegation_target(caller, arguments)?);
+        let asked = self.delegation_target(caller, arguments)?;
+        let target = self.settle_target(asked.read());
         let mut delegating = self.plan_delegation(caller, arguments, &target)?;
         let created = delegating.worktree.as_ref().map(|(plan, _)| plan.create());
         self.finish_delegation(caller, &mut delegating, created)

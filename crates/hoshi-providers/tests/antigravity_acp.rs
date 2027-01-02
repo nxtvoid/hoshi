@@ -37,7 +37,27 @@ fn main() {
     }
 }
 
-const TESTS: [(&str, fn()); 30] = [
+const TESTS: [(&str, fn()); 35] = [
+    (
+        "models_asked_for_before_a_sign_in_changed_are_still_read_after_it",
+        models_asked_for_before_a_sign_in_changed_are_still_read_after_it,
+    ),
+    (
+        "an_agy_that_answered_once_stays_ready_when_it_fails_to_answer_again",
+        an_agy_that_answered_once_stays_ready_when_it_fails_to_answer_again,
+    ),
+    (
+        "an_agy_that_doesnt_answer_couldnt_be_checked_and_is_asked_again",
+        an_agy_that_doesnt_answer_couldnt_be_checked_and_is_asked_again,
+    ),
+    (
+        "a_health_check_keeps_the_models_and_opens_no_session",
+        a_health_check_keeps_the_models_and_opens_no_session,
+    ),
+    (
+        "models_that_cant_be_read_again_stay_until_signing_out",
+        models_that_cant_be_read_again_stay_until_signing_out,
+    ),
     (
         "a_personal_account_signs_in_with_the_code_its_page_shows",
         a_personal_account_signs_in_with_the_code_its_page_shows,
@@ -350,6 +370,9 @@ fn agent(arguments: &[String]) {
             })),
             Some("session/new" | "session/resume") => {
                 let name = scenario.trim();
+                while name == "models" && profile.join("hold").exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 let commands_during_resume = name == "compact resume";
                 if commands_during_resume {
                     send(json!({
@@ -377,6 +400,14 @@ fn agent(arguments: &[String]) {
                             "currentValue": "default",
                             "options": modes,
                         }],
+                        "models": if name == "models" {
+                            json!({
+                                "availableModels": [{ "modelId": "gemini-test", "name": "Test" }],
+                                "currentModelId": "gemini-test",
+                            })
+                        } else {
+                            Value::Null
+                        },
                     }),
                 );
                 if name == "compact crash wait" {
@@ -2215,4 +2246,183 @@ fn compact_preserves_instructions_across_restart_handles_late_updates_and_blocks
         "{seen:?}"
     );
     turn.close();
+}
+
+/// The stand-in behind a script that fails while a `broken` file is beside it, or only its
+/// sessions while a `mute` one is, on a profile signed in with a personal account.
+struct Flaky {
+    run: Run,
+    script: PathBuf,
+    adapter: AntigravityAdapter,
+}
+
+impl Flaky {
+    fn new(name: &str) -> Self {
+        let run = Run::new(name, "models");
+        let data = run.profile.join("antigravity-acp");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("antigravity-oauth-token"), "token").unwrap();
+        let script = run
+            .profile
+            .join(if cfg!(windows) { "agy.cmd" } else { "agy" });
+        let adapter = AntigravityAdapter::new(
+            Some(script.to_string_lossy().into_owned()),
+            run.profile.clone(),
+        );
+        let flaky = Self {
+            run,
+            script,
+            adapter,
+        };
+        flaky.install("first");
+        flaky
+    }
+
+    fn install(&self, build: &str) {
+        let program = std::env::current_exe().unwrap();
+        let program = program.display();
+        #[cfg(windows)]
+        std::fs::write(
+            &self.script,
+            format!(
+                "@rem {build}\r\n@if exist \"%~dp0broken\" exit /b 1\r\n@if exist \"%~dp0mute\" if \"%1\"==\"acp\" exit /b 1\r\n@\"{program}\" %*\r\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let program = program.to_string().replace('\'', r"'\''");
+            std::fs::write(
+                &self.script,
+                format!(
+                    "#!/bin/sh\n# {build}\n[ -e \"$(dirname \"$0\")/broken\" ] && exit 1\n[ -e \"$(dirname \"$0\")/mute\" ] && [ \"$1\" = acp ] && exit 1\nexec '{program}' \"$@\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&self.script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn set_broken(&self, broken: bool) {
+        let marker = self.run.profile.join("broken");
+        if broken {
+            std::fs::write(marker, "").unwrap();
+        } else {
+            std::fs::remove_file(marker).unwrap();
+        }
+    }
+
+    fn models(&self) -> Vec<String> {
+        let models = self.adapter.models().models;
+        models.into_iter().map(|model| model.slug).collect()
+    }
+
+    fn sessions(&self) -> usize {
+        methods(&self.run.received())
+            .iter()
+            .filter(|method| **method == "session/new")
+            .count()
+    }
+}
+
+fn an_agy_that_answered_once_stays_ready_when_it_fails_to_answer_again() {
+    let flaky = Flaky::new("version-kept");
+    assert_eq!(flaky.adapter.account_status(), ProviderAccountStatus::Ready);
+
+    flaky.set_broken(true);
+    flaky.adapter.forget_version();
+
+    assert_eq!(flaky.adapter.account_status(), ProviderAccountStatus::Ready);
+}
+
+fn an_agy_that_doesnt_answer_couldnt_be_checked_and_is_asked_again() {
+    let flaky = Flaky::new("version-silent");
+    flaky.set_broken(true);
+    assert_eq!(
+        flaky.adapter.account_status(),
+        ProviderAccountStatus::Unknown
+    );
+    assert!(matches!(
+        flaky.adapter.start_sign_in().err(),
+        Some(ProviderSignInFailure::SpawnFailed)
+    ));
+    assert!(flaky.models().is_empty());
+
+    flaky.set_broken(false);
+    std::thread::sleep(Duration::from_millis(5_100));
+    assert_eq!(flaky.models(), ["gemini-test"]);
+    assert_eq!(flaky.adapter.account_status(), ProviderAccountStatus::Ready);
+
+    std::fs::remove_file(&flaky.script).unwrap();
+    assert_eq!(
+        flaky.adapter.account_status(),
+        ProviderAccountStatus::NotInstalled
+    );
+}
+
+fn a_health_check_keeps_the_models_and_opens_no_session() {
+    let flaky = Flaky::new("models-kept");
+    assert_eq!(flaky.models(), ["gemini-test"]);
+    assert_eq!(flaky.sessions(), 1);
+
+    flaky.adapter.forget_version();
+    assert_eq!(flaky.models(), ["gemini-test"]);
+    assert_eq!(flaky.sessions(), 1);
+
+    flaky.install("another build");
+    flaky.adapter.forget_version();
+    assert_eq!(flaky.models(), ["gemini-test"]);
+    assert_eq!(flaky.sessions(), 2, "another agy may offer others");
+}
+
+fn models_that_cant_be_read_again_stay_until_signing_out() {
+    let flaky = Flaky::new("models-unread");
+    assert_eq!(flaky.models(), ["gemini-test"]);
+
+    flaky.set_broken(true);
+    flaky.install("another build");
+    flaky.adapter.forget_version();
+    assert_eq!(flaky.models(), ["gemini-test"]);
+
+    flaky.set_broken(false);
+    let mute = flaky.run.profile.join("mute");
+    std::fs::write(&mute, "").unwrap();
+    flaky.install("one more, longer build");
+    flaky.adapter.forget_version();
+    assert_eq!(flaky.adapter.account_status(), ProviderAccountStatus::Ready);
+    assert_eq!(flaky.models(), ["gemini-test"]);
+
+    std::fs::remove_file(&mute).unwrap();
+    assert_eq!(flaky.models(), ["gemini-test"]);
+    assert_eq!(
+        flaky.sessions(),
+        1,
+        "a read that just failed isn't repeated"
+    );
+    flaky.adapter.sign_out().unwrap();
+    assert!(flaky.models().is_empty());
+}
+
+fn models_asked_for_before_a_sign_in_changed_are_still_read_after_it() {
+    let flaky = Flaky::new("models-queued");
+    let hold = flaky.run.profile.join("hold");
+    std::fs::write(&hold, "").unwrap();
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| flaky.models());
+        let deadline = std::time::Instant::now() + WAIT;
+        while flaky.sessions() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let queued = scope.spawn(|| flaky.models());
+        std::thread::sleep(Duration::from_millis(500));
+        flaky.adapter.invalidate_models();
+        std::fs::remove_file(&hold).unwrap();
+        first.join().unwrap();
+        assert_eq!(queued.join().unwrap(), ["gemini-test"]);
+    });
+
+    assert_eq!(flaky.models(), ["gemini-test"]);
+    assert_eq!(flaky.sessions(), 2);
 }

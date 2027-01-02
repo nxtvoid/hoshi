@@ -40,9 +40,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use turn::Turn;
 
 pub(crate) const PROVIDER: &str = "antigravity";
@@ -60,6 +60,14 @@ const WRITING_TIMEOUT: Duration = Duration::from_secs(180);
 const CHILDREN_POLL: Duration = Duration::from_millis(500);
 const STDERR_TAIL_BYTES: usize = 2_000;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an `agy` that never said its version may take to.
+const FIRST_VERSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an `agy` that didn't answer isn't asked again.
+const VERSION_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a failed read of the models isn't tried again.
+const MODELS_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// How long the models last read stand.
+const MODELS_FRESH_FOR: Duration = Duration::from_secs(30 * 60);
 /// `agy usage` unpacks the whole CLI each time it runs, so its limits are read sparingly.
 const USAGE_LIMITS_FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 const VERSION_OUTPUT_LIMIT: u64 = 64 * 1024;
@@ -78,16 +86,75 @@ pub struct AntigravityAdapter {
     /// hoshi's own install of `agy`, used when the settings name none.
     install: Option<AntigravityInstall>,
     api_key: Option<ApiKeySource>,
-    models: Mutex<Option<ProviderModels>>,
+    models: Mutex<KeptModels>,
     /// Held while a session is opened to read the models, so only one is.
     probing: Mutex<()>,
-    /// `None` until asked; then the executable it was read from, and `None` for a CLI that
-    /// can't be run.
-    version: Mutex<Option<(Option<Executable>, Option<Version>)>>,
+    /// `None` until asked.
+    version: Mutex<Option<ReadVersion>>,
+    /// Held while `agy` is asked its version, so only one is.
+    asking_version: Mutex<()>,
     /// Sessions that need inline instructions on their next non-compacting prompt (fresh
     /// sessions that started with `/compact`, or sessions that compacted), preserved across
     /// process restarts.
     sessions_needing_instructions: Arc<Mutex<HashSet<String>>>,
+}
+
+/// What an executable last said its version is.
+struct ReadVersion {
+    executable: Option<Executable>,
+    /// `None` when it said none hoshi can read, or never answered.
+    version: Option<Version>,
+    /// When to ask it again; `None` while what it said stands.
+    ask_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct KeptModels {
+    /// Counts the times they were let go, so a read from before one isn't kept.
+    generation: u64,
+    read: Option<ReadModels>,
+    /// The executable that failed to list them, and when.
+    failed: Option<(Option<Executable>, Instant)>,
+}
+
+/// The models a session offered, and the executable that ran it.
+struct ReadModels {
+    models: ProviderModels,
+    executable: Option<Executable>,
+    at: Instant,
+}
+
+/// Why `agy` can't run.
+enum Unrunnable {
+    Missing,
+    Unsupported(Version),
+    Unreadable,
+    /// It is there, but didn't answer this time.
+    Silent,
+}
+
+impl From<Unrunnable> for TurnFailure {
+    fn from(reason: Unrunnable) -> Self {
+        let detail = match reason {
+            Unrunnable::Missing => "agy was not found".into(),
+            Unrunnable::Unsupported(version) => format!(
+                "agy {}.{}.{} is too old; hoshi needs {}.{}.{} or later",
+                version.0, version.1, version.2, MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
+            ),
+            Unrunnable::Unreadable => "agy didn't say its version".into(),
+            Unrunnable::Silent => "agy didn't answer when asked its version".into(),
+        };
+        TurnFailure::SpawnFailed { detail }
+    }
+}
+
+impl From<Unrunnable> for ProviderSignInFailure {
+    fn from(reason: Unrunnable) -> Self {
+        match reason {
+            Unrunnable::Silent => Self::SpawnFailed,
+            _ => Self::NotInstalled,
+        }
+    }
 }
 
 /// An executable as it is on disk: replaced, it is another.
@@ -126,6 +193,13 @@ fn file_id(path: &Path, _: &std::fs::Metadata) -> Option<(u64, u64)> {
     Some((information.volume_serial_number(), information.file_index()))
 }
 
+fn no_models() -> ProviderModels {
+    ProviderModels {
+        provider: PROVIDER.into(),
+        ..ProviderModels::default()
+    }
+}
+
 impl AntigravityAdapter {
     /// `profile_dir` is the folder hoshi keeps Antigravity's sign-in and conversations in.
     pub fn new(binary_path: Option<String>, profile_dir: PathBuf) -> Self {
@@ -139,6 +213,7 @@ impl AntigravityAdapter {
             models: Mutex::default(),
             probing: Mutex::default(),
             version: Mutex::default(),
+            asking_version: Mutex::default(),
             sessions_needing_instructions: Arc::default(),
         }
     }
@@ -227,37 +302,127 @@ impl AntigravityAdapter {
     }
 
     fn version(&self, binary: Option<&Path>) -> Option<Version> {
-        let executable = binary.and_then(Executable::of);
-        let mut cached = lock(&self.version);
-        if let Some((read_from, version)) = cached.as_ref()
-            && *read_from == executable
-        {
-            return *version;
-        }
-        let version = binary
-            .and_then(|binary| version_output(binary, VERSION_TIMEOUT))
-            .and_then(|output| parse_version(output.trim()));
-        *cached = Some((executable, version));
-        version
+        self.read_version(binary?).ok()
     }
 
-    /// The CLI to run, when it answers with a version recent enough to serve hoshi.
-    fn runnable(&self) -> Result<PathBuf, TurnFailure> {
-        let binary = self.binary().ok_or_else(|| TurnFailure::SpawnFailed {
-            detail: "agy was not found".into(),
-        })?;
-        match self.version(Some(&binary)) {
-            Some(version) if version < MIN_VERSION => Err(TurnFailure::SpawnFailed {
-                detail: format!(
-                    "agy {}.{}.{} is too old; hoshi needs {}.{}.{} or later",
-                    version.0, version.1, version.2, MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2
-                ),
-            }),
-            Some(_) => Ok(binary),
-            None => Err(TurnFailure::SpawnFailed {
-                detail: "agy didn't say its version".into(),
-            }),
+    /// The version of `binary`. hoshi's own install already ran to be checked, so it isn't run
+    /// again. Any other that fails to answer keeps the version it last said until the file
+    /// changes.
+    fn read_version(&self, binary: &Path) -> Result<Version, Unrunnable> {
+        if let Some(version) = self.installed_version(binary) {
+            return Ok(version);
         }
+        let executable = Executable::of(binary);
+        if let Some(settled) = self.settled_version(executable.as_ref()) {
+            return settled;
+        }
+        let last = self.last_version(executable.as_ref());
+        let _asking = match (self.asking_version.try_lock(), last) {
+            (Ok(asking), _) => asking,
+            (Err(TryLockError::Poisoned(poisoned)), _) => poisoned.into_inner(),
+            (Err(TryLockError::WouldBlock), Some(last)) => return Ok(last),
+            (Err(TryLockError::WouldBlock), None) => lock(&self.asking_version),
+        };
+        if let Some(settled) = self.settled_version(executable.as_ref()) {
+            return settled;
+        }
+        let last = self.last_version(executable.as_ref());
+        let timeout = if last.is_some() {
+            VERSION_TIMEOUT
+        } else {
+            FIRST_VERSION_TIMEOUT
+        };
+        let output = version_output(binary, timeout).unwrap_or_default();
+        let version = parse_version(output.trim()).or(last);
+        let silent = version.is_none() && output.trim().is_empty();
+        *lock(&self.version) = Some(ReadVersion {
+            executable,
+            version,
+            ask_at: silent.then(|| Instant::now() + VERSION_RETRY_AFTER),
+        });
+        version.ok_or(if silent {
+            Unrunnable::Silent
+        } else {
+            Unrunnable::Unreadable
+        })
+    }
+
+    /// The version of `binary` when it is hoshi's own install.
+    fn installed_version(&self, binary: &Path) -> Option<Version> {
+        if self.binary_path.is_some() {
+            return None;
+        }
+        self.install.as_ref()?.version_of(binary)
+    }
+
+    /// What `executable` said of its version, unless it is to be asked.
+    fn settled_version(
+        &self,
+        executable: Option<&Executable>,
+    ) -> Option<Result<Version, Unrunnable>> {
+        let cached = lock(&self.version);
+        let read = cached
+            .as_ref()
+            .filter(|read| read.executable.as_ref() == executable)?;
+        let unknown = match read.ask_at {
+            None => Unrunnable::Unreadable,
+            Some(at) if Instant::now() < at => Unrunnable::Silent,
+            Some(_) => return None,
+        };
+        Some(read.version.ok_or(unknown))
+    }
+
+    /// The version `executable` last said, even if it is to be asked again.
+    fn last_version(&self, executable: Option<&Executable>) -> Option<Version> {
+        lock(&self.version)
+            .as_ref()
+            .filter(|read| read.executable.as_ref() == executable)?
+            .version
+    }
+
+    /// The CLI a turn runs. It never waits for the version: one not known yet is left for the
+    /// turn to find out.
+    fn startable(&self) -> Result<PathBuf, Unrunnable> {
+        let binary = self.binary().ok_or(Unrunnable::Missing)?;
+        let executable = Executable::of(&binary);
+        let version = self
+            .installed_version(&binary)
+            .or_else(|| self.last_version(executable.as_ref()));
+        match version {
+            Some(version) if version < MIN_VERSION => Err(Unrunnable::Unsupported(version)),
+            Some(_) => Ok(binary),
+            None => match self.settled_version(executable.as_ref()) {
+                Some(Err(Unrunnable::Unreadable)) => Err(Unrunnable::Unreadable),
+                _ => Ok(binary),
+            },
+        }
+    }
+
+    /// The CLI to run, when its version is recent enough to serve hoshi.
+    fn runnable(&self) -> Result<PathBuf, Unrunnable> {
+        let binary = self.binary().ok_or(Unrunnable::Missing)?;
+        match self.read_version(&binary)? {
+            version if version < MIN_VERSION => Err(Unrunnable::Unsupported(version)),
+            _ => Ok(binary),
+        }
+    }
+
+    /// The models last read, while they stand for `executable` or it just failed to list them.
+    fn fresh_models(&self, executable: Option<&Executable>) -> Option<ProviderModels> {
+        let kept = lock(&self.models);
+        let failed = kept.failed.as_ref().is_some_and(|(failed, at)| {
+            failed.as_ref() == executable && at.elapsed() < MODELS_RETRY_AFTER
+        });
+        if failed {
+            let last = kept.read.as_ref().map(|read| read.models.clone());
+            return Some(last.unwrap_or_else(no_models));
+        }
+        kept.read
+            .as_ref()
+            .filter(|read| {
+                read.executable.as_ref() == executable && read.at.elapsed() < MODELS_FRESH_FOR
+            })
+            .map(|read| read.models.clone())
     }
 }
 
@@ -267,26 +432,69 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn models(&self) -> ProviderModels {
-        if let Some(models) = lock(&self.models).clone() {
+        if !self.offers_models() {
+            self.invalidate_models();
+            return no_models();
+        }
+        let executable = || self.binary().as_deref().and_then(Executable::of);
+        if let Some(models) = self.fresh_models(executable().as_ref()) {
             return models;
         }
         let _probing = lock(&self.probing);
-        if let Some(models) = lock(&self.models).clone() {
+        let generation = lock(&self.models).generation;
+        if !self.offers_models() {
+            self.invalidate_models();
+            return no_models();
+        }
+        let executable = executable();
+        if let Some(models) = self.fresh_models(executable.as_ref()) {
             return models;
         }
-        let models = self
-            .ready()
-            .then(|| self.probe())
-            .flatten()
-            .map(|(session, levels)| catalog::catalog(&session, &levels))
-            .unwrap_or_else(|| ProviderModels {
-                provider: PROVIDER.into(),
-                ..ProviderModels::default()
-            });
-        if !models.models.is_empty() {
-            *lock(&self.models) = Some(models.clone());
+        match self.runnable() {
+            Ok(_) => {}
+            Err(Unrunnable::Silent) => {
+                let kept = lock(&self.models);
+                let last = kept.read.as_ref().map(|read| read.models.clone());
+                return last.unwrap_or_else(no_models);
+            }
+            Err(_) => {
+                self.invalidate_models();
+                return no_models();
+            }
         }
-        models
+        let read = self
+            .probe()
+            .map(|(session, levels)| catalog::catalog(&session, &levels))
+            .filter(|models| !models.models.is_empty());
+        let mut kept = lock(&self.models);
+        if kept.generation == generation {
+            let at = Instant::now();
+            match read {
+                Some(models) => {
+                    kept.failed = None;
+                    kept.read = Some(ReadModels {
+                        models,
+                        executable,
+                        at,
+                    });
+                }
+                None => kept.failed = Some((executable, at)),
+            }
+        }
+        kept.read
+            .as_ref()
+            .map_or_else(no_models, |read| read.models.clone())
+    }
+
+    fn offers_models(&self) -> bool {
+        self.binary().is_some() && self.ready()
+    }
+
+    fn invalidate_models(&self) {
+        let mut kept = lock(&self.models);
+        kept.generation = kept.generation.wrapping_add(1);
+        kept.read = None;
+        kept.failed = None;
     }
 
     fn installation(&self) -> Option<Installation> {
@@ -324,6 +532,7 @@ impl ProviderAdapter for AntigravityAdapter {
             .ok_or_else(|| crate::release::failure(ProviderUpdateFailure::Unsupported))?;
         let removed = install.remove();
         self.forget_version();
+        self.invalidate_models();
         removed
     }
 
@@ -365,13 +574,11 @@ impl ProviderAdapter for AntigravityAdapter {
         if unready {
             return Err(ProviderSignInFailure::Rejected { detail: None });
         }
-        let binary = self
-            .runnable()
-            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
+        let binary = self.runnable()?;
         self.profile
             .prepare()
             .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
-        *lock(&self.models) = None;
+        self.invalidate_models();
         let command = self.command(&binary);
         Ok(match access.method {
             AntigravitySignInMethod::GeminiEnterprise => Box::new(loopback::start(
@@ -385,27 +592,28 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn sign_out(&self) -> Result<(), ProviderSignInFailure> {
-        let binary = self
-            .runnable()
-            .map_err(|_| ProviderSignInFailure::NotInstalled)?;
+        let binary = self.runnable()?;
         self.profile
             .prepare()
             .map_err(|_| ProviderSignInFailure::SpawnFailed)?;
         login::sign_out(self.command(&binary))?;
         self.profile.forget_sign_in();
         self.profile.forget_usage_sign_in();
-        *lock(&self.models) = None;
+        self.invalidate_models();
         Ok(())
     }
 
     fn forget_version(&self) {
-        *lock(&self.version) = None;
-        *lock(&self.models) = None;
+        if let Some(read) = lock(&self.version).as_mut() {
+            read.ask_at = Some(Instant::now());
+        }
     }
 
     fn account_status(&self) -> ProviderAccountStatus {
-        if self.runnable().is_err() {
-            return ProviderAccountStatus::NotInstalled;
+        match self.runnable() {
+            Ok(_) => {}
+            Err(Unrunnable::Silent) => return ProviderAccountStatus::Unknown,
+            Err(_) => return ProviderAccountStatus::NotInstalled,
         }
         if self.ready() {
             ProviderAccountStatus::Ready
@@ -458,7 +666,7 @@ impl ProviderAdapter for AntigravityAdapter {
         request: TurnRequest,
         sink: OutputSink,
     ) -> Result<Box<dyn RunningTurn>, TurnFailure> {
-        let binary = self.runnable()?;
+        let binary = self.startable()?;
         self.profile
             .prepare()
             .map_err(|error| TurnFailure::SpawnFailed {
@@ -966,6 +1174,36 @@ echo {version}
         assert_eq!((after.len, after.modified), (before.len, before.modified));
         assert!(adapter.runnable().is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hoshis_own_agy_is_the_version_its_install_checked_without_running_it() {
+        let home = std::env::temp_dir().join(format!("hoshi-agy-managed-{}", uuid::Uuid::new_v4()));
+        let tools = home.join("tools").join("antigravity");
+        let release = tools.join("1.6.7");
+        std::fs::create_dir_all(&release).unwrap();
+        for executable in ["agy.exe", "antigravity"] {
+            std::fs::write(release.join(executable), "not a program").unwrap();
+        }
+        std::fs::write(release.join(".install-complete.json"), "{}").unwrap();
+        std::fs::write(tools.join("active.json"), r#"{"version":"1.6.7"}"#).unwrap();
+        let adapter = AntigravityAdapter::new(None, home.join("profile"))
+            .with_install(AntigravityInstall::new(&home));
+
+        assert_eq!(
+            adapter.version(adapter.binary().as_deref()),
+            Some((1, 6, 7))
+        );
+        assert_eq!(adapter.account_status(), ProviderAccountStatus::SignedOut);
+        assert!(adapter.startable().is_ok());
+
+        std::fs::rename(&release, tools.join("1.4.0")).unwrap();
+        std::fs::write(tools.join("active.json"), r#"{"version":"1.4.0"}"#).unwrap();
+        assert!(matches!(
+            adapter.startable(),
+            Err(Unrunnable::Unsupported((1, 4, 0)))
+        ));
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

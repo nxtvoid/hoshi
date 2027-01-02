@@ -461,6 +461,9 @@ impl State {
 
     /// Ends the process a thread's completed turn kept, and the commands running in it.
     pub(crate) fn close_lingering(&mut self, thread_id: &str) {
+        if !self.turns.contains_key(thread_id) {
+            self.outdated_processes.remove(thread_id);
+        }
         if let Some(lingering) = self.lingering.remove(thread_id) {
             self.answer_held(thread_id, &lingering);
             self.end_lingering(thread_id, lingering);
