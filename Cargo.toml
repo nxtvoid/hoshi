@@ -26,6 +26,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 dunce = "1"
 ignore = "0.4"
 portable-pty = "0.9"
+mio = { version = "1.2", features = ["net", "os-poll"] }
 notify = "8"
 ureq = "3"
 tiny_http = "0.12"

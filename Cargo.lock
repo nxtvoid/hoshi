@@ -3621,6 +3621,7 @@ dependencies = [
  "image",
  "keyring",
  "markdown",
+ "mio",
  "netstat2",
  "notify",
  "pdfium-render",
